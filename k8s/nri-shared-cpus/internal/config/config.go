@@ -36,10 +36,29 @@ const (
 	// MaxDeviceIDs caps the device plugin's IDs. One ListAndWatch reply must
 	// stay under the kubelet's 4 MiB gRPC message limit (about 20 bytes an ID).
 	MaxDeviceIDs = 100000
+	// BurstIDsPerCPU is how many ergon.io/shared-burst-cpus device IDs the
+	// node advertises for each shared CPU. A pod that asks for N burst CPUs
+	// uses N IDs, so total burst CPUs across the node's pods may reach this
+	// many times the shared CPU count. The kubelet's device manager does
+	// work per advertised ID, so the figure stays small.
+	BurstIDsPerCPU = 256
+	// MaxBurstSharedCPUs caps the shared CPUs counted for the burst IDs: a
+	// node with more advertises BurstIDsPerCPU x this many (16384, about
+	// 330 KB on the wire). A burst can never be wider than the shared set.
+	MaxBurstSharedCPUs = 64
+	// MaxBurstCPUs is the widest burst a pod annotation or env may name
+	// (cpu_set_t holds 1024 CPUs); admission bounds it by the shared set.
+	MaxBurstCPUs = 1024
 	// AffinityShared starts every container thread on the shared CPUs (hook).
 	AffinityShared = "shared"
 	// AffinityAll leaves the start affinity alone (no hook; use the wrapper).
 	AffinityAll = "all"
+	// HotContractEnforce refuses a hot create when the node contract fails.
+	// It is the default.
+	HotContractEnforce = "enforce"
+	// HotContractWarn lets the create go on after a failed contract: it logs,
+	// posts the pod event and sets the contract gauge to 0. Never the default.
+	HotContractWarn = "warn"
 )
 
 // File is the YAML file as written. Unknown fields are errors.
@@ -51,6 +70,8 @@ type File struct {
 	HookPath         string   `json:"hookPath,omitempty"`
 	AnnotationOptIn  bool     `json:"annotationOptIn,omitempty"`
 	MetricsAddress   string   `json:"metricsAddress,omitempty"`
+	// HotContract tunes the hot-create node contract.
+	HotContract *HotContractFile `json:"hotContract,omitempty"`
 	// Rlimits is the node-side rlimit ceiling. A pod asks for kinds, never
 	// values.
 	Rlimits *RlimitsFile `json:"rlimits,omitempty"`
@@ -79,19 +100,20 @@ type File struct {
 // Profile is one named configuration. It has the operator fields of File
 // and cannot nest another profile map.
 type Profile struct {
-	SharedCPUs         *string      `json:"sharedCpus"`
-	Oversubscription   *int         `json:"oversubscription,omitempty"`
-	Namespaces         []string     `json:"namespaces,omitempty"`
-	DefaultAffinity    string       `json:"defaultAffinity,omitempty"`
-	HookPath           string       `json:"hookPath,omitempty"`
-	AnnotationOptIn    bool         `json:"annotationOptIn,omitempty"`
-	MetricsAddress     string       `json:"metricsAddress,omitempty"`
-	Rlimits            *RlimitsFile `json:"rlimits,omitempty"`
-	Seccomp            *SeccompFile `json:"seccomp,omitempty"`
-	SeccompProfilePath string       `json:"seccompProfilePath,omitempty"`
-	DevRoot            string       `json:"devRoot,omitempty"`
-	Ptp                string       `json:"ptp,omitempty"`
-	HugepagesAeronDir  string       `json:"hugepagesAeronDir,omitempty"`
+	SharedCPUs         *string          `json:"sharedCpus"`
+	Oversubscription   *int             `json:"oversubscription,omitempty"`
+	Namespaces         []string         `json:"namespaces,omitempty"`
+	DefaultAffinity    string           `json:"defaultAffinity,omitempty"`
+	HookPath           string           `json:"hookPath,omitempty"`
+	AnnotationOptIn    bool             `json:"annotationOptIn,omitempty"`
+	MetricsAddress     string           `json:"metricsAddress,omitempty"`
+	HotContract        *HotContractFile `json:"hotContract,omitempty"`
+	Rlimits            *RlimitsFile     `json:"rlimits,omitempty"`
+	Seccomp            *SeccompFile     `json:"seccomp,omitempty"`
+	SeccompProfilePath string           `json:"seccompProfilePath,omitempty"`
+	DevRoot            string           `json:"devRoot,omitempty"`
+	Ptp                string           `json:"ptp,omitempty"`
+	HugepagesAeronDir  string           `json:"hugepagesAeronDir,omitempty"`
 }
 
 func (p Profile) asFile() File {
@@ -103,6 +125,7 @@ func (p Profile) asFile() File {
 		HookPath:           p.HookPath,
 		AnnotationOptIn:    p.AnnotationOptIn,
 		MetricsAddress:     p.MetricsAddress,
+		HotContract:        p.HotContract,
 		Rlimits:            p.Rlimits,
 		Seccomp:            p.Seccomp,
 		SeccompProfilePath: p.SeccompProfilePath,
@@ -110,6 +133,12 @@ func (p Profile) asFile() File {
 		Ptp:                p.Ptp,
 		HugepagesAeronDir:  p.HugepagesAeronDir,
 	}
+}
+
+// HotContractFile is the YAML hotContract block.
+type HotContractFile struct {
+	// Mode is "enforce" (the default) or "warn".
+	Mode string `json:"mode,omitempty"`
 }
 
 // RlimitsFile is the YAML rlimits block. "inf" or a positive count.
@@ -142,6 +171,8 @@ type Config struct {
 	AnnotationOptIn bool
 	// MetricsAddress is the HTTP listen address.
 	MetricsAddress string
+	// HotContractMode is HotContractEnforce or HotContractWarn.
+	HotContractMode string
 	// Rlimits is the rlimit ceiling a pod may ask for (kinds, not values).
 	Rlimits latency.RlimitConfig
 	// SeccompIOUring enables the io_uring widening.
@@ -252,6 +283,17 @@ func Parse(data []byte) (*Config, error) {
 	if f.MetricsAddress != "" {
 		c.MetricsAddress = f.MetricsAddress
 	}
+	c.HotContractMode = HotContractEnforce
+	if f.HotContract != nil {
+		switch f.HotContract.Mode {
+		case "":
+			// An empty block is the default, not an error.
+		case HotContractEnforce, HotContractWarn:
+			c.HotContractMode = f.HotContract.Mode
+		default:
+			return nil, fmt.Errorf("config: hotContract.mode %q must be %q or %q", f.HotContract.Mode, HotContractEnforce, HotContractWarn)
+		}
+	}
 	if f.Rlimits != nil {
 		c.Rlimits = latency.RlimitConfig{
 			Memlock: f.Rlimits.Memlock,
@@ -351,6 +393,16 @@ func Load(path string) (*Config, error) {
 
 // Capacity is the number of millicpu device IDs the node offers.
 func (c *Config) Capacity() int { return c.Shared.Len() * 1000 * c.Oversubscription }
+
+// BurstCapacity is the number of ergon.io/shared-burst-cpus device IDs for a
+// node with shared shared CPUs: BurstIDsPerCPU each, counting at most
+// MaxBurstSharedCPUs of them.
+func BurstCapacity(shared int) int {
+	return min(max(shared, 0), MaxBurstSharedCPUs) * BurstIDsPerCPU
+}
+
+// BurstCapacity is the node's burst device ID count.
+func (c *Config) BurstCapacity() int { return BurstCapacity(c.Shared.Len()) }
 
 // NamespaceAllowed reports whether pods of ns may opt in.
 func (c *Config) NamespaceAllowed(ns string) bool {

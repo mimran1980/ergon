@@ -57,6 +57,29 @@
   - [Build patterns](./samples/build-patterns.md)
   - [Buffer sizing guide](./samples/buffer-sizing.md)
 
+# ergo-sbe-inspect: start here
+
+- [Inspect bytes with no codec](./inspect/overview.md)
+- [The sbe-inspect filter](./inspect/filter.md)
+
+# ergo-sbe-inspect: in depth
+
+- [How a reading is chosen](./inspect/ranking.md)
+- [Framing detection](./inspect/framing.md)
+
+# ergo-aeron: start here
+
+- [ergo-aeron](./ergo-aeron/overview.md)
+- [Live messages](./ergo-aeron/messages.md)
+- [In scripts and pipes](./ergo-aeron/cli.md)
+
+# ergo-aeron: in depth
+
+- [Driver tabs and Aeron's own tools](./ergo-aeron/driver.md)
+- [Why the viewer is passive](./ergo-aeron/passive-tap.md)
+- [Attached or embedded](./ergo-aeron/modes.md)
+- [One core, two front ends](./ergo-aeron/architecture.md)
+
 # ergo-aeron-cluster: start here
 
 - [Cluster client](./cluster/overview.md)
@@ -85,7 +108,7 @@
 - [Low-latency hosts](./deploy/overview.md)
   - [Busy-spin loop](./deploy/busy-spin-loop.md)
   - [Kubernetes HFT tuning](./deploy/hft.md)
-  - [AWS and Azure, x86 and Graviton](./deploy/hosts.md)
+  - [AWS hosts, x86 and Graviton](./deploy/hosts.md)
   - [Clocks](./deploy/clocks.md)
   - [Kubernetes](./deploy/kubernetes.md)
   - [Java for Archive and Cluster](./deploy/java.md)

@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Read-only Node GET, and only when the config names profiles. The plugin
-# reads one node at startup. It does not watch and it does not write labels.
-{{- if .Values.config.profiles }}
+# The plugin's service account and what it may do. Both parts are optional:
+#
+# - a read-only Node GET, only when the config names profiles: the plugin
+#   reads one node at startup. It does not watch and it does not write labels;
+# - Event create, only when events are on (the default): the plugin posts a
+#   Warning Event on a pod whose hot create the node contract refused. It
+#   reads nothing else and never changes a pod.
+{{- if include "ergon-shared-cpus.needsToken" . }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -10,6 +15,8 @@ metadata:
   namespace: {{ include "ergon-shared-cpus.namespace" . }}
   labels:
     {{- include "ergon-shared-cpus.labels" . | nindent 4 }}
+{{- end }}
+{{- if .Values.config.profiles }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -32,6 +39,34 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: {{ include "ergon-shared-cpus.fullname" . }}-node
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "ergon-shared-cpus.fullname" . }}
+    namespace: {{ include "ergon-shared-cpus.namespace" . }}
+{{- end }}
+{{- if include "ergon-shared-cpus.eventsEnabled" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "ergon-shared-cpus.fullname" . }}-events
+  labels:
+    {{- include "ergon-shared-cpus.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "ergon-shared-cpus.fullname" . }}-events
+  labels:
+    {{- include "ergon-shared-cpus.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "ergon-shared-cpus.fullname" . }}-events
 subjects:
   - kind: ServiceAccount
     name: {{ include "ergon-shared-cpus.fullname" . }}

@@ -15,8 +15,7 @@ use crate::finding::{Finding, Severity};
 const T11_EVIDENCE: &str = "Linux kernel/time/ntp.c (adjtimex: STA_UNSYNC, maxerror, leap \
      seconds); chrony 4.6.1 doc/chronyc.adoc (tracking) and doc/chrony.conf.adoc (refclock, \
      leapsecmode); systemd timesyncd-manager.c (manager_adjust_clock); clock_gettime(2); the \
-     AWS EC2 User Guide and Azure documentation (chrony on the PTP hardware clock); not measured \
-     here";
+     AWS EC2 User Guide (chrony on the PTP hardware clock); not measured here";
 
 /// What every warning about the wall clock says UTC stamps and durations
 /// rest on.
@@ -123,7 +122,7 @@ impl TimeDaemon {
 pub struct PtpClock {
     /// The device, `ptp0`: `/dev/ptp0`.
     pub device: String,
-    /// The driver's name for it: `hyperv` on Azure, `ena-ptp-*` for AWS's
+    /// The driver's name for it: `hyperv` on Hyper-V, `ena-ptp-*` for AWS's
     /// ENA, `mlx5_ptp` and the like for other NICs.
     pub name: String,
 }
@@ -907,34 +906,35 @@ pub fn leap_pending(o: &Observed) -> Option<&'static str> {
 }
 
 /// The fix for a wall clock that is not PTP-grade: for the PHC the host
-/// has (Amazon's ENA, Hyper-V, another), or, with none, both clouds'. On
-/// the node: a pod shares the node's `CLOCK_REALTIME`.
+/// has (Amazon's ENA, another), or, with none, AWS's. On the node: a pod
+/// shares the node's `CLOCK_REALTIME`.
 fn fix(o: &Observed) -> String {
     const AWS: &str = "chrony `refclock PHC /dev/ptp_ena poll 0 delay 0.000010 prefer`";
-    const AZURE: &str = "chrony `refclock PHC /dev/ptp_hyperv poll 3 dpoll -2 offset 0`";
     const NODE: &str = "Fix it on the node (a pod shares the node's CLOCK_REALTIME):";
     let ena = o.ptp_clocks.iter().find(|p| p.name.starts_with("ena"));
-    let hyperv = o.ptp_clocks.iter().find(|p| p.name == "hyperv");
-    match (ena, hyperv, o.ptp_clocks.first()) {
-        (Some(p), _, _) => format!(
+    match (ena, o.ptp_clocks.first()) {
+        (Some(p), _) => format!(
             "{NODE} a PTP hardware clock is present ({}: {}); on AWS, {AWS} (keeping \
              169.254.169.123 as a backup) disciplines CLOCK_REALTIME to it.",
             p.device, p.name
         ),
-        (None, Some(p), _) => format!(
-            "{NODE} a PTP hardware clock is present ({}: {}); on Azure, {AZURE} disciplines \
-             CLOCK_REALTIME to it.",
-            p.device, p.name
-        ),
-        (None, None, Some(p)) => format!(
-            "{NODE} a PTP hardware clock is present ({}: {}); chrony `refclock PHC /dev/{}` (or \
-             linuxptp's ptp4l and phc2sys) disciplines CLOCK_REALTIME to it.",
-            p.device, p.name, p.device
-        ),
-        (None, None, None) => format!(
+        (None, Some(p)) => {
+            // ptp4l and phc2sys serve a NIC's PHC; the `hyperv` clock is fed by the host.
+            let linuxptp = if p.name == "hyperv" {
+                ""
+            } else {
+                " (or linuxptp's ptp4l and phc2sys)"
+            };
+            format!(
+                "{NODE} a PTP hardware clock is present ({}: {}); chrony `refclock PHC \
+                 /dev/{}`{linuxptp} disciplines CLOCK_REALTIME to it.",
+                p.device, p.name, p.device
+            )
+        }
+        (None, None) => format!(
             "{NODE} no PTP hardware clock is present. On AWS: an instance type with PHC support \
              (EC2 `PhcSupport`), the ENA PHC enabled (the in-tree ENA from Linux 6.17: devlink \
-             `enable_phc`; Amazon's driver: `phc_enable=1`) and {AWS}; on Azure: {AZURE}."
+             `enable_phc`; Amazon's driver: `phc_enable=1`) and {AWS}."
         ),
     }
 }

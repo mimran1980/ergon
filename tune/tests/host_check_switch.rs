@@ -272,14 +272,16 @@ fn require_fails_closed_on_an_unknown_result_of_a_callers_own_check() -> R {
 #[test]
 fn unknown_stops_require_classifies_every_built_in_check() {
     let blocks = [
-        "T1", "T2", "T7", "T8", "T9", "T10", "T12", "K1", "K2", "K3", "K4", "K5", "M1", "M2", "M3",
+        "T1", "T2", "T7", "T8", "T9", "T10", "T12", "T26", "K1", "K2", "K3", "K4", "K5", "M1",
+        "M2", "M3",
     ];
-    // T13-T21: node-wide noise, idle depth and autocorking, read where the
-    // node lets a process read it (debugfs, other PID namespaces, steal
-    // accounting); none proves a property of this pod.
+    // T13-T21, T25: node-wide noise, idle depth, autocorking and cpufreq,
+    // read where the node lets a process read it (debugfs, other PID
+    // namespaces, steal accounting, no cpufreq); none proves a property of
+    // this pod. N1-N5: ethtool answers a node may not give.
     let allowed = [
         "T3", "T4", "T5", "T6", "T11", "T13", "T14", "T15", "T16", "T17", "T18", "T19", "T20",
-        "T21", "K6", "K7", "N1", "N2", "N3", "N4", "M4",
+        "T21", "T25", "K6", "K7", "N1", "N2", "N3", "N4", "N5", "M4",
     ];
     for id in blocks {
         assert!(unknown_stops_require(id), "{id} must block when unknown");

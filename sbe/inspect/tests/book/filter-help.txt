@@ -1,0 +1,27 @@
+usage: sbe-inspect [SCHEMA_FILE|DIR|URL]... [OPTIONS] < INPUT
+
+Decodes the SBE messages on stdin with the given schemas (files, directories
+walked for *.xml, and https:// URLs). Input it cannot decode is written
+unchanged when stdout is not a terminal, and shown as text or hex on one.
+
+options:
+  --format pretty|compact|json  how a decoded message is printed (default:
+                                pretty on a terminal, compact otherwise)
+  --input auto|bin|lines        auto (default): lines when the input's first
+                                line is text, else bin
+  --framing auto|NAME           fix the framing of bin input and of decoded
+                                runs, by the name it is printed with, e.g.
+                                'aeron-frame', 'back-to-back', 'sofh big-endian',
+                                'length-prefix u32 little-endian payload-only',
+                                'skip-then 10 + single'
+  --strict                      exit 1 when any input was not recognised
+  --max-buffer BYTES            most bytes held for an incomplete record
+                                (default 4194304)
+  --allow-http                  fetch http:// schema URLs too (http feature)
+  --offline                     read schema URLs from the cache only (http
+                                feature)
+  -h, --help                    print this text
+
+exit status: 0 done, even when nothing decoded; 1 with --strict when some input
+was not recognised; 2 bad arguments, a schema that does not load, or an I/O
+error.

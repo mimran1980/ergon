@@ -10,8 +10,8 @@ use ergon_tune::{
     Component, FaultWatch, Finding, Host, HotSet, Needs, Nic, ReadError, Role, Thread, k8s_checks,
     t1_isolation, t2_nic_irqs, t3_thp, t4_aeron_dir, t5_numa_balancing, t6_nic_node,
     t7_sched_policy, t8_smt_siblings, t9_cpu_quota, t10_smt_on, t13_workqueue_cpumask,
-    t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm, t18_steal, thread_affinity,
-    thread_policy,
+    t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm, t18_steal, t25_frequency,
+    thread_affinity, thread_policy,
 };
 
 // ANCHOR: run_all
@@ -37,6 +37,7 @@ fn run_all(host: &Host, cpus: &HotSet, interfaces: &[String]) -> Vec<Finding> {
     all.push(t16_instrumentation(host));
     all.push(t17_ksm(host));
     all.push(t18_steal(host, cpus));
+    all.push(t25_frequency(host));
     all.extend(k8s_checks(
         host,
         cpus,

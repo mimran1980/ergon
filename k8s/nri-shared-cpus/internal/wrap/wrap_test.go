@@ -276,3 +276,27 @@ func TestExecNoCommand(t *testing.T) {
 		t.Fatal("Exec accepted an empty argv")
 	}
 }
+
+func TestFromEnvReadsTheBurst(t *testing.T) {
+	env := append(testEnv("1,5", "0,4", "1,5", "50"), "ERGON_SHARED_BURST_CPUS=2")
+	p, err := FromEnv(env, writeCPUs(t, "0-1,4-5\n"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Milli != 50 || p.Burst != 2 {
+		t.Fatalf("milli %d burst %d, want 50 and 2", p.Milli, p.Burst)
+	}
+	p, err = FromEnv(testEnv("1,5", "0", "1,5", "50"), writeCPUs(t, "0-1,5\n"), t.TempDir())
+	if err != nil || p.Burst != 0 {
+		t.Fatalf("without the env: burst %d err %v, want 0", p.Burst, err)
+	}
+}
+
+func TestFromEnvRefusesABadBurst(t *testing.T) {
+	for _, v := range []string{"abc", "-1", "0"} {
+		env := append(testEnv("1,5", "0,4", "1,5", "50"), "ERGON_SHARED_BURST_CPUS="+v)
+		if _, err := FromEnv(env, writeCPUs(t, "0-1,4-5\n"), t.TempDir()); err == nil {
+			t.Errorf("ERGON_SHARED_BURST_CPUS=%q accepted", v)
+		}
+	}
+}

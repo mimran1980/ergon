@@ -1,0 +1,6 @@
+kind              value                                                        stream  schemas                              last used ms
+channel           aeron:udp?endpoint=192.0.2.10:40456|control=192.0.2.1:40457    2002  sbe/tests/fixtures/schemas/car.xml  1764400002000
+stream            /dev/shm/aeron                                                 1001  sbe/tests/fixtures/schemas/car.xml  1764400001000
+schema            sbe/tests/fixtures/schemas/car.xml                                                                       1764400001000
+schema (missing)  schemas/old.xml                                                                                          1764400000500
+aeron-dir         /dev/shm/aeron                                                                                           1764400000000

@@ -183,6 +183,7 @@ fn t20_warns_on_acpi_idle_with_a_deeper_state() -> R {
     for part in [
         "C2 (exit 18 µs)",
         "processor.max_cstate=1",
+        "AMD's acpi_idle",
         "echo 1 > /sys/devices/system/cpu/cpu0/cpuidle/state2/disable",
     ] {
         assert!(v.message.contains(part), "{part:?} not in {v}");

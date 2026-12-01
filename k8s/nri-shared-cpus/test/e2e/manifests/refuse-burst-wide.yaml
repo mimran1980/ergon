@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Refusal: a burst of 3 CPUs, this node has 2 shared CPUs. Rule 10, reason
+# burst-too-wide.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: refuse-burst-wide
+  namespace: ergon-e2e
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "50"
+          ergon.io/shared-burst-cpus: "3"
+        limits:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "50"
+          ergon.io/shared-burst-cpus: "3"

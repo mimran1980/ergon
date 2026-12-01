@@ -59,7 +59,9 @@ AL2023; a helper's wake-up wait on the shared CPU is measured there.
 | [`k8s/nri-latency-pods`](k8s/nri-latency-pods/) | node and admission setup | Node tuning, an admission policy and pod annotations for latency pods (EKS AL2023) |
 
 Unpublished support: `sbe/benchmarks`, `cluster-test-harness` and the sample
-crates in [`samples/`](samples/README.md).
+crates in [`samples/`](samples/README.md). Not released yet:
+[`cpus/`](cpus/) (`ergo-cpus`), which reads a shared-CPUs pod's CPU lists and
+pins threads by index.
 
 Start with `ergo-sbe`. Add another crate only for a need you have. Which one
 does what, and how to call it: the

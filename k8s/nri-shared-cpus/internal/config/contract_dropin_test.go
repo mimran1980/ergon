@@ -252,8 +252,31 @@ func TestKubeletDropInConfigZAndOverridesSeeMergedConfig(t *testing.T) {
 	// not with the base alone.
 	fx := dropInFixture(t, eksBase, map[string]string{"40-nodeadm.conf": nodeadmDropIn("0-2")})
 	fx.src.ConfigZ = filepath.Join(fx.root, "configz.json")
+	// The option is compared only on an SMT node: CPUs 0 and 1 are one core.
+	writeSiblingFiles(t, fx.src.SysRoot, 48, 0)
+	for _, c := range []string{"cpu0", "cpu1"} {
+		p := filepath.Join(fx.src.SysRoot, "devices/system/cpu", c, "topology/thread_siblings_list")
+		if err := os.WriteFile(p, []byte("0-1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The effective config carries the drop-in's CPU manager options too.
+	live := strings.Replace(staticConfigZ("0-2"), `"cpuManagerPolicy":"static",`,
+		`"cpuManagerPolicy":"static","cpuManagerPolicyOptions":{"full-pcpus-only":"true"},`, 1)
+	if err := os.WriteFile(fx.src.ConfigZ, []byte(live), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := evalErr(t, fx); err != nil {
 		t.Fatalf("configz of the merged config must agree: %v", err)
+	}
+	// A configz without the option the merge sets disagrees: the kubelet was
+	// not restarted after the drop-in changed.
+	if err := os.WriteFile(fx.src.ConfigZ, []byte(staticConfigZ("0-2")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantRefusal(t, evalErr(t, fx), "cpuManagerPolicyOptions")
+	if err := os.WriteFile(fx.src.ConfigZ, []byte(live), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	// An argv override that disagrees with the merge is still a conflict.
 	fx.src.Overrides = filepath.Join(fx.root, "overrides")

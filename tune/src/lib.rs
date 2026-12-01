@@ -24,7 +24,7 @@
 //! ```
 //!
 //! Before deploying, run the same checks on a node with the `ergon-tune`
-//! command (`cargo install ergon-tune`). Feature `nic` adds N1-N4.
+//! command (`cargo install ergon-tune`). Feature `nic` adds N1-N5.
 //!
 //! # Documentation
 //!
@@ -63,12 +63,16 @@
 //! | T22 | [`t22_aeron_affinity_names`] | md |
 //! | T23 | [`t23_aeron_hugepage_env`] | md |
 //! | T24 | [`t24_dpdk_nic_pair`] | io (on DPDK), md (on a DPDK port) |
+//! | T25 | [`t25_frequency`] | a node check (the CPU frequency governor) |
+//! | T26 | [`t26_family_layout`] | a caller that declares its instance family (`c7i`, `c7a`, `c8g`, `c9g`) |
+//! | T27 | [`t27_ephemeral_overlap`] | a caller whose app listens on ports that may fall in `net.ipv4.ip_local_port_range` |
 //! | K1-K6 | [`k8s_checks`] (with T7 and T9), inside a pod only | io |
 //! | K7 | [`k8s_checks`] with [`Needs::with_nic`] | a caller that names its NIC |
 //! | N1 (`nic`) | `n1_adaptive_rx` | io, md (kernel sockets) |
 //! | N2 (`nic`) | `n2_deferred_irqs` | io, md |
 //! | N3 (`nic`) | `n3_azure_vf` | io |
 //! | N4 (`nic`) | `n4_rx_ring` | md (socket transport with busy polling) |
+//! | N5 (`nic`) | `n5_irq_headroom` | io, md (kernel sockets, with N1's setting) |
 //!
 //! - **Callers** ([`Component`]): io is a busy-spinning network I/O layer,
 //!   md an Aeron media driver, rt an application's busy-spinning runtime.
@@ -97,8 +101,10 @@ mod aeron;
 mod cpu;
 mod cpuset;
 mod dpdk;
+mod family;
 mod faults;
 mod finding;
+mod freq;
 mod host;
 mod idle;
 mod k8s;
@@ -108,6 +114,7 @@ mod net;
 mod nic;
 mod noise;
 mod platform;
+mod ports;
 mod quota;
 mod report;
 mod tcp;
@@ -120,8 +127,10 @@ pub use cpu::{
 };
 pub use cpuset::{CPU_LIMIT, CpuSet, CpuSetError};
 pub use dpdk::{DpdkNicPair, t24_dpdk_nic_pair};
+pub use family::t26_family_layout;
 pub use faults::{FaultWatch, Faults};
 pub use finding::{Component, Finding, HotCpu, HotSet, Role, Severity, Status};
+pub use freq::t25_frequency;
 pub use host::{Host, ReadError};
 pub use idle::{
     IdleState, ResumeLimit, T20_MAX_EXIT_LATENCY_US, cpu_idle_states, cpuidle_driver, resume_limit,
@@ -135,13 +144,14 @@ pub use net::{
 #[cfg(feature = "nic")]
 pub use nic::{
     Coalesce, Ethtool, EthtoolCache, EthtoolError, Netlink, Rings, n1_adaptive_rx,
-    n2_deferred_irqs, n3_azure_vf, n4_rx_ring,
+    n2_deferred_irqs, n3_azure_vf, n4_rx_ring, n5_irq_headroom,
 };
 pub use noise::{
     CpuSteal, cpu_steal, t13_workqueue_cpumask, t14_compaction, t15_host_tasks,
     t16_instrumentation, t17_ksm, t18_steal,
 };
-pub use platform::{Arch, Cloud, Platform};
+pub use platform::{Arch, Cloud, Platform, Vendor};
+pub use ports::{ip_local_port_range, ip_local_reserved_ports, t27_ephemeral_overlap};
 pub use quota::{
     CgroupVersion, CpuCgroup, CpuQuota, ThrottleWatch, Throttling, cpu_cgroup, t9_cpu_quota,
 };

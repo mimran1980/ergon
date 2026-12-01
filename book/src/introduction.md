@@ -23,6 +23,7 @@ linked by name.
 | Module (sidebar part) | Light pages | Deep pages | For |
 |---|---|---|---|
 | ergo-sbe | [Getting started](sbe/getting-started.md), [feature tour](sbe/feature-tour.md) | [Core concepts](sbe/core-concepts.md), [configuration](sbe/configuration.md), [recipes](sbe/recipes.md), [design notes](sbe/design-notes.md), [benchmarks](sbe/benchmarks.md), [samples](samples/overview.md) (including [build patterns](samples/build-patterns.md) and the [buffer sizing guide](samples/buffer-sizing.md)) | Anyone with an SBE schema who wants Rust codecs |
+| ergo-sbe-inspect | [Inspect bytes with no codec](inspect/overview.md), [the `sbe-inspect` filter](inspect/filter.md) | [How a reading is chosen](inspect/ranking.md), [framing detection](inspect/framing.md) | Anyone who has SBE bytes and schemas but no compiled codec (not on crates.io yet) |
 | ergo-aeron-cluster | [Cluster client](cluster/overview.md), [cluster tutorial](samples/cluster-tutorial.md) | [SessionBuilder](cluster/session-builder.md), [egress](cluster/egress-listeners.md), [chained decoding](cluster/chained-decoding.md), [compatibility](cluster/compatibility.md), [HA order book](samples/cluster-ha-orderbook.md), [RFQ](samples/cluster-rfq.md) | Anyone who needs an Aeron Cluster client (experimental) |
 | ergon-tune | [Host checks](tune/overview.md) | None: one page | Anyone starting a process on a latency host |
 | Kubernetes and deployment | [Shared CPUs](deploy/shared-cpus.md), [latency pods](deploy/latency-pods.md) | [Low-latency hosts](deploy/overview.md) and its pages | Anyone deploying a busy-spin pod |
@@ -49,12 +50,13 @@ the generated length API before you write; the rule table is
 | Crate | What it does | When to use it |
 |---|---|---|
 | `ergo-sbe` | Generates Rust SBE codecs from schema XML. Wire layout matches official SBE for the [published profile](https://github.com/mimran1980/ergon/blob/main/docs/SBE_COMPATIBILITY.md). Generated codecs embed `sbe_rt`, so the generator is not on the hot path. | You have an SBE schema and want encode and decode in Rust. `ergo_sbe::generate(source, config)?.write_to_out_dir()?` in `build.rs`, then `include!` or `ergo_sbe::sbe_mod!(name)` ([Depend](sbe/getting-started/depend.md)). |
+| `ergo-sbe-inspect` | Reads SBE bytes at run time against any number of schemas: which message, how sure, and every candidate when it cannot choose. No generated code. | You have bytes and schemas but no compiled codec. Not on crates.io yet ([overview](inspect/overview.md)). |
 | `ergon-tune` | Reads the host and names what will wreck a tail latency, and the fix. | At start-up on a latency host. It changes nothing ([Host checks](tune/overview.md)). |
 | `ergo-aeron-cluster` | An Aeron Cluster client. | You need a cluster client. Experimental, not a production substitute ([overview](cluster/overview.md)). |
 
 | Piece | What it does | When to use it |
 |---|---|---|
-| `k8s/nri-shared-cpus` | Gives a pod its exclusive CPUs and the node's shared housekeeping CPUs, and starts every thread on the shared ones so the busy-spin loop keeps its core. | A pod that spins on exclusive CPUs. Chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.5`, image `ghcr.io/mimran1980/ergon-shared-cpus:0.1.5`. Prepare the node first ([chapter](deploy/shared-cpus.md)). |
+| `k8s/nri-shared-cpus` | Gives a pod its exclusive CPUs and the node's shared housekeeping CPUs, and starts every thread on the shared ones so the busy-spin loop keeps its core. | A pod that spins on exclusive CPUs. Chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6`, image `ghcr.io/mimran1980/ergon-shared-cpus:0.1.6`. Prepare the node first ([chapter](deploy/shared-cpus.md)). |
 | `k8s/nri-latency-pods` | Node tuning and the hot-pod admission policy: no exec probes, no always-restart sidecars. The grants live in the shared-cpus image. | After the chart. Apply the admission YAML, then label hot pods `ergon.io/latency: hot` ([chapter](deploy/latency-pods.md)). |
 
 Start with `ergo-sbe`. Add another row only for a need you have.

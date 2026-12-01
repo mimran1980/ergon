@@ -5,12 +5,14 @@
 //   - a containerd NRI plugin that widens an opted-in container's cpuset with
 //     the node's shared housekeeping CPUs, sets the CPU env and injects the
 //     start-affinity hook;
-//   - the kubelet device plugin for ergon.io/shared-millicpus.
+//   - the kubelet device plugins for ergon.io/shared-millicpus and
+//     ergon.io/shared-burst-cpus.
 //
 // A Guaranteed container asks cpu: N (N isolated CPUs from the kubelet's
 // static CPU manager) and ergon.io/shared-millicpus: M (ceil(M/1000) shared
-// CPUs). Every thread starts on the shared CPUs; only threads the app pins go
-// to the isolated ones.
+// CPUs), and optionally ergon.io/shared-burst-cpus: B (B shared CPUs, with
+// the node reserving only M). Every thread starts on the shared CPUs; only
+// threads the app pins go to the isolated ones.
 package main
 
 import (
@@ -36,6 +38,7 @@ import (
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/config"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/cpuset"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/deviceplugin"
+	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/events"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/metrics"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/names"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/nriplugin"
@@ -58,7 +61,10 @@ func main() {
 	hostProc := flag.String("host-proc", "/proc", "proc root for the node contract")
 	kubeletConfigDir := flag.String("kubelet-config-dir", "", "optional kubelet --config-dir; its *.conf drop-ins are merged over --kubelet-config as the kubelet merges them")
 	kubeletConfigZ := flag.String("kubelet-configz", "", "optional effective kubelet /configz document")
+	kubeletConfigHostPath := flag.String("kubelet-config-host-path", "", "where the node has the mounted --kubelet-config; lets the node contract tell whether it is the file the running kubelet's --config names")
+	kubeletConfigDirHostPath := flag.String("kubelet-config-dir-host-path", "", "where the node has the mounted --kubelet-config-dir")
 	kubeletOverrides := flag.String("kubelet-overrides", "", "optional kubelet argv file or directory of argv files; a checked flag that differs from the merged config is refused, not merged")
+	postEvents := flag.Bool("events", false, "post a Warning Event on a pod whose hot create the node contract refused (needs a service account token and events create RBAC; failure to post is logged only)")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if *showVersion {
@@ -72,14 +78,17 @@ func main() {
 		KubeletConfigDir: *kubeletConfigDir,
 		ConfigZ:          *kubeletConfigZ,
 		Overrides:        *kubeletOverrides,
+
+		KubeletConfigHostPath:    *kubeletConfigHostPath,
+		KubeletConfigDirHostPath: *kubeletConfigDirHostPath,
 	}
-	if err := run(*configPath, os.Getenv("NODE_NAME"), config.InClusterNodeLabels, sources, log); err != nil {
+	if err := run(*configPath, os.Getenv("NODE_NAME"), config.InClusterNodeLabels, sources, *postEvents, log); err != nil {
 		log.Error("exit", "error", err.Error())
 		os.Exit(1)
 	}
 }
 
-func run(configPath, nodeName string, nodes func(context.Context, string) (map[string]string, error), sources config.Sources, log *slog.Logger) error {
+func run(configPath, nodeName string, nodes func(context.Context, string) (map[string]string, error), sources config.Sources, postEvents bool, log *slog.Logger) error {
 	cfg, err := loadConfig(configPath, nodeName, nodes)
 	if err != nil {
 		return err
@@ -131,6 +140,10 @@ func run(configPath, nodeName string, nodes func(context.Context, string) (map[s
 	}
 	m := metrics.New()
 	p := nriplugin.New(cfg, siblings, log, m)
+	if rec := newEventRecorder(postEvents, nodeName, log); rec != nil {
+		defer rec.Close()
+		p.SetNotifier(rec)
+	}
 	// Hot creates re-read the mounted facts. A failure is logged and remembered
 	// on the contract gauge. It is not a process exit and not a liveness failure:
 	// restarting the plugin would drop the NRI connection that reconciles
@@ -150,14 +163,21 @@ func run(configPath, nodeName string, nodes func(context.Context, string) (map[s
 	// re-serves; each NRI connection opens the connected half and marks the
 	// devices healthy again.
 	dp.OnRegistered(func() { m.SetRegistered(true) })
-	p.OnConnected(func() { dp.SetHealthy(true) })
+	// The burst resource is a carrier for the burst number (the kubelet
+	// forces request == limit on it). The node advertises 256 IDs for each
+	// shared CPU: a container with burst N takes N of them, and the NRI
+	// plugin bounds N by the shared CPUs. Its health follows the same NRI
+	// connection.
+	burst := deviceplugin.NewBurst(cfg.BurstCapacity(), log)
+	p.OnConnected(func() { dp.SetHealthy(true); burst.SetHealthy(true) })
 	dp.SetHealthy(false)
+	burst.SetHealthy(false)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
 	go serveHTTP(ctx, cfg.MetricsAddress, m, log)
-	return runNRI(ctx, cfg, p, dp, m, log)
+	return runNRI(ctx, cfg, p, dp, burst, m, log)
 }
 
 // loadConfig reads one file. A profiles file selects exactly one named
@@ -173,13 +193,19 @@ func loadConfig(path, nodeName string, nodes func(context.Context, string) (map[
 // runNRI connects to the NRI socket, reconnects on a drop and serves the
 // device plugin for as long as the process lives. Device health follows the
 // NRI connection: while it is down the kubelet allocates nothing.
-func runNRI(ctx context.Context, cfg *config.Config, p *nriplugin.Plugin, dp *deviceplugin.Plugin, m *metrics.Metrics, log *slog.Logger) error {
+func runNRI(ctx context.Context, cfg *config.Config, p *nriplugin.Plugin, dp, burst *deviceplugin.Plugin, m *metrics.Metrics, log *slog.Logger) error {
 	stop, err := dp.Serve(ctx, names.Resource)
 	if err != nil {
 		return fmt.Errorf("device plugin: %w", err)
 	}
 	defer stop()
 	go dp.WatchSocket(ctx, names.Resource)
+	stopBurst, err := burst.Serve(ctx, names.ResourceBurst)
+	if err != nil {
+		return fmt.Errorf("burst device plugin: %w", err)
+	}
+	defer stopBurst()
+	go burst.WatchSocket(ctx, names.ResourceBurst)
 
 	s, err := stub.New(p,
 		stub.WithPluginName(names.PluginName),
@@ -187,6 +213,7 @@ func runNRI(ctx context.Context, cfg *config.Config, p *nriplugin.Plugin, dp *de
 		stub.WithOnClose(func() {
 			m.SetNRIConnected(false)
 			dp.SetHealthy(false)
+			burst.SetHealthy(false)
 			log.Warn("nri disconnected")
 		}),
 	)
@@ -204,6 +231,7 @@ func runNRI(ctx context.Context, cfg *config.Config, p *nriplugin.Plugin, dp *de
 		}
 		m.SetNRIConnected(false)
 		dp.SetHealthy(false)
+		burst.SetHealthy(false)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -290,4 +318,19 @@ func kernelRelease() string {
 		b.WriteByte(byte(c))
 	}
 	return b.String()
+}
+
+// newEventRecorder returns the pod-Event recorder, or nil when events are off
+// or the pod has no service account to post with. Events are best effort: a
+// missing token is logged, never a start-up failure.
+func newEventRecorder(enabled bool, node string, log *slog.Logger) *events.Recorder {
+	if !enabled {
+		return nil
+	}
+	poster, err := events.NewInCluster(node)
+	if err != nil {
+		log.Warn("pod events are off", "error", err.Error())
+		return nil
+	}
+	return events.NewRecorder(poster, log)
 }

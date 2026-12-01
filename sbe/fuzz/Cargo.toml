@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 ergo-sbe = { path = ".." }
+ergo-sbe-inspect = { path = "../inspect" }
 libfuzzer-sys = "0.4"
 
 [build-dependencies]
@@ -52,6 +53,20 @@ bench = false
 [[bin]]
 name = "flat_group_decode"
 path = "fuzz_targets/flat_group_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inspect_bytes"
+path = "fuzz_targets/inspect_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inspect_filter"
+path = "fuzz_targets/inspect_filter.rs"
 test = false
 doc = false
 bench = false

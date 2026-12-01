@@ -1,0 +1,32 @@
+Read an Aeron media driver's counters, streams, errors and loss without a client, or join a stream through a guarded embedded driver: a front-end-free core, a command line and a terminal UI (ergo-aeron)
+
+Usage: ergo-aeron [OPTIONS] [COMMAND]
+
+Commands:
+  counters  Every counter: value, change per second (with --watch) and label (`AeronStat`)
+  streams   One row per stream: positions, backlog, slowest subscriber, headroom
+  errors    The driver's distinct errors (`ErrorStat`)
+  loss      The driver's loss report (`LossStat`)
+  driver    Pid, versions, buffer lengths and heartbeat age (`DriverTool`)
+  log       A stream's log file as it lies: metadata, term tails and every frame header (`LogInspector`)
+  messages  One stream's messages, read from its log file with no subscription (the publisher cannot notice), decoded with --schema. Starts with what the driver still keeps. With --embedded --channel: joined as a guarded receiver through the tool's own driver instead
+  history   The directories, streams, channels and schema sources used before, newest first; `history clear` forgets them
+  health    One verdict from two reads; exit status 1 when it is ALARM
+  snapshot  Everything as one JSON document, for a support bundle
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --aeron-dir <AERON_DIR>  The driver's aeron directory (default: `AERON_DIR`, else Aeron's default)
+      --format <FORMAT>        Output format (default: table on a terminal, json in a pipe) [possible values: table, json, compact, pretty, raw]
+      --watch <SECONDS>        Print again every this many seconds, with rates, until interrupted (not `health`)
+      --schema <FILE|DIR|URL>  An SBE schema for the Messages tab: a file, a directory of `*.xml`, or an HTTPS URL (with the `http` feature). Repeat for more
+      --interval <MS>          Terminal UI: milliseconds between reads [default: 1000]
+      --stream <STREAM_ID>     Terminal UI: open on this stream's messages
+      --session <SESSION_ID>   Terminal UI: with --stream, this session of it
+      --channel <URI>          Terminal UI, embedded mode: join --stream on this channel URI
+      --embedded               Start a media driver of the tool's own, in a new directory removed on exit, to join streams named by --channel as a receiver (never started silently). Its stats tabs show that driver unless --aeron-dir names another
+      --embedded-dir <DIR>     Embedded mode: the new directory for its driver; must not exist (default: a fresh one beside Aeron's default directory)
+      --no-history             Read and write no history (directories, streams, channels and schema sources used before)
+      --write                  Allow write actions (`driver terminate`); each also needs --confirm. Without it ergo-aeron only reads
+  -h, --help                   Print help (see more with '--help')
+  -V, --version                Print version

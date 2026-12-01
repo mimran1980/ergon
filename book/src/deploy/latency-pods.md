@@ -11,8 +11,8 @@ Each is a mechanism; none has a measured latency effect. Real-time
 scheduling (`SCHED_FIFO`) is not built ([why](#deliberately-not-built)).
 
 Status: the grants ship in the public image
-`ghcr.io/mimran1980/ergon-shared-cpus:0.1.5`. Install it with the chart
-`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.5`
+`ghcr.io/mimran1980/ergon-shared-cpus:0.1.6`. Install it with the chart
+`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6`
 ([Shared CPUs](shared-cpus.md#use-the-public-chart)). On EKS AL2023 a pod
 labelled `ergon.io/latency: hot` needs `kubeletConfigDir`, which lets the
 plugin read nodeadm's kubelet drop-in; the EKS install line is on that page. This page's admission
@@ -22,7 +22,7 @@ and `ptp` as `"off"`.
 things on kind: the shared-CPU grant on an unlabelled pod, the plugin
 refusing a hot pod (a kind node has no `isolcpus`), and this page's
 admission policy denying an exec probe. `just test-nri-published` runs it as
-part of `just release`; it has not yet run on kind. It does not
+part of `just release`; it last ran on kind against chart 0.1.4. It does not
 exercise hugepages, the cpuset partition, io_uring seccomp, or the PHC. The
 five-grant kind e2e (`test/e2e.sh`) builds the plugin from source. On EKS the plugin's install is verified
 ([Shared CPUs](shared-cpus.md#limits-and-what-is-not-verified)); the grants' latency modes have not run there. No latency figure is measured.

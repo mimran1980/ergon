@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,8 @@ type Plugin struct {
 	// contract is re-read on every hot create. Nil refuses hot creates and
 	// leaves every other create alone.
 	contract func(shared, exclusive cpuset.Set) error
+	// notifier posts the pod Event for a failed contract; nil posts none.
+	notifier Notifier
 	// touched holds the containers whose state moved on after a Synchronize.
 	// Synchronize sends its re-widen updates again after ResendDelay against a
 	// copy taken at sync time; a container that was resized, stopped or removed
@@ -91,6 +94,38 @@ func (p *Plugin) OnSynchronized(f func()) {
 	p.mu.Lock()
 	p.onSynced = f
 	p.mu.Unlock()
+}
+
+// Notifier posts a Warning Event on a pod. Warn must not block: it is called
+// from an NRI handler.
+type Notifier interface {
+	Warn(namespace, pod, uid, reason, message string)
+}
+
+// Event reasons for a failed hot-node contract.
+const (
+	// ReasonRefused is the Event reason of a hot create the contract refused.
+	ReasonRefused = "ErgonSharedCpusRefused"
+	// ReasonWarned is the Event reason of a failed contract that
+	// hotContract.mode: warn let through.
+	ReasonWarned = "ErgonSharedCpusWarned"
+)
+
+// SetNotifier installs the Event poster. Nil (the default) posts nothing.
+// A failed post never changes a refusal: that is the notifier's to log.
+func (p *Plugin) SetNotifier(n Notifier) {
+	p.mu.Lock()
+	p.notifier = n
+	p.mu.Unlock()
+}
+
+func (p *Plugin) notify(pod *api.PodSandbox, reason, message string) {
+	p.mu.Lock()
+	n := p.notifier
+	p.mu.Unlock()
+	if n != nil {
+		n.Warn(pod.GetNamespace(), pod.GetName(), pod.GetUid(), reason, message)
+	}
 }
 
 // SetHostContract installs the hot-create node check. The function is called
@@ -159,6 +194,20 @@ func requestFrom(pod *api.PodSandbox, ctr *api.Container) Request {
 	return r
 }
 
+// errNoContract is a plugin with no node contract installed. It refuses a hot
+// create in every mode: there is nothing to warn about, the check cannot run.
+var errNoContract = errors.New("node contract is not configured")
+
+// contractMessage is the text a pod sees for a failed contract: the one-line
+// ranked message when the failure is a list of failed checks, else the error.
+func contractMessage(err error) string {
+	var ce *config.ContractError
+	if errors.As(err, &ce) {
+		return ce.Short()
+	}
+	return err.Error()
+}
+
 // hotContract runs the mounted-fact check for one hot container. The plugin
 // stays up either way: the caller returns the refusal to this create only.
 func (p *Plugin) hotContract(r Request) error {
@@ -166,7 +215,7 @@ func (p *Plugin) hotContract(r Request) error {
 	fn := p.contract
 	p.mu.Unlock()
 	if fn == nil {
-		return errors.New("node contract is not configured")
+		return errNoContract
 	}
 	exclusive := cpuset.Set{}
 	if r.Cpus != "" {
@@ -193,6 +242,22 @@ func marker(cfg *config.Config, pod *api.PodSandbox, ctr *api.Container) (value,
 		}
 	}
 	return "", ""
+}
+
+// burstMarker is the container's burst, read from the same source as its
+// millicpu marker: the device plugin's container annotation for "resource",
+// the pod annotation for "annotation". A burst never comes from a source the
+// request did not.
+func burstMarker(pod *api.PodSandbox, ctr *api.Container, source string) (string, bool) {
+	switch source {
+	case "resource":
+		v, ok := ctr.GetAnnotations()[names.BurstAnnotation]
+		return v, ok
+	case "annotation":
+		v, ok := pod.GetAnnotations()[names.OptInBurstPrefix+ctr.GetName()]
+		return v, ok
+	}
+	return "", false
 }
 
 // setup is what the plugin knows about a container it set up.
@@ -222,6 +287,16 @@ func setupOf(cfg *config.Config, pod *api.PodSandbox, ctr *api.Container, env ma
 	if err != nil {
 		return true, false, setup{}
 	}
+	// The shared CPUs this plugin wrote follow the widest ask: the burst when
+	// there is one (never below the request), else the request.
+	width := assign.Need(milli)
+	if bv, has := burstMarker(pod, ctr, source); has {
+		burst, err := parseBurst(bv)
+		if err != nil || burst < width {
+			return true, false, setup{}
+		}
+		width = burst
+	}
 	if !cfg.NamespaceAllowed(pod.GetNamespace()) {
 		return true, false, setup{}
 	}
@@ -230,7 +305,7 @@ func setupOf(cfg *config.Config, pod *api.PodSandbox, ctr *api.Container, env ma
 		return true, false, setup{}
 	}
 	shared, err := cpuset.Parse(sharedText)
-	if err != nil || shared.Len() != assign.Need(milli) {
+	if err != nil || shared.Len() != width {
 		return true, false, setup{}
 	}
 	return true, true, setup{shared: shared, milli: milli, source: source}
@@ -269,12 +344,25 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	if pod.GetLabels()[names.LatencyLabel] == names.LatencyHot {
 		if err := p.hotContract(r); err != nil {
 			p.metrics.SetContractOK(false)
-			p.metrics.Refused("node-contract")
-			p.log.Warn("create refused", "pod", r.Namespace+"/"+r.PodName, "container", r.Container,
+			short := contractMessage(err)
+			// Warn mode lets the create go on, but never past a plugin that has
+			// no contract to check. Enforce is the default.
+			if p.cfg.HotContractMode != config.HotContractWarn || errors.Is(err, errNoContract) {
+				p.metrics.Refused("node-contract")
+				// The log has the full detail; the pod gets the short message.
+				p.log.Warn("create refused", "pod", r.Namespace+"/"+r.PodName, "container", r.Container,
+					"reason", "node-contract", "error", err.Error())
+				p.notify(pod, ReasonRefused, short)
+				return nil, nil, refuse(9, "node-contract", "%s", short)
+			}
+			p.metrics.Warned("node-contract")
+			p.log.Warn("node contract failed; hotContract.mode is warn, so the create goes on",
+				"pod", r.Namespace+"/"+r.PodName, "container", r.Container,
 				"reason", "node-contract", "error", err.Error())
-			return nil, nil, refuse(9, "node-contract", "%v", err)
+			p.notify(pod, ReasonWarned, short)
+		} else {
+			p.metrics.SetContractOK(true)
 		}
-		p.metrics.SetContractOK(true)
 	}
 	// Kubernetes writes the hugepages-2Mi limit on the pod cgroup and never
 	// on the OCI/NRI container, so read it from there when NRI has none.
@@ -341,6 +429,9 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		for _, kv := range Env(d.Exclusive, shared, cpuset.Cores(d.Exclusive, p.siblings), d.Milli) {
 			adj.AddEnv(kv.Key, kv.Value)
 		}
+		if d.Burst > 0 {
+			adj.AddEnv(names.EnvBurst, strconv.Itoa(d.Burst))
+		}
 	}
 	if d.Grants != nil {
 		if err := p.applyGrants(adj, d.Grants, d, ctr, logArgs); err != nil {
@@ -367,7 +458,7 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		adj.AddHooks(hooks)
 	}
 	p.log.Info("create", append(logArgs, "exclusive", d.Exclusive.String(), "shared", shared.String(),
-		"millicpus", d.Milli, "source", d.Source, "hook", needHook)...)
+		"millicpus", d.Milli, "burst", d.Burst, "source", d.Source, "hook", needHook)...)
 	return adj, nil, nil
 }
 

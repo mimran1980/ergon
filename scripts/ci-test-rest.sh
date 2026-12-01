@@ -11,6 +11,12 @@ cd "$(dirname "$0")/.."
 cargo test -p ergo-sbe --all-features --lib
 cargo test --workspace --all-features \
     --exclude ergo-sbe --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness \
+    --exclude ergo-aeron-tools \
     -- --test-threads=2
+# ergo-aeron-tools in both forms, as `just check-aeron-tools` and
+# `just check-aeron-tools-dynamic` run them: a workspace `--all-features` run
+# turns on `static` and would never test the dynamic build.
+cargo test -p ergo-aeron-tools -- --test-threads=1
+cargo test -p ergo-aeron-tools --no-default-features --features cli,tui -- --test-threads=1
 cargo test -p ergo-aeron-cluster -- --test-threads=1
 cargo test --doc --workspace --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness

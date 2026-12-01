@@ -17,6 +17,7 @@ is one containerd NRI approach; choose whichever fits your cluster.
 
 | item | state |
 |---|---|
+| next release | 0.1.6, prepared with ergon 0.1.42, **publish pending**: the install commands below name `0.1.6`, which cannot be pulled until the publish run is done; the rows below are 0.1.5's ([RELEASE.md](RELEASE.md#next-release-016)) |
 | tag | 0.1.5 (and `latest`) |
 | image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.5`. Anyone can pull it; no image pull secret |
 | image digest | `sha256:e52d38f8ffa87627a52d72307a25211b67f243fbf7e61c4b55a18e6512e853e2` (`docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.5`) |
@@ -48,9 +49,9 @@ admission policy, not another image:
    | `reservedSystemCPUs` | the IRQ CPU(s) plus the shared CPUs | kubelet config |
    | `cpuCFSQuota` | not `false`; feature gate `DisableCPUQuotaWithExclusiveCPUs` not `false` | kubelet config |
    | kubelet config file | `/var/lib/kubelet/config.yaml` (kubeadm, kind). The plugin pod does not start without it. Another path: `--set hostContract.kubeletConfig.path=<file>`. A kubelet started with `--config-dir` also needs `hostContract.kubeletConfigDir`. EKS AL2023: [below](#eks-al2023) | node |
-   | NIC IRQs | every hardware NIC IRQ, requested and effective affinity, on the IRQ CPU(s): `reservedSystemCPUs` minus `sharedCpus`. A Hyper-V synthetic NIC (Azure `hv_netvsc`) has no IRQ: each VMBus channel's `device/channels/<relid>/cpu` must be one of those CPUs | node (IRQ pinning) |
+   | NIC IRQs | every hardware NIC IRQ, requested and effective affinity, on the IRQ CPU(s): `reservedSystemCPUs` minus `sharedCpus`. A VMBus synthetic NIC (e.g. hv_netvsc) has no hardware IRQ: each VMBus channel's cpu must be one of those CPUs | node (IRQ pinning) |
    | containerd | >= 2.2, NRI default validator on (block below) | containerd TOML |
-   | `ergon.io/shared-cpus=true` | the DaemonSet schedules only on labelled nodes | node label |
+   | `ergon.io/shared-cpus=true` | the DaemonSet schedules only on labelled nodes. Cannot label nodes: [use an existing label](#node-selectors) | node label |
 
    ```toml
    [plugins."io.containerd.nri.v1.nri".default_validator]
@@ -63,8 +64,11 @@ admission policy, not another image:
    isolation, kubelet and NIC IRQ rows at every create, read from the
    kubelet file (merged with its drop-in directory when that is set),
    `/sys` and `/proc`. A miss refuses that create
-   (`CreateContainerError`, naming the rule). Unlabelled pods get the same
+   (`CreateContainerError`, naming every failed check and its fix:
+   [Hot-label refusals](#hot-label-refusals)). Unlabelled pods get the same
    grants without the check.
+
+   Run [`ergon-tune`](../../tune/README.md) on the node as well: it reads the host and names each finding with its fix.
 
 2. **Install the chart.** `config.sharedCpus` must be inside this node's
    `reservedSystemCPUs` and must not be an IRQ CPU. The three
@@ -73,13 +77,33 @@ admission policy, not another image:
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.5 \
+     --version 0.1.6 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
      --set hostContract.kubeletConfig.enabled=true \
      --set hostContract.sys.enabled=true \
      --set hostContract.proc.enabled=true
+   ```
+
+   <a id="node-selectors"></a>**No node label?** The label is only a
+   scheduling convention. Use a label the nodes already carry (EKS managed
+   node groups: `eks.amazonaws.com/nodegroup`). Helm merges maps, so the
+   chart's default selector must be deleted with an explicit `null`:
+
+   | where | setting |
+   |---|---|
+   | `--set` | `--set 'nodeSelector.ergon\.io/shared-cpus=null' --set 'nodeSelector.eks\.amazonaws\.com/nodegroup=trading'` |
+   | values file | `nodeSelector: {ergon.io/shared-cpus: null, eks.amazonaws.com/nodegroup: trading}` |
+   | pod | `nodeSelector: {eks.amazonaws.com/nodegroup: trading}` in the pod spec (optional: a pod asking for `ergon.io/shared-millicpus` only fits nodes where the plugin runs) |
+
+   Without the `null` the DaemonSet needs both labels. Check the rendered
+   selector before installing:
+
+   ```sh
+   helm template ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus --version 0.1.6 \
+     --set 'nodeSelector.ergon\.io/shared-cpus=null' \
+     --set 'nodeSelector.eks\.amazonaws\.com/nodegroup=trading' | grep -A2 'nodeSelector:'
    ```
 
    <a id="eks-al2023"></a>**EKS AL2023** (verified on EKS 1.36 with the same plugin and chart source as published 0.1.2 (`85098f8b`), built from that source and pushed to the run's ECR). nodeadm writes the base
@@ -90,7 +114,7 @@ admission policy, not another image:
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.5 \
+     --version 0.1.6 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
@@ -148,6 +172,14 @@ admission policy, not another image:
          limits:   { cpu: "2", memory: 1Gi, ergon.io/shared-millicpus: "250" }
    ```
 
+   Burst variant: reserve 50 millicpus on the node, spread over 2 shared
+   CPUs ([Burst](#burst-reserve-little-spread-wide)):
+
+   ```yaml
+         requests: { cpu: "2", memory: 1Gi, ergon.io/shared-millicpus: "50", ergon.io/shared-burst-cpus: "2" }
+         limits:   { cpu: "2", memory: 1Gi, ergon.io/shared-millicpus: "50", ergon.io/shared-burst-cpus: "2" }
+   ```
+
 5. **Verify.**
 
    ```sh
@@ -163,7 +195,7 @@ admission policy, not another image:
    proves the layout.
 
 **Flux:** `HelmRepository` type `oci`, url `oci://ghcr.io/mimran1980/charts`,
-chart `ergon-shared-cpus` version `0.1.5`, the same values (the three
+chart `ergon-shared-cpus` version `0.1.6`, the same values (the three
 `hostContract` ones included). Copy the two admission files into
 the repo Flux applies. Do not point a Kustomization at all of `admission/`.
 
@@ -206,6 +238,7 @@ For the pod in step 4, inside the container:
 | `ERGON_SHARED_CPUS` | this container's shared CPUs: `4` |
 | `ERGON_ISOLATED_CORES` | exclusive CPUs grouped by physical core: `1,5` |
 | `ERGON_SHARED_MILLICPUS` | `250` |
+| `ERGON_SHARED_BURST_CPUS` | the burst in CPUs (`2` in the variant above); set only when the pod asked for one |
 | `ERGON_HELPER_CPUS` | same as `ERGON_SHARED_CPUS` |
 | `OPENSHIFT_ISOLATED_CPUS` / `OPENSHIFT_SHARED_CPUS` | `1,5` / `4` (CRI-O style) |
 | affinity of PID 1 and of every new thread | the shared CPUs only |
@@ -231,6 +264,58 @@ oversubscription`: 2000 here; a pod asking 2,100 stays Pending). No CPU
 quota is set, so `nr_throttled` stays 0 and busy helpers take the whole of
 their shared CPUs. The container's cpuset is its exclusive CPUs plus those.
 
+### Burst: reserve little, spread wide
+
+A pod that wants many shared CPUs but little reserved capacity adds a second
+extended resource, `ergon.io/shared-burst-cpus`: how many shared CPUs the
+container may spread over. The node still reserves only `shared-millicpus`.
+
+```yaml
+requests: { cpu: "2", ergon.io/shared-millicpus: "50", ergon.io/shared-burst-cpus: "2" }
+limits:   { cpu: "2", ergon.io/shared-millicpus: "50", ergon.io/shared-burst-cpus: "2" }
+```
+
+| item | value |
+|---|---|
+| node reservation | `shared-millicpus`: 50. The load table counts only this |
+| cpuset | the exclusive CPUs plus `max(ceil(millicpus/1000), burst-cpus)` shared CPUs (2 here), chosen least loaded first |
+| quota and weight | none. The kernel gives the idle time on those CPUs, as for any shared-CPU pod |
+| env | `ERGON_SHARED_BURST_CPUS=2`, only when a burst was asked for; `ergon-cpus show` reports it as `shared_burst_cpus` |
+
+- Kubernetes forces request equal to limit on an extended resource, and a
+  whole number. The burst resource is only a carrier for the number: the
+  device plugin writes it into a container annotation the pod cannot forge.
+- **Capacity.** The node advertises 256 device IDs for each shared CPU
+  (`256 x len(sharedCpus)`, counting at most 64 shared CPUs: 16,384), and a
+  container with `burst-cpus: N` uses N of them. So pods that burst fit as
+  long as the total `burst-cpus` of the pods on the node stays within
+  `256 x shared CPUs` (512 for two shared CPUs; each pod needs an exclusive CPU
+  of its own, so a node never gets near that). Past it a pod is `Pending:
+  Insufficient ergon.io/shared-burst-cpus` and the plugin never sees it. A pod
+  whose create the plugin refused still counts until it is deleted. Allocatable
+  on the node shows the figure.
+- A burst needs the `shared-millicpus` request on the same container. With
+  `annotationOptIn`, the pod annotation `cpu-shared-burst.ergon.io/<container>`
+  (a whole number of CPUs) beside `cpu-shared.ergon.io/<container>` does the
+  same job; the burst always comes from the source the request came from.
+- The shipped admission policy needs no change: it already requires every
+  request on a hot container to equal its limit, so a burst resource is
+  accepted when both match, and the `shared-millicpus` request stays required.
+- Any container that carries `cpu-shared-burst.ergon.io/<container>` without an
+  opt-in is refused, as `cpu-shared.ergon.io/<container>` is.
+- Node autoscaling (not verified): a scaler that adds nodes from zero must be told about the
+  extended resources `ergon.io/shared-millicpus` and `ergon.io/shared-burst-cpus` (Cluster
+  Autoscaler node-template tags; Karpenter cannot provision for an unknown extended resource).
+
+| refused when | message names |
+|---|---|
+| the burst is below `ceil(millicpus/1000)` | the shared CPUs the request needs; raise the burst or drop it |
+| the burst is above the node's shared CPUs | the node's shared CPUs and the highest burst allowed |
+| a burst with no `shared-millicpus` request | request both, or drop the burst |
+| the burst resource beside a request that came from the pod annotation | the burst resource needs the `shared-millicpus` resource; or set the burst with its pod annotation |
+| the value is not a whole number of CPUs | the annotation and the accepted range |
+| `ERGON_SHARED_BURST_CPUS` set by hand, no burst resource | request the resource |
+
 ## Pinning
 
 Pin hot threads by index into `ERGON_ISOLATED_CPUS`. The app never needs
@@ -243,6 +328,18 @@ int pin_isolated(int i);   /* full code in examples/pin.c */
 
 See [examples/pin.c](examples/pin.c) (C) and
 [examples/pin.rs](examples/pin.rs) (Rust, std only).
+
+In Rust, the [`ergo-cpus`](../../cpus/) crate (not released yet) does this
+without `unsafe`: it reads the lists, pins by index, and an `AffinityGuard`
+puts a pinned hot thread on the shared CPUs while it creates helpers.
+
+```rust,ignore
+let cpus = ergo_cpus::Assignments::from_env()?;
+cpus.pin_current_to_isolated(0)?;                       // the hot thread
+let shared = ergo_cpus::AffinityGuard::to_shared(&cpus)?;
+// create the Aeron conductor or a logging thread here: it starts on the shared CPUs
+shared.restore()?;                                      // the hot thread is back on isolated index 0
+```
 
 Rules:
 
@@ -290,7 +387,8 @@ One tool, four jobs.
 |---|---|
 | `ergon-cpus hook --shared S` | OCI `createRuntime` hook. The plugin injects it; it sets every thread of the new container to `S` |
 | `ergon-cpus [--env NAME=SPEC]... [--affinity shared\|keep] -- cmd` | exec wrapper. Turns `isolated:<i>` into a real CPU number, then execs |
-| `ergon-cpus show` | prints the lists, cores, affinity and `cpuset.cpus.effective` as JSON |
+| `ergon-cpus explain` | runs every hot-node check on this node and prints PASS, FAIL or SKIP with the fix; exit 1 on a failure ([Hot-label refusals](#hot-label-refusals)) |
+| `ergon-cpus show` | prints the lists, cores, affinity, the millicpus (and the burst, when there is one) and `cpuset.cpus.effective` as JSON |
 | `ergon-cpus --ready-addr HOST:PORT [...] -- cmd` | the wrapper, plus a placement readiness endpoint beside the command ([plugin outages](#plugin-outages)) |
 
 SPEC forms for `--env`:
@@ -342,9 +440,11 @@ rejects unknown keys. `config.*` keys become
 | `config.seccompProfilePath` | `/etc/ergon-shared-cpus/ergon-io-uring.json` | the profile for that grant |
 | `config.ptp` | `"off"` | opt-in grant of the NIC PHC: `off`, `auto` or a `/dev/ptp*` path |
 | `config.hugepagesAeronDir` | empty | opt-in hugepages: an absolute `AERON_DIR`; empty omits it |
+| `events.enabled` | `true` | post a Warning Event on a pod whose hot create was refused. Passes `--events`, mounts the service-account token and adds a ClusterRole that may only `create` Events. `false`: no `--events`, no RBAC and no token, unless `config.profiles` needs it to read the node ([Event on the pod](#event-on-the-pod)) |
+| `config.hotContract.mode` | `enforce` | `enforce` refuses a hot create when the node contract fails. `warn` logs it, counts it, posts an Event, sets the contract gauge to 0 and lets the create go on ([Warn mode](#warn-mode)). With `config.profiles` it is the default of each profile that sets none. `enforce` renders no `hotContract` block, so an older image reads the file |
 | `config.nodeProfileLabel`, `config.profiles` | unset | named layouts, below |
 | `image.repository` | `ghcr.io/mimran1980/ergon-shared-cpus` | |
-| `image.tag` | empty: the chart's `appVersion` (`0.1.5`) | ignored when `image.digest` is set |
+| `image.tag` | empty: the chart's `appVersion` (`0.1.6`) | ignored when `image.digest` is set |
 | `image.digest` | empty | `sha256:…` renders `repository@digest`; empty keeps `repository:tag` |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `layoutRevision` | empty | a ConfigMap edit does not roll the DaemonSet. Drain trading workloads, then set a new revision, before changing `sharedCpus` |
@@ -354,7 +454,7 @@ rejects unknown keys. `config.*` keys become
 | `hostContract.kubeletConfigDir.enabled`, `.path` | `false`, `/etc/kubernetes/kubelet/config.json.d` | the kubelet's `--config-dir`, a read-only `Directory` mount passed as `--kubelet-config-dir`. Its `*.conf` drop-ins are merged over the kubelet file as the kubelet merges them (lexical order, subdirectories included, JSON merge patch: later fields win, lists replaced, maps merged by key). A missing directory keeps the plugin pod from starting; a drop-in the kubelet would reject (empty, unparsable, not `kubelet.config.k8s.io/v1beta1` `KubeletConfiguration`) refuses hot pods. Set it only when the kubelet runs with `--config-dir` at that path. Needs `kubeletConfig` on |
 | `hostContract.{kubeletConfigZ,kubeletOverrides}.enabled` | `false` | optional: a copy of `/configz` that must agree with the merged kubelet config, or a kubelet argv file (or directory of them) whose checked flags must agree with it. Overrides are a conflict check, not a merge |
 | `namespace` | `ergon-system` | the chart labels it Pod Security `privileged` |
-| `nodeSelector` | `ergon.io/shared-cpus: "true"` | |
+| `nodeSelector` | `ergon.io/shared-cpus: "true"` | Helm merges maps: to use another label (for example `eks.amazonaws.com/nodegroup`) set the new key and set `ergon.io/shared-cpus` to `null` ([no node label](#node-selectors)) |
 | `tolerations` | `[{operator: Exists}]` | |
 | `resources` | requests `cpu: 10m`, `memory: 32Mi`; limit `memory: 64Mi` | |
 | `metrics.port`, `metrics.service.enabled` | `9466`, `false` | |
@@ -394,7 +494,125 @@ defaultAffinity: shared    # shared (hook) | all (no hook; use the wrapper)
 hookPath: /opt/ergon/bin/ergon-cpus   # must end with /ergon-cpus (written as root)
 annotationOptIn: false     # allow cpu-shared.ergon.io/<container> without the device plugin
 metricsAddress: ":9466"
+hotContract:               # optional; an empty block or no mode is enforce
+  mode: enforce            # enforce (default) | warn: see Hot-label refusals
 ```
+
+## Hot-label refusals
+
+A pod labelled `ergon.io/latency: hot` is checked against the node at every
+create (the node settings in the [quick start](#quick-start)). A failed check refuses the create with one line: every failed check in
+the order to fix them, each with what the node showed, what it needs and the
+fix. The full detail stays in the plugin log.
+
+```text
+ergon-shared-cpus: node contract failed 2 checks, fix in this order: 1) cpu-manager-policy: observed cpuManagerPolicy: "none", expected cpuManagerPolicy: "static", fix set cpuManagerPolicy: static in the kubelet config, drain the node and restart the kubelet; 2) cpu-cfs-quota: observed cpuCFSQuota disabled, expected cpuCFSQuota not false, fix remove cpuCFSQuota: false from the kubelet config and restart the kubelet; full detail in the plugin log, or run `ergon-cpus explain` in the plugin pod
+```
+
+| check (fix order) | passes when |
+|---|---|
+| `kubelet-config` | the kubelet file (merged with its drop-ins) is mounted and parses |
+| `cpu-manager-policy` | `cpuManagerPolicy: static` |
+| `cpu-cfs-quota` | `cpuCFSQuota` not `false` |
+| `exclusive-cpu-quota-gate` | `DisableCPUQuotaWithExclusiveCPUs` not `false` |
+| `reserved-set` | the shared CPUs are inside `reservedSystemCPUs` |
+| `smt-whole-cores` | SMT nodes only: `sharedCpus` and `reservedSystemCPUs` each hold every thread of every core they list. SKIP without SMT |
+| `smt-full-pcpus-only` | SMT nodes only (online CPUs: a `nosmt` node is not SMT): `cpuManagerPolicy: static` and `cpuManagerPolicyOptions: {full-pcpus-only: "true"}` as the running kubelet has them. Sources: the kubelet process's own argv in the host proc (`hostContract.proc`; already expanded, so no systemd or env-file parsing; a process whose first word is named `kubelet*` or whose second word is `kubelet`; every such process is evaluated and the row fails if any has the option off, naming its pid; `--cpu-manager-policy-options` takes one `key=value` per use, a comma is not a separator, and its first use replaces the file's whole option map); the `/configz` copy (`hostContract.kubeletConfigZ`, the merged configuration; a static copy that may be stale, so when it disagrees with the live argv the row fails naming both and says to refresh or unmount it); the kubelet file and its `--config-dir` drop-ins. The file is the kubelet's own only when the argv's `--config` and `--config-dir` name the mounted ones (the chart passes the host paths with `--kubelet-config-host-path` and `--kubelet-config-dir-host-path`): otherwise, and the argv has no option flag, the row fails and says to mount the right files (`hostContract.kubeletConfig.path`, `hostContract.kubeletConfigDir.enabled`). With no kubelet process found and no configz, flag overrides cannot be verified: `explain` says "no kubelet process found in the host proc" and which chart value enables each source; the row passes when the file has the option on and fails when the file has it off. SKIP without SMT |
+| `kubelet-configz`, `kubelet-overrides` | only when mounted: they agree with the kubelet file (policy, reserved CPUs and CFS quota for the overrides; on SMT nodes also `full-pcpus-only` for `/configz`). The overrides row reads plain flag text as before: it does not parse systemd units or environment files. The SMT rows take their flags from the running kubelet instead (see `smt-full-pcpus-only`) |
+| `shared-online`, `shared-isolcpus`, `shared-nohz` | the shared CPUs are online, not in `isolcpus`, not in `nohz_full` |
+| `nic-irq-affinity` | every NIC interrupt, requested and effective, is inside `reservedSystemCPUs` minus `sharedCpus` |
+| `exclusive-isolated` | every exclusive CPU of the container is in `isolcpus` |
+
+### SMT nodes
+
+A node has SMT when any CPU lists more than one thread in its
+`thread_siblings_list`. There the two `smt-` rows apply, so an operator learns
+at the first hot pod (or from `ergon-cpus explain`) that the node cannot give
+whole cores, not from a container refused for a split core later. Without SMT
+both rows are SKIP, never PASS. What to set, and where:
+
+| where | setting |
+|---|---|
+| plugin config (`config.sharedCpus`) | whole cores: every thread sibling of a listed CPU is listed (`0,8`, not `0` on two threads per core) |
+| kubelet config (`reservedSystemCPUs`) | whole cores, and the shared CPUs inside them |
+| kubelet config | `cpuManagerPolicy: static` and `cpuManagerPolicyOptions: {full-pcpus-only: "true"}`, so the kubelet hands out exclusive CPUs in whole cores. Changing the policy options needs a drained node, `/var/lib/kubelet/cpu_manager_state` removed and a kubelet restart. On EKS AL2023 put it in the `NodeConfig` `spec.kubelet.config`, which nodeadm writes to the `config.json.d` drop-in the plugin reads ([EKS AL2023](#eks-al2023)) |
+| pod spec | a whole number of cores for each pod: `cpu` a multiple of the threads per core (`"2"` on two threads), `requests` equal to `limits` |
+
+A failed row appears in the refusal line as `smt-whole-cores` or
+`smt-full-pcpus-only`, with the observed value, the expected value and the fix,
+under the same `node-contract` reason and metric label as every other row. The
+`core-layout` refusal of the plugin is unchanged: it stays the last guard for a
+container whose exclusive CPUs share a core with a shared CPU.
+
+### Check a node without a pod: `ergon-cpus explain`
+
+`explain` runs every check above against the node it runs on, with the same
+code the plugin runs at create, and prints PASS, FAIL or SKIP for each with
+`observed`, `expected` and `fix`. It exits 1 when a check fails, 0 when none
+does, 2 for a usage error. It needs no pod. Run it in the plugin pod, with the
+paths the DaemonSet mounts:
+
+```sh
+kubectl -n ergon-system exec pod/<plugin pod on that node> -- /ergon-cpus explain \
+  --config /etc/ergon-shared-cpus/config.yaml \
+  --kubelet-config /host/kubelet-config --host-sys /host/sys --host-proc /host/proc
+```
+
+| flag | meaning |
+|---|---|
+| `--config FILE` or `--shared LIST` | the shared CPUs (a profiles file picks its list per node: use `--shared`) |
+| `--exclusive LIST` | a container's exclusive CPUs. Without it `exclusive-isolated` is SKIP, never PASS |
+| `--kubelet-config`, `--kubelet-config-dir`, `--kubelet-configz`, `--kubelet-overrides` | the same files as the plugin's flags (add `--kubelet-config-dir /host/kubelet-config-dir` when `hostContract.kubeletConfigDir` is on) |
+| `--host-sys`, `--host-proc` | the host's `/sys` and `/proc` (default `/sys`, `/proc`) |
+
+### Event on the pod
+
+The same short text is posted as a Warning Event on the pod, so it shows in
+`kubectl describe pod`, not only in the container's `CreateContainerError`.
+
+| item | value |
+|---|---|
+| reason | `ErgonSharedCpusRefused` (the create was refused), `ErgonSharedCpusWarned` (warn mode let it through) |
+| when | a hot-node contract failure only, not every other refusal |
+| rate | one Event per pod per reason per minute |
+| how | a plain in-cluster REST POST from a background worker: the NRI handler never waits on the API server |
+| RBAC | chart `events.enabled` (default `true`): a service account with the token mounted and a ClusterRole that may only `create` Events (the plugin only POSTs). `false` renders no `--events`, no service account and no RBAC, and no token unless `config.profiles` needs it to read the node. The raw manifests in `deploy/` post none. A chart with events on needs this release's image: it passes `--events` ([chart and image](#chart-and-image-move-together)) |
+| failure | a failed post is logged (`event post failed`) and never changes the refusal |
+
+### NIC discovery
+
+`nic-irq-affinity` reads each network device's interrupts from
+`<device>/msi_irqs`, then `<device>/irq`, then VMBus channels. A device that
+lists none refuses the whole check, and the failure now names every source it
+read and what each returned: the device path and driver, `msi_irqs`,
+`device/irq`, `vmbus channels`, and the `/proc/interrupts` lines that name the
+interface or its driver. The last one is for the reader only; nothing decides
+on it. The full text is in the plugin log and in `explain`.
+
+### Warn mode
+
+`hotContract.mode: warn` (chart `config.hotContract.mode`) lets a hot create
+go on after a failed contract. The plugin logs a warning with the full detail,
+counts it in `ergon_shared_cpus_warned_total{reason="node-contract"}`, posts an
+`ErgonSharedCpusWarned` Event when events are on, and sets
+`ergon_shared_cpus_contract_ok` to 0. The counter is the durable trace: the
+gauge is last-write-wins, so the next hot pod that passes sets it back to 1.
+Any failure of the check goes on in warn mode, including an unreadable `/sys`
+or `/proc` source; only a plugin with no node contract installed refuses in
+both modes. Use it to roll the check out on a fleet, then set `enforce`, the
+default.
+
+### Chart and image move together
+
+The chart renders what its own image reads: with events on (the default) the
+DaemonSet passes `--events`, which an image older than this release rejects,
+and a `hotContract.mode: warn` renders a block it refuses. Install and upgrade
+the chart with its own `appVersion` image. A source-chart install that pins an
+older image must set `events.enabled=false` and keep `enforce`: that render has
+neither. To roll the plugin back, delete the pods that use
+`ergon.io/shared-burst-cpus` first: an older plugin treats a running burst
+container as foreign, does not hold it, and a restart gives it one shared CPU
+while its environment still says `ERGON_SHARED_BURST_CPUS=N`.
 
 ## Failure modes
 
@@ -403,10 +621,18 @@ metricsAddress: ":9466"
 | plugin down at create | `required-plugins` makes the create fail (containerd >= 2.2); the wrapper refuses without `ERGON_SHARED_CPUS`; the device plugin is down too, so the resource does not allocate. This does not protect a pod that is already running |
 | kubelet restart, plugin up | the re-write goes through `UpdateContainer` and keeps the union. The plugin does not clear a CPU quota |
 | kubelet restart, plugin down | cpuset shrinks to the exclusive CPUs; helpers fall onto them for the whole outage. Nothing prevents it. A pod started through `ergon-cpus --ready-addr` with an `httpGet` readiness probe on it detects it and leaves Ready; `Synchronize` re-widens on return, and the pod is Ready again only once its cpuset is whole ([plugin outages](#plugin-outages)) |
-| host drift (reserved set, quota, NIC affinity, isolation) | a new hot create is refused. The plugin stays connected: `/healthz` stays up, and this is not a liveness restart |
+| a burst below the request, above the node's shared CPUs, or without a request | the container is refused at create (`CreateContainerError`) with the fix in the message ([Burst](#burst-reserve-little-spread-wide)) |
+| the burst IDs run out (`256 x shared CPUs`) | the next burst pod is `Pending: Insufficient ergon.io/shared-burst-cpus`; the plugin never sees it |
+| rolling the plugin back to an image without the burst | delete the burst pods first ([chart and image](#chart-and-image-move-together)) |
+| a pod newly labelled `ergon.io/latency: hot` whose container restarts in the same sandbox | containerd 2.2 hands NRI the sandbox's original labels, so the hot check is skipped for that restart. Pre-existing and not fixed here: recreate the pod |
+| host drift (reserved set, quota, NIC affinity, isolation) | a new hot create is refused with one ranked line naming each failed check and its fix ([Hot-label refusals](#hot-label-refusals)). The plugin stays connected: `/healthz` stays up, and this is not a liveness restart |
+| host drift with `hotContract.mode: warn` | the hot create goes on; the plugin logs the detail and `ergon_shared_cpus_contract_ok` is 0 until a create passes |
+| the API server is unreachable, or the Event is forbidden | the refusal is the same; the failed post is logged and no Event appears |
+| a NIC lists no interrupt | `nic-irq-affinity` fails, naming the device path, the driver and what each source returned |
 | kernel < 6.2 or cgroup v1 | the plugin exits with one clear line |
 | kernel has no `cpuset.cpus.exclusive` | shared-only pods work; every `cpu-partition` opt-in is refused and the pod stays out of the partition (6.7 or a vendor backport of that file) |
 | one physical core is split between the exclusive and the shared CPUs | the container is refused, naming the core: on SMT the hot thread and the helpers would share one core, which is the noise this removes |
+| SMT, and a pod asks for fewer CPUs than a core has threads, or the kubelet reserves half a core | the pod's exclusive CPU is one thread of a core whose other thread is shared or unmanaged, so the container is refused (the rule above). Size exclusive requests in whole cores (`cpu: "2"` on two threads per core), put whole cores in `reservedSystemCPUs`, and set `cpuManagerPolicyOptions: {full-pcpus-only: "true"}` so the kubelet allocates whole cores only. The e2e does this on an SMT host. A hot pod is told first by the node contract: `smt-whole-cores` and `smt-full-pcpus-only` ([SMT nodes](#smt-nodes)) |
 | a CPU has no `thread_siblings_list` | the container is refused: without it the plugin cannot tell which CPUs share a core and will not guess |
 | `numa.ergon.io` and the node's NUMA topology was never read | the container is refused, naming the cause: a binding is never chosen from a list nothing read |
 | `numa.ergon.io: ""` on a machine with several NUMA nodes and no data NIC node recorded | the container is refused and told to name the node itself; node 0 would be a guess |
@@ -581,7 +807,7 @@ scripts/check.sh          # gofmt, go vet, go test -race, static builds, then th
 scripts/check.sh --local  # the unit lane on the host (CI)
 scripts/check-cgroup.sh   # the cgroup kernel lane on its own
 docker build -t ergon-shared-cpus:dev .
-test/e2e.sh               # the 19-step kind e2e (Docker only, needs >= 6 CPUs)
+test/e2e.sh               # the 21-step kind e2e (Docker only, needs >= 6 CPUs)
 ```
 
 - **cgroup kernel lane:** runs `test/cgroup` against a real cgroup v2
@@ -628,7 +854,10 @@ The `:dev` DaemonSet needs eight host paths:
 Only a marked container is touched: the device plugin's container
 annotation `ergon.io/shared-millicpus` (pods cannot set container
 annotations), or the pod annotation `cpu-shared.ergon.io/<container>` when
-`annotationOptIn` is on. The marker also names the millicpu request.
+`annotationOptIn` is on. The marker also names the millicpu request. The
+burst follows the same rule with `ergon.io/shared-burst-cpus` and
+`cpu-shared-burst.ergon.io/<container>`, and only from the source the
+request came from.
 
 The `ERGON_*` env is set by the plugin and is not a marker: a pod can set
 env by hand. A hand-set `ERGON_SHARED_CPUS` is ignored; only the shared

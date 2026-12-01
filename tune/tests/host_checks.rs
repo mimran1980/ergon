@@ -9,9 +9,10 @@ use std::path::Path;
 use common::{Fixture, azure, c7i_tuned, c9g_tuned, debian_default, irq, pod};
 use ergon_tune::{
     Arch, Cloud, Component, CpuSet, Finding, FsMagic, HostCheckPolicy, HotSet, Nic, Platform,
-    ReadError, Role, SchedPolicy, Severity, Status, Thread, busy_poll_sysctls, carrier_changes,
-    nic_irqs, t1_isolation, t2_nic_irqs, t3_thp, t4_aeron_dir, t4_from, t5_numa_balancing,
-    t6_nic_node, t7_sched_policy, t8_smt_siblings, t10_smt_on, thread_affinity, thread_policy,
+    ReadError, Role, SchedPolicy, Severity, Status, Thread, Vendor, busy_poll_sysctls,
+    carrier_changes, nic_irqs, t1_isolation, t2_nic_irqs, t3_thp, t4_aeron_dir, t4_from,
+    t5_numa_balancing, t6_nic_node, t7_sched_policy, t8_smt_siblings, t10_smt_on, thread_affinity,
+    thread_policy,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -882,16 +883,30 @@ fn t8_is_unknown_without_topology() -> R {
 fn platform_detection_from_dmi_and_cpuinfo() -> R {
     let p = Platform::detect(&c9g_tuned("p-c9g")?.host());
     assert_eq!((p.arch, p.cloud), (Arch::Aarch64, Cloud::Aws));
+    assert_eq!(p.vendor, Vendor::Arm);
     assert!(p.is_graviton());
     assert_eq!(p.product.as_deref(), Some("c9g.2xlarge"));
     let p = Platform::detect(&azure("p-azure")?.host());
     assert_eq!((p.arch, p.cloud), (Arch::X86_64, Cloud::Azure));
+    assert_eq!(p.vendor, Vendor::Intel);
     assert!(!p.is_graviton());
     let p = Platform::detect(&Fixture::empty("p-empty")?.host());
     assert_eq!(
-        (p.arch, p.cloud, p.product),
-        (Arch::Unknown, Cloud::Other, None)
+        (p.arch, p.cloud, p.product, p.vendor),
+        (Arch::Unknown, Cloud::Other, None, Vendor::Unknown)
     );
+    Ok(())
+}
+
+#[test]
+fn platform_vendor_splits_intel_and_amd() -> R {
+    let f = c7i_tuned("p-intel")?;
+    assert_eq!(Platform::detect(&f.host()).vendor, Vendor::Intel);
+    f.file(
+        "/proc/cpuinfo",
+        "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nflags\t\t: fpu tsc\n",
+    )?;
+    assert_eq!(Platform::detect(&f.host()).vendor, Vendor::Amd);
     Ok(())
 }
 
@@ -984,15 +999,8 @@ fn t10_warns_when_smt_is_on_and_names_every_way_to_turn_it_off() -> R {
         "{m}"
     );
     assert!(m.contains("cpu_manager_state"), "{m}");
-    // Azure: sizes without SMT (AMD Fasv6/Falsv6/Famsv6, Cobalt Dpsv6/Dplsv6).
-    assert!(
-        m.contains("Fasv6")
-            && m.contains("Falsv6")
-            && m.contains("Famsv6")
-            && m.contains("Dpsv6")
-            && m.contains("Dplsv6"),
-        "{m}"
-    );
+    // An instance type without SMT, no SKUs named.
+    assert!(m.contains("instance type without SMT"), "{m}");
     // The switch is on the printed line, not in the finding.
     assert!(!m.contains("ERGON_HOST_CHECKS"), "{m}");
     Ok(())

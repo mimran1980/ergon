@@ -44,3 +44,31 @@ func TestShowReportsQuotaAndAffinityRule(t *testing.T) {
 		t.Fatalf("threads = %#v", out["threads"])
 	}
 }
+
+func TestShowReportsTheBurstOnlyWhenSet(t *testing.T) {
+	dir := t.TempDir()
+	cpus := filepath.Join(dir, "cpuset.cpus.effective")
+	if err := os.WriteFile(cpus, []byte("0-1,4-5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"ERGON_ISOLATED_CPUS=1,5",
+		"ERGON_SHARED_CPUS=0,4",
+		"ERGON_ISOLATED_CORES=1,5",
+		"ERGON_SHARED_MILLICPUS=50",
+	}
+	out, err := buildShow(env, cpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out["shared_burst_cpus"]; ok {
+		t.Fatalf("shared_burst_cpus is set without a burst: %v", out["shared_burst_cpus"])
+	}
+	out, err = buildShow(append(env, "ERGON_SHARED_BURST_CPUS=2"), cpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["shared_burst_cpus"] != 2 {
+		t.Fatalf("shared_burst_cpus = %v, want 2", out["shared_burst_cpus"])
+	}
+}

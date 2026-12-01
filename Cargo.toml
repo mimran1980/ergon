@@ -2,11 +2,22 @@
 members = [
     "sbe",
     "sbe/benchmarks",
+    # Runtime schema detection and decoding over ergo-sbe's IR, no codegen.
+    "sbe/inspect",
+    # Test support only: codecs ergo-sbe generates for ergo-sbe-inspect's
+    # oracle tests (never published).
+    "sbe/inspect/oracle",
+    # ergo-aeron: Aeron driver counters, streams, errors and loss from the
+    # CnC file; a front-end-free core, a command line and a terminal UI.
+    "aeron-tools",
     "cluster",
     "cluster-test-harness",
     # Low-latency host and NIC checks (pure functions returning findings),
     # called by media drivers and busy-spinning runtimes.
     "tune",
+    # Reads the CPU lists an ergon-shared-cpus pod is given and pins threads
+    # to them by index.
+    "cpus",
 ]
 # Excluded because they require nightly toolchain:
 #   sbe/fuzz         — cargo-fuzz (libfuzzer), needs `cargo +nightly fuzz run`
@@ -26,7 +37,7 @@ exclude = ["samples", "sbe/fuzz", "sbe/miri-fixtures"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.41"
+version = "0.1.42"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -38,9 +49,12 @@ authors = ["Mohammed Imran"]
 # Inherited by the cluster crate for both edges. Cargo 1.95 rejects
 # overriding default-features on an inherited dependency, so fancy is
 # disabled here.
-ergo-sbe = { version = "0.1.41", path = "sbe", default-features = false }
+ergo-sbe = { version = "0.1.42", path = "sbe", default-features = false }
 # rusteron 0.3.3 (Aeron 1.54.3) or newer 0.3. Each crate needs `rusteron-code-gen` at exactly its
 # own version, so both resolve to one, and `cargo update` moves them together.
+# Without `static`, a binary needs libaeron on the loader path. `ergo-aeron-cluster`
+# turns `static` on by default (its `static` feature) and its unpublished
+# members and samples name it themselves; scripts/check-rusteron-static.sh keeps that so.
 rusteron-client = "0.3.3"
 rusteron-media-driver = "0.3.3"
 

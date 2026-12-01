@@ -16,7 +16,7 @@ check-nri-unit:
 check-nri-cgroup:
     bash k8s/nri-shared-cpus/scripts/check-cgroup.sh
 
-# The 19-step kind e2e (E2E_OUTAGE_CYCLES sets step 18's timed outage count). Needs Docker and >= 6 CPUs. Deletes everything it creates
+# The 21-step kind e2e (E2E_OUTAGE_CYCLES sets step 18's timed outage count). Needs Docker and >= 6 CPUs. Deletes everything it creates
 test-nri-e2e:
     bash k8s/nri-shared-cpus/test/e2e.sh
 

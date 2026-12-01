@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# What the chart renders when events are on: a service account and a
+# ClusterRole that may only create Events.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ergon-shared-cpus
+  namespace: ergon-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ergon-shared-cpus-events
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ergon-shared-cpus-events
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ergon-shared-cpus-events
+subjects:
+  - kind: ServiceAccount
+    name: ergon-shared-cpus
+    namespace: ergon-system

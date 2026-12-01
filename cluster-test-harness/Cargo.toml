@@ -9,10 +9,10 @@ repository.workspace = true
 
 [dependencies]
 ergo-aeron-cluster = { path = "../cluster" }
-rusteron-client = { workspace = true }
+rusteron-client = { workspace = true, features = ["static"] }
 
 [dev-dependencies]
-rusteron-media-driver = { workspace = true }
+rusteron-media-driver = { workspace = true, features = ["static"] }
 serial_test = { version = "4", features = ["file_locks"] }
 
 [lib]

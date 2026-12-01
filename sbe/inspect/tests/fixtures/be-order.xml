@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Synthetic fixture for ergo-sbe-inspect: big-endian, a custom header with
+     gaps, explicit composite offsets, a narrow dimension with numInGroup first,
+     optional and sinceVersion fields, arrays, sets, nested groups and two
+     var-data widths. -->
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="inspect_be" id="42" version="2"
+                   byteOrder="bigEndian" headerType="frameHeader">
+    <types>
+        <composite name="frameHeader">
+            <type name="blockLength" primitiveType="uint32" offset="1"/>
+            <type name="templateId" primitiveType="uint16" offset="6"/>
+            <type name="schemaId" primitiveType="uint16" offset="8"/>
+            <type name="version" primitiveType="uint16" offset="10"/>
+        </composite>
+        <composite name="smallGroup">
+            <type name="numInGroup" primitiveType="uint8"/>
+            <type name="blockLength" primitiveType="uint16" offset="2"/>
+        </composite>
+        <composite name="shortVarString">
+            <type name="length" primitiveType="uint8"/>
+            <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
+        </composite>
+        <composite name="blobEncoding">
+            <type name="length" primitiveType="uint16"/>
+            <type name="varData" primitiveType="uint8" length="0"/>
+        </composite>
+        <composite name="Price">
+            <type name="mantissa" primitiveType="int64"/>
+            <type name="exponent" primitiveType="int8" offset="10"/>
+        </composite>
+        <enum name="Side" encodingType="char">
+            <validValue name="Buy">B</validValue>
+            <validValue name="Sell">S</validValue>
+        </enum>
+        <enum name="Rating" encodingType="uint8">
+            <validValue name="Low">1</validValue>
+            <validValue name="High">2</validValue>
+        </enum>
+        <set name="Flags" encodingType="uint16">
+            <choice name="first">0</choice>
+            <choice name="last">9</choice>
+        </set>
+        <type name="Qty" primitiveType="int32" presence="optional" nullValue="-1"/>
+        <type name="Tag" primitiveType="char" length="4"/>
+        <type name="Levels" primitiveType="int16" length="3"/>
+    </types>
+    <sbe:message name="Order" id="7">
+        <field name="orderId" id="1" type="uint64"/>
+        <field name="side" id="2" type="Side"/>
+        <field name="price" id="3" type="Price"/>
+        <field name="qty" id="4" type="Qty"/>
+        <field name="flags" id="5" type="Flags"/>
+        <field name="tag" id="6" type="Tag"/>
+        <field name="levels" id="7" type="Levels"/>
+        <field name="code" id="8" type="char"/>
+        <field name="rating" id="9" type="Rating" sinceVersion="1"/>
+        <field name="venue" id="10" type="uint16" sinceVersion="2"/>
+        <group name="fills" id="11" dimensionType="smallGroup">
+            <field name="fillQty" id="12" type="int32"/>
+            <group name="legs" id="13" dimensionType="smallGroup">
+                <field name="legId" id="14" type="uint16"/>
+            </group>
+            <data name="note" id="15" type="shortVarString"/>
+        </group>
+        <data name="text" id="16" type="shortVarString"/>
+        <data name="blob" id="17" type="blobEncoding"/>
+    </sbe:message>
+    <sbe:message name="Ping" id="8">
+        <field name="seq" id="1" type="uint32"/>
+    </sbe:message>
+</sbe:messageSchema>

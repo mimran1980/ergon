@@ -1,0 +1,20 @@
+<div class="ergon-diagram dg-inspect-ranking" role="figure" tabindex="0" aria-label="How one payload is read: candidates, text, inferred bodies, ranking, then the retries">
+<style>
+.dg-inspect-ranking{overflow-x:auto;margin:1.5em 0;padding:16px;background:#FAFAF7;color:#17181C;border:1px solid #C9CBD2;border-radius:8px;font-family:'Open Sans',sans-serif;font-size:15px;line-height:22px}
+.dg-inspect-ranking ol{list-style:none;margin:0;padding:0;counter-reset:step}
+.dg-inspect-ranking li{counter-increment:step;margin:0 0 10px 0;padding:8px 12px 8px 44px;position:relative;background:#FFFFFF;border:1px solid #C9CBD2;border-radius:6px}
+.dg-inspect-ranking li::before{content:counter(step);position:absolute;left:12px;top:8px;width:22px;height:22px;border-radius:11px;background:#2F5D9F;color:#FFFFFF;text-align:center;font-weight:700;font-size:13px;line-height:22px}
+.dg-inspect-ranking .dg-out{display:inline-block;margin-left:6px;padding:0 6px;border-radius:4px;background:#E6EEF8;color:#17181C;font-family:monospace;font-size:13px}
+.dg-inspect-ranking .dg-note{color:#4A4D55;font-size:13px}
+.dg-inspect-ranking code{font-size:0.9em;color:inherit;background:none;padding:0;border:0}
+</style>
+<ol>
+<li><b>Empty or all zeros?</b> <span class="dg-out">Padding</span></li>
+<li><b>Header candidates.</b> For each schema, read its own header layout. Both ids found: <code>Exact</code>; only the template id: <code>TemplateOnly</code>. Walk each one; a broken hard rule (H1 to H5) ends it, marked truncated. <span class="dg-note">Each walk is one unit of the work budget.</span></li>
+<li><b>An <code>Exact</code>, complete candidate?</b> Yes: go to 6.</li>
+<li><b>Printable UTF-8?</b> <span class="dg-out">Text</span></li>
+<li><b>No header candidate complete?</b> Read the bytes as every message's bare body; keep those that use every byte with no evidence against: <code>Inferred</code>.</li>
+<li><b>Rank</b>: match class, complete, bytes consumed, evidence against, version distance. One best: <span class="dg-out">Message</span>; a tie: <span class="dg-out">Ambiguous</span>; none: <span class="dg-out">Unknown</span>. <span class="dg-note">If the work budget ran out while the candidates were read, the payload is <code>Unknown</code>, marked with the work limit, never a ranking of a subset.</span></li>
+<li><b>Retry.</b> Bytes left after a complete message are read again as records one after another (after a truncated one they are kept as unknown bytes); var data with no <code>characterEncoding</code> is read again one level deeper, up to the depth limit.</li>
+</ol>
+</div>

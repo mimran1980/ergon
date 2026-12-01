@@ -4,7 +4,7 @@ Per-model figures for Claude Code, Codex, and Grok Build CLI, summed over
 two machines: a Mac mini (called "the other machine" in the older notes
 below) and a MacBook. Each machine's figure is a per-model, per-column
 high-water mark of its own `ccusage` reads. Both machines were last read on
-2026-11-05. The Mac mini's earlier mark comes from every `ccusage` snapshot
+2026-11-27. The Mac mini's earlier mark comes from every `ccusage` snapshot
 committed to this file (2026-08-03, 2026-08-07, 2026-08-13, 2026-08-15,
 2026-08-19, 2026-08-20, 2026-08-27, 2026-09-07, 2026-09-13 and 2026-09-14,
 plus the 2026-10-13 run); the MacBook's from its reads on 2026-10-21. Claude
@@ -16,15 +16,16 @@ table.
 | Model | Input | Output | Cache Create | Cache Read | Reasoning Output | Total Tokens | Cost (USD) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | claude-fable-5 | 403,485 | 1,349,254 | 12,230,126 | 487,557,778 | — | 501,540,643 | $802.28 |
+| claude-fable-5-2 | 78,987,004 | 5,470,675 | 1,998,554 | 71,598,897 | — | 158,055,130 | $885.03 |
 | claude-haiku-4-5-20251001 | 936 | 31,021 | 203,279 | 10,487,325 | — | 10,722,561 | $1.56 |
-| claude-haiku-5-5 | 12 | 21,757 | 165,636 | 152,101 | — | 339,506 | $0.08 |
+| claude-haiku-5-5 | 88 | 48,527 | 524,518 | 2,020,110 | — | 2,593,243 | $0.17 |
 | claude-opus-4-8 | 189,031 | 554,780 | 4,981,359 | 97,619,868 | — | 103,345,038 | $100.90 |
 | claude-opus-5 | 13,758,229 | 4,833,901 | 37,960,920 | 3,736,999,202 | — | 3,793,552,252 | $2,418.75 |
-| claude-opus-5-5 | 251,055,503 | 148,796,765 | 877,700,171 | 36,319,018,461 | — | 37,596,570,900 | $16,029.01 |
+| claude-opus-5-5 | 369,831,505 | 203,422,947 | 1,858,738,907 | 52,595,262,984 | — | 55,027,256,343 | $25,857.26 |
 | claude-sonnet-4-6 | 1,406 | 233,671 | 986,400 | 34,920,711 | — | 36,142,188 | $19.90 |
-| claude-sonnet-5 | 88,994 | 2,990,761 | 31,408,720 | 2,340,474,205 | — | 2,374,962,680 | $622.44 |
-| claude-sonnet-5-5 | 17,266 | 7,083,348 | 55,569,040 | 1,291,485,363 | — | 1,354,155,017 | $345.70 |
-| deepseek-flash | 8,991,713 | 5,070,512 | — | 3,202,997,632 | — | 3,217,059,857 | $28.00 |
+| claude-sonnet-5 | 89,008 | 2,994,501 | 31,612,804 | 2,341,088,665 | — | 2,375,784,978 | $623.42 |
+| claude-sonnet-5-5 | 35,662 | 14,011,591 | 166,057,064 | 2,909,768,582 | — | 3,089,872,899 | $854.99 |
+| deepseek-flash | 9,079,427 | 5,080,386 | — | 3,204,345,088 | — | 3,218,504,901 | $28.02 |
 | deepseek-v4-flash | 52,791,367 | 17,446,045 | — | 2,734,161,536 | — | 2,802,078,889 | $35.00 |
 | deepseek-v4-pro | 85,359,087 | 21,733,136 | — | 24,546,493,056 | — | 24,653,585,279 | $551.30 |
 | glm-4.7 | 6,949,701 | 760,380 | — | 268,436,096 | — | 276,146,177 | $35.37 |
@@ -33,20 +34,22 @@ table.
 | gpt-5.6-luna | 1,754,305 | 188,525 | — | 54,281,984 | 105,116 | 56,329,930 | $36.18 |
 | gpt-5.6-sol | 60,170,156 | 5,240,538 | — | 1,520,615,040 | 2,617,722 | 1,588,643,456 | $1,011.83 |
 | gpt-5.6-terra | 693,820 | 34,722 | — | 7,463,168 | 16,229 | 8,207,939 | $4.37 |
-| gpt-6-astra | 10,296,875 | 740,421 | — | 153,900,160 | 217,983 | 165,155,439 | $262.68 |
-| gpt-6.1-sol | 29,423,415 | 3,171,384 | — | 808,357,760 | 976,793 | 841,929,352 | $224.99 |
+| gpt-6-astra | 12,112,650 | 867,424 | — | 177,654,656 | 231,434 | 190,866,164 | $310.94 |
+| gpt-6.1-sol | 31,984,462 | 3,248,064 | — | 834,639,744 | 995,046 | 870,867,316 | $237.06 |
+| gpt-6.2-astra | 90,476 | 5,371 | — | 1,250,560 | 103 | 1,346,510 | $1.44 |
+| gpt-6.2-sol | 5,133,323 | 261,667 | — | 96,031,744 | 36,824 | 101,463,558 | $30.17 |
 | grok-4.5-build | 10,030,758 | 881,349 | — | 177,071,360 | — | 187,983,467 | $114.67 |
 | grok-4.6-build | 44,849,892 | 3,100,656 | — | 812,446,592 | — | 860,397,140 | $293.80 |
-| grok-4.7-build | 55,733,853 | 8,299,594 | — | 962,121,472 | — | 1,026,154,919 | $244.67 |
-| mimo-v2.6-pro | 63,865,972 | 1,135,818 | — | 1,930,584,704 | — | 1,995,586,494 | $66.97 |
+| grok-4.7-build | 58,890,234 | 8,855,611 | — | 1,005,219,584 | — | 1,072,965,429 | $256.03 |
+| mimo-v2.6-pro | 73,484,742 | 1,497,690 | — | 2,292,630,144 | — | 2,367,612,576 | $72.77 |
 | gpt-5.3-codex | 22,573,884 | 2,873,034 | — | 786,800,512 | 1,263,964 | 813,511,394 | $217.63 |
 | gpt-5-codex | 9,351,684 | 988,119 | — | 204,395,904 | 689,664 | 215,425,371 | $45.08 |
 | gpt-5.1-codex-max | 2,116,543 | 122,477 | — | 45,743,360 | 46,976 | 48,029,356 | $11.63 |
 | gpt-5.4 | 1,517,763 | 54,121 | — | 14,817,280 | 24,110 | 16,413,274 | $8.09 |
 | gpt-5 | 701,637 | 79,205 | — | 8,801,920 | 51,776 | 9,634,538 | $2.77 |
-| mimo-v2.6-flash | 1,197,143 | 24,099 | — | 41,376,064 | — | 42,597,306 | $0.75 |
+| mimo-v2.6-flash | 34,783,754 | 1,405,339 | — | 1,288,136,960 | — | 1,324,326,053 | $9.33 |
 | gpt-5.4-mini | 122,102 | 4,288 | — | 434,560 | 2,399 | 563,349 | $0.20 |
-| **Total** | **768,664,792** | **241,670,698** | **1,021,205,651** | **84,944,442,438** | **6,118,100** | **86,979,781,620** | **$24,273.94** |
+| **Total** | **1,022,496,381** | **311,506,032** | **2,115,293,931** | **104,713,622,234** | **6,186,731** | **108,166,785,250** | **$35,615.28** |
 
 **Notes:**
 
@@ -160,3 +163,26 @@ table.
   (unchanged) and OpenCode 62,841,911 (2026-10-23 and 2026-10-24).
 - The grand total rises from 76,095,756,856 to **86,979,781,620** tokens and
   the cost from $19,731.14 to **$24,273.94**.
+- 2026-11-27 reads: `npx ccusage@latest claude daily --json -b`, and the
+  same for `codex` and `grok` (20.1.2), on the Mac mini and on the MacBook,
+  summed per model. Only Claude Code, Codex and Grok rows count, as before;
+  Gemini CLI, Hermes, OpenCode, Antigravity, ZCode and OpenClaw are not added.
+  The reads dropped older days again: the MacBook's all-agent total is
+  23,128,940,145 tokens, below its 2026-11-05 read of 23,931,907,711, so no
+  figure from the new reads replaces an earlier one. Both machines add only
+  the days from 2026-11-06. The days to 2026-11-05 stay at the earlier
+  marks. The 2026-11-05 read held only part of that day on the Mac mini
+  (about 0.8 billion of its 3.27 billion Claude Code tokens, estimated from
+  what the 2026-11-05 note added), so the rest of that day, about 2.5
+  billion tokens, is not counted. Like transcript cleanup, this can only
+  under-report. No day from 2026-11-06 is on both machines with the same
+  figures, so nothing is dropped as a copy.
+- The Mac mini adds 21,135,299,213 tokens and $11,318.41 (Claude Code, Codex
+  and Grok); the MacBook adds 51,635,786 tokens and $22.93 (Claude Code and
+  Codex; no Grok). Together 21,186,934,999 tokens, plus 68,631 Codex reasoning
+  tokens that the new Codex reads report and that count in the row totals.
+  Costs are the new reads' own prices for those days. New rows:
+  `claude-fable-5-2`, `gpt-6.2-astra` and `gpt-6.2-sol`. The new Grok read
+  names its model `grok-4.7`; it is merged into `grok-4.7-build`.
+- The grand total rises from 86,979,781,620 to **108,166,785,250** tokens and
+  the cost from $24,273.94 to **$35,615.28**.

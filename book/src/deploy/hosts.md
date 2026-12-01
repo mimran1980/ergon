@@ -1,4 +1,4 @@
-# AWS and Azure hosts, x86 and Graviton
+# AWS hosts, x86 and Graviton
 
 How to apply each node setting on a VM or a Kubernetes node. Which settings
 have evidence: [Kubernetes HFT tuning](hft.md).
@@ -7,14 +7,16 @@ Terms: [deployment glossary](overview.md#glossary).
 
 ## Instances
 
+Graviton first (`c8g`, `c9g`): no SMT, so one vCPU is one core. Any x86 is
+acceptable, `c7a` over `c7i`. Pick the smallest size with the cores the test
+needs; use Spot for tests.
+
 | platform | instance types | notes |
 |---|---|---|
-| AWS x86 | `c7i.xlarge`, `c7i.2xlarge`, `c7i.4xlarge`, `c7i.metal-24xl` | a `c7i.4xlarge` has 8 cores with SMT off |
 | AWS Graviton | `c8g.xlarge`, `c8g.2xlarge` (Graviton4), `c9g.xlarge`, `c9g.2xlarge` (Graviton5) | no SMT: a vCPU is a core |
-| Azure x86 | `Standard_D8s_v6`, `D8ds_v6`, `D16s_v6` (Xeon Platinum 8573C), accelerated networking (MANA) | |
+| AWS x86 | `c7a` (AMD, no SMT), `c7i.xlarge`, `c7i.2xlarge`, `c7i.4xlarge`, `c7i.metal-24xl` | a `c7i.4xlarge` has 8 cores with SMT off |
 
-- **Put both hosts in one cluster placement group** (AWS) or **proximity
-  placement group** (Azure). Not measured here.
+- **Put both hosts in one cluster placement group.** Not measured here.
 - **Compare only within one run and one host pair:** two pairs of one
   instance type can differ.
 
@@ -88,7 +90,7 @@ interrupts does.
 ## Time
 
 chrony on the Amazon Time Sync Service (`169.254.169.123`), or on the ENA's
-PTP clock. Azure's image runs chrony on `ptp_hyperv`. Configuration:
+PTP clock. Configuration:
 [time sync](clocks.md#set-up-time-sync).
 
 ## CPU layout
@@ -107,7 +109,7 @@ One physical core per role. SMT is off on x86 latency nodes
   pod's own, not the loop's SMT sibling (not measured here).
 - **Name one CPU per core.** `thread_siblings_list` still lists the offline
   twin; use the lowest id of each core. AWS numbers x86 siblings N and
-  N + cores, Azure adjacently (0–1, 2–3).
+  N + cores.
 
 ## Build for the CPU
 

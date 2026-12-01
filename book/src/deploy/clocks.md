@@ -75,8 +75,9 @@ Set it on the node: a pod shares the node's `CLOCK_REALTIME`.
 
   The service smears leap seconds: remove any `leapseclist` or `leapsectz`
   line.
-- **Azure:** chrony on the Hyper-V PTP clock:
-  `refclock PHC /dev/ptp_hyperv poll 3 dpoll -2 offset 0`.
+- **A host with another PHC** (a NIC or hypervisor clock): chrony on it
+  (`refclock PHC /dev/<device>`; for a NIC's clock also linuxptp's `ptp4l`
+  and `phc2sys`).
 - **x86 and Graviton** are set up the same way.
 
 **Check it** with [ergon-tune](../tune/overview.md#what-it-checks): T11

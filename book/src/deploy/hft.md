@@ -61,7 +61,7 @@ run on kind. It does not measure the rows below.
 
 ## Copy-paste
 
-**Kubelet** (EKS `NodeConfig`; k3s and AKS: [Kubernetes](kubernetes.md#no-cpu-quota)):
+**Kubelet** (EKS `NodeConfig`; k3s: [Kubernetes](kubernetes.md#no-cpu-quota)):
 
 ```yaml
 apiVersion: kubelet.config.k8s.io/v1beta1
@@ -119,6 +119,10 @@ while any check warns or a proof check stays unproven
 ([ergon-tune](../tune/overview.md#where-the-checks-run)). In a stock
 static-CPU-manager pod K2 stays unproven, so `require` refuses it
 ([checks inside a pod](kubernetes.md#checks-inside-a-pod)).
+
+- A pod that uses the shared-CPU plugin: check the node with
+  `ergon-cpus explain` before it starts ([shared
+  CPUs](shared-cpus.md#check-the-node-with-ergon-tune)).
 
 ## Open
 

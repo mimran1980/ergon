@@ -33,7 +33,10 @@ thiserror = "2"
 ergo-sbe = { workspace = true }
 
 [features]
-default = []
+# Aeron's C is linked into the binary, so it runs with no libaeron on the loader
+# path. `default-features = false` links it dynamically instead.
+default = ["static"]
+static = ["rusteron-client/static"]
 
 [lib]
 name = "ergo_aeron_cluster"
@@ -41,7 +44,7 @@ path = "src/lib.rs"
 
 [dev-dependencies]
 proptest = "1.11"
-rusteron-media-driver = { workspace = true }
+rusteron-media-driver = { workspace = true, features = ["static"] }
 serial_test = { version = "4", features = ["file_locks"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 trybuild = "1"

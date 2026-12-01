@@ -1,22 +1,24 @@
 //! The NIC checks (feature `nic`): N1 ENA adaptive RX moderation, N2
-//! deferred interrupts without a busy poller, N3 the Azure
-//! accelerated-networking VF, N4 the kernel RX ring.
+//! deferred interrupts without a busy poller, N3 the accelerated-networking
+//! VF, N4 the kernel RX ring, N5 IRQ-CPU headroom with moderation off.
 //!
-//! N1 and N4 ask the kernel through [`Ethtool`]: [`Netlink`] sends ethtool's
-//! generic-netlink `COALESCE_GET` and `RINGS_GET`, which need no privilege
-//! and work from any network namespace. [`EthtoolCache`], owned by the
-//! caller, keeps the answers per (interface index, `carrier_changes`), so a
-//! reset (an ENA reset turns adaptive moderation back on and re-hints the
-//! IRQs) makes the next check ask again.
+//! N1, N4 and N5 ask the kernel through [`Ethtool`]: [`Netlink`] sends
+//! ethtool's generic-netlink `COALESCE_GET` and `RINGS_GET`, which need no
+//! privilege and work from any network namespace. [`EthtoolCache`], owned
+//! by the caller, keeps the answers per (interface index, `carrier_changes`),
+//! so a reset (an ENA reset turns adaptive moderation back on and re-hints
+//! the IRQs) makes the next check ask again.
 
 mod genl;
 
 use std::fmt;
 use std::time::Duration;
 
-use crate::finding::{Finding, Severity};
+use crate::finding::{Finding, HotSet, Severity};
 use crate::host::{Host, ReadError};
-use crate::net::{carrier_changes, check_interface, interface_device, lower_interfaces, no_device};
+use crate::net::{
+    Nic, carrier_changes, check_interface, interface_device, lower_interfaces, nic_irqs, no_device,
+};
 use crate::platform::Platform;
 
 /// A NIC's interrupt coalescing, as ethtool's `COALESCE_GET` reports it.
@@ -609,8 +611,9 @@ pub fn n2_deferred_irqs(host: &Host, interface: &str, busy_polls: Option<bool>) 
 
 const N3_EVIDENCE: &str = "Azure's accelerated networking documentation; not measured here";
 
-/// N3: an Azure `hv_netvsc` interface has an accelerated-networking VF
-/// (`lower_*`) that is up. Other drivers are not checked.
+/// N3: a `hv_netvsc` interface (Hyper-V's synthetic NIC) has an
+/// accelerated-networking VF (`lower_*`) that is up. Other drivers are not
+/// checked.
 #[must_use]
 pub fn n3_azure_vf(host: &Host, interface: &str) -> Finding {
     let id = "N3";
@@ -625,7 +628,9 @@ pub fn n3_azure_vf(host: &Host, interface: &str) -> Finding {
             id,
             sev,
             N3_EVIDENCE,
-            format!("{interface}'s driver is {driver}: N3 is for Azure's hv_netvsc"),
+            format!(
+                "{interface}'s driver is {driver}: N3 is for hv_netvsc (Hyper-V's synthetic NIC)"
+            ),
         );
     }
     let lowers = match lower_interfaces(host, interface) {
@@ -657,10 +662,8 @@ pub fn n3_azure_vf(host: &Host, interface: &str) -> Finding {
         N3_EVIDENCE,
         format!(
             "{interface} has {detail}: its traffic takes the synthetic VMBus path. Fix: enable \
-             accelerated networking on the NIC with the VM stopped or deallocated (`az vm \
-             deallocate`, then `az network nic update --name <NIC> --resource-group <resource \
-             group> --accelerated-networking true`, then `az vm start`; node-level: on AKS, a node \
-             pool VM size with accelerated networking)"
+             SR-IOV / accelerated networking on the virtual machine through the provider's \
+             console or API, with the VM stopped"
         ),
     )
 }
@@ -750,5 +753,165 @@ pub fn n4_rx_ring<E: Ethtool>(
             format!("{target}'s driver does not report its RX ring and maximum"),
         ),
         Err(e) => Finding::unknown(id, sev, N4_EVIDENCE, format!("cannot tell {what}"), e),
+    }
+}
+
+const N5_EVIDENCE: &str = "aws-graviton-getting-started perfrunbook (interrupts need their own \
+     core when moderation is off); Linux drivers/net/ethernet/amazon/ena/ena_netdev.c \
+     (ena_up enables adaptive moderation); not measured here";
+
+/// N5: with adaptive RX moderation off, `interface`'s interrupts do not
+/// fire on a busy-spinning (receiver) CPU.
+///
+/// With moderation off every packet interrupts immediately: on the
+/// receiver's own core that pauses the busy-polling loop for each one (not
+/// measured here). N1 turns moderation off for latency; N5 keeps that
+/// setting safe by requiring a spare IRQ core. Severity is higher on
+/// Graviton, where a spare IRQ core was the recommended placement. Other
+/// drivers are not checked (N1 covers ENA's moderation).
+#[must_use]
+#[allow(clippy::too_many_lines)] // one path per coalescing and placement outcome
+pub fn n5_irq_headroom<E: Ethtool>(
+    host: &Host,
+    interface: &str,
+    cache: &mut EthtoolCache<E>,
+    cpus: &HotSet,
+) -> Finding {
+    let id = "N5";
+    let sev = if Platform::detect(host).is_graviton() {
+        Severity::Warn
+    } else {
+        Severity::Info
+    };
+    let what = format!("whether {interface}'s interrupts are off the hot CPUs");
+    let driver = match driver_of(host, interface, id, N5_EVIDENCE, &what) {
+        Ok(d) => d,
+        Err(f) => return f,
+    };
+    if driver != "ena" {
+        return Finding::ok(
+            id,
+            sev,
+            N5_EVIDENCE,
+            format!("{interface}'s driver is {driver}: N5 is for AWS's ENA"),
+        );
+    }
+    match cache.coalesce(host, interface) {
+        Ok(Coalesce {
+            use_adaptive_rx: Some(true),
+            ..
+        }) => Finding::ok(
+            id,
+            sev,
+            N5_EVIDENCE,
+            format!(
+                "{interface}: adaptive RX is on: N1 warns to turn it off; with moderation the \
+                 interrupt delay is batched, so N5 does not fire"
+            ),
+        ),
+        Ok(Coalesce {
+            use_adaptive_rx: Some(false),
+            ..
+        }) => {
+            let spinning = cpus.spinning();
+            if spinning.is_empty() {
+                return Finding::ok(
+                    id,
+                    sev,
+                    N5_EVIDENCE,
+                    format!("{interface}: adaptive RX is off, no busy-spinning CPU to check"),
+                );
+            }
+            let irqs = match nic_irqs(host, &Nic::Interface(interface.to_owned())) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Finding::unknown(
+                        id,
+                        sev,
+                        N5_EVIDENCE,
+                        format!("cannot tell where {interface}'s interrupts may fire"),
+                        e,
+                    );
+                }
+            };
+            if irqs.is_empty() {
+                return Finding::ok(
+                    id,
+                    sev,
+                    N5_EVIDENCE,
+                    format!("{interface}: adaptive RX is off, no interrupts to place"),
+                );
+            }
+            let mut hits = Vec::new();
+            for irq in &irqs {
+                let affinity =
+                    match host.read_cpu_list(&format!("/proc/irq/{}/smp_affinity_list", irq.irq)) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return Finding::unknown(
+                                id,
+                                sev,
+                                N5_EVIDENCE,
+                                format!("cannot tell where {} may fire", irq.label()),
+                                e,
+                            );
+                        }
+                    };
+                let on = affinity.intersection(&spinning);
+                if !on.is_empty() {
+                    hits.push(format!("{} on {}", irq.label(), cpus.describe_all(&on)));
+                }
+            }
+            if hits.is_empty() {
+                return Finding::ok(
+                    id,
+                    sev,
+                    N5_EVIDENCE,
+                    format!(
+                        "{interface}: adaptive RX is off and its interrupts are off the hot \
+                         CPUs"
+                    ),
+                );
+            }
+            Finding::found(
+                id,
+                sev,
+                N5_EVIDENCE,
+                format!(
+                    "{interface}: adaptive RX is off but {} — with moderation off each interrupt \
+                     runs immediately, and on the receiver's own core it pauses the busy-polling \
+                     loop for every packet (not measured here). Fix (node, root): pin the \
+                     interrupts to a spare core (`echo <cpu> > /proc/irq/<n>/smp_affinity_list`, \
+                     a CPU no app uses; re-pin after every ENA reset when carrier_changes \
+                     moves), or re-enable moderation (`ethtool -C {interface} adaptive-rx on`). \
+                     On Kubernetes both are node settings (a privileged DaemonSet that re-pins \
+                     to a CPU outside every pod's exclusive CPUs, such as the kubelet's \
+                     reservedSystemCPUs), never the pod's",
+                    hits.join("; ")
+                ),
+            )
+        }
+        Ok(Coalesce {
+            use_adaptive_rx: None,
+            ..
+        }) => Finding::ok(
+            id,
+            sev,
+            N5_EVIDENCE,
+            format!(
+                "{interface}: the driver does not offer adaptive RX: interrupt placement is \
+                 N2/T2's concern"
+            ),
+        ),
+        Err(EthtoolError::Kernel(EOPNOTSUPP)) => Finding::ok(
+            id,
+            sev,
+            N5_EVIDENCE,
+            format!(
+                "{interface}: the driver reports no interrupt coalescing (EOPNOTSUPP): \
+                 interrupt placement is N2/T2's concern"
+            ),
+        ),
+        Err(e) => Finding::unknown(id, sev, N5_EVIDENCE, format!("cannot tell {what}"), e),
     }
 }

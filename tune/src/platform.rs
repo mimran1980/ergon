@@ -1,5 +1,5 @@
 //! What kind of host this is, for the wording that differs per platform
-//! (Graviton has no SMT).
+//! (Graviton has no SMT; Intel and AMD idle differently).
 
 use crate::host::{Host, first_line};
 
@@ -15,6 +15,38 @@ pub enum Arch {
     Unknown,
 }
 
+/// The CPU vendor, from `/proc/cpuinfo`'s `vendor_id` (x86) or
+/// `CPU implementer` (Arm).
+///
+/// Checks branch on it where the vendors differ: the instance family T26
+/// matches, and the idle driver T20's fix names (Intel's `intel_idle`,
+/// AMD's usual `acpi_idle`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Vendor {
+    /// `GenuineIntel`.
+    Intel,
+    /// `AuthenticAMD`.
+    Amd,
+    /// 64-bit Arm (`CPU implementer`, Graviton `0x41` included).
+    Arm,
+    /// Another vendor, or not readable.
+    Unknown,
+}
+
+impl Vendor {
+    /// `Intel`, `AMD`, `Arm` or `unknown`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Intel => "Intel",
+            Self::Amd => "AMD",
+            Self::Arm => "Arm",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// The cloud, from the DMI system vendor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -27,11 +59,13 @@ pub enum Cloud {
     Other,
 }
 
-/// The host's architecture, cloud and instance type.
+/// The host's architecture, vendor, cloud and instance type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Platform {
     /// The CPU architecture.
     pub arch: Arch,
+    /// The CPU vendor.
+    pub vendor: Vendor,
     /// The cloud.
     pub cloud: Cloud,
     /// The DMI product name: the instance type on AWS Nitro
@@ -41,18 +75,20 @@ pub struct Platform {
 
 impl Platform {
     /// Reads `/proc/cpuinfo` and `/sys/class/dmi/id/{sys_vendor,product_name}`.
-    /// What cannot be read is [`Arch::Unknown`] or [`Cloud::Other`]: the
-    /// platform only changes wording, never whether a check fires.
+    /// What cannot be read is [`Arch::Unknown`], [`Vendor::Unknown`] or
+    /// [`Cloud::Other`]. The platform changes wording and severity; only T26
+    /// fires on it (a vendor that does not match the declared family), and
+    /// T26 reports [`Vendor::Unknown`] as unknown, never as a match.
     #[must_use]
     pub fn detect(host: &Host) -> Self {
-        let arch = host
-            .read("/proc/cpuinfo")
-            .map_or(Arch::Unknown, |t| arch_of(&t));
-        let vendor = host
+        let cpuinfo = host.read("/proc/cpuinfo").ok();
+        let arch = cpuinfo.as_deref().map_or(Arch::Unknown, arch_of);
+        let vendor = cpuinfo.as_deref().map_or(Vendor::Unknown, vendor_of);
+        let dmi = host
             .read("/sys/class/dmi/id/sys_vendor")
             .map(|t| first_line(&t))
             .unwrap_or_default();
-        let cloud = match vendor.as_str() {
+        let cloud = match dmi.as_str() {
             "Amazon EC2" => Cloud::Aws,
             "Microsoft Corporation" => Cloud::Azure,
             _ => Cloud::Other,
@@ -64,6 +100,7 @@ impl Platform {
             .filter(|p| !p.is_empty());
         Self {
             arch,
+            vendor,
             cloud,
             product,
         }
@@ -87,4 +124,26 @@ pub fn arch_of(cpuinfo: &str) -> Arch {
         }
     }
     Arch::Unknown
+}
+
+/// The CPU vendor from `/proc/cpuinfo`: `GenuineIntel`, `AuthenticAMD`, or
+/// any `CPU implementer` (Arm, Graviton `0x41` included).
+pub fn vendor_of(cpuinfo: &str) -> Vendor {
+    for line in cpuinfo.lines() {
+        let mut parts = line.splitn(2, ':');
+        let key = parts.next().unwrap_or_default().trim();
+        let value = parts.next().unwrap_or_default().trim();
+        match key {
+            "vendor_id" => {
+                return match value {
+                    "GenuineIntel" => Vendor::Intel,
+                    "AuthenticAMD" => Vendor::Amd,
+                    _ => Vendor::Unknown,
+                };
+            }
+            "CPU implementer" => return Vendor::Arm,
+            _ => {}
+        }
+    }
+    Vendor::Unknown
 }

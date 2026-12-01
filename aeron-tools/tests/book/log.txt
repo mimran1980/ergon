@@ -1,0 +1,24 @@
+$ ergo-aeron log --file stream-1001.logbuffer --dump 16 --format table
+field              value
+log                stream-1001.logbuffer
+correlation id     3
+is connected       1
+active transports  0
+initial term id    0
+term count         0
+active index       0
+term length        65536
+MTU                1408
+page size          4096
+EOS position       9223372036854775807
+default header     frame-length=0 version=0 flags=11000000 type=1 term-offset=0 session-id=77 stream-id=1001 term-id=0 reserved-value=0
+tail 0             term id 0 term offset 320 raw tail 320 position 320
+tail 1             term id -2 term offset 0 raw tail -8589934592 position -131072
+tail 2             term id -1 term offset 0 raw tail -4294967296 position -65536
+
+index      offset  frame length  version  flags      type  term offset      session       stream      term id              reserved  payload
+    0           0           140        0  11000000      1            0           77         1001            0                     0  2900010001000100D2040000DD070141
+    0         160           140        0  11000000      1          160           77         1001            0                     0  2900010001000100D2040000DD070141
+    0         320             0        0  00000000      0            0            0            0            0                     0  end: frame length 0 (not written yet, or cleaned by the driver; --scan-over-zeroes looks past it)
+    1           0             0        0  00000000      0            0            0            0            0                     0  end: frame length 0 (not written yet, or cleaned by the driver; --scan-over-zeroes looks past it)
+    2           0             0        0  00000000      0            0            0            0            0                     0  end: frame length 0 (not written yet, or cleaned by the driver; --scan-over-zeroes looks past it)

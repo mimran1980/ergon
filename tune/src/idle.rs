@@ -205,7 +205,12 @@ fn fixes(cpu: u32, deep: &[&IdleState], driver: &str) -> String {
     per_cpu = format!("`{per_cpu}`");
     let boot = match driver {
         "intel_idle" => " at boot `intel_idle.max_cstate=1` (every CPU);",
-        "acpi_idle" => " at boot `processor.max_cstate=1` (every CPU);",
+        // acpi_idle is AMD's usual driver (and Intel's when intel_idle is not
+        // built in): the same exit-latency cap, a different module name.
+        "acpi_idle" => {
+            " at boot `processor.max_cstate=1` (every CPU; AMD's acpi_idle, or \
+                        Intel's when intel_idle is not in use);"
+        }
         _ => "",
     };
     format!(

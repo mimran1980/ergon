@@ -37,7 +37,7 @@ func checkMode(f File) (bool, error) {
 func legacyFieldsSet(f File) bool {
 	return f.SharedCPUs != nil || f.Oversubscription != nil || len(f.Namespaces) > 0 ||
 		f.DefaultAffinity != "" || f.HookPath != "" || f.AnnotationOptIn ||
-		f.MetricsAddress != "" || f.Rlimits != nil || f.Seccomp != nil ||
+		f.MetricsAddress != "" || f.HotContract != nil || f.Rlimits != nil || f.Seccomp != nil ||
 		f.SeccompProfilePath != "" || f.DevRoot != "" ||
 		f.Ptp != "" || f.HugepagesAeronDir != ""
 }

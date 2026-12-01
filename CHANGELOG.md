@@ -2,6 +2,140 @@
 
 ## [Unreleased]
 
+## [0.1.42] — 2026-12-01
+
+`ergo-sbe-inspect`, `ergo-aeron-tools` and `ergo-cpus` are in the repository and not
+published (`publish = false`). The release publishes `ergo-sbe`, `ergo-aeron-cluster`
+and `ergon-tune`.
+
+### Added
+
+- Add `ergo-sbe-inspect`: load SBE schemas at run time and read bytes with no generated
+  codec. It names the most likely message with its match class (`Exact`, `TemplateOnly`,
+  `Inferred`) and the evidence, lists every candidate when it cannot choose, detects the
+  framing (single, back-to-back, length prefix, FIX SOFH, Aeron frames, scan), and prints
+  `compact`, `pretty` or `json`. It never panics, and its work is bounded by `Limits`.
+- Add the `sbe-inspect` pipe filter (`ergo-sbe-inspect`'s default `cli` feature): decode
+  the SBE messages on stdin with schema files, directories or (feature `http`) HTTPS
+  URLs, and pass through, byte for byte, what it does not recognise. A terminal never
+  receives control characters from the input, and `--strict` exits 1 when something was
+  not recognised.
+- Add `ergo-aeron` (crate `ergo-aeron-tools`): read an Aeron media driver's `cnc.dat`
+  read-only, with no client, and show its counters with rates, one row per stream with
+  every position and the subscriber holding the publisher back, the error log, the loss
+  report and the driver's metadata, under a health verdict and a version guard. A
+  terminal UI, or a subcommand per tab printing a table or JSON. A damaged `cnc.dat` or
+  loss report is refused or noted, not crashed on. Aeron is linked in by default
+  (feature `static`); `default-features = false` finds `libaeron` by rpath instead.
+- Add `ergo-aeron`'s Messages tab and `messages` subcommand: one stream's messages read
+  from its log file with no subscription, so a paused screen or a stalled pipe never
+  holds the publisher. Decode with `--schema`, filter, pause, search with a regex, count
+  per message type, and print a table, JSON, compact, pretty or length-prefixed raw
+  bytes for `sbe-inspect`. Data the driver cleans before it is read is skipped and counted.
+- Add `ergo-aeron log` (Aeron's `LogInspector`): a stream's log file, or one given by
+  `--file`, as it lies: metadata, term tails and every frame header with its payload in
+  hex or text, as a table or JSON. A damaged log is refused or ends its term with a note.
+  Frames print one at a time, each payload capped at 64 KiB unless `--dump-all` is given.
+- Add `ergo-aeron driver terminate` (Aeron's `DriverTool terminate`), the first write
+  action: refused unless given `--write` and `--confirm PID@START_MS` with the driver's
+  pid and start time (a bare pid is refused with the token to use). Exit 0 means the
+  driver's files are gone, its heartbeat cleared or another driver started there.
+- Add `ergo-aeron --embedded`: a media driver of the tool's own, in a new directory it
+  creates and removes on exit, on SIGINT, SIGTERM and SIGHUP and after a failed start.
+  `messages --channel URI --stream N --follow` joins a stream through it as a guarded
+  receiver: no reliability, tether, group tag, `cc` or receive window from the URI, and
+  an `AERON_CONGESTIONCONTROL_SUPPLIER` other than `default` or `static` refuses the
+  start. It leaves a stream it falls behind on (half the receiver window on three checks
+  in a row, three quarters at once) and rejoins live, and gives up after 20 refused
+  rejoins. One viewer per embedded driver; a viewer that is the only receiver of a `max`
+  flow-control stream paces its publisher. `fc=min`, IPC and spy URIs are refused.
+- Add `ergo-aeron` history: the aeron directories, streams, channels and schema sources
+  used before, in an owner-only `history.json` under the user's state directory (never
+  a credential or a message). `history` lists them, `history clear` forgets them,
+  `--no-history` turns it off, and the screen's picker (`o` or `F7`) reopens a stream.
+- Add the `ergon.io/shared-burst-cpus` resource to `ergon-shared-cpus`: a pod can
+  reserve little (`ergon.io/shared-millicpus: 50`) and spread over more shared CPUs
+  (`ergon.io/shared-burst-cpus: 2` gives 2). The node reserves only the request; no
+  quota or weight is set. A burst below `ceil(request/1000)`, above the node's shared
+  CPUs, or with no request is refused with the fix in the message. The container gets
+  `ERGON_SHARED_BURST_CPUS`, and `ergon-cpus show` reports it. The node advertises 256
+  IDs per shared CPU (at most 64 shared CPUs counted), so burst pods fit while their
+  total burst stays within that. A second device plugin socket registers the resource.
+  Delete burst pods before rolling the plugin back to an older image.
+- Add `ergon-cpus explain` to `ergon-shared-cpus`: it runs every hot-node check on the
+  node it runs on, with the plugin's own check code, and prints PASS, FAIL or SKIP for
+  each with what it observed, what it expected and the fix. Exit 1 on a failure. Run it
+  in the plugin pod with the DaemonSet's mounted paths; no pod is needed.
+- Post a Warning Event (`ErgonSharedCpusRefused`, or `ErgonSharedCpusWarned` in warn
+  mode) on a pod whose hot create the node contract failed, with the same one-line text.
+  One Event per pod per reason per minute, posted off the NRI handler; a failed post is
+  logged and never changes the refusal. The chart's `events.enabled` (default `true`)
+  adds `--events`, the service account and a ClusterRole that may only create Events.
+  The chart and the image move together: an older image has no `--events`.
+- Add `hotContract.mode` (`enforce` or `warn`, chart `config.hotContract.mode`) to the
+  `ergon-shared-cpus` config. `warn` logs a failed hot-node contract, sets
+  `ergon_shared_cpus_contract_ok` to 0, counts it in `ergon_shared_cpus_warned_total`
+  and lets the create go on. `enforce` is the default and unchanged.
+- Add two `ergon-shared-cpus` node-contract checks for SMT hosts, shown by a refused hot
+  pod and by `ergon-cpus explain`: `smt-whole-cores` (`sharedCpus` and the kubelet's
+  `reservedSystemCPUs` each hold whole physical cores) and `smt-full-pcpus-only` (the
+  kubelet runs `static` with `full-pcpus-only`). Both are SKIP on a node without SMT
+  (`nosmt` counts as without), so Graviton and SMT-off nodes see no new refusal. The
+  rows read the running kubelet's own argv from the host proc, the `/configz` copy when
+  mounted, and the kubelet file with its `--config-dir` drop-ins; when argv and
+  `/configz` disagree the row fails naming both. When no kubelet is found, `explain`
+  names the chart values that enable each source (`hostContract.proc`,
+  `hostContract.kubeletConfigZ`).
+- Add the `ergo-cpus` crate (`cpus/`): reads the CPU lists an `ergon-shared-cpus` pod is
+  given (`ERGON_ISOLATED_CPUS`, `ERGON_SHARED_CPUS`, `ERGON_SHARED_MILLICPUS`), pins the
+  calling thread to an isolated index or to the shared CPUs without `unsafe`, and has an
+  `AffinityGuard` that lends the shared mask to a pinned hot thread while it starts
+  helpers. Errors are typed and name the variable; off Linux the lists parse and
+  pinning returns `Unsupported`.
+- Add `ergon-tune` T25 (`t25_frequency`): warn when an online CPU's cpufreq governor is
+  not `performance`, with the node fix. Arm64 without cpufreq (Graviton) is ok.
+- Add `ergon-tune` T26 (`t26_family_layout`) and the command's `--family c7i|c7a|c8g|c9g`:
+  check that the host's CPU vendor and threads per core match the declared instance
+  family, and that the pinning map uses online CPUs and one busy thread per physical
+  core. A mismatch, or a layout it cannot read, stops `require`.
+- Add `ergon-tune` N5 (`n5_irq_headroom`, feature `nic`): with ENA adaptive RX moderation
+  off, warn (info off Graviton) when the NIC's interrupts may fire on a busy-spinning CPU.
+- Add `ergon-tune` T27 (`t27_ephemeral_overlap`): warn when an application's listen
+  port range overlaps `net.ipv4.ip_local_port_range` and is not covered by
+  `net.ipv4.ip_local_reserved_ports`, naming the overlap and the fix.
+- Add `ergon-tune` `Vendor` and `Platform::vendor`: Intel, AMD or Arm, read from
+  `/proc/cpuinfo`.
+- Suggest up to three close type names ("did you mean") in the `ergo-sbe` error for a
+  `named_type` selector, or a `with_null_as_option` selector, that names no type in the
+  schema. Only the error text changes; generated code does not.
+
+### Changed
+
+- Link Aeron's C statically by default: `ergo-aeron-cluster` gets a `static` feature,
+  on by default, that turns on rusteron-client's `static` feature, so a binary or test
+  runs outside cargo with no `libaeron` beside it. Depend on `ergo-aeron-cluster` with
+  `default-features = false` to link Aeron dynamically again. On Linux, `static` also
+  links `libuuid` and `libatomic` (install `uuid-dev` and gcc's libatomic); building
+  rusteron-archive also needs Java and Gradle when the archive jars are missing.
+- Add the public field `vendor` to `ergon-tune` `Platform`: struct literals of it no
+  longer compile.
+- Shorten the `ergon-shared-cpus` refusal of a hot pod to one line: every failed node
+  check in the order to fix them, each with what was observed, what was expected and the
+  fix. The full detail stays in the plugin log. The refusal reason and metric label
+  (`node-contract`) are unchanged.
+- Name the device path, the driver and every source read when a NIC lists no interrupt
+  in `ergon-tune`. The matching rules are unchanged.
+- Stop naming one provider's CLI and sizes in the `ergon-tune` fixes, and name AMD's
+  usual idle driver in T20's `acpi_idle` fix.
+- Name the rule `ergo-sbe`'s `ResolveError::InvalidOffset` checks (a field that starts
+  before the preceding field ends) instead of claiming an alignment check, which the
+  resolver does not do; its help says the same.
+- Move the `ergon-shared-cpus` chart and image to 0.1.6 together: the chart's default
+  image tag is `0.1.6`. An older image has no `--events`, so do not mix versions.
+- Docs: how `ergon-shared-cpus` runs on SMT hosts (ask for whole cores, reserve whole
+  cores, set the kubelet's `full-pcpus-only`), and a guide to the `ergon-tune` checks and
+  `ergon-cpus explain` in the order to tune a node before the plugin goes on it.
+
 ## [0.1.41] — 2026-11-26
 
 ### Added

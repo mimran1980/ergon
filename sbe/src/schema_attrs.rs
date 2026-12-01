@@ -127,7 +127,35 @@ pub fn near_grammar_attr(name: &str) -> Option<&'static str> {
         .flat_map(|list| list.iter())
         .copied()
         .filter(|g| g.len() >= 4)
-        .find(|g| edit_distance(&lower, &g.to_ascii_lowercase()) <= (g.len() / 4).max(1))
+        .find(|g| near_distance(&lower, g).is_some())
+}
+
+/// The edit distance from the lowercase `lower` to `candidate`
+/// (case-insensitive) when within one edit per four characters of the
+/// candidate, at least one.
+fn near_distance(lower: &str, candidate: &str) -> Option<usize> {
+    let max = (candidate.len() / 4).max(1);
+    // The distance is at least the length difference: skip before the
+    // quadratic table, so a huge selector costs no allocation.
+    if lower.chars().count().abs_diff(candidate.chars().count()) > max {
+        return None;
+    }
+    let d = edit_distance(lower, &candidate.to_ascii_lowercase());
+    (d <= max).then_some(d)
+}
+
+/// Up to three of `candidates` that `name` is a likely misspelling of, same
+/// threshold as [`near_grammar_attr`] but with no minimum length (type names
+/// like `Side` are short). Closest first, ties by name, duplicates dropped,
+/// so the order never depends on schema order.
+pub fn near_names<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let lower = name.to_ascii_lowercase();
+    let mut near: Vec<(usize, &str)> = candidates
+        .filter_map(|c| near_distance(&lower, c).map(|d| (d, c)))
+        .collect();
+    near.sort_unstable();
+    near.dedup();
+    near.into_iter().take(3).map(|(_, c)| c).collect()
 }
 
 /// Optimal string alignment distance: insertions, deletions, substitutions
@@ -158,7 +186,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_grammar_attr, near_grammar_attr};
+    use super::{is_grammar_attr, near_grammar_attr, near_names};
 
     #[test]
     fn typos_are_near_grammar_names_and_custom_marks_are_not() {
@@ -179,5 +207,26 @@ mod tests {
             assert!(!is_grammar_attr(custom), "{custom}");
         }
         assert!(is_grammar_attr("dimensionType"));
+    }
+
+    #[test]
+    fn near_names_are_closest_first_capped_and_deduplicated() {
+        let names = ["Side", "Sidf", "Sids", "Sidx", "Side", "Quantity"];
+        assert_eq!(
+            near_names("side", names.into_iter()),
+            ["Side", "Sidf", "Sids"]
+        );
+        assert_eq!(near_names("Zzz", names.into_iter()), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn near_names_skips_a_huge_selector_without_computing_distances() {
+        let huge = "a".repeat(1_000_000);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            near_names(&huge, ["Side", "Decimal"].into_iter()),
+            Vec::<&str>::new()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 }

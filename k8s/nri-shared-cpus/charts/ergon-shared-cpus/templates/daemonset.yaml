@@ -35,7 +35,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       priorityClassName: system-node-critical
-      {{- if .Values.config.profiles }}
+      {{- if include "ergon-shared-cpus.needsToken" . }}
       serviceAccountName: {{ include "ergon-shared-cpus.fullname" . }}
       automountServiceAccountToken: true
       {{- else }}
@@ -45,7 +45,7 @@ spec:
         - name: plugin
           image: {{ include "ergon-shared-cpus.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if .Values.config.profiles }}
+          {{- if include "ergon-shared-cpus.needsToken" . }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -55,13 +55,20 @@ spec:
           args:
             - --config
             - /etc/ergon-shared-cpus/config.yaml
+            {{- if include "ergon-shared-cpus.eventsEnabled" . }}
+            - --events
+            {{- end }}
             {{- if .Values.hostContract.kubeletConfig.enabled }}
             - --kubelet-config
             - /host/kubelet-config
+            - --kubelet-config-host-path
+            - {{ .Values.hostContract.kubeletConfig.path | quote }}
             {{- end }}
             {{- if .Values.hostContract.kubeletConfigDir.enabled }}
             - --kubelet-config-dir
             - /host/kubelet-config-dir
+            - --kubelet-config-dir-host-path
+            - {{ .Values.hostContract.kubeletConfigDir.path | quote }}
             {{- end }}
             {{- if .Values.hostContract.kubeletConfigZ.enabled }}
             - --kubelet-configz

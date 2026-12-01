@@ -68,6 +68,23 @@ fn named_type_on_a_primitive_alias_is_accepted() -> Result<(), GenerateError> {
 }
 
 #[test]
+fn named_type_typo_of_a_primitive_alias_suggests_the_alias() {
+    match generate(
+        GenerationConfig::new("alias_typo")
+            .with_conversion(ConversionSelector::named_type("Timestmp")),
+    ) {
+        Err(GenerateError::InvalidConversion { selector, reason }) => {
+            assert_eq!(selector, r#"NamedType("Timestmp")"#);
+            assert_eq!(
+                reason,
+                "no matching type found in schema (did you mean `Timestamp`?)"
+            );
+        }
+        other => panic!("named_type(\"Timestmp\") must be rejected, got {other:?}"),
+    }
+}
+
+#[test]
 fn named_type_on_a_builtin_primitive_name_is_rejected() {
     for name in ["uint64", "u64"] {
         match generate(

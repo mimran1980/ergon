@@ -136,27 +136,8 @@ for profile in "${PROFILES[@]}"; do
     fi
     binary="$target_dir/release/cluster_perf_probe"
 
-    # `rusteron-client`'s build script places libaeron next to the build, not
-    # on the default loader search path. `cargo build`/`cargo run` inject this
-    # automatically; a binary launched directly (as Valgrind and the --list
-    # check below both do) does not get it for free. Read the same
-    # cargo:rustc-link-search=native=… line cargo itself reads from the build
-    # script's own log, so this tracks whatever rusteron-client emits rather
-    # than a guessed or hardcoded path.
-    # Cargo makes two rusteron-client-* dirs: the compiled build script and its
-    # run; only the run's dir holds `output`.
-    build_log=$(find "$target_dir/release/build" -maxdepth 2 -path '*/rusteron-client-*/output' -type f | head -1)
-    [ -n "$build_log" ] || {
-        echo "FAIL: no rusteron-client build output under $target_dir/release/build" >&2
-        exit 1
-    }
-    lib_dir=$(grep '^cargo:rustc-link-search=native=' "$build_log" | head -1 | sed 's/^cargo:rustc-link-search=native=//')
-    [ -n "$lib_dir" ] || {
-        echo "FAIL: rusteron-client build output named no link-search directory" >&2
-        exit 1
-    }
-    export DYLD_LIBRARY_PATH="$lib_dir${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-    export LD_LIBRARY_PATH="$lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    # rusteron's `static` feature (workspace Cargo.toml) links Aeron into the
+    # binary, so Valgrind and the --list check below run it with no loader path.
 
     # The binary's own registry must match the checked-in manifest exactly.
     "$binary" --list > "$profile_dir/probes-actual.tsv"

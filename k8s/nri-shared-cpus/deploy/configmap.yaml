@@ -17,6 +17,11 @@ data:
     hookPath: /opt/ergon/bin/ergon-cpus
     annotationOptIn: false
     metricsAddress: ":9466"
+    # A hot create that fails the node contract is refused (enforce, the
+    # default, so the key is left out: an older image reads this file too).
+    # To let it go on with a log line, a counter and an Event, add:
+    # hotContract:
+    #   mode: warn
     # Where this process can see the host's /dev. The DaemonSet mounts it
     # read-only at /host/dev so the plugin can stat the PHC and PM QoS nodes
     # and grant them (NRI AddDevice needs the major/minor). Granted paths stay

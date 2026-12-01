@@ -256,7 +256,7 @@ fn null_as_option_on_an_unknown_type_is_rejected() {
     ));
     assert_eq!(option, "null_as_option");
     assert_eq!(value, r#"NamedType("Sid")"#);
-    assert_eq!(reason, "names no enum in the schema");
+    assert_eq!(reason, "names no enum in the schema (did you mean `Side`?)");
 }
 
 #[test]
@@ -273,6 +273,77 @@ fn null_as_option_on_a_composite_is_rejected() {
 fn null_as_option_on_an_enum_still_generates() -> Result<(), GenerateError> {
     generate(config().with_null_as_option(ConversionSelector::named_type("Side")))?;
     generate_multi(config().with_null_as_option(ConversionSelector::named_type("Side")))
+}
+
+// ── "did you mean" on an unknown type name ─────────────────────────────
+
+#[test]
+fn unknown_named_type_close_to_a_type_suggests_it() {
+    let (selector, reason) = invalid_conversion(generate(
+        config().with_domain_type(ConversionSelector::named_type("Decmal"), "crate::A"),
+    ));
+    assert_eq!(selector, r#"NamedType("Decmal")"#);
+    assert_eq!(
+        reason,
+        "no matching type found in schema (did you mean `Decimal`?)"
+    );
+}
+
+#[test]
+fn unknown_named_type_suggestion_ignores_case() {
+    let (_, reason) = invalid_conversion(generate(
+        config().with_conversion(ConversionSelector::named_type("decimal")),
+    ));
+    assert_eq!(
+        reason,
+        "no matching type found in schema (did you mean `Decimal`?)"
+    );
+}
+
+#[test]
+fn unknown_named_type_in_multi_schema_scope_suggests_it() {
+    let (_, reason) = invalid_conversion(generate_multi(
+        config().with_conversion(ConversionSelector::named_type("Decmal")),
+    ));
+    assert_eq!(
+        reason,
+        "no matching type found in any schema (did you mean `Decimal`?)"
+    );
+}
+
+#[test]
+fn unknown_named_type_with_no_close_match_has_no_suggestion() {
+    let (_, reason) = invalid_conversion(generate(
+        config().with_conversion(ConversionSelector::named_type("Quantity")),
+    ));
+    assert_eq!(reason, "no matching type found in schema");
+}
+
+#[test]
+fn null_as_option_suggests_only_enums() {
+    // `Decimal` is one edit from `Decmal` but is a composite: not a valid answer here.
+    let (_, _, reason) = invalid_configuration(generate(
+        config().with_null_as_option(ConversionSelector::named_type("Decmal")),
+    ));
+    assert_eq!(reason, "names no enum in the schema");
+    let (_, _, reason) = invalid_configuration(generate(
+        config().with_null_as_option(ConversionSelector::named_type("side")),
+    ));
+    assert_eq!(reason, "names no enum in the schema (did you mean `Side`?)");
+}
+
+#[test]
+fn null_as_option_with_no_close_match_has_no_suggestion() {
+    let (_, _, reason) = invalid_configuration(generate(
+        config().with_null_as_option(ConversionSelector::named_type("Quantity")),
+    ));
+    assert_eq!(reason, "names no enum in the schema");
+}
+
+#[test]
+fn exact_type_names_still_generate() -> Result<(), GenerateError> {
+    generate(config().with_domain_type(ConversionSelector::named_type("Decimal"), "crate::A"))?;
+    generate_multi(config().with_conversion(ConversionSelector::named_type("Decimal")))
 }
 
 // ── one selector, two domain types ─────────────────────────────────────

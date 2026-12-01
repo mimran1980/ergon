@@ -42,7 +42,7 @@ pub struct NicIrq {
 }
 
 impl NicIrq {
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         self.action.as_ref().map_or_else(
             || format!("IRQ {} of {}", self.irq, self.device),
             |a| format!("IRQ {} ({a}) of {}", self.irq, self.device),

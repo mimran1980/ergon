@@ -5,12 +5,15 @@ description: >-
   Give a Kubernetes pod its exclusive CPUs and the node's shared housekeeping
   CPUs. Containerd NRI plugin and kubelet device plugin in one daemon.
 type: application
-# OCI chart 0.1.5. EKS verified at 0.1.2; CPU placement unchanged since.
+# OCI chart 0.1.6. EKS verified at 0.1.2; 0.1.3 to 0.1.5 left CPU placement
+# unchanged; 0.1.6 adds the shared-burst resource and was not re-run on EKS.
 # Latency is not measured.
-version: 0.1.5
-# Default image tag. Image 0.1.5 names the NIC-pair environment variables
-# ERGON_NIC_PAIR_ADDR_GATEWAY and ERGON_NIC_PAIR_PORT_IP_EAL.
-appVersion: "0.1.5"
+version: 0.1.6
+# Default image tag. Image 0.1.6 adds --events and the hotContract mode (the
+# chart renders --events by default, so chart and image move together); 0.1.5
+# named the NIC-pair environment variables ERGON_NIC_PAIR_ADDR_GATEWAY and
+# ERGON_NIC_PAIR_PORT_IP_EAL.
+appVersion: "0.1.6"
 home: https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus
 sources:
   - https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus

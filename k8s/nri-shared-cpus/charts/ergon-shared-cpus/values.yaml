@@ -4,7 +4,7 @@
 # the nodes the DaemonSet runs on. It must be inside the kubelet's
 # reservedSystemCPUs, minus the CPU(s) kept for NIC IRQs.
 
-# Empty tag means the chart appVersion (image 0.1.5).
+# Empty tag means the chart appVersion (image 0.1.6).
 # image.digest, when set, wins and the pod uses repository@digest.
 image:
   repository: ghcr.io/mimran1980/ergon-shared-cpus
@@ -27,6 +27,17 @@ layoutRevision: ""
 # ergon-helper). Not the mutating policy and not admission/examples.
 admission:
   create: false
+
+# Warning Events on a refused (or warned) hot pod, so the reason shows in
+# `kubectl describe pod`. true: the DaemonSet gets a service account with the
+# service-account token mounted and a ClusterRole that may only create Events,
+# and the plugin gets --events (a flag only this release's image has: chart and
+# image move together). false: no --events, no RBAC, and no token unless
+# config.profiles needs it to read the node (the refusal text is still in the
+# pod's CreateContainerError and the plugin log). A failed post is logged and
+# never changes the refusal.
+events:
+  enabled: true
 
 imagePullSecrets: []
 nameOverride: ""
@@ -68,6 +79,12 @@ config:
   # Allow cpu-shared.ergon.io/<container> without the device plugin.
   annotationOptIn: false
   metricsAddress: ":9466"
+  # What a failed hot-node contract does to a pod labelled ergon.io/latency:
+  # hot. enforce (the default) refuses the create. warn logs it, posts the
+  # pod event, sets ergon_shared_cpus_contract_ok to 0 and lets the create
+  # proceed: use it to roll the check out, then switch back to enforce.
+  hotContract:
+    mode: enforce
   # Where this process can see the host's /dev. The DaemonSet mounts it
   # read-only so the plugin can stat the PHC and PM QoS nodes and grant them
   # (NRI AddDevice needs the major/minor). Granted paths stay /dev/...

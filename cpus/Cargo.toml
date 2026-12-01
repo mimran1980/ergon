@@ -1,0 +1,34 @@
+[package]
+name = "ergo-cpus"
+description = "Reads the CPU lists an ergon-shared-cpus pod is given (isolated, shared, millicpus) and pins threads to them by index, with a guard that restores the previous affinity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/ergo-cpus"
+keywords = ["affinity", "cpu", "pinning", "kubernetes", "latency"]
+categories = ["os::linux-apis", "hardware-support"]
+# Not released yet: publishing is a separate owner decision. Removing this
+# line also needs the release lists (see CHANGELOG.md).
+publish = false
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/src/**/*.rs",
+]
+
+# Linux only: elsewhere the lists still parse and every pinning call returns
+# `PinError::Unsupported`. rustix wraps sched_setaffinity and sched_getaffinity
+# without `unsafe`; it is already in the workspace lock (ergon-tune).
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["std", "thread"] }
+
+[dependencies]
+thiserror = "2.0.21"
+
+[lints]
+workspace = true

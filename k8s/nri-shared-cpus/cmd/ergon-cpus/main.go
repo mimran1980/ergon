@@ -9,6 +9,7 @@
 //	ergon-cpus [--env NAME=SPEC]... [--affinity shared|keep] [--ready-addr A] -- cmd [args...]
 //	ergon-cpus show                     print the container's CPU plan
 //	ergon-cpus ready --addr A           serve the placement readiness probe
+//	ergon-cpus explain --shared S ...   run every hot-node check on this node
 //
 // An app never writes a real CPU number: it pins its hot threads by index into
 // ERGON_ISOLATED_CPUS and leaves every helper on the shared CPUs. This tool
@@ -24,6 +25,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/config"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/cpuset"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/hook"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/wrap"
@@ -52,6 +54,8 @@ func run(args, env []string, stdin *os.File, stdout, stderr *os.File) int {
 		return runShow(env, stdout, stderr)
 	case "ready":
 		return runReady(args[1:], env, stderr)
+	case "explain":
+		return config.RunExplain(args[1:], stdout, stderr)
 	case "version", "--version":
 		fmt.Fprintf(stdout, "ergon-cpus %s\n", version)
 		return 0
@@ -78,6 +82,9 @@ func usage(w *os.File) {
   ergon-cpus hook --isolated E --release-child P     take it back down (poststop)
   ergon-cpus show                               print the container's CPU plan as JSON
   ergon-cpus ready --addr HOST:PORT             serve the placement readiness probe
+  ergon-cpus explain --shared LIST [--exclusive LIST] [--kubelet-config F] [--host-sys D] [--host-proc D]
+                                                run every hot-node check on this node: PASS, FAIL or SKIP
+                                                with observed, expected and fix; exit 1 on a failure
   ergon-cpus [--env NAME=SPEC]... [--affinity shared|keep] [--ready-addr HOST:PORT] -- cmd [args...]
 
 --ready-addr starts "ergon-cpus ready" beside the command: an httpGet
@@ -140,7 +147,7 @@ func buildShow(env []string, cgroupCPUs string) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("own affinity: %w", err)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"isolated":              plan.Isolated.List(),
 		"shared":                plan.Shared.List(),
 		"isolated_cores":        cpuset.FormatCores(plan.Cores),
@@ -151,7 +158,11 @@ func buildShow(env []string, cgroupCPUs string) (map[string]any, error) {
 		"threads":               threadAllowed(),
 		"affinity_rule":         affinityRule,
 		"config_identity":       fmt.Sprintf("isolated=%s shared=%s milli=%d", plan.Isolated.List(), plan.Shared.List(), plan.Milli),
-	}, nil
+	}
+	if plan.Burst > 0 {
+		out["shared_burst_cpus"] = plan.Burst
+	}
+	return out, nil
 }
 
 func readCPUMax(cgroupCPUs string) string {

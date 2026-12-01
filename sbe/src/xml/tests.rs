@@ -2395,7 +2395,7 @@ fn overlapping_fixed_field_offsets_are_rejected() -> Result<(), Box<dyn std::err
         // In every case `b` is the member whose offset clashes with `a`.
         assert_eq!(
             error.to_string(),
-            "overlapping offsets or invalid alignment at offset 2 of `b`",
+            "offset 2 of `b` starts before the preceding field ends",
             "{name}"
         );
     }

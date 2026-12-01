@@ -180,7 +180,8 @@ fn chronyd_locked_to_a_phc_is_ptp_grade_and_ok() {
 /// chronyd tracking an NTP server is NTP-disciplined: a warning that names
 /// the server and the bound, says UTC stamps are only as good as
 /// `CLOCK_REALTIME`, and gives the fix for the PHC the host has (ENA: AWS's
-/// refclock line; Hyper-V: Azure's) or, with none, both clouds'.
+/// refclock line; another PHC: the generic refclock line) or, with none,
+/// AWS's.
 #[test]
 fn chronyd_on_an_ntp_server_warns_with_the_bound_and_the_fix() -> R {
     let t = judge(linux(
@@ -208,7 +209,6 @@ fn chronyd_on_an_ntp_server_warns_with_the_bound_and_the_fix() -> R {
         "UTC stamps are only as good as CLOCK_REALTIME",
         "CLOCK_MONOTONIC is slewed with it",
         "refclock PHC /dev/ptp_ena poll 0 delay 0.000010 prefer",
-        "/dev/ptp_hyperv",
         "on the node",
     ] {
         assert!(f.message.contains(want), "no {want:?} in {f}");
@@ -221,20 +221,28 @@ fn chronyd_on_an_ntp_server_warns_with_the_bound_and_the_fix() -> R {
     )))?;
     assert!(aws.message.contains("ptp0: ena-ptp-00"), "{aws}");
     assert!(aws.message.contains("refclock PHC /dev/ptp_ena"), "{aws}");
-    assert!(!aws.message.contains("ptp_hyperv"), "{aws}");
-    let azure = verdict_finding(&judge(linux(
+    assert!(!aws.message.contains("hyperv"), "{aws}");
+    let hyperv = verdict_finding(&judge(linux(
         Some(synced(2_000)),
         &[TimeDaemon::Chronyd],
         ntp_server(),
         vec![ptp("ptp0", "hyperv")],
     )))?;
     assert!(
-        azure
-            .message
-            .contains("refclock PHC /dev/ptp_hyperv poll 3 dpoll -2 offset 0"),
-        "{azure}"
+        hyperv.message.contains("refclock PHC /dev/ptp0"),
+        "{hyperv}"
     );
-    assert!(!azure.message.contains("ptp_ena"), "{azure}");
+    assert!(!hyperv.message.contains("ptp_ena"), "{hyperv}");
+    // A host-fed clock is not a NIC's: linuxptp's ptp4l does not apply to it.
+    assert!(!hyperv.message.contains("ptp4l"), "{hyperv}");
+    let nic = verdict_finding(&judge(linux(
+        Some(synced(2_000)),
+        &[TimeDaemon::Chronyd],
+        ntp_server(),
+        vec![ptp("ptp1", "mlx5_ptp")],
+    )))?;
+    assert!(nic.message.contains("refclock PHC /dev/ptp1"), "{nic}");
+    assert!(nic.message.contains("ptp4l and phc2sys"), "{nic}");
     Ok(())
 }
 

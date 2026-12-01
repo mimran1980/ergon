@@ -13,7 +13,7 @@ It changes nothing. Call the checks from your own process, or run the
 
 ```toml
 [dependencies]
-ergon-tune = { version = "0.1", features = ["nic"] }   # `nic` adds N1–N4
+ergon-tune = { version = "0.1", features = ["nic"] }   # `nic` adds N1–N5
 ```
 
 ## Glossary
@@ -22,7 +22,7 @@ In brackets: the check (T1–N4). Times are in µs.
 
 | term | what it is | pros / cons, or when it matters |
 |---|---|---|
-| [check](#what-it-checks), [finding](#read-a-finding) | A check tests one host (T1–T24, K1–K7) or NIC (N1–N4) setting. A finding is a check that fired, with its fix. | Data it cannot read gives *unknown*, never a warning. |
+| [check](#what-it-checks), [finding](#read-a-finding) | A check tests one host (T1–T27, K1–K7) or NIC (N1–N5) setting. A finding is a check that fired, with its fix. | Data it cannot read gives *unknown*, never a warning. |
 | busy-spinning thread | A thread that loops on one CPU and never sleeps. | Never waits to wake up, but takes a whole CPU. Anything else that runs there pauses it. |
 | [hot, housekeeping CPU](../deploy/hosts.md#cpu-layout) | Hot: a CPU a thread busy-spins on. Housekeeping: any other CPU. | Move the kernel's work and interrupts to housekeeping CPUs. |
 | p50, p99, p99.9, p99.99, max | The median; the slowest 1 in 100, 1,000 or 10,000; the slowest of all. The high ones are the *tail*. | Host noise shows in the tail and max; the p50 often hardly moves. |
@@ -37,7 +37,7 @@ In brackets: the check (T1–N4). Times are in µs.
 | real-time scheduling (`SCHED_FIFO`, `SCHED_RR`) | Runs a thread ahead of all normal ones. RT throttling caps it at 0.95 s a second by default. | Its CPU's tick stays on; the latency A/B was inconclusive (T7). |
 | [CPU quota (CFS quota)](../deploy/kubernetes.md#latency-checklist) | A cgroup's CPU limit: its threads may run for the quota in each period (100 ms by default). Kubernetes sets one from a container's CPU limit, `docker run --cpus` too. | A busy-spinning thread runs at the cap: when the cgroup's threads use the quota up, the kernel stops all of them until the period ends (T9). |
 | throttled, `nr_throttled` | A cgroup stopped because its quota ran out. `nr_throttled` in its `cpu.stat` counts the periods it happened in. | Should not grow for a busy-spinning container. `cpu.stat.local` also counts a parent's (a pod's) quota (T9). |
-| [CPU idle states (C-states), frequency](../deploy/hosts.md#c-states) | How deeply an idle CPU sleeps, and how fast it runs. | Deeper sleep saves power but wakes later. Idle depth is checked for the IRQ CPUs and a hot CPU that sleeps (T20); frequency is not checked. |
+| [CPU idle states (C-states), frequency](../deploy/hosts.md#c-states) | How deeply an idle CPU sleeps, and how fast it runs. | Deeper sleep saves power but wakes later. Idle depth is checked for the IRQ CPUs and a hot CPU that sleeps (T20), the frequency governor for every CPU (T25). |
 | [transparent hugepages (THP)](../deploy/hosts.md#memory) | The kernel's own 2 MiB pages: `always`, or where the app asks (`madvise`). `khugepaged` builds them in the background. | `khugepaged` works in the background, under `madvise` too (on the regions that asked). Not measured with archived data (T3). |
 | Aeron directory | Where Aeron, the messaging library, keeps its buffers as memory-mapped files. | On a disk filesystem, the kernel writes them back to disk (T4). |
 | media driver | Aeron's process that moves messages between the network and the applications, through the Aeron directory. | A media driver should run these checks before it starts (`Component::Md`). |
@@ -54,15 +54,15 @@ In brackets: the check (T1–N4). Times are in µs.
 | [RX ring](../deploy/hosts.md#interrupts-and-the-nic) | The NIC's buffer for arriving packets: how many it can hold. | Too small drops bursts (N4). |
 | NIC reset | The driver restarts the NIC: a device reset, `ethtool -G` or `-L`, a NIC back from DPDK. | On ENA it undoes T2 and N1: re-apply at each link-up. Checks re-run when `carrier_changes` moves. |
 | ENA | AWS's virtual NIC (Elastic Network Adapter) and its Linux driver. | N1 checks its adaptive moderation. |
-| `ethtool` | Linux's tool for NIC settings: `-C` moderation, `-G` ring sizes, `-L` queue counts. | N1 and N4 read the same settings over netlink (a kernel socket API), without root. |
-| accelerated networking (VF) | Azure gives the VM a virtual function (VF): a slice of the real NIC (SR-IOV). | Without it, traffic takes the hypervisor's (Hyper-V's) slower software path (N3). |
+| `ethtool` | Linux's tool for NIC settings: `-C` moderation, `-G` ring sizes, `-L` queue counts. | N1, N4 and N5 read the same settings over netlink (a kernel socket API), without root. |
+| virtual function (VF) | A slice of the physical NIC given to a VM (SR-IOV), so traffic bypasses the hypervisor's software path. | Without it, traffic takes the hypervisor's slower software path (N3). |
 | DPDK | A library that drives the NIC from user space, skipping the kernel. | Its process needs the NIC pair (T24) and its own isolated cores. |
 | SQPOLL thread | An io_uring kernel thread that runs the ring's requests, so the loop makes no system calls. Pin it to a CPU of its own. | It spins, so its CPU is hot: T1 and T8 check it. |
 | sysfs, `/proc` | Files under `/sys` and `/proc` where the kernel shows its settings. | Most checks only read these, so they also run on a copied tree (`Host::at`). |
 | NAK | An Aeron receiver's request to resend lost data. | NAKs in bursts with kernel busy polling: check the RX ring (N4). |
 | open loop | Each message is timed from when it was due, not when it was sent. | A stall counts against every message it delays. |
 | `CLOCK_REALTIME` | The kernel's wall clock: UTC stamps, kernel and NIC timestamps. A time daemon disciplines it. | A pod shares the node's: fix time sync on the node (T11). |
-| PTP hardware clock (PHC) | A NIC's or hypervisor's clock (`/dev/ptp0`; ENA's `ptp_ena`, Hyper-V's `ptp_hyperv`) that chrony can lock `CLOCK_REALTIME` to (`refclock PHC`). | Tighter than NTP over the network; needs the device on the node (T11). |
+| PTP hardware clock (PHC) | A NIC's or hypervisor's clock (`/dev/ptp0`, or ENA's `ptp_ena`) that chrony can lock `CLOCK_REALTIME` to (`refclock PHC`). | Tighter than NTP over the network; needs the device on the node (T11). |
 | unbound workqueue | Kernel work not tied to one CPU (writeback, reclaim, driver work), run by `kworker/u` threads on the CPUs in `/sys/devices/virtual/workqueue/cpumask`. | On a hot CPU it pauses the loop (T13). |
 | memory compaction | The kernel moves pages to make large free blocks: on demand, or in the background (`kcompactd`, `vm.compaction_proactiveness`). | A moved page faults on its next touch, locked pages too unless `vm.compact_unevictable_allowed` is 0 (T14). |
 | kprobe, ftrace hook, BPF program | Code the kernel runs at a function or event: a probe's handler, a tracer, a loaded BPF program. | Runs on whichever CPU calls the function, hot ones included (T16). |
@@ -93,7 +93,7 @@ In brackets: the check (T1–N4). Times are in µs.
 | T7 | real-time scheduling | `SCHED_FIFO` or `SCHED_RR` keeps the CPU's tick on. RT throttling (the kernel's cap on real-time threads, 0.95 s of each second by default) can take the CPU away. |
 | T8 | SMT siblings, shared CPUs | Two busy threads on one CPU take turns. Two hyperthreads share one core's execution units. |
 | T9 | CPU quota (a container's CPU limit) | A cgroup with a quota may use only that much CPU time per period. A busy-spinning thread uses its CPU all the time, so it runs at the cap, and the kernel stops the whole container when the cap is reached. On Kubernetes 1.33+ the kubelet drops the quota itself for a container with exclusive CPUs; never turn it off for the whole node. |
-| T10 | SMT (hyperthreading) on, x86 | One Kubernetes `cpu: 2` is one physical core, not two. A busy sibling slows the loop. Turn SMT off on the node: EKS/EC2 `"CpuOptions": {"CoreCount": <the type's cores>, "ThreadsPerCore": 1}` (not on bare metal, or on T2, C7a, M7a, R7a, Apple silicon Mac or Graviton), self-managed `nosmt` or `echo off > /sys/devices/system/cpu/smt/control` before the kubelet (then delete its `cpu_manager_state`), or an Azure size without SMT (Fasv6, Falsv6, Famsv6, Dpsv6, Dplsv6). Graviton and arm64 pass: one vCPU is one physical core. |
+| T10 | SMT (hyperthreading) on, x86 | One Kubernetes `cpu: 2` is one physical core, not two. A busy sibling slows the loop. Turn SMT off on the node: EKS/EC2 `"CpuOptions": {"CoreCount": <the type's cores>, "ThreadsPerCore": 1}` (not on bare metal, or on T2, C7a, M7a, R7a, Apple silicon Mac or Graviton), self-managed `nosmt` or `echo off > /sys/devices/system/cpu/smt/control` before the kubelet (then delete its `cpu_manager_state`). Graviton and arm64 pass: one vCPU is one physical core. |
 | T11 | how `CLOCK_REALTIME` is kept | UTC stamps are only as good as `CLOCK_REALTIME`, and `CLOCK_MONOTONIC` is slewed with it. PTP-grade (chronyd locked to a PHC, or phc2sys) is ok. NTP-disciplined or unsynchronised warns with the `refclock PHC` line for the host's PHC; so do a correction still being slewed out, an error bound over 1 ms and a pending leap second. In a pod the daemons and chronyd's port are usually out of sight: what cannot be seen is unknown, never a warning, but the kernel's own state (`adjtimex`) is read there too. |
 | T12 | the kernel's clock source | `tsc` or `arch_sys_counter` is read through the vDSO; `kvm-clock` and Hyper-V's TSC page are too, where the hypervisor marks them stable (info). `hpet` or `acpi_pm` has no vDSO read: every UTC stamp and Aeron clock read is a system call. |
 | T13 | the unbound workqueue cpumask | `kworker/u` threads run unbound kernel work on any CPU in `/sys/devices/virtual/workqueue/cpumask`. `nohz_full` keeps hot CPUs out of it at boot; a boot without it, or a later write, puts them back. Warn. |
@@ -108,6 +108,9 @@ In brackets: the check (T1–N4). Times are in µs.
 | T22 | Aeron affinity names | Aeron's affinity settings named as before 1.54 (`AERON_DRIVER_CPUSET_AFFINITY`, `AERON_DRIVER_CPUSET_WARNINGS_AS_ERRORS`) in the environment. Aeron 1.54 ignores them: rename to `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` and `AERON_THREAD_AFFINITY_FAIL_ON_VALIDATION_ERRORS`. |
 | T23 | Aeron on 2 MiB pages | `AERON_DIR` on hugetlbfs without `AERON_FILE_PAGE_SIZE=2097152` and `AERON_TERM_BUFFER_SPARSE_FILE=false`. The shared-CPU plugin sets both from `hugepages.ergon.io/<container>: "2M"`. The process still sets `AERON_DIR`. Address, gateway and PCI stay unset. |
 | T24 | a DPDK NIC pair | For a caller on DPDK, which needs a NIC device plugin, not shipped here, to inject the pair: `RUSTERON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}` missing, empty or unparsable, warn with the exact keys. All three set: the finding prints the copy lines built from them (copied, never guessed). Not on DPDK, or no pair granted: ok: no device plugin granted a pair, not a guessed address. Reads only: it exports nothing, binds no NIC, sets no `AERON_DIR`, and is never unknown. |
+| T25 | the CPU frequency governor | `cpufreq/scaling_governor` on every online CPU that has one. Another governor than `performance` drops the frequency between bursts, so a hot core's next busy-spin pays the ramp. Warn. Fix (node): `cpupower frequency-set -g performance` or `cpufreq.default_governor=performance`. No cpufreq on arm64 (Graviton): ok; on x86: unknown. |
+| T26 | the instance family's CPU layout | With `--family` (`c7i`, `c7a`, `c8g`, `c9g`): the host's vendor and threads per core match the family, the pinning map's CPUs are online, and no two of its busy threads share a physical core. A map built for another family measures slow instead of failing, so a mismatch warns and an unreadable vendor or layout is unknown; both stop `require`. Fix: one CPU per physical core (named in the finding), `ThreadsPerCore: 1` on c7i; on Kubernetes the kubelet's `full-pcpus-only` (node) and whole-core requests (pod spec). |
+| T27 | the listen ports vs the kernel's ephemeral port range | A caller whose application listens on ports declares them (`t27_ephemeral_overlap(host, listen)`). A listen range that overlaps `net.ipv4.ip_local_port_range` and is not covered by `net.ipv4.ip_local_reserved_ports` warns: the kernel can hand a listen port to an outgoing connection, so the listening app then fails with `Address already in use`. Fix: move the listen range below the ephemeral range, or reserve the overlap (`sysctl -w net.ipv4.ip_local_reserved_ports=<reserved-line>`). Like T24, the caller feeds it and the `ergon-tune` command does not run it. A listen range that ends before it starts, or a sysctl it cannot read, is unknown, never a warning. |
 | K1 | the pod's `QoS` class | Anything but Guaranteed gets a CPU limit and shares CPUs; the loop runs at the cap or with a neighbour. Fix (pod spec): `resources.requests` = `resources.limits`. |
 | K2 | exclusive CPUs | The shared pool means other pods land on the loop's CPU. Fix (node): kubelet `cpuManagerPolicy: static` (with `full-pcpus-only` on x86); fix (pod spec): whole-CPU requests in a Guaranteed pod. |
 | K3 | the loop's SMT sibling | A sibling in another pod is a busy neighbour (the T10 numbers). Fix (node): turn SMT off; fix (pod spec): ask for whole cores so both siblings come together. |
@@ -117,10 +120,11 @@ In brackets: the check (T1–N4). Times are in µs.
 | K7 | the NIC's NUMA node | Same as T6, for a pod. Runs only when the caller names the NIC (`Needs::with_nic`). Fix (node): kubelet `topologyManagerPolicy: single-numa-node`; fix (pod spec): ask for CPU and device together. |
 | N1 | ENA adaptive RX moderation | Moderation makes the NIC wait so one interrupt covers several packets. ENA re-tunes that wait from a kernel worker on the CPU that polls the queue: a busy-polling loop's own CPU. |
 | N2 | deferred interrupts | `napi_defer_hard_irqs` and `gro_flush_timeout` hold interrupts back so a busy-polling socket (one whose reads poll the NIC queue) can take the packets. With no busy poller, packets wait for the timer. |
-| N3 | Azure accelerated networking | Without its VF (the SR-IOV virtual NIC), traffic takes Hyper-V's slower software path. |
+| N3 | a virtual function (VF) under a synthetic NIC driver (checked for hv_netvsc) | Without its VF, traffic takes the hypervisor's slower software path. |
 | N4 | NIC receive (RX) ring | How many packets the NIC can hold. Too small, and it drops packets in bursts. |
+| N5 | ENA interrupts with moderation off | With N1's setting (adaptive RX off) each packet interrupts at once; on the receiver's own CPU that pauses the loop per packet. Warn on Graviton, info elsewhere (T2 warns on the placement too). Fix (node): pin them to a spare CPU outside every pod's exclusive CPUs, or turn moderation back on. |
 
-Not checked: CPU frequency, and the idle depth of CPUs other than the IRQ CPUs and a hot CPU that sleeps (T20).
+Not checked: the idle depth of CPUs other than the IRQ CPUs and a hot CPU that sleeps (T20).
 
 ## Symptom, check, fix
 
@@ -135,14 +139,14 @@ Not checked: CPU frequency, and the idle depth of CPUs other than the IRQ CPUs a
 | a real-time thread on the loop's CPU | T7 | `chrt --other -p 0 <tid>`, on an isolated CPU |
 | two busy threads on one CPU or core | T8 | pin them to separate cores; leave the sibling idle |
 | stalls of milliseconds in a container; `nr_throttled` in `/sys/fs/cgroup/cpu.stat` grows | T9 | Kubernetes 1.33+: `cpuManagerPolicy: static`, a Guaranteed pod and whole-number CPU requests, so the kubelet drops the quota itself. Never `cpuCFSQuota: false`: it removes every pod's CPU limit on the node ([checklist](../deploy/kubernetes.md#latency-checklist)) |
-| a `cpu: 2` pod runs like one core; p50 up with work on the loop's sibling | T10, K3 | turn SMT off on the node (EKS `CpuOptions: ThreadsPerCore: 1`, `nosmt`, or an Azure size without SMT) |
+| a `cpu: 2` pod runs like one core; p50 up with work on the loop's sibling | T10, K3 | turn SMT off on the node (EKS `CpuOptions: ThreadsPerCore: 1`, or `nosmt`) |
 | a Burstable pod, the shared CPU pool, or a CPU for helpers missing | K1, K2, K4 | Guaranteed with requests = limits; the kubelet's static CPU manager; `cpu: 2` |
 | AWS: p99.99 high with a busy-polling loop | N1 | `ethtool -C <if> adaptive-rx off rx-usecs 0`, again after every reset |
 | packets on sockets that do not busy-poll held for `gro_flush_timeout` | N2 | `echo 0 > /sys/class/net/<if>/napi_defer_hard_irqs; echo 0 > /sys/class/net/<if>/gro_flush_timeout` |
-| Azure: VF missing or down | N3 | node-level. AKS: a node-pool VM size with accelerated networking. One VM: `az vm deallocate`, then `az network nic update --name <NIC> --resource-group <group> --accelerated-networking true`, then `az vm start` |
+| VF missing or down | N3 | node-level: enable the virtual function (SR-IOV) under the synthetic NIC driver (hv_netvsc; N3 checks that driver) |
 | NIC drops and NAKs in bursts with kernel busy polling | N4 | `ethtool -G <if> rx 4096` (on ENA this resets the NIC: re-pin, turn adaptive-rx off again) |
 | fine after boot, worse later | T2, N1 | an ENA reset undid them: re-apply from a link-event hook |
-| cross-host one-way latencies drift or jump | T11 | on the node: chrony `refclock PHC /dev/ptp_ena poll 0 delay 0.000010 prefer` (AWS, ENA PHC enabled) or `refclock PHC /dev/ptp_hyperv poll 3 dpoll -2 offset 0` (Azure) |
+| cross-host one-way latencies drift or jump | T11 | on the node: chrony `refclock PHC /dev/ptp_ena poll 0 delay 0.000010 prefer` (AWS, ENA PHC enabled) or `refclock PHC /dev/<device>` on another host's PHC |
 | clock reads slow; `current_clocksource` is `hpet` | T12 | find why the kernel left the counter: `dmesg \| grep -i clocksource`. Force `tsc=reliable` only on hardware qualified across cores, never on a VM |
 | `kworker/u` threads on the loop's CPU | T13 | on the node: `echo <housekeeping mask> > /sys/devices/virtual/workqueue/cpumask`, or boot with `nohz_full` |
 | page faults on a pinned, locked thread | T14, T17, T19 | on the node: `sysctl -w vm.compaction_proactiveness=0 vm.compact_unevictable_allowed=0`; `echo 2 > /sys/kernel/mm/ksm/run`; in the process: `mlockall` and touch every buffer before the loop |
@@ -150,6 +154,7 @@ Not checked: CPU frequency, and the idle depth of CPUs other than the IRQ CPUs a
 | interrupt-driven receive slow at low rates on Intel ; `intel_idle` | T20 | per IRQ CPU `echo 1 > /sys/devices/system/cpu/cpu<N>/cpuidle/state<i>/disable` for each state past C1, or `echo 1 > …/cpu<N>/power/pm_qos_resume_latency_us`; at boot `intel_idle.max_cstate=1` (every CPU). Node settings: a pod cannot write `/sys`, and holds `/dev/cpu_dma_latency` only privileged |
 | small TCP sends late though `TCP_NODELAY` is set; nstat `TcpExt TCPAutoCorking` grows | T21 | `sysctl -w net.ipv4.tcp_autocorking=0` in the sender's network namespace: a pod's `securityContext.sysctls` (an unsafe sysctl: kubelet `--allowed-unsafe-sysctls`), the node for `hostNetwork` |
 | a DPDK process starts without the NIC pair, or with an unparsable one | T24 | the NIC device plugin (not shipped here) must inject the three `RUSTERON_DPDK_SENDER_*` keys; the finding prints the copy lines built from them |
+| a listening app fails to bind with `Address already in use` though the port is not in use | T27 | move the listen range below `net.ipv4.ip_local_port_range`, or reserve the overlap: `sysctl -w net.ipv4.ip_local_reserved_ports=<reserved-line>` |
 | stalls no host setting explains | T16, T18 | `bpftool prog show` and `/sys/kernel/debug/kprobes/list` (root) for the owners of instrumentation; for steal, an instance whose vCPUs are not shared, or bare metal |
 
 Each finding carries the fix for that host, with its real CPU lists and IRQ
@@ -168,11 +173,15 @@ the nri-shared-cpus lab saw `khugepaged`'s kworker on an isolated CPU.
 | T2 | ENA's driver source (`ena_setup_io_intr`: queue *i*'s IRQ on CPU *i*) | not measured here |
 | T7 | `Documentation/scheduler/sched-rt-group.rst` | not measured here |
 | T8, T10, K3 | siblings share one core; AWS `CpuOptions`, `kernel-parameters.txt` (`nosmt`) | not measured here |
-| N1 | ENA's driver source (`ena_up` enables adaptive moderation); AWS Graviton performance runbook | not measured here |
+| N1, N5 | ENA's driver source (`ena_up` enables adaptive moderation); AWS Graviton performance runbook | not measured here |
 | T20 | `Documentation/admin-guide/pm/cpuidle.rst`, `intel_idle.rst` | not measured here |
+| T25 | `Documentation/admin-guide/pm/cpufreq.rst` | not measured here |
+| T26 | AWS instance-type families (`ThreadsPerCore`); `ABI/testing/sysfs-devices-system-cpu` (`thread_siblings_list`) | not measured here |
+| T27 | `Documentation/networking/ip-sysctl.rst` (`ip_local_port_range`, `ip_local_reserved_ports`); the kernel's outgoing-connection port selection | not measured here |
 | T21 | `net/ipv4/tcp.c` `tcp_should_autocork` | not measured here |
 | T3 | [nri-shared-cpus lab](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix) | traced |
-| T4, T5, T6, T9, T11–T19, T22–T24, K1, K2, K4–K7, N2, N3, N4 | kernel, Kubernetes, Aeron, chrony, AWS or Azure documentation | not measured here |
+| N3 | Hyper-V/Azure accelerated-networking documentation (the check applies to any Hyper-V `hv_netvsc` host) | not measured here |
+| T4, T5, T6, T9, T11–T19, T22–T24, K1, K2, K4–K7, N2, N4 | kernel, Kubernetes, Aeron, chrony, AWS documentation | not measured here |
 
 ## Where the checks run
 
@@ -181,9 +190,9 @@ caller should run.
 
 | caller | checks | when |
 |---|---|---|
-| a network I/O loop (`Component::Io`) | T1 and T8 on the loop's CPU (and an SQPOLL CPU); T7 on the calling thread; T9, T10; T3 as info; T24 on DPDK; K1–K6 inside a pod; T2, N1, N2, N3 on each connection's egress NIC; T19 on the polling thread | at start; the NIC checks again after a NIC reset; T19 every few seconds from housekeeping |
-| a media driver (`Component::Md`) | T1, T3, T4, T5, T7, T8, T9, T10, T22, T23; T24 on a DPDK port; T2 and T6 on the data NICs; on the socket transport also N1, N2, and N4 with busy polling | before the driver starts; N1 and T2 again after a NIC reset |
-| your own busy loop (`Component::Rt`) | any of them: T1, T3, T4 (the directory it connects to), T5, T7, T8, T9, T10, T11, T12, T13–T18, T21, T22; K1–K7 inside a pod; on a kernel NIC also T2, T20, N1, N2, N3; `ThrottleWatch`, `ClockWatch`, `FaultWatch` | before the loop; the NIC checks again when the NIC's `carrier_changes` moves; `ThrottleWatch::check`, `ClockWatch::check` and `FaultWatch::check` every few seconds from housekeeping |
+| a network I/O loop (`Component::Io`) | T1 and T8 on the loop's CPU (and an SQPOLL CPU); T7 on the calling thread; T9, T10; T3 as info; T24 on DPDK; K1–K6 inside a pod; T2, N1, N2, N3, N5 on each connection's egress NIC; T19 on the polling thread | at start; the NIC checks again after a NIC reset; T19 every few seconds from housekeeping |
+| a media driver (`Component::Md`) | T1, T3, T4, T5, T7, T8, T9, T10, T22, T23; T24 on a DPDK port; T2 and T6 on the data NICs; on the socket transport also N1, N2, N5, and N4 with busy polling | before the driver starts; N1 and T2 again after a NIC reset |
+| your own busy loop (`Component::Rt`) | any of them: T1, T3, T4 (the directory it connects to), T5, T7, T8, T9, T10, T11, T12, T13–T18, T21, T22, T25, T26 (with its instance family), T27 (with its listen port ranges); K1–K7 inside a pod; on a kernel NIC also T2, T20, N1, N2, N3, N5; `ThrottleWatch`, `ClockWatch`, `FaultWatch` | before the loop; the NIC checks again when the NIC's `carrier_changes` moves; `ThrottleWatch::check`, `ClockWatch::check` and `FaultWatch::check` every few seconds from housekeeping |
 
 {{#include ../diagrams/host-checks.html}}
 
@@ -199,12 +208,12 @@ fix is in the pod spec or on the node.
 `require` is a readiness gate, not a blanket refusal. It refuses on a warning
 (a check fired) and on a check that could not prove a property of this pod
 or process (its CPUs are its own, they are isolated, there is no CPU quota,
-its helpers have a core) because starting on an unproven claim is the false
+its helpers have a core, its pinning map fits the declared instance family) because starting on an unproven claim is the false
 pass those checks exist to stop. An unknown of a check whose subsystem the
 node may not have (`memory.high`, a NUMA node, a NIC knob, THP) is
 printed and allowed through: that is a real host, and refusing there would
 stop every start on it. `unknown_stops_require(id)` says which: T3, T4, T5,
-T6, T11, T13-T21, K6, K7, N1-N4 and M4 do not block; every other id does, a
+T6, T11, T13-T21, T25, K6, K7, N1-N5 and M4 do not block; every other id does, a
 caller's own included.
 
 Two consequences under `require`:
@@ -245,6 +254,7 @@ ergon-tune --root /host --hot 2-7 --require     # a pod with the node's / at /ho
 |---|---|
 | `--hot CPUS` | the busy-spinning CPUs; default the node's isolated ones |
 | `--nic NAME\|PCI` | a data NIC (`ens6`) or DPDK port (`0000:00:06.0`): adds T2, T6, T20; repeatable |
+| `--family NAME` | the instance family (`c7i`, `c7a`, `c8g`, `c9g`): adds T26, which checks the layout and the `--hot` map against it |
 | `--tcp` | the app sends latency-sensitive TCP: T21 warns |
 | `--busy-poll` | sockets busy-poll: K5 asks for `CAP_NET_ADMIN` |
 | `--component io\|md\|rt` | who spins, for T3's severity (default `md`) |
@@ -367,5 +377,5 @@ too.
   hosts.
 - **Measure your own host.** No latency effect of these checks is measured here.
 
-How to apply each setting on AWS and Azure, x86 and Graviton:
+How to apply each setting on AWS, x86 and Graviton:
 [Hosts](../deploy/hosts.md).

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package deviceplugin is the kubelet device plugin for
-// ergon.io/shared-millicpus. It advertises one device ID per millicpu of
-// shared-CPU capacity and tags each allocated container so the NRI plugin can
-// see how many millicpus it asked for.
+// ergon.io/shared-millicpus, and (NewBurst) for ergon.io/shared-burst-cpus.
+// It advertises one device ID per millicpu of shared-CPU capacity (burst: per
+// shared CPU, a fixed number of IDs) and tags each allocated container so the
+// NRI plugin can see how many millicpus (burst: CPUs) it asked for.
 package deviceplugin
 
 import (
@@ -31,6 +32,9 @@ const (
 	// SocketName is our socket file name inside the kubelet's device plugin
 	// directory.
 	SocketName = "ergon-shared-cpus.sock"
+	// BurstSocketName is the burst resource's own socket: the kubelet keeps
+	// one endpoint per resource.
+	BurstSocketName = "ergon-shared-cpus-burst.sock"
 	// ResocketPeriod is how often we check that our socket still exists: the
 	// kubelet deletes every device plugin socket when it restarts.
 	ResocketPeriod = time.Second
@@ -44,16 +48,48 @@ type Plugin struct {
 	pluginapi.UnimplementedDevicePluginServer
 	capacity int
 	log      *slog.Logger
+	// socket is the socket file name; envKey and annKey are what Allocate
+	// sets: the millicpu marker or the burst marker.
+	socket, envKey, annKey string
 
 	mu           sync.Mutex
 	healthy      bool
 	listeners    []chan *pluginapi.ListAndWatchResponse
 	onRegistered func()
+	// ok and bad are the two device lists, built once: a health flip or a
+	// ListAndWatch re-sends one of them instead of rebuilding every device.
+	// Read-only after construction.
+	ok, bad []*pluginapi.Device
 }
 
 // New returns a device plugin advertising n device IDs (millicpus).
 func New(capacity int, log *slog.Logger) *Plugin {
-	return &Plugin{capacity: capacity, log: log, healthy: true}
+	p := &Plugin{capacity: capacity, log: log, healthy: true,
+		socket: SocketName, envKey: names.EnvMilli, annKey: names.MilliAnnotation}
+	p.build()
+	return p
+}
+
+// NewBurst returns the device plugin for ergon.io/shared-burst-cpus: n device
+// IDs, its own socket, and the burst marker in Allocate. A container that asks
+// for N burst CPUs takes N IDs. n is config.BurstCapacity of the node's shared
+// CPUs (256 per shared CPU), so the kubelet's device manager, which does work
+// per advertised ID, never sees more than a few thousand.
+func NewBurst(capacity int, log *slog.Logger) *Plugin {
+	p := &Plugin{capacity: capacity, log: log, healthy: true,
+		socket: BurstSocketName, envKey: names.EnvBurst, annKey: names.BurstAnnotation}
+	p.build()
+	return p
+}
+
+func (p *Plugin) build() {
+	ids := p.IDs()
+	p.ok = make([]*pluginapi.Device, len(ids))
+	p.bad = make([]*pluginapi.Device, len(ids))
+	for i, id := range ids {
+		p.ok[i] = &pluginapi.Device{ID: id, Health: pluginapi.Healthy}
+		p.bad[i] = &pluginapi.Device{ID: id, Health: pluginapi.Unhealthy}
+	}
 }
 
 // Capacity is the number of advertised device IDs.
@@ -80,17 +116,12 @@ func (p *Plugin) IDs() []string {
 // Devices returns the device list with the current health.
 func (p *Plugin) Devices() []*pluginapi.Device {
 	p.mu.Lock()
-	health := pluginapi.Healthy
-	if !p.healthy {
-		health = pluginapi.Unhealthy
-	}
+	healthy := p.healthy
 	p.mu.Unlock()
-	ids := p.IDs()
-	devs := make([]*pluginapi.Device, len(ids))
-	for i, id := range ids {
-		devs[i] = &pluginapi.Device{ID: id, Health: health}
+	if healthy {
+		return p.ok
 	}
-	return devs
+	return p.bad
 }
 
 // SetHealthy flips every device's health. While the NRI connection is down
@@ -157,26 +188,30 @@ func (p *Plugin) ListAndWatch(_ *pluginapi.Empty, stream pluginapi.DevicePlugin_
 	}
 }
 
-// Allocate tags each container with the number of millicpus it asked for. It
-// never fails: the admission rules live in the NRI plugin.
+// Allocate tags each container with the number of millicpus it asked for (or
+// the burst, for the burst plugin). It never fails: the admission rules live
+// in the NRI plugin.
 func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*pluginapi.AllocateResponse, error) {
 	out := &pluginapi.AllocateResponse{}
 	for _, cr := range req.ContainerRequests {
-		milli := fmt.Sprintf("%d", len(cr.DevicesIDs))
+		n := fmt.Sprintf("%d", len(cr.DevicesIDs))
 		out.ContainerResponses = append(out.ContainerResponses, &pluginapi.ContainerAllocateResponse{
-			Envs:        map[string]string{names.EnvMilli: milli},
-			Annotations: map[string]string{names.MilliAnnotation: milli},
+			Envs:        map[string]string{p.envKey: n},
+			Annotations: map[string]string{p.annKey: n},
 		})
 	}
 	return out, nil
 }
 
+// SocketName is this plugin's socket file name.
+func (p *Plugin) SocketName() string { return p.socket }
+
 // SocketPath is the plugin's socket inside the kubelet's device plugin dir.
-func SocketPath() string { return filepath.Join(pluginapi.DevicePluginPath, SocketName) }
+func (p *Plugin) SocketPath() string { return filepath.Join(pluginapi.DevicePluginPath, p.socket) }
 
 // RegisterWithKubelet dials the kubelet's registration socket and registers
-// the plugin for the given resource name.
-func RegisterWithKubelet(ctx context.Context, resource string) error {
+// the plugin's socket file (endpoint) for the given resource name.
+func RegisterWithKubelet(ctx context.Context, endpoint, resource string) error {
 	conn, err := grpc.NewClient("unix://"+pluginapi.KubeletSocket,
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -186,7 +221,7 @@ func RegisterWithKubelet(ctx context.Context, resource string) error {
 	client := pluginapi.NewRegistrationClient(conn)
 	_, err = client.Register(ctx, &pluginapi.RegisterRequest{
 		Version:      pluginapi.Version,
-		Endpoint:     SocketName,
+		Endpoint:     endpoint,
 		ResourceName: resource,
 		Options:      &pluginapi.DevicePluginOptions{},
 	})
@@ -202,7 +237,7 @@ func (p *Plugin) Serve(ctx context.Context, resource string) (func(), error) {
 	if err := os.MkdirAll(pluginapi.DevicePluginPath, 0o755); err != nil {
 		return nil, fmt.Errorf("device plugin dir: %w", err)
 	}
-	socket := SocketPath()
+	socket := p.SocketPath()
 	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("remove old socket: %w", err)
 	}
@@ -218,7 +253,7 @@ func (p *Plugin) Serve(ctx context.Context, resource string) (func(), error) {
 			p.log.Error("device plugin serve", "error", err.Error())
 		}
 	}()
-	if err := RegisterWithKubelet(ctx, resource); err != nil {
+	if err := RegisterWithKubelet(ctx, p.socket, resource); err != nil {
 		srv.Stop()
 		return nil, err
 	}
@@ -250,7 +285,7 @@ func (p *Plugin) WatchSocket(ctx context.Context, resource string) {
 			return
 		case <-time.After(ResocketPeriod):
 		}
-		if _, err := os.Stat(SocketPath()); err == nil {
+		if _, err := os.Stat(p.SocketPath()); err == nil {
 			continue
 		}
 		p.log.Warn("device plugin socket is gone (kubelet restart?); serving again")

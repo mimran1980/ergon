@@ -168,13 +168,13 @@ func TestHelmChartRender(t *testing.T) {
 	if cfg.Shared.List() != "4" || cfg.DevRoot != "/host/dev" || cfg.SeccompProfilePath != DefaultSeccompProfilePath {
 		t.Fatalf("defaults did not reach the parser: %+v", cfg)
 	}
-	if !strings.Contains(def, "ghcr.io/mimran1980/ergon-shared-cpus:0.1.5") {
-		t.Fatal("default image must be the chart appVersion tag 0.1.5 (the image the chart was published with)")
+	if !strings.Contains(def, "ghcr.io/mimran1980/ergon-shared-cpus:0.1.6") {
+		t.Fatal("default image must be the chart appVersion tag 0.1.6 (the image the chart is published with)")
 	}
 	if strings.Contains(def, "@sha256:") {
 		t.Fatal("default render must not pin a digest")
 	}
-	t.Log("default image is the appVersion tag 0.1.5")
+	t.Log("default image is the appVersion tag 0.1.6")
 	objs := objects(t, def)
 	if kinds(objs)["ValidatingAdmissionPolicy"] != 0 || kinds(objs)["PriorityClass"] != 0 {
 		t.Fatal("default admission.create=false must not render the policy or PriorityClasses")
@@ -199,10 +199,10 @@ func TestHelmChartRender(t *testing.T) {
 		t.Fatal("empty layoutRevision must not annotate the pod")
 	}
 	assertDefaultHostContract(t, def)
-	if !strings.Contains(def, "helm.sh/chart: ergon-shared-cpus-0.1.5") {
-		t.Fatal("chart version must be 0.1.5 (default image 0.1.5)")
+	if !strings.Contains(def, "helm.sh/chart: ergon-shared-cpus-0.1.6") {
+		t.Fatal("chart version must be 0.1.6 (default image 0.1.6)")
 	}
-	t.Log("chart 0.1.5")
+	t.Log("chart 0.1.6")
 
 	// A ConfigMap-only change must not alter the DaemonSet pod template.
 	// A values file, not --set: Helm splits a comma in 0,1 into two keys.
@@ -253,7 +253,7 @@ hostContract:
 	if !strings.Contains(full, "ghcr.io/mimran1980/ergon-shared-cpus@"+digest) {
 		t.Fatal("digest render must be repository@digest")
 	}
-	if strings.Contains(full, "ergon-shared-cpus:ignored") || strings.Contains(full, "ergon-shared-cpus:0.1.5") {
+	if strings.Contains(full, "ergon-shared-cpus:ignored") || strings.Contains(full, "ergon-shared-cpus:0.1.6") {
 		t.Fatal("digest render must not keep a tag")
 	}
 	t.Log("repository@digest")
@@ -332,11 +332,17 @@ hostContract:
 
 func TestHelmProfiles(t *testing.T) {
 	chart := chartRoot(t)
-	if strings.Contains(helmOut(t, "template", "rel", chart), "kind: ClusterRole") {
+	// The legacy render reads no Node. Events are on by default and need a
+	// service account, so the two checks below run with them off; the default
+	// render may grant Events and never nodes.
+	if strings.Contains(helmOut(t, "template", "rel", chart, "--set", "events.enabled=false"), "kind: ClusterRole") {
 		t.Fatal("legacy render must not grant node read")
 	}
-	if strings.Contains(helmOut(t, "template", "rel", chart), "NODE_NAME") {
+	if strings.Contains(helmOut(t, "template", "rel", chart, "--set", "events.enabled=false"), "NODE_NAME") {
 		t.Fatal("legacy render must not set NODE_NAME")
+	}
+	if strings.Contains(helmOut(t, "template", "rel", chart), `resources: ["nodes"]`) {
+		t.Fatal("legacy render must not grant node read, events or not")
 	}
 	file := filepath.Join(t.TempDir(), "profiles.yaml")
 	if err := os.WriteFile(file, []byte(`

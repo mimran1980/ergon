@@ -1,0 +1,17 @@
+<div class="ergon-diagram dg-aeron-tap" role="figure" tabindex="0" aria-label="Who sets an IPC publisher's limit: its subscribers' positions do, so a subscribing viewer that stops reading holds the publisher; the passive tap reads the log file and the counters and sets nothing">
+<style>
+.dg-aeron-tap{overflow-x:auto;margin:1.5em 0;padding:16px;background:#FAFAF7;color:#17181C;border:1px solid #C9CBD2;border-radius:8px;font-family:'Open Sans',sans-serif;font-size:15px;line-height:22px}
+.dg-aeron-tap .dg-row{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 10px 0;align-items:center}
+.dg-aeron-tap .dg-box{padding:6px 10px;background:#FFFFFF;border:1px solid #C9CBD2;border-radius:6px}
+.dg-aeron-tap .dg-driver{background:#E6EEF8}
+.dg-aeron-tap .dg-hold{background:#F8E6E6}
+.dg-aeron-tap .dg-tap{background:#E6F4EA}
+.dg-aeron-tap .dg-arrow{color:#4A4D55;font-weight:700}
+.dg-aeron-tap .dg-note{color:#4A4D55;font-size:13px}
+.dg-aeron-tap code{font-size:0.9em;color:inherit;background:none;padding:0;border:0}
+</style>
+<div class="dg-row"><span class="dg-box dg-driver">publisher writes the log: <code>publications/&lt;id&gt;.logbuffer</code></span><span class="dg-arrow">&larr;</span><span class="dg-box dg-driver">publisher limit = slowest subscriber position + term window</span></div>
+<div class="dg-row"><span class="dg-box">a subscriber that keeps up</span><span class="dg-arrow">&rarr;</span><span class="dg-box dg-driver">subscriber position counter (type 4)</span><span class="dg-arrow">&rarr;</span><span class="dg-note">counted in the limit</span></div>
+<div class="dg-row"><span class="dg-box dg-hold">a viewer that subscribes, then stops reading</span><span class="dg-arrow">&rarr;</span><span class="dg-box dg-hold">its position counter stops</span><span class="dg-arrow">&rarr;</span><span class="dg-note">the limit stops: the publisher is back-pressured</span></div>
+<div class="dg-row"><span class="dg-box dg-tap"><code>ergo-aeron</code>'s tap reads the log file and the head, limit and subscriber position counters</span><span class="dg-arrow">&rarr;</span><span class="dg-box dg-tap">no client, no subscription, no counter</span><span class="dg-arrow">&rarr;</span><span class="dg-note">nothing for the driver to wait for; a tap that falls behind skips what the driver has cleaned</span></div>
+</div>

@@ -48,23 +48,30 @@ policy:
         'bash scripts/tests/test-stale-deny-ignores.sh' \
         'bash scripts/tests/test-no-grep-q-pipefail.sh' \
         'bash scripts/tests/test-cluster-ergo-sbe-features.sh' \
+        'bash scripts/tests/test-aeron-tools-core.sh' \
         'bash scripts/tests/test-book-content.sh' \
         'bash scripts/tests/test-book-anim.sh' \
         'bash scripts/tests/test-book-diagrams.sh' \
         'python3 -I scripts/tests/test-performance-page.py' \
         'bash scripts/tests/test-rerun-if-changed.sh' \
         'bash scripts/tests/test-aeron-version.sh' \
+        'bash scripts/tests/test-rusteron-static.sh' \
         'bash scripts/tests/test-publish-set.sh' \
         'bash scripts/tests/test-workflow-paths.sh' \
         'bash scripts/tests/test-fix-sbe-conformance-pin.sh' \
+        'bash scripts/tests/test-fuzz-replay.sh' \
         'bash scripts/tests/test-no-secrets.sh' \
+        'bash scripts/tests/test-literal-buffers.sh' \
         './scripts/check-no-secrets.sh' \
+        './scripts/check-literal-buffers.sh' \
         './scripts/check-book-diagrams.sh' \
         './scripts/check-test-policy.sh' \
         './scripts/check-mutation-config.sh' \
         './scripts/check-stale-deny-ignores.sh' \
         './scripts/check-cluster-ergo-sbe-features.sh' \
+        './scripts/check-aeron-tools-core.sh' \
         './scripts/check-rerun-if-changed.sh' \
+        './scripts/check-rusteron-static.sh' \
         './scripts/check-publish-set.sh' \
         './scripts/check-workflow-paths.sh'
 
@@ -94,6 +101,10 @@ preflight:
     @echo "=== clippy (same workspace set as CI) ==="
     cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster-test-harness -- -D warnings
     cargo clippy -p ergo-aeron-cluster --all-targets -- -D warnings
+    # check-aeron-version.sh reads every package in Cargo.lock with
+    # `cargo metadata --offline`, but builds download only the host target's
+    # crates, so fetch every target's crates first (r-efi et al.).
+    cargo fetch --locked
     # The rest are independent (own mktemp directories; cargo's lock orders the
     # ones that build; the two sbe-tool checks share one Gradle project, and
     # test-generated-public-api.sh plants a change in api/generated/car_lean.txt
@@ -118,6 +129,7 @@ preflight:
         'python3 -I scripts/tests/test-performance-page.py' \
         'bash scripts/tests/test-rerun-if-changed.sh' \
         'bash scripts/tests/test-aeron-version.sh' \
+        'bash scripts/tests/test-rusteron-static.sh' \
         'bash scripts/tests/test-publish-set.sh' \
         'bash scripts/tests/test-workflow-paths.sh' \
         'bash scripts/tests/test-fix-sbe-conformance-pin.sh' \
@@ -140,23 +152,40 @@ preflight:
         './scripts/check-cluster-ergo-sbe-features.sh' \
         './scripts/check-rerun-if-changed.sh' \
         './scripts/check-aeron-version.sh' \
+        './scripts/check-rusteron-static.sh' \
         './scripts/check-publish-set.sh' \
         './scripts/check-workflow-paths.sh'
     @echo ""
     @echo "audit: all cheap gates pass"
 
+# ergo-aeron-tools with default features: Aeron linked in (`static`, like every crate).
+# Needs CMake and a C compiler (rusteron builds Aeron's C sources), no Java jars.
+check-aeron-tools:
+    cargo clippy -p ergo-aeron-tools --all-targets -- -D warnings
+    cargo test -p ergo-aeron-tools -- --test-threads=1
+
+# ergo-aeron-tools without `static` (`default-features = false`): Aeron found by
+# rpath to libaeron. A workspace-wide `--all-features` run cannot test this form.
+# Not in check-local, which checks the default build; `just test` runs it.
+check-aeron-tools-dynamic:
+    cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui -- -D warnings
+    cargo test -p ergo-aeron-tools --no-default-features --features cli,tui -- --test-threads=1
+
 # Full local check: hygiene, format, clippy, tests (no Java / Aeron jars).
+# ergo-aeron-tools runs in its default form only: its dynamic form is
+# `just check-aeron-tools-dynamic`, part of `just test`.
 check-local: policy
     ./scripts/check-repository-hygiene.sh
     cargo fmt --all --check
-    cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster-test-harness -- -D warnings
+    cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- -D warnings
     cargo clippy -p ergo-aeron-cluster --all-targets -- -D warnings
     # ergo-sbe and its benchmarks crate run tests in parallel (scratch crates
     # compile outside cargo's lock: sbe/tests/common/scratch.rs); the rest keep one thread.
     cargo test -p ergo-sbe -p ergo-sbe-benchmarks --all-features
-    cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness -- --test-threads=1
+    cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- --test-threads=1
     # runs the cluster doctests too — no separate `--doc` pass needed
     cargo test -p ergo-aeron-cluster -- --test-threads=1
+    just check-aeron-tools
     cd samples/exchange-example && cargo fmt --check
     cd samples/exchange-example && cargo clippy --all-targets --all-features -- -D warnings
     cd samples/exchange-example && cargo test -- --test-threads=1
@@ -362,7 +391,7 @@ test: policy
     @echo "=== 1/7 fmt ==="
     cargo fmt --all --check
     @echo "=== 2/7 clippy (workspace + samples) ==="
-    cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster-test-harness -- -D warnings
+    cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- -D warnings
     cargo clippy -p ergo-aeron-cluster --all-targets -- -D warnings
     @echo "=== 3/7 unit + integration tests ==="
     ./scripts/regenerate-golden.sh --check
@@ -373,8 +402,11 @@ test: policy
     # ergo-sbe and its benchmarks crate run tests in parallel (scratch crates
     # compile outside cargo's lock: sbe/tests/common/scratch.rs); the rest keep one thread.
     cargo test -p ergo-sbe -p ergo-sbe-benchmarks --all-features
-    cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness -- --test-threads=1
+    cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- --test-threads=1
     cargo test -p ergo-aeron-cluster -- --test-threads=1
+    # ergo-aeron-tools in both forms (clippy + tests each): default (static), then dynamic
+    just check-aeron-tools
+    just check-aeron-tools-dynamic
     @echo "=== 4/7 product rustdoc (-D warnings) ==="
     # ergo-sbe's doctests and docs_validation_test already ran in 3/7 via
     # `cargo test -p ergo-sbe --all-features`
@@ -406,8 +438,10 @@ test-unit: policy
     # ergo-sbe and its benchmarks crate run tests in parallel (scratch crates
     # compile outside cargo's lock: sbe/tests/common/scratch.rs); the rest keep one thread.
     cargo test -p ergo-sbe -p ergo-sbe-benchmarks --all-features
-    cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness -- --test-threads=1
+    cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- --test-threads=1
     cargo test -p ergo-aeron-cluster -- --test-threads=1
+    cargo test -p ergo-aeron-tools -- --test-threads=1
+    cargo test -p ergo-aeron-tools --no-default-features --features cli,tui -- --test-threads=1
 
 # Every test gate: standard suite + Miri UB detection + fuzz corpus replay.
 # A green `just test-all` means every test ran and every test passed.

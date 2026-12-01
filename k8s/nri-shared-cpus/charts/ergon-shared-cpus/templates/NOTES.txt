@@ -9,6 +9,7 @@ Admission objects from the two named files are included (policy, binding, ergon-
 {{- else }}
 Admission is left to its external owner (ConfigMap data.owner: external). Apply k8s/nri-latency-pods/admission/priority-class.yaml and validating-admission-policy.yaml yourself. Skip examples/ and the mutating policy.
 {{- end }}
+This chart and its image move together: events are on by default and pass --events, which an older image rejects. Pinning an older image needs events.enabled=false and hotContract.mode enforce. Delete pods that use ergon.io/shared-burst-cpus before rolling the plugin back.
 A ConfigMap edit does not roll this DaemonSet. Drain trading workloads, then set layoutRevision, before changing sharedCpus.
 Admission of a Pod does not control a later kubectl exec.
 
@@ -22,6 +23,13 @@ Admission of a Pod does not control a later kubectl exec.
 
 3. Run a pod that asks for cpu and ergon.io/shared-millicpus, then check
    cpuset.cpus.effective and the ERGON_* variables inside it.
+   Add ergon.io/shared-burst-cpus: N (request equal to limit) to spread over
+   N shared CPUs while the node reserves only the millicpus.
+
+4. Check a node against the hot-pod contract without a pod. The flags are the
+   plugin's own, rendered from hostContract.*, so explain reads what it reads:
+
+   kubectl -n {{ include "ergon-shared-cpus.namespace" . }} exec pod/<plugin pod> -- /ergon-cpus explain --config /etc/ergon-shared-cpus/config.yaml{{ if .Values.hostContract.kubeletConfig.enabled }} --kubelet-config /host/kubelet-config --kubelet-config-host-path {{ .Values.hostContract.kubeletConfig.path }}{{ end }}{{ if .Values.hostContract.kubeletConfigDir.enabled }} --kubelet-config-dir /host/kubelet-config-dir --kubelet-config-dir-host-path {{ .Values.hostContract.kubeletConfigDir.path }}{{ end }}{{ if .Values.hostContract.kubeletConfigZ.enabled }} --kubelet-configz /host/kubelet-configz{{ end }}{{ if .Values.hostContract.kubeletOverrides.enabled }} --kubelet-overrides /host/kubelet-overrides{{ end }}{{ if .Values.hostContract.sys.enabled }} --host-sys /host/sys{{ end }}{{ if .Values.hostContract.proc.enabled }} --host-proc /host/proc{{ end }}
 
 Node requirements (not set by this chart):
   - Kubernetes >= 1.33, cpuManagerPolicy: static

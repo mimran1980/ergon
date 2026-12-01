@@ -19,7 +19,7 @@ The rest:
 |---|---|---|
 | `Aeron::new` or `start` fails: no driver | is the driver running; does `$AERON_DIR/cnc.dat` exist in the app's container | the same `AERON_DIR` in both containers, on a volume both mount; retry with a deadline while the driver starts |
 | `offer` returns `NotConnected` and stays there | `publication.is_connected()`; the subscriber's channel and stream id | the same channel and stream id on both sides; on UDP, `endpoint=` is the receiver's address and its UDP port is open between the hosts |
-| `offer` returns `BackPressured` for long | does the subscriber poll every turn | poll it every turn; a larger `term-length` on the channel only buys time |
+| `offer` returns `BackPressured` for long | does the subscriber poll every turn; [`ergo-aeron streams`](../ergo-aeron/driver.md#streams) names the subscriber furthest behind | poll it every turn; a larger `term-length` on the channel only buys time |
 | the driver does not start with `AERON_DIR` on hugetlbfs | T23 | `AERON_FILE_PAGE_SIZE=2097152` and `AERON_TERM_BUFFER_SPARSE_FILE=false` |
 | Aeron's CPU affinity settings have no effect | T22 | the Aeron 1.54 names: `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS`, `AERON_THREAD_AFFINITY_FAIL_ON_VALIDATION_ERRORS` |
 | the Aeron directory is on a disk | T4 | `/dev/shm`, a memory `emptyDir`, or a sized 2 MiB hugetlbfs |

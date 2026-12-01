@@ -7,11 +7,11 @@ A busy-spinning thread is only as fast as its host. Start with
 | page | for |
 |---|---|
 | [Kubernetes HFT tuning](hft.md) | **start here**: the settings table, copy-paste blocks, three checks |
-| [AWS and Azure hosts, x86 and Graviton](hosts.md) | how to apply each node setting on a VM or node |
+| [AWS hosts, x86 and Graviton](hosts.md) | how to apply each node setting on a VM or node |
 | [Kubernetes](kubernetes.md) | whole cores, no CPU quota, SMT off, what the node needs before kubelet |
 | [Java for Archive and Cluster](java.md) | the JVM and Aeron settings for Archive and Cluster |
 | [Latency pods](latency-pods.md) | the five grants a normal pod cannot make |
-| [Shared CPUs](shared-cpus.md) | `k8s/nri-shared-cpus`: exclusive CPUs plus the node's shared ones |
+| [Shared CPUs](shared-cpus.md) | `k8s/nri-shared-cpus`: exclusive CPUs plus the node's shared ones, checked with ergon-tune and `ergon-cpus explain` |
 | [Clocks](clocks.md) | which clock to read, and time sync on the node |
 
 ## Glossary

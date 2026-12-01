@@ -21,6 +21,7 @@ type Metrics struct {
 	containers   int
 	load         map[int]int
 	refused      map[string]uint64
+	warned       map[string]uint64
 	rewidened    map[string]uint64
 	unhandled    uint64
 	staleEnv     uint64
@@ -34,7 +35,7 @@ type Metrics struct {
 
 // New returns zeroed metrics.
 func New() *Metrics {
-	return &Metrics{load: map[int]int{}, refused: map[string]uint64{}, rewidened: map[string]uint64{"update": 0, "sync": 0}, grants: map[string]uint64{}, contractOK: true}
+	return &Metrics{load: map[int]int{}, refused: map[string]uint64{}, warned: map[string]uint64{}, rewidened: map[string]uint64{"update": 0, "sync": 0}, grants: map[string]uint64{}, contractOK: true}
 }
 
 // SetNRIConnected sets the NRI connection gauge.
@@ -67,6 +68,11 @@ func (m *Metrics) SetTable(containers int, load map[int]int) {
 
 // Refused counts a refused container by reason.
 func (m *Metrics) Refused(reason string) { m.mu.Lock(); m.refused[reason]++; m.mu.Unlock() }
+
+// Warned counts a create that failed a check and went on because the mode is
+// warn, by reason. Unlike the contract gauge it is never overwritten by the
+// next pod that passes.
+func (m *Metrics) Warned(reason string) { m.mu.Lock(); m.warned[reason]++; m.mu.Unlock() }
 
 // Rewidened counts a re-widen by event ("update" or "sync").
 func (m *Metrics) Rewidened(event string) { m.mu.Lock(); m.rewidened[event]++; m.mu.Unlock() }
@@ -112,6 +118,8 @@ func (m *Metrics) Counter(name string) uint64 {
 		return m.ineligible
 	case len(name) > 8 && name[:8] == "refused/":
 		return m.refused[name[8:]]
+	case len(name) > 7 && name[:7] == "warned/":
+		return m.warned[name[7:]]
 	case len(name) > 10 && name[:10] == "rewidened/":
 		return m.rewidened[name[10:]]
 	case len(name) > 6 && name[:6] == "grant/":
@@ -159,6 +167,11 @@ func (m *Metrics) Write(w io.Writer) error {
 	p("# TYPE ergon_shared_cpus_refused_total counter\n")
 	for _, r := range sortedKeys(m.refused) {
 		p("ergon_shared_cpus_refused_total{reason=%q} %d\n", r, m.refused[r])
+	}
+	p("# HELP ergon_shared_cpus_warned_total Hot creates that failed the node contract and went on because hotContract.mode is warn, by reason.\n")
+	p("# TYPE ergon_shared_cpus_warned_total counter\n")
+	for _, r := range sortedKeys(m.warned) {
+		p("ergon_shared_cpus_warned_total{reason=%q} %d\n", r, m.warned[r])
 	}
 	p("# HELP ergon_shared_cpus_rewidened_total Cpusets widened again, by event.\n")
 	p("# TYPE ergon_shared_cpus_rewidened_total counter\n")

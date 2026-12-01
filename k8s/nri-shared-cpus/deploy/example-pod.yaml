@@ -3,6 +3,14 @@
 # An opted-in Guaranteed pod: cpu: 2 = 2 isolated CPUs from the kubelet's
 # static CPU manager; ergon.io/shared-millicpus: "250" = 1 shared housekeeping
 # CPU (the quarter is scheduler accounting only; there is no hard cap).
+#
+# Burst variant: reserve little, spread wide. Add
+# ergon.io/shared-burst-cpus to requests and limits (the two must be equal, a
+# Kubernetes rule for extended resources). With shared-millicpus "50" and
+# shared-burst-cpus "2" the node reserves 50 millicpus and the container's
+# cpuset spans 2 shared CPUs. There is no quota or weight: the kernel gives
+# the idle time. The burst is a whole number of CPUs, at least
+# ceil(millicpus/1000) and at most the node's shared CPUs.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -26,10 +34,12 @@ spec:
           cpu: "2"
           memory: 1Gi
           ergon.io/shared-millicpus: "250"
+          # ergon.io/shared-burst-cpus: "2"
         limits:
           cpu: "2"
           memory: 1Gi
           ergon.io/shared-millicpus: "250"
+          # ergon.io/shared-burst-cpus: "2"
       # In-place CPU resize would leave the CPU env stale: restart instead.
       resizePolicy:
         - resourceName: cpu

@@ -53,6 +53,9 @@ func testPluginSiblings(t *testing.T, shared string, siblings map[int]cpuset.Set
 	if f.DefaultAffinity != "" {
 		text += "defaultAffinity: " + f.DefaultAffinity + "\n"
 	}
+	if f.HotContract != nil {
+		text += "hotContract:\n  mode: " + f.HotContract.Mode + "\n"
+	}
 	cfg, err := config.Parse([]byte(text))
 	if err != nil {
 		t.Fatal(err)

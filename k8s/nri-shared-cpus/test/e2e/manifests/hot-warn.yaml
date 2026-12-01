@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# A pod labelled ergon.io/latency: hot on a kind node that fails the hot-node
+# contract. With hotContract.mode: warn the create goes on, the pod is Running
+# and one ErgonSharedCpusWarned Event is posted.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hot-warn
+  namespace: ergon-e2e
+  labels:
+    ergon.io/latency: hot
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: "1"
+          memory: 32Mi
+        limits:
+          cpu: "1"
+          memory: 32Mi

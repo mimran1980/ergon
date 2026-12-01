@@ -73,7 +73,7 @@ jobs:
       - uses: extractions/setup-just@v4
 
       - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libclang-dev libbsd-dev
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libclang-dev libbsd-dev uuid-dev
 
       - name: Check out Aeron ${{ matrix.aeron-version }}
         run: |

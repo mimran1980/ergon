@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Refusal: the burst (1) is below the 2 shared CPUs that 1500 millicpus need.
+# Rule 10, reason burst-below-request.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: refuse-burst-below
+  namespace: ergon-e2e
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "1500"
+          ergon.io/shared-burst-cpus: "1"
+        limits:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "1500"
+          ergon.io/shared-burst-cpus: "1"

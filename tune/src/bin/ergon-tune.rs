@@ -10,6 +10,7 @@
 //! - `--hot`: the busy-spinning CPUs (default: the node's isolated ones).
 //! - `--nic`: a data NIC, a kernel interface (`ens6`) or a DPDK port's PCI
 //!   address (`0000:00:06.0`); adds T2, T6 and T20. Repeatable.
+//! - `--family`: the instance family (`c7i`, `c7a`, `c8g`, `c9g`); adds T26.
 //! - `--tcp`: the app sends latency-sensitive TCP (T21 warns, not informs).
 //! - `--busy-poll`: sockets busy-poll (K5 asks for `CAP_NET_ADMIN`).
 //! - `--component`: who runs on the hot CPUs, for T3's severity (default md).
@@ -27,16 +28,17 @@ use ergon_tune::{
     Thread, isolated_cpus, k8s_checks, t1_isolation, t2_nic_irqs, t3_thp, t5_numa_balancing,
     t6_nic_node, t8_smt_siblings, t9_cpu_quota, t10_smt_on, t12_clocksource, t13_workqueue_cpumask,
     t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm, t18_steal, t20_irq_idle,
-    t21_tcp_autocorking,
+    t21_tcp_autocorking, t25_frequency, t26_family_layout,
 };
 
-const USAGE: &str = "usage: ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--tcp] [--busy-poll] \
-                     [--component io|md|rt] [--root DIR] [--all] [--require]";
+const USAGE: &str = "usage: ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--family NAME] [--tcp] \
+                     [--busy-poll] [--component io|md|rt] [--root DIR] [--all] [--require]";
 
 #[allow(clippy::struct_excessive_bools)] // independent switches from the command line
 struct Args {
     hot: Option<CpuSet>,
     nics: Vec<Nic>,
+    family: Option<String>,
     tcp: bool,
     busy_poll: bool,
     component: Component,
@@ -49,6 +51,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         hot: None,
         nics: Vec::new(),
+        family: None,
         tcp: false,
         busy_poll: false,
         component: Component::Md,
@@ -73,6 +76,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                         Nic::Interface(v)
                     });
             }
+            "--family" => a.family = Some(value("--family")?),
             "--component" => {
                 a.component = match value("--component")?.as_str() {
                     "io" => Component::Io,
@@ -108,6 +112,10 @@ fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
     f.push(t17_ksm(host));
     f.push(t18_steal(host, spin));
     f.push(t21_tcp_autocorking(host, a.tcp));
+    f.push(t25_frequency(host));
+    if let Some(family) = &a.family {
+        f.extend(t26_family_layout(host, family, spin));
+    }
     for nic in &a.nics {
         f.extend(t2_nic_irqs(host, nic, spin));
         f.extend(t6_nic_node(host, nic, spin));

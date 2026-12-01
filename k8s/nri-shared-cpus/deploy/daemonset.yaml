@@ -30,6 +30,8 @@ spec:
             - /etc/ergon-shared-cpus/config.yaml
             - --kubelet-config
             - /host/kubelet-config
+            - --kubelet-config-host-path
+            - /var/lib/kubelet/config.yaml
             - --host-sys
             - /host/sys
             - --host-proc

@@ -41,7 +41,7 @@ Use a dedicated node pool, tainted so only latency pods land there
 9. Each busy thread pinned to its own core from the pod's cpuset, under
    `SCHED_OTHER` (`SCHED_FIFO`: [settings](hft.md#settings)).
 10. On CRI-O only: the annotations in [No CPU quota](#no-cpu-quota).
-    containerd (EKS, AKS, k3s) ignores them.
+    containerd (EKS, k3s) ignores them.
 
 **Check:**
 
@@ -117,7 +117,6 @@ one Kubernetes CPU is one physical core, as on Graviton, which has no SMT.
 |---|---|
 | EC2, virtual machine | the node group's launch template: `CpuOptions` with `CoreCount` (the type's default core count) and `ThreadsPerCore: 1`. Both fields are required; there is no extra charge. Not on bare metal (EC2 takes no CPU options there). EC2 will not change threads per core on T2, C7a, M7a, R7a, Apple silicon Mac or Graviton. C7a, M7a, R7a and Graviton already run one thread per core |
 | EC2 bare metal, self-managed | the kernel's `nosmt` on the boot line. Before the kubelet's first start, writing `off` to `/sys/devices/system/cpu/smt/control` works too: write it, then delete `/var/lib/kubelet/cpu_manager_state` (the CPU manager state lists the old CPUs, and the kubelet crash-loops without the delete) |
-| Azure | a size without SMT: `Fasv6`, `Falsv6`, `Famsv6` (AMD) or `Dpsv6`, `Dplsv6` (Cobalt) |
 | self-managed, k3s | `nosmt` on the kernel command line |
 
 - With `ThreadsPerCore: 1` the instance runs half its usual vCPU count (a
@@ -171,7 +170,7 @@ fractional sidecar can run on the reserved CPUs. `strict-cpu-reservation:
 when nothing but the system (and threads you pin there yourself) may use
 them: it breaks anything that needs the shared pool by default, such as a
 fractional sidecar in a latency pod or a helper thread left on the shared pool. The
-shared-CPU NRI plugin (`ghcr.io/mimran1980/ergon-shared-cpus:0.1.5`; chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.5`)
+shared-CPU NRI plugin (`ghcr.io/mimran1980/ergon-shared-cpus:0.1.6`; chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6`)
 lends shared CPUs from `reservedSystemCPUs` to a pod's helper threads and expects the
 default, so leave `strict-cpu-reservation` off while using it.
 
@@ -204,7 +203,7 @@ What the kubelet writes:
   limit of every pod there, log collectors and system pods too, and they
   then run unlimited on the shared CPUs. The kubelet's own behaviour above
   is enough, and it only touches the containers with exclusive CPUs.
-- **Kubelet 1.31 and 1.32** (EKS extended support, AKS) always set the
+- **Kubelet 1.31 and 1.32** (EKS extended support) always set the
   quota. Use 1.33 or later (the EKS verification ran 1.36).
 - **Changing `cpuManagerPolicy`:** drain the node, stop the kubelet, delete
   `/var/lib/kubelet/cpu_manager_state`, start the kubelet. Without the
@@ -253,14 +252,6 @@ feature gates. Leave `cpu-cfs-quota-enforced` at its default `true`.
 ```toml
 [settings.kubernetes]
 cpu-manager-policy = "static"
-```
-
-**AKS:** per node pool. AKS has no `reservedSystemCPUs` field.
-
-```sh
-echo '{"cpuManagerPolicy": "static"}' > kubelet.json
-az aks nodepool add --resource-group <group> --cluster-name <cluster> \
-  --name latency --kubelet-config kubelet.json
 ```
 
 **k3s:** in `/etc/rancher/k3s/config.yaml`, or as a `KubeletConfiguration`

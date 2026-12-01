@@ -50,10 +50,13 @@ pub enum ResolveError {
         #[label("unknown type")]
         span: Option<miette::SourceSpan>,
     },
-    /// Field offsets are overlapping or unaligned.
-    #[error("overlapping offsets or invalid alignment at offset {offset} of `{field}`")]
+    /// A field starts before the end of the field before it: the two overlap,
+    /// or the field is out of order. There is no alignment check.
+    #[error("offset {offset} of `{field}` starts before the preceding field ends")]
     #[diagnostic(code(ergo_sbe::resolve::invalid_offset))]
-    #[diagnostic(help("check explicit offset attributes for clashes"))]
+    #[diagnostic(help(
+        "check the explicit offset attributes: a field must start at or after the end of the field before it"
+    ))]
     InvalidOffset {
         /// The invalid offset.
         offset: usize,
@@ -62,8 +65,8 @@ pub enum ResolveError {
         /// Source document for miette span rendering.
         #[source_code]
         source_code: Option<miette::NamedSource<String>>,
-        /// Span pointing at the overlap.
-        #[label("overlap here")]
+        /// Span pointing at the field that starts too early.
+        #[label("starts too early here")]
         span: Option<miette::SourceSpan>,
     },
     /// A composite type definition is empty.

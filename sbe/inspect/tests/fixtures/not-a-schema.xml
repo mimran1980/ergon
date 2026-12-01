@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A well-formed XML file that is not an SBE schema: a directory load must
+     skip and list it, a direct load must fail naming it. -->
+<settings>
+    <colour>blue</colour>
+</settings>

@@ -4,6 +4,10 @@
 sbe/src/*.rs	pr	cargo test -p ergo-sbe --lib --all-features && cargo test -p ergo-sbe --doc --all-features
 sbe/tests/*.rs	pr	cargo test -p ergo-sbe --all-features
 sbe/benchmarks/tests/*.rs	pr	cargo test -p ergo-sbe-benchmarks
+sbe/inspect/src/*.rs	pr	cargo test -p ergo-sbe-inspect --lib --all-features && cargo test -p ergo-sbe-inspect --doc --all-features
+sbe/inspect/tests/*.rs	pr	cargo test -p ergo-sbe-inspect --all-features
+aeron-tools/src/*.rs	pr	cargo test -p ergo-aeron-tools --lib && cargo test -p ergo-aeron-tools --doc && cargo test -p ergo-aeron-tools --lib --no-default-features --features cli,tui && cargo test -p ergo-aeron-tools --doc --no-default-features --features cli,tui
+aeron-tools/tests/*.rs	pr	cargo test -p ergo-aeron-tools -- --test-threads=1 && cargo test -p ergo-aeron-tools --no-default-features --features cli,tui -- --test-threads=1
 sbe/benchmarks/benches/*.rs	benchmark	cargo bench -p ergo-sbe-benchmarks --no-run
 sbe/fuzz/fuzz_targets/*.rs	nightly-fuzz	cd sbe/fuzz && cargo +nightly fuzz run TARGET
 sbe/miri-fixtures/src/*.rs	nightly-miri	cargo +nightly miri test --manifest-path sbe/miri-fixtures/Cargo.toml
@@ -14,6 +18,8 @@ cluster-test-harness/src/*.rs	java-harness	cargo test -p ergo-aeron-cluster-test
 cluster-test-harness/tests/*.rs	java-harness	cargo test -p ergo-aeron-cluster-test-harness -- --test-threads=1
 tune/src/*.rs	pr	cargo test -p ergon-tune --all-features --lib -- --test-threads=1 && cargo test -p ergon-tune --all-features --doc
 tune/tests/*.rs	pr	cargo test -p ergon-tune --all-features -- --test-threads=1 && cargo test -p ergon-tune -- --test-threads=1
+cpus/src/*.rs	pr	cargo test -p ergo-cpus --lib -- --test-threads=1 && cargo test -p ergo-cpus --doc
+cpus/tests/*.rs	pr	cargo test -p ergo-cpus --tests -- --test-threads=1
 samples/exchange-example/src/*.rs	samples	cd samples/exchange-example && cargo test
 samples/exchange-example/tests/*.rs	samples	cd samples/exchange-example && cargo test
 samples/cluster-ha-orderbook/src/*.rs	samples	cd samples/cluster-ha-orderbook && cargo test --features test-harness

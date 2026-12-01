@@ -1,7 +1,7 @@
 # Try the public chart
 
 One throwaway kind cluster. It installs
-`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.5` with the
+`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6` with the
 hot-pod check's host mounts, applies the hot-pod admission policy, and
 prints what the plugin did.
 

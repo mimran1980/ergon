@@ -1,0 +1,20 @@
+ergo-aeron  [READ ONLY]  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms
+OK
+ Counters   Streams   Errors   Loss   Driver   Messages
+? help   / filter   Space pause   m mark   s sort   q quit
+stream 1001 session 77 aeron:ipc?term-length=65536 (publication)  4 read  skipped 0 bytes  dropped 0
+position   seen (UTC)             bytes   class   message   decoded                │ preview: match 1 of 2 (n, N)
+0          2025-11-29 07:06:40.25 108     Exact   Car       Exact Car { serialNumbe│      speed: 30
+160        2025-11-29 07:06:40.25 4       Unknown ?         Unknown(4) 0xcafe0001  │      mpg: 35.9
+320        2025-11-29 07:06:40.25 108     Exact   Car       Exact Car { serialNumbe│    [1]
+480        2025-11-29 07:06:40.25 108     Exact   Car       Exact Car { serialNumbe│      speed: 60
+                                                                                   │      mpg: 25.0
+                                                                                   │  performanceFigures: 1 entries
+                                                                                   │    [0]
+                                                                                   │      octaneRating: 95
+                                                                                   │      acceleration: 2 entries
+                                                                                   │        [0]
+ per message type ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+message                          count      per s    avg bytes
+?                                1          -        4
+Car                              3          -        108

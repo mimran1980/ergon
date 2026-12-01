@@ -12,7 +12,7 @@
 #   test/e2e.sh
 #
 # Needs: docker, bash. Fails (does not skip) if the Docker daemon has fewer
-# than 6 CPUs.
+# than 6 CPUs (12 where a core has two threads, see TPC below).
 #
 # Note on errexit: bash turns -e off for the body of a function invoked as an
 # `if` condition, so step functions must not rely on it. They use `must` for
@@ -23,6 +23,16 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 E2E="$ROOT/test/e2e"
 MANIFESTS="$E2E/manifests"
+
+# SMT. The plugin refuses an exclusive core that is not wholly the container's
+# (CheckCoreLayout), so a one-CPU opt-in pod cannot run where a core has two
+# threads. On such a host step 0 writes a kind config and manifests into GEN:
+# the kubelet reserves whole cores and allocates whole cores only
+# (full-pcpus-only), and every `cpu: "1"` becomes TPC CPUs, one core. Where a
+# core has one thread GEN is a plain copy and nothing changes.
+GEN=""
+TPC=1
+RESERVED="0,1"
 
 CLUSTER=ergon-nri-e2e
 NODE=${CLUSTER}-control-plane
@@ -46,7 +56,7 @@ kind() {
     docker run --rm --name "ergon-nri-kind-$$" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -v "$TOOLS_VOL":/tools:ro \
-        -v "$E2E":/e2e:ro \
+        -v "$GEN":/gen:ro \
         -w /tmp \
         --entrypoint /tools/kind \
         "$KIND_RUN_IMAGE" "$@"
@@ -117,6 +127,33 @@ alloc_val() { # node allocatable for our resource, as a plain decimal
 }
 
 alloc_is() { test "$(alloc_val)" = "$1"; }
+
+alloc_res() { # node allocatable of any extended resource, as a plain decimal
+    qty "$(kube get node "$NODE" -o go-template="{{index .status.allocatable \"$1\"}}" 2>/dev/null || echo 0)"
+}
+burst_alloc_is() { test "$(alloc_res ergon.io/shared-burst-cpus)" = "$1"; }
+
+plugin_ip() { kube get pods -n ergon-system -l app=ergon-shared-cpus -o jsonpath='{.items[0].status.podIP}' 2>/dev/null; }
+
+# plugin_metrics: the plugin's /metrics, fetched on the node (the image has no shell).
+plugin_metrics() { node_exec curl -s -m 3 "http://$(plugin_ip):9466/metrics" 2>/dev/null; }
+
+# plugin_mem: working set and peak of the plugin container in bytes, "ws=N peak=N".
+# The peak is cgroup v2 memory.peak where the kernel has it.
+plugin_mem() {
+    local cid ws peak dir
+    cid=$(node_exec crictl ps --name '^plugin$' -q 2>/dev/null | head -1)
+    [[ -n "$cid" ]] || { echo "ws=0 peak=0"; return 1; }
+    ws=$(node_exec crictl stats --id "$cid" -o json 2>/dev/null | tr -d '\n ' | grep -o '"workingSetBytes":{[^}]*}' | grep -o '"value":"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)
+    dir=$(node_exec sh -c "find /sys/fs/cgroup -type d -name '*$cid*' 2>/dev/null | head -1")
+    peak=$(node_exec sh -c "cat '$dir/memory.peak' 2>/dev/null" || true)
+    echo "ws=${ws:-0} peak=${peak:-0}"
+}
+
+evcount() { # evcount <pod> <reason>: Events of that reason on that pod
+    kube get events -n "$NS" --field-selector "involvedObject.name=$1,reason=$2" -o name 2>/dev/null | grep -c . || true
+}
+ev_ge() { test "$(evcount "$1" "$2")" -ge "$3"; }
 
 wait_allocatable() { # wait_allocatable <want> <seconds> <what>
     local want=$1 t=$2 what=$3 now
@@ -236,7 +273,7 @@ cleanup() {
     local rc=$?
     set +e
     say ""
-    say "########## step 19: cleanup ##########"
+    say "########## step 21: cleanup ##########"
     say "deleting everything this run created (script exit rc=$rc)..."
 
     if docker volume inspect "$TOOLS_VOL" >/dev/null 2>&1; then
@@ -282,6 +319,12 @@ cleanup() {
         fi
     done < <(docker images --format '{{.Repository}}:{{.Tag}}')
 
+    # The directory step 0 made with mktemp, nothing else.
+    if [[ -n "$GEN" && "$GEN" == /tmp/ergon-nri-e2e.* && -d "$GEN" ]]; then
+        say "  rm dir $GEN"
+        rm -r "$GEN"
+    fi
+
     say ""
     say "=== what is left ==="
     say "--- kind clusters ---"
@@ -308,6 +351,30 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# ---------------------------------------------------------------- diagnostics
+
+# diag <step>: what the node and every test pod look like, printed when a step
+# fails: the thread siblings of every CPU, the kubelet's CPU manager state, each
+# pod's cpuset and ergon env, any refusal text, and the plugin's recent log.
+diag() {
+    local p out
+    say "---- diag after step $1 ----"
+    say "thread siblings per CPU:"
+    node_exec sh -c 'for c in /sys/devices/system/cpu/cpu[0-9]*; do echo "${c##*/}: $(cat "$c/topology/thread_siblings_list")"; done' 2>&1 | sed 's/^/  /' || true
+    say "kubelet cpu_manager_state:"
+    node_exec cat /var/lib/kubelet/cpu_manager_state 2>&1 | sed 's/^/  /' || true
+    kube get pods -n "$NS" -o wide 2>&1 | sed 's/^/  /' || true
+    for p in $(kube get pods -n "$NS" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        say "  pod $p: phase=$(pod_phase "$p" "$NS") cpu=$(kube get pod "$p" -n "$NS" -o jsonpath='{.spec.containers[0].resources.requests.cpu}' 2>/dev/null)"
+        kube get pod "$p" -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' 2>/dev/null | sed 's/^/    waiting: /' || true
+        out=$(probe "$p" 2>/dev/null) || continue
+        say "    cpuset.cpus.effective=$(printf '%s\n' "$out" | kv cpuset.cpus.effective) E=$(printf '%s\n' "$out" | kv ERGON_ISOLATED_CPUS) S=$(printf '%s\n' "$out" | kv ERGON_SHARED_CPUS) cores=$(printf '%s\n' "$out" | kv ERGON_ISOLATED_CORES)"
+    done
+    say "plugin log (last 80 lines):"
+    plugin_logs | tail -80 | sed 's/^/  | /' || true
+    say "---- end diag ----"
+}
+
 # ---------------------------------------------------------------- results
 
 results=()
@@ -329,18 +396,61 @@ run_step() {
         results+=("step $n: FAIL  $name")
         say "step $n: FAIL"
         fails=$((fails + 1))
+        diag "$n" || true
     fi
 }
 
 # ================================================================ steps
 
+# daemon_siblings <cpu>: the thread_siblings_list of a CPU as the Docker daemon's kernel sees it.
+daemon_siblings() {
+    docker run --rm --entrypoint cat "$KIND_RUN_IMAGE" "/sys/devices/system/cpu/cpu$1/topology/thread_siblings_list" 2>/dev/null | tr -d '\r\n'
+}
+
+# write_generated: fill GEN with the kind config and the manifests for this
+# host's topology (see TPC above). Needs TPC and RESERVED.
+write_generated() {
+    local f line
+    mkdir -p "$GEN/manifests"
+    cp "$MANIFESTS"/* "$GEN/manifests/"
+    if (( TPC == 1 )); then
+        cp "$E2E/kind.yaml" "$GEN/kind.yaml"
+    else
+        while IFS= read -r line; do
+            case $line in
+            *"reservedSystemCPUs:"*) printf '        reservedSystemCPUs: "%s"\n' "$RESERVED" ;;
+            *"cpuManagerPolicy: static"*) printf '%s\n        cpuManagerPolicyOptions:\n          full-pcpus-only: "true"\n' "$line" ;;
+            *) printf '%s\n' "$line" ;;
+            esac
+        done <"$E2E/kind.yaml" >"$GEN/kind.yaml"
+        for f in "$GEN"/manifests/*; do
+            sed -i.orig "s/cpu: \"1\"\$/cpu: \"$TPC\"/" "$f"
+            rm -f "$f.orig"
+        done
+    fi
+    MANIFESTS="$GEN/manifests"
+}
+
 step_preflight() {
     step_failed=0
-    local ncpu
+    local ncpu sib0 sib1
     ncpu=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 0)
     say "docker daemon CPUs: $ncpu"
     check "at least 6 CPUs in the Docker daemon" test "$ncpu" -ge 6
     docker version --format 'docker server {{.Server.Version}}' || step_failed=1
+
+    sib0=$(daemon_siblings 0)
+    sib1=$(daemon_siblings 1)
+    TPC=$(printf '%s\n' "${sib0:-0}" | cpus_of | wc -l | tr -d ' ')
+    say "threads per core: $TPC (cpu0 siblings: ${sib0:-unreadable}, cpu1 siblings: ${sib1:-unreadable})"
+    check "1 or 2 threads per core (the pod sizes below are written for those)" test "$TPC" -le 2
+    if (( TPC > 1 )); then
+        RESERVED=$(printf '%s,%s\n' "$sib0" "${sib1:-1}" | cpus_of | uniq | paste -sd, -)
+        say "SMT: the kubelet reserves whole cores ($RESERVED), allocates whole cores only, and one-CPU pods ask for $TPC"
+        check "at least 12 CPUs in the Docker daemon on SMT (4 reserved, 8 for pods)" test "$ncpu" -ge 12
+    fi
+    GEN=$(mktemp -d /tmp/ergon-nri-e2e.XXXXXX) || return 1
+    write_generated || return 1
     return $step_failed
 }
 
@@ -373,7 +483,7 @@ step1_build_load() {
     say "== kind create cluster =="
     must kind create cluster \
         --name "$CLUSTER" \
-        --config /e2e/kind.yaml \
+        --config /gen/kind.yaml \
         --wait 180s || return 1
 
     say "== kind load images =="
@@ -726,10 +836,10 @@ step9_plugin_down() {
     local e0
     e0=$(cpus_of </tmp/e.txt | sed -n 1p)
     say "  forging pods that claim pod A's exclusive CPU $e0"
-    must sed "s/@@E0@@/$e0/g" "$MANIFESTS/forge-env.yaml.tmpl" >"$E2E/forge-env.yaml" || return 1
-    must sed "s/@@E0@@/$e0/g" "$MANIFESTS/forge-annotation.yaml.tmpl" >"$E2E/forge-annotation.yaml" || return 1
-    must docker cp "$E2E/forge-env.yaml" "$NODE:/root/forge-env.yaml" || return 1
-    must docker cp "$E2E/forge-annotation.yaml" "$NODE:/root/forge-annotation.yaml" || return 1
+    must sed "s/@@E0@@/$e0/g" "$MANIFESTS/forge-env.yaml.tmpl" >"$GEN/forge-env.yaml" || return 1
+    must sed "s/@@E0@@/$e0/g" "$MANIFESTS/forge-annotation.yaml.tmpl" >"$GEN/forge-annotation.yaml" || return 1
+    must docker cp "$GEN/forge-env.yaml" "$NODE:/root/forge-env.yaml" || return 1
+    must docker cp "$GEN/forge-annotation.yaml" "$NODE:/root/forge-annotation.yaml" || return 1
     kube apply -f /root/forge-env.yaml >/dev/null || true
     kube apply -f /root/forge-annotation.yaml >/dev/null || true
     must wait_phase forge-env "$NS" Running 90 || return 1
@@ -788,8 +898,8 @@ step10_plugin_back() {
         say "  $f: cpuset.cpus.effective=$eff (claimed $e0)"
         # cpus_of is a shell function, so these must not go through `bash -c`
         # (a subshell cannot see it and the check would pass without testing).
-        check "$f keeps only its own exclusive CPU (1 CPU)" \
-            test "$(printf '%s\n' "$eff" | cpus_of | wc -l)" -eq 1
+        check "$f keeps only its own exclusive CPUs ($TPC)" \
+            test "$(printf '%s\n' "$eff" | cpus_of | wc -l)" -eq "$TPC"
         check "$f was not widened onto pod A's CPU $e0" \
             test "$(printf '%s\n' "$eff" | cpus_of | grep -cx "$e0")" -eq 0
         check "$f holds no shared CPU" \
@@ -1079,6 +1189,381 @@ step18_outage_cycles() {
     return $step_failed
 }
 
+step19_burst() {
+    step_failed=0
+    local out iso shared eff burst milli msg got f
+    # Start clean: every earlier pod is dropped, so the node's exclusive CPUs
+    # and burst IDs are free.
+    kube delete pod --all -n "$NS" --wait=true --timeout=120s >/dev/null 2>&1 || true
+    kube delete pod refuse-ns -n default --ignore-not-found --wait=true >/dev/null 2>&1 || true
+
+    # 256 IDs for each of the 2 shared CPUs (sharedCpus 0,1), not a constant.
+    must wait_for 60 "burst allocatable 512" burst_alloc_is 512 || return 1
+    check "ergon.io/shared-burst-cpus allocatable = 512 (256 x 2 shared CPUs)" burst_alloc_is 512
+
+    # --- an accepted burst pod: the kubelet merges both device plugins' answers
+    must docker cp "$MANIFESTS/pod-burst.yaml" "$NODE:/root/pod-burst.yaml" || return 1
+    must kube apply -f /root/pod-burst.yaml || return 1
+    must wait_phase pod-burst "$NS" Running 90 || return 1
+    sleep 1
+    out=$(probe pod-burst) || { say "  FAIL: probe did not run"; return 1; }
+    printf '%s\n' "$out" | sed 's/^/  | /'
+    iso=$(printf '%s\n' "$out" | kv ERGON_ISOLATED_CPUS)
+    shared=$(printf '%s\n' "$out" | kv ERGON_SHARED_CPUS)
+    eff=$(printf '%s\n' "$out" | kv cpuset.cpus.effective)
+    milli=$(printf '%s\n' "$out" | kv ERGON_SHARED_MILLICPUS)
+    burst=$(kube exec pod-burst -n "$NS" -- printenv ERGON_SHARED_BURST_CPUS 2>/dev/null | tr -d '\r\n')
+    say "  E=$iso S=$shared eff=$eff milli=$milli burst=$burst"
+    printf '%s\n' "$eff" >/tmp/burst-eff.txt
+    check "ERGON_SHARED_MILLICPUS = 50 (the millicpu plugin's marker)" test "$milli" = "50"
+    check "ERGON_SHARED_BURST_CPUS = 2 (the burst plugin's marker, merged by the kubelet)" test "$burst" = "2"
+    check "ERGON_SHARED_CPUS = 0,1: as wide as the burst" test "$shared" = "0,1"
+    check "cpuset.cpus.effective = E union S" \
+        cmp -s <(printf '%s\n' "$eff" | cpus_of) <(printf '%s\n%s\n' "$iso" "$shared" | cpus_of)
+    check "the plugin saw both container annotations (millicpus=50 burst=2)" bash -c \
+        "docker exec $NODE kubectl --kubeconfig /etc/kubernetes/admin.conf logs -n ergon-system -l app=ergon-shared-cpus --tail=-1 | grep '\"msg\":\"create\"' | grep 'ergon-e2e/pod-burst' | grep -q '\"millicpus\":50,\"burst\":2'"
+    out=$(kube exec pod-burst -n "$NS" -- ergon-cpus show 2>/dev/null || true)
+    check "ergon-cpus show reports shared_burst_cpus 2" grep -q '"shared_burst_cpus": 2' <<<"$out"
+
+    # --- two refusals, with the typed text
+    for f in refuse-burst-below refuse-burst-wide; do
+        must docker cp "$MANIFESTS/$f.yaml" "$NODE:/root/$f.yaml" || return 1
+        must kube apply -f "/root/$f.yaml" || return 1
+    done
+    for f in refuse-burst-below refuse-burst-wide; do
+        wait_container_reason "$f" "$NS" CreateContainerError 60 || true
+        got=$(kube get pod "$f" -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || echo Missing)
+        msg=$(kube get pod "$f" -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' 2>/dev/null || true)
+        say "  $f: reason=$got"
+        say "    message: $msg"
+        check "$f is CreateContainerError" test "$got" = "CreateContainerError"
+        check "$f message comes from the plugin" bash -c "grep -q 'ergon-shared-cpus:' <<<\"$msg\""
+    done
+    msg=$(kube get pod refuse-burst-below -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' 2>/dev/null || true)
+    check "refuse-burst-below rule 10 text" bash -c "grep -q 'ergon.io/shared-burst-cpus 1 is below the 2 shared CPUs' <<<\"$msg\""
+    msg=$(kube get pod refuse-burst-wide -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' 2>/dev/null || true)
+    check "refuse-burst-wide rule 10 text" bash -c "grep -q \"ergon.io/shared-burst-cpus 3 is wider than this node's 2 shared CPUs\" <<<\"$msg\""
+
+    # --- plugin restart: Synchronize holds the burst container
+    local mem0 mem1 mem2
+    mem0=$(plugin_mem) || true
+    say "  plugin memory before the restarts: $mem0 (limit 67108864)"
+    must kube -n ergon-system delete pod -l app=ergon-shared-cpus --wait=true || return 1
+    must wait_for 120 "plugin pod Ready again" plugin_ready || return 1
+    sleep 8
+    out=$(probe pod-burst) || true
+    eff=$(printf '%s\n' "$out" | kv cpuset.cpus.effective)
+    say "  cpuset.cpus.effective after the plugin restart = $eff"
+    check "plugin restart: the burst container keeps its cpuset" cmp -s <(printf '%s\n' "$eff" | cpus_of) <(cpus_of </tmp/burst-eff.txt)
+    plugin_logs | grep '"msg":"sync"' | tail -2 | sed 's/^/  | /'
+    check "plugin restart: the sync log holds the container and leaves none unhandled" bash -c \
+        "docker exec $NODE kubectl --kubeconfig /etc/kubernetes/admin.conf logs -n ergon-system -l app=ergon-shared-cpus --tail=-1 | grep '\"msg\":\"sync\"' | grep '\"held\":1' | grep -q '\"unhandled\":0'"
+    check "plugin restart: ergon_shared_cpus_unhandled_total is 0" bash -c \
+        "grep -q '^ergon_shared_cpus_unhandled_total 0' <<<\"\$(docker exec $NODE curl -s -m 3 http://$(plugin_ip):9466/metrics)\""
+    must wait_for 60 "burst allocatable 512 after the plugin restart" burst_alloc_is 512 || true
+
+    # --- kubelet restart: both sockets re-register, the cpuset is re-widened
+    local reg0 reg1 upd0 upd1
+    reg0=$(plugin_logs | grep -c 'device plugin registered.*shared-burst-cpus' || true)
+    upd0=$(plugin_logs | grep -c 'ergon-e2e/pod-burst' || true)
+    restart_kubelet
+    say "waiting 30 s for the kubelet to re-write cpusets..."
+    sleep 30
+    must wait_for 60 "node Ready after kubelet restart" \
+        bash -c "docker exec $NODE kubectl --kubeconfig /etc/kubernetes/admin.conf get node $NODE -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -q True" || return 1
+    must wait_for 90 "burst allocatable 512 after the kubelet restart" burst_alloc_is 512 || true
+    check "kubelet restart: burst allocatable is 512 again (the socket was served again)" burst_alloc_is 512
+    reg1=$(plugin_logs | grep -c 'device plugin registered.*shared-burst-cpus' || true)
+    upd1=$(plugin_logs | grep -c 'ergon-e2e/pod-burst' || true)
+    say "  burst registrations in the log: $reg0 -> $reg1; log lines naming pod-burst: $upd0 -> $upd1"
+    check "kubelet restart: the burst resource registered again" test "$reg1" -gt "$reg0"
+    out=$(probe pod-burst) || true
+    eff=$(printf '%s\n' "$out" | kv cpuset.cpus.effective)
+    say "  cpuset.cpus.effective after the kubelet restart = $eff"
+    check "kubelet restart: the cpuset is E union S (both shared CPUs)" cmp -s <(printf '%s\n' "$eff" | cpus_of) <(cpus_of </tmp/burst-eff.txt)
+    mem1=$(plugin_mem) || true
+    say "  plugin memory after the kubelet restart: $mem1"
+    check "plugin container never restarted (no OOM at 64Mi)" test \
+        "$(kube get pods -n ergon-system -l app=ergon-shared-cpus -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')" = "0"
+    local ws=${mem1#ws=}
+    ws=${ws%% *}
+    check "plugin working set is under its 64Mi limit" test "${ws:-0}" -gt 0 -a "${ws:-0}" -lt 67108864
+
+    # --- ID exhaustion: the next burst pod stays Pending, never refused
+    drop_pods refuse-burst-below refuse-burst-wide
+    must docker cp "$MANIFESTS/burst-fill.yaml" "$NODE:/root/burst-fill.yaml" || return 1
+    must docker cp "$MANIFESTS/burst-next.yaml" "$NODE:/root/burst-next.yaml" || return 1
+    must kube apply -f /root/burst-fill.yaml || return 1
+    wait_container_reason burst-fill "$NS" CreateContainerError 60 || true
+    check "burst-fill (510 burst CPUs) is refused by the plugin (too wide)" \
+        test "$(kube get pod burst-fill -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)" = "CreateContainerError"
+    must kube apply -f /root/burst-next.yaml || return 1
+    sleep 10
+    check "burst-next is Pending: 2 + 510 of the 512 IDs are requested" test "$(pod_phase burst-next "$NS")" = "Pending"
+    out=$(kube describe pod burst-next -n "$NS" | grep -iE 'Insufficient|FailedScheduling' || true)
+    say "  | $out"
+    check "event says Insufficient ergon.io/shared-burst-cpus" bash -c "grep -qi 'Insufficient ergon.io/shared-burst-cpus' <<<\"$out\""
+    check "the plugin never saw burst-next (no refusal, no create)" bash -c \
+        "! docker exec $NODE kubectl --kubeconfig /etc/kubernetes/admin.conf logs -n ergon-system -l app=ergon-shared-cpus --tail=-1 | grep -q 'ergon-e2e/burst-next'"
+    drop_pods burst-fill burst-next
+    mem2=$(plugin_mem) || true
+    say "  plugin memory at the end of the burst step: $mem2 (limit 67108864)"
+    return $step_failed
+}
+
+has_token_volume() { # has_token_volume: does the plugin pod have a service-account token volume
+    local vols
+    vols=$(kube get pods -n ergon-system -l app=ergon-shared-cpus -o jsonpath='{.items[0].spec.volumes[*].name}' 2>/dev/null) || return 1
+    grep -q 'kube-api-access' <<<"$vols"
+}
+
+step20_events() {
+    step_failed=0
+    local logs n
+    kube delete pod --all -n "$NS" --wait=true --timeout=120s >/dev/null 2>&1 || true
+    must docker cp "$MANIFESTS/hot-enforce.yaml" "$NODE:/root/hot-enforce.yaml" || return 1
+    must docker cp "$MANIFESTS/hot-warn.yaml" "$NODE:/root/hot-warn.yaml" || return 1
+    must docker cp "$MANIFESTS/events-rbac.yaml" "$NODE:/root/events-rbac.yaml" || return 1
+    must docker cp "$MANIFESTS/configmap-warn.yaml" "$NODE:/root/configmap-warn.yaml" || return 1
+
+    # --- events off (the e2e DaemonSet default): no token, no Event
+    if has_token_volume; then
+        say "  FAIL: events off: the plugin pod has a service-account token volume"
+        step_failed=1
+    else
+        say "  ok:   events off: the plugin pod has no service-account token volume"
+    fi
+    must kube apply -f /root/hot-enforce.yaml || return 1
+    wait_container_reason hot-enforce "$NS" CreateContainerError 60 || true
+    check "events off: the hot pod is refused" \
+        test "$(kube get pod hot-enforce -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)" = "CreateContainerError"
+    say "  refusal: $(kube get pod hot-enforce -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' 2>/dev/null | head -c 300)"
+    sleep 5
+    check "events off: no ErgonSharedCpusRefused Event" test "$(evcount hot-enforce ErgonSharedCpusRefused)" -eq 0
+    drop_pods hot-enforce
+
+    # --- events on: service account, role, --events
+    must kube apply -f /root/events-rbac.yaml || return 1
+    must kube -n ergon-system patch ds ergon-shared-cpus --type=json -p '[
+      {"op":"add","path":"/spec/template/spec/serviceAccountName","value":"ergon-shared-cpus"},
+      {"op":"replace","path":"/spec/template/spec/automountServiceAccountToken","value":true},
+      {"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--events"},
+      {"op":"add","path":"/spec/template/spec/containers/0/env","value":[{"name":"NODE_NAME","valueFrom":{"fieldRef":{"fieldPath":"spec.nodeName"}}}]}]' >/dev/null || return 1
+    must kube rollout status ds/ergon-shared-cpus -n ergon-system --timeout=120s || return 1
+    must wait_for 120 "plugin pod Ready" plugin_ready || return 1
+    check "events on: the plugin pod has the service-account token volume" has_token_volume
+    must kube apply -f /root/hot-enforce.yaml || return 1
+    wait_container_reason hot-enforce "$NS" CreateContainerError 60 || true
+    must wait_for 30 "an ErgonSharedCpusRefused Event" ev_ge hot-enforce ErgonSharedCpusRefused 1 || true
+    sleep 8
+    n=$(evcount hot-enforce ErgonSharedCpusRefused)
+    say "  ErgonSharedCpusRefused Events on hot-enforce: $n"
+    check "enforce: exactly one ErgonSharedCpusRefused Event (kubelet retries are rate limited)" test "$n" -eq 1
+    kube get events -n "$NS" --field-selector involvedObject.name=hot-enforce,reason=ErgonSharedCpusRefused \
+        -o jsonpath='{.items[0].message}' 2>/dev/null | head -c 400 | sed 's/^/  | /' || true
+    echo
+    check "the Event carries the node contract text" bash -c \
+        "docker exec $NODE kubectl --kubeconfig /etc/kubernetes/admin.conf get events -n $NS --field-selector involvedObject.name=hot-enforce,reason=ErgonSharedCpusRefused -o jsonpath='{.items[0].message}' | grep -q 'node contract failed'"
+    drop_pods hot-enforce
+
+    # --- warn mode: the create goes on, an Event and a counter say so
+    must kube apply -f /root/configmap-warn.yaml || return 1
+    must kube rollout restart ds/ergon-shared-cpus -n ergon-system || return 1
+    must kube rollout status ds/ergon-shared-cpus -n ergon-system --timeout=120s || return 1
+    must wait_for 120 "plugin pod Ready" plugin_ready || return 1
+    must kube apply -f /root/hot-warn.yaml || return 1
+    must wait_phase hot-warn "$NS" Running 90 || return 1
+    check "warn: the hot pod is Running" test "$(pod_phase hot-warn "$NS")" = "Running"
+    must wait_for 30 "an ErgonSharedCpusWarned Event" ev_ge hot-warn ErgonSharedCpusWarned 1 || true
+    sleep 5
+    n=$(evcount hot-warn ErgonSharedCpusWarned)
+    say "  ErgonSharedCpusWarned Events on hot-warn: $n"
+    check "warn: exactly one ErgonSharedCpusWarned Event" test "$n" -eq 1
+    logs=$(plugin_metrics | grep ergon_shared_cpus_warned_total || true)
+    say "  | $logs"
+    check "warn: ergon_shared_cpus_warned_total{reason=node-contract} is 1" \
+        grep -qF 'ergon_shared_cpus_warned_total{reason="node-contract"} 1' <<<"$logs"
+    drop_pods hot-warn
+
+    # --- events off again: the original DaemonSet and ConfigMap
+    must kube delete ds ergon-shared-cpus -n ergon-system --wait=true || return 1
+    must kube apply -f /root/configmap.yaml || return 1
+    must kube apply -f /root/daemonset.yaml || return 1
+    must wait_for 120 "plugin pod Ready" plugin_ready || return 1
+    if has_token_volume; then
+        say "  FAIL: events off again: the plugin pod still has a service-account token volume"
+        step_failed=1
+    else
+        say "  ok:   events off again: the plugin pod has no service-account token volume"
+    fi
+    return $step_failed
+}
+
+has_text() { [[ $1 == *"$2"* ]]; }
+lacks_text() { [[ $1 != *"$2"* ]]; }
+
+# hot_refusal_text: delete hot-enforce, create it again, wait for the refusal
+# and print its message (the whole text the kubelet shows on the pod).
+hot_refusal_text() {
+    drop_pods hot-enforce
+    kube apply -f /root/hot-enforce.yaml >/dev/null || return 1
+    wait_container_reason hot-enforce "$NS" CreateContainerError 60 >/dev/null || return 1
+    kube get pod hot-enforce -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' 2>/dev/null
+}
+
+# plugin_with_config <file in MANIFESTS>: apply that ConfigMap and wait for
+# the restarted plugin.
+plugin_with_config() {
+    docker cp "$MANIFESTS/$1" "$NODE:/root/$1" || return 1
+    kube apply -f "/root/$1" || return 1
+    kube rollout restart ds/ergon-shared-cpus -n ergon-system || return 1
+    kube rollout status ds/ergon-shared-cpus -n ergon-system --timeout=120s || return 1
+    wait_for 120 "plugin pod Ready" plugin_ready
+}
+
+# step21_smt_contract: the node contract's two SMT rows. A hot-labelled pod is
+# refused by the plugin and the refusal text on the pod names the failed rows.
+# On SMT each row must fail when its input is wrong and pass when it is right,
+# so a gate that cannot fail is caught: sharedCpus is split, then whole cores;
+# full-pcpus-only is removed from the kubelet config, then put back. Without
+# SMT both rows are skipped and a refusal never names them. The kubelet file is
+# edited in place (cat >, same inode: the plugin pod's file mount follows the
+# inode, `sed -i` would leave it on the old one) and the plugin reads it on
+# every hot create, so the kubelet is not restarted. The wrapper restores the
+# kubelet file and the ConfigMap on every exit path of the body.
+KUBELET_CFG=/var/lib/kubelet/config.yaml
+KUBELET_CFG_ORIG=/root/kubelet-config.e2e-orig
+
+# second_core_cpu: the first CPU that is not a thread of CPU 0's core.
+second_core_cpu() {
+    local sib0 c n
+    sib0=$(daemon_siblings 0 | cpus_of)
+    n=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 0)
+    for ((c = 1; c < n; c++)); do
+        grep -qx "$c" <<<"$sib0" || { echo "$c"; return 0; }
+    done
+    return 1
+}
+
+# explain_text: `ergon-cpus explain` run in the plugin pod, with the plugin's own sources.
+explain_text() {
+    local pod
+    pod=$(kube -n ergon-system get pods -l app=ergon-shared-cpus -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) || return 1
+    kube -n ergon-system exec "$pod" -c plugin -- /ergon-cpus explain --config /etc/ergon-shared-cpus/config.yaml \
+        --kubelet-config /host/kubelet-config --kubelet-config-host-path /var/lib/kubelet/config.yaml \
+        --host-sys /host/sys --host-proc /host/proc 2>&1 || true
+}
+
+# step21_restore: put the kubelet file and the ConfigMap back, whatever the body did.
+step21_restore() {
+    local rc=0
+    drop_pods hot-enforce
+    node_exec rm -rf /tmp/fakeproc >/dev/null 2>&1 || true
+    node_exec sh -c "test ! -f $KUBELET_CFG_ORIG || cat $KUBELET_CFG_ORIG >$KUBELET_CFG" || rc=1
+    plugin_with_config configmap-e2e.yaml || rc=1
+    return $rc
+}
+
+step21_smt_contract() {
+    local rc=0
+    step21_body || rc=$?
+    if ! step21_restore; then
+        say "  FAIL: the kubelet file or the ConfigMap could not be restored"
+        step_failed=1
+        rc=1
+    fi
+    return $rc
+}
+
+step21_body() {
+    step_failed=0
+    local msg shared kc=$KUBELET_CFG other
+    kube delete pod --all -n "$NS" --wait=true --timeout=120s >/dev/null 2>&1 || true
+    must docker cp "$MANIFESTS/hot-enforce.yaml" "$NODE:/root/hot-enforce.yaml" || return 1
+
+    if (( TPC == 1 )); then
+        msg=$(hot_refusal_text) || { say "  FAIL: hot-enforce was not refused"; return 1; }
+        say "  refusal: $msg"
+        check "no SMT: the hot pod is refused by the node contract" has_text "$msg" "node contract failed"
+        check "no SMT: the refusal still lists exclusive-isolated, the row the pod fails" has_text "$msg" "exclusive-isolated"
+        check "no SMT: the refusal does not name smt-whole-cores (the row is SKIP)" lacks_text "$msg" "smt-whole-cores"
+        check "no SMT: the refusal does not name smt-full-pcpus-only (the row is SKIP)" lacks_text "$msg" "smt-full-pcpus-only"
+        msg=$(explain_text)
+        say "  explain: $msg"
+        check "no SMT: explain says SKIP smt-whole-cores" has_text "$msg" "SKIP smt-whole-cores"
+        check "no SMT: explain says SKIP smt-full-pcpus-only" has_text "$msg" "SKIP smt-full-pcpus-only"
+        drop_pods hot-enforce
+        return $step_failed
+    fi
+
+    # Two CPUs of two different cores (not 0 and 1 on a host that numbers
+    # siblings consecutively): not whole cores.
+    other=$(second_core_cpu) || { say "  FAIL: no CPU outside the core of CPU 0"; return 1; }
+    if [[ $other != 1 ]]; then
+        local split="$GEN/manifests/configmap-smt-split.yaml" sbody
+        sbody=$(<"$MANIFESTS/configmap-e2e.yaml")
+        printf '%s\n' "${sbody//sharedCpus: \"0,1\"/sharedCpus: \"0,$other\"}" >"$split"
+        must plugin_with_config configmap-smt-split.yaml || return 1
+    fi
+    msg=$(hot_refusal_text) || { say "  FAIL: hot-enforce was not refused"; return 1; }
+    say "  split sharedCpus 0,$other: $msg"
+    check "SMT, sharedCpus 0,$other split two cores: the refusal names smt-whole-cores" has_text "$msg" "smt-whole-cores"
+    check "SMT, sharedCpus 0,$other: the refusal gives the whole-core fix" has_text "$msg" "sharedCpus (plugin config)"
+
+    shared=$(daemon_siblings 0)
+    local whole="$GEN/manifests/configmap-smt-whole.yaml" body
+    body=$(<"$MANIFESTS/configmap-e2e.yaml")
+    printf '%s\n' "${body//sharedCpus: \"0,1\"/sharedCpus: \"$shared\"}" >"$whole"
+    must plugin_with_config configmap-smt-whole.yaml || return 1
+    msg=$(hot_refusal_text) || { say "  FAIL: hot-enforce was not refused"; return 1; }
+    say "  whole-core sharedCpus $shared, full-pcpus-only set: $msg"
+    check "SMT, sharedCpus $shared is one whole core: the refusal does not name smt-whole-cores" lacks_text "$msg" "smt-whole-cores"
+    check "SMT, full-pcpus-only set: the refusal does not name smt-full-pcpus-only" lacks_text "$msg" "smt-full-pcpus-only"
+    # The refusal still has to be there and still has to reach the rows after the SMT ones.
+    check "SMT, whole cores: the refusal still lists exclusive-isolated (not cut before it)" has_text "$msg" "exclusive-isolated"
+    msg=$(explain_text)
+    say "  explain, whole cores and full-pcpus-only set: $msg"
+    check "SMT, explain says PASS smt-whole-cores" has_text "$msg" "PASS smt-whole-cores"
+    check "SMT, explain says PASS smt-full-pcpus-only" has_text "$msg" "PASS smt-full-pcpus-only"
+    if has_text "$msg" "the kubelet argv (pid"; then
+        say "  the kubelet is visible in the plugin's host proc (explain read its argv)"
+    else
+        say "  the kubelet is not visible in the plugin's host proc here; the argv check below uses a fake proc tree"
+    fi
+
+    # A visible kubelet argv beats the file: explain, run on the node, reads a
+    # fake host proc whose kubelet turns the option off, over the real file
+    # that has it on.
+    must node_exec sh -c "mkdir -p /tmp/fakeproc/4242 && echo kubelet >/tmp/fakeproc/4242/comm && printf '/usr/bin/kubelet\\0--cpu-manager-policy-options=full-pcpus-only=false\\0' >/tmp/fakeproc/4242/cmdline" || return 1
+    msg=$(node_exec /opt/ergon/bin/ergon-cpus explain --shared "$shared" --kubelet-config "$kc" --host-sys /sys --host-proc /tmp/fakeproc 2>&1 || true)
+    say "  explain with a kubelet argv that turns the option off: $msg"
+    check "SMT, the kubelet argv beats the file: explain says FAIL smt-full-pcpus-only" has_text "$msg" "FAIL smt-full-pcpus-only"
+    check "SMT, the kubelet argv beats the file: the source is named" has_text "$msg" "kubelet argv"
+
+    must node_exec sh -c "cp $kc $KUBELET_CFG_ORIG && grep -v -e '^cpuManagerPolicyOptions:' -e 'full-pcpus-only' $KUBELET_CFG_ORIG >/root/kubelet-config.e2e-new && cat /root/kubelet-config.e2e-new >$kc" || return 1
+    check "the kubelet file no longer has full-pcpus-only" bash -c "! docker exec $NODE grep -q full-pcpus-only $kc"
+    msg=$(hot_refusal_text) || { say "  FAIL: hot-enforce was not refused"; return 1; }
+    say "  full-pcpus-only removed: $msg"
+    check "SMT, full-pcpus-only removed: the refusal names smt-full-pcpus-only" has_text "$msg" "smt-full-pcpus-only"
+    check "SMT, full-pcpus-only removed: the refusal says what to set (cpuManagerPolicyOptions)" has_text "$msg" "cpuManagerPolicyOptions"
+    check "SMT, full-pcpus-only removed: the refusal does not name smt-whole-cores" lacks_text "$msg" "smt-whole-cores"
+
+    must node_exec sh -c "cat $KUBELET_CFG_ORIG >$kc" || return 1
+    check "the kubelet file has full-pcpus-only again" bash -c "docker exec $NODE grep -q full-pcpus-only $kc"
+    msg=$(hot_refusal_text) || { say "  FAIL: hot-enforce was not refused"; return 1; }
+    say "  full-pcpus-only restored: $msg"
+    check "SMT, full-pcpus-only restored: the refusal does not name smt-full-pcpus-only" lacks_text "$msg" "smt-full-pcpus-only"
+    # Not vacuous: an empty or unrelated create error must not pass. The refusal
+    # is still the node contract's and still lists the row the pod fails, and
+    # explain shows the row passing.
+    check "SMT, full-pcpus-only restored: the refusal is the node contract's" has_text "$msg" "node contract failed"
+    check "SMT, full-pcpus-only restored: the refusal still lists exclusive-isolated" has_text "$msg" "exclusive-isolated"
+    msg=$(explain_text)
+    check "SMT, full-pcpus-only restored: explain says PASS smt-full-pcpus-only" has_text "$msg" "PASS smt-full-pcpus-only"
+    drop_pods hot-enforce
+    return $step_failed
+}
+
 # kube_in is used by step 14: pipe a host file into kubectl on the node.
 kube_in() {
     local file=$1
@@ -1115,6 +1600,9 @@ run_step 15 "opt-out keeps the whole cpuset" step15_opt_out
 run_step 16 "annotation fallback" step16_fallback
 run_step 17 "capacity: oversubscription 50 = 100000" step17_capacity
 run_step 18 "plugin outages: detect, NotReady, recover (timed)" step18_outage_cycles
+run_step 19 "burst: two device plugins, refusals, restarts, IDs, memory" step19_burst
+run_step 20 "events: off, enforce, warn, token follows the setting" step20_events
+run_step 21 "SMT node contract: whole cores and full-pcpus-only (SKIP without SMT)" step21_smt_contract
 
 say ""
 say "================ summary ================"

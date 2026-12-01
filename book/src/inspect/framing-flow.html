@@ -1,0 +1,17 @@
+<div class="ergon-diagram dg-inspect-framing" role="figure" tabindex="0" aria-label="How a framing is chosen: the learnt one first, then every framing scored in a fixed order">
+<style>
+.dg-inspect-framing{overflow-x:auto;margin:1.5em 0;padding:16px;background:#FAFAF7;color:#17181C;border:1px solid #C9CBD2;border-radius:8px;font-family:'Open Sans',sans-serif;font-size:15px;line-height:22px}
+.dg-inspect-framing .dg-row{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 10px 0;align-items:center}
+.dg-inspect-framing .dg-box{padding:6px 10px;background:#FFFFFF;border:1px solid #C9CBD2;border-radius:6px}
+.dg-inspect-framing .dg-try{background:#E6EEF8}
+.dg-inspect-framing .dg-late{background:#F4ECDD}
+.dg-inspect-framing .dg-arrow{color:#4A4D55;font-weight:700}
+.dg-inspect-framing .dg-note{color:#4A4D55;font-size:13px}
+.dg-inspect-framing code{font-size:0.9em;color:inherit;background:none;padding:0;border:0}
+</style>
+<div class="dg-row"><span class="dg-box">The framing that won last time</span><span class="dg-arrow">&rarr;</span><span class="dg-box">explains every byte?</span><span class="dg-arrow">&rarr;</span><span class="dg-box">yes: keep it, try nothing else</span></div>
+<div class="dg-row"><span class="dg-note">no, or none learnt yet: score every framing, in table order</span></div>
+<div class="dg-row"><span class="dg-box dg-try"><code>single</code></span><span class="dg-box dg-try"><code>back-to-back</code></span><span class="dg-box dg-try"><code>length-prefix</code> &times;8</span><span class="dg-box dg-try"><code>sofh</code> &times;2</span><span class="dg-box dg-try"><code>aeron-frame</code></span></div>
+<div class="dg-row"><span class="dg-note">only while the best still leaves bytes unexplained, and no container framing tiles the whole buffer with an <code>Exact</code> message:</span><span class="dg-box dg-late"><code>skip-then</code> 1 to 64 bytes</span><span class="dg-box dg-late"><code>scan</code></span></div>
+<div class="dg-row"><span class="dg-box">Score: more bytes in <code>Exact</code>, complete messages; then fewer unexplained bytes; then fewer records with evidence against; then the earlier row</span><span class="dg-arrow">&rarr;</span><span class="dg-box">one best: its records; a tie: <code>Ambiguous</code></span></div>
+</div>

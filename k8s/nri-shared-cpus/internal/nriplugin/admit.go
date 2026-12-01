@@ -63,6 +63,10 @@ func refuse(rule int, reason, format string, args ...any) *Refusal {
 type Decision struct {
 	// Milli is the millicpus asked for.
 	Milli int
+	// Burst is how many shared CPUs the container may spread over, in whole
+	// CPUs, or 0 when it asked for none. Need is max(assign.Need(Milli),
+	// Burst); the load table counts Milli only.
+	Burst int
 	// Source is "resource" (device plugin annotation) or "annotation"
 	// (the cpu-shared.ergon.io/<container> fallback).
 	Source string
@@ -119,6 +123,9 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 	devAnn, fromDevice := r.Annotations[names.MilliAnnotation]
 	podAnn, fromPod := r.PodAnnotations[names.OptInPrefix+r.Container]
 	envMilli, envSet := r.Env[names.EnvMilli]
+	devBurst, burstFromDevice := r.Annotations[names.BurstAnnotation]
+	podBurst, burstFromPod := r.PodAnnotations[names.OptInBurstPrefix+r.Container]
+	envBurst, envBurstSet := r.Env[names.EnvBurst]
 	switch {
 	case fromDevice:
 		m, err := parseMilli(devAnn)
@@ -126,8 +133,18 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 			return nil, refuse(0, "bad-annotation", "container annotation %s: %v", names.MilliAnnotation, err)
 		}
 		d.Milli, d.Source = m, "resource"
+		if burstFromDevice {
+			b, err := parseBurst(devBurst)
+			if err != nil {
+				return nil, refuse(0, "bad-annotation", "container annotation %s: %v", names.BurstAnnotation, err)
+			}
+			d.Burst = b
+		}
 		if fromPod {
 			d.Warnings = append(d.Warnings, fmt.Sprintf("pod annotation %s%s ignored: the resource %s wins", names.OptInPrefix, r.Container, names.Resource))
+		}
+		if burstFromPod {
+			d.Warnings = append(d.Warnings, fmt.Sprintf("pod annotation %s%s ignored: only the resource %s sets the burst here", names.OptInBurstPrefix, r.Container, names.ResourceBurst))
 		}
 		if envSet && envMilli != devAnn {
 			d.Warnings = append(d.Warnings, fmt.Sprintf("pod env %s=%q replaced by %s", names.EnvMilli, envMilli, devAnn))
@@ -138,6 +155,17 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 			return nil, refuse(0, "bad-annotation", "pod annotation %s%s: %v", names.OptInPrefix, r.Container, err)
 		}
 		d.Milli, d.Source = m, "annotation"
+		if burstFromDevice {
+			return nil, refuse(10, "burst-without-request", "%s is a resource, but the millicpu request came from the pod annotation %s%s: request %s too, or set the burst with the pod annotation %s%s",
+				names.ResourceBurst, names.OptInPrefix, r.Container, names.Resource, names.OptInBurstPrefix, r.Container)
+		}
+		if burstFromPod {
+			b, err := parseBurst(podBurst)
+			if err != nil {
+				return nil, refuse(0, "bad-annotation", "pod annotation %s%s: %v", names.OptInBurstPrefix, r.Container, err)
+			}
+			d.Burst = b
+		}
 		// The pod may set EnvMilli itself here: then ergon-cpus refuses to
 		// run when this plugin did not set the container up (fail closed).
 		if envSet && envMilli != podAnn {
@@ -145,8 +173,14 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 		}
 	case fromPod:
 		return nil, refuse(0, "annotation-off", "pod annotation %s%s: the annotation opt-in is off on this node; request %s", names.OptInPrefix, r.Container, names.Resource)
-	case envSet:
-		return nil, refuse(7, "env-by-hand", "%s is set by hand; request %s (the device plugin annotation is missing; containerd >= 2.0 is needed)", names.EnvMilli, names.Resource)
+	case burstFromDevice || burstFromPod:
+		return nil, refuseBurstWithoutRequest()
+	case envSet || envBurstSet:
+		name, resource := names.EnvMilli, names.Resource
+		if !envSet {
+			name, resource = names.EnvBurst, names.ResourceBurst
+		}
+		return nil, refuse(7, "env-by-hand", "%s is set by hand; request %s (the device plugin annotation is missing; containerd >= 2.0 is needed)", name, resource)
 	default:
 		// No shared-CPU opt-in. The latency-pod grants (rlimits, seccomp,
 		// NUMA, ptp, hugepages, cpu-partition, cpuqos) are opt-in
@@ -181,6 +215,14 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 		return d, nil
 	}
 
+	if envBurstSet {
+		if d.Burst == 0 {
+			return nil, refuse(7, "env-by-hand", "%s is set by hand; request %s (the device plugin annotation is missing; containerd >= 2.0 is needed)", names.EnvBurst, names.ResourceBurst)
+		}
+		if envBurst != strconv.Itoa(d.Burst) {
+			d.Warnings = append(d.Warnings, fmt.Sprintf("pod env %s=%q replaced by %d", names.EnvBurst, envBurst, d.Burst))
+		}
+	}
 	// Rule 1.
 	if !cfg.NamespaceAllowed(r.Namespace) {
 		return nil, refuse(1, "namespace", "namespace %s may not use shared CPUs", r.Namespace)
@@ -209,8 +251,21 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 	if both := e.Intersection(cfg.Shared); !both.IsEmpty() {
 		return nil, refuse(5, "overlap", "CPU %s is both exclusive and shared: sharedCpus must be inside reservedSystemCPUs", both)
 	}
-	// Rule 6.
+	// Rule 10: the burst. It comes before rule 6, so a burst that is too wide
+	// is told so, not blamed on the request.
 	d.Need = assign.Need(d.Milli)
+	if d.Burst > 0 {
+		if d.Burst < d.Need {
+			return nil, refuse(10, "burst-below-request", "%s %d is below the %d shared CPUs that %s %d needs: set the burst to at least %d, or drop %s",
+				names.ResourceBurst, d.Burst, d.Need, names.Resource, d.Milli, d.Need, names.ResourceBurst)
+		}
+		if d.Burst > cfg.Shared.Len() {
+			return nil, refuse(10, "burst-too-wide", "%s %d is wider than this node's %d shared CPUs (%s): set it to at most %d, or drop %s",
+				names.ResourceBurst, d.Burst, cfg.Shared.Len(), cfg.Shared, cfg.Shared.Len(), names.ResourceBurst)
+		}
+		d.Need = d.Burst
+	}
+	// Rule 6.
 	if d.Need > cfg.Shared.Len() {
 		return nil, refuse(6, "too-many", "%d millicpus need %d shared CPUs; this node has %d", d.Milli, d.Need, cfg.Shared.Len())
 	}
@@ -244,6 +299,23 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 	}
 	d.Grants = g
 	return d, nil
+}
+
+// refuseBurstWithoutRequest is the rule 10 refusal for a burst that has no
+// millicpu request from the same source to ride on.
+func refuseBurstWithoutRequest() *Refusal {
+	return refuse(10, "burst-without-request", "%s is set without %s: request both (the burst is how many shared CPUs the container may spread over, the request is what the node reserves), or drop the burst",
+		names.ResourceBurst, names.Resource)
+}
+
+// parseBurst reads a burst in whole CPUs: a canonical integer in
+// 1..config.MaxBurstCPUs. Admission bounds it by the node's shared CPUs.
+func parseBurst(s string) (int, error) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > config.MaxBurstCPUs || strconv.Itoa(n) != s {
+		return 0, fmt.Errorf("%q is not a whole number of CPUs in 1..%d", s, config.MaxBurstCPUs)
+	}
+	return n, nil
 }
 
 func parseMilli(s string) (int, error) {

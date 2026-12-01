@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Burst: the node reserves 50 millicpus, the cpuset spreads over both shared CPUs
+# (0 and 1 on the e2e node). Expected: ERGON_SHARED_CPUS=0,1,
+# ERGON_SHARED_MILLICPUS=50 and ERGON_SHARED_BURST_CPUS=2.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-burst
+  namespace: ergon-e2e
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "50"
+          ergon.io/shared-burst-cpus: "2"
+        limits:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "50"
+          ergon.io/shared-burst-cpus: "2"

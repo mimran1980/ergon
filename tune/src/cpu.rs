@@ -440,9 +440,7 @@ impl T8<'_> {
     fn sibling(&mut self, cpu: u32, s: u32) {
         self.smt = true;
         let roles = self.cpus.roles(s);
-        let busy = roles
-            .iter()
-            .any(|r| r.spins() || matches!(r, Role::Conductor | Role::EalLcore));
+        let busy = busy_on(self.cpus, s);
         let (me, them) = (self.cpus.describe(cpu), self.cpus.describe(s));
         if busy {
             let pair = (cpu.min(s), cpu.max(s));
@@ -552,17 +550,24 @@ pub fn t8_smt_siblings(host: &Host, cpus: &HotSet) -> Vec<Finding> {
     t8.out
 }
 
+/// Whether a busy thread runs on `cpu`: a spinning role, the conductor or an
+/// EAL lcore. T8 and T26 warn when two share a core.
+pub fn busy_on(cpus: &HotSet, cpu: u32) -> bool {
+    cpus.roles(cpu)
+        .iter()
+        .any(|r| r.spins() || matches!(r, Role::Conductor | Role::EalLcore))
+}
+
 /// an `io_uring` SQPOLL thread on its loop's SMT sibling: the one-core layout
 /// an `io_uring` loop can use. Its cost against a core of its own is T10's figure.
-fn sqpoll_with_loop(cpus: &HotSet, a: u32, b: u32) -> bool {
+pub fn sqpoll_with_loop(cpus: &HotSet, a: u32, b: u32) -> bool {
     let (ra, rb) = (cpus.roles(a), cpus.roles(b));
     (ra.contains(&Role::Loop) && rb.contains(&Role::SqPoll) && !rb.contains(&Role::Loop))
         || (rb.contains(&Role::Loop) && ra.contains(&Role::SqPoll) && !ra.contains(&Role::Loop))
 }
 
 const T10_EVIDENCE: &str = "AWS instance-optimize-cpu and instance-specify-cpu-options (CpuOptions ThreadsPerCore); \
-     kernel-parameters.txt (nosmt); ABI/testing/sysfs-devices-system-cpu (smt/active, smt/control); \
-     Azure compute-optimized Fasv6/Falsv6/Famsv6 and general-purpose Dpsv6/Dplsv6 (no SMT)";
+     kernel-parameters.txt (nosmt); ABI/testing/sysfs-devices-system-cpu (smt/active, smt/control)";
 
 /// Whether SMT (hyperthreading) is active on the host: `smt/active`, or any
 /// `thread_siblings_list` with more than one CPU when that file is missing.
@@ -643,8 +648,8 @@ pub fn t10_smt_on(host: &Host) -> Finding {
              or Graviton). Self-managed: \
              boot with `nosmt` (`nosmt=force` cannot be undone at runtime), or `echo off > \
              /sys/devices/system/cpu/smt/control` before the kubelet starts, then delete its \
-             cpu_manager_state so it re-pins. Azure: a size without SMT (Fasv6, Falsv6, Famsv6, \
-             Dpsv6, Dplsv6: one vCPU is one physical core)"
+             cpu_manager_state so it re-pins. Or an instance type without SMT: \
+             one vCPU is one physical core"
                 .to_owned(),
         ),
         Err(e) => Finding::unknown(

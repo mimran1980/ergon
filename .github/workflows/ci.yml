@@ -75,13 +75,22 @@ jobs:
           components: rustfmt, clippy
 
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness -- -D warnings
+      # ergo-aeron-tools is linted in both of its forms below: a workspace
+      # `--all-features` run turns on its `static` feature and so never lints
+      # the dynamic build. Both build Aeron's C sources with CMake and
+      # the runner's C compiler, as ergo-aeron-cluster's clippy does; no Java.
+      - run: cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- -D warnings
+      - run: cargo clippy -p ergo-aeron-tools --all-targets -- -D warnings
+      - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui -- -D warnings
       - run: cargo clippy -p ergo-aeron-cluster --all-targets -- -D warnings
       # rusteron's bundled Aeron and the aeron submodule pin are one release.
       # The check runs cargo metadata offline, which needs every platform's
       # crates (clippy fetches only this host's), so fetch them all first.
       - run: cargo fetch --locked
       - run: ./scripts/check-aeron-version.sh
+      # Reads cargo metadata of every workspace (manifests only), no build.
+      - run: bash scripts/tests/test-rusteron-static.sh
+      - run: ./scripts/check-rusteron-static.sh
       - run: cargo check --manifest-path sbe/fuzz/Cargo.toml --bins
       - run: cargo test --manifest-path sbe/miri-fixtures/Cargo.toml
       - run: RUSTDOCFLAGS='-D warnings' cargo doc -p ergo-sbe --all-features --no-deps
@@ -275,7 +284,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
       - name: Pre-build exchange-example (generates code before fmt)
         run: cd samples/exchange-example && cargo check
@@ -325,7 +334,7 @@ jobs:
           toolchain: "1.99.0"
 
       - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
       - run: cargo build --release --workspace --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness
       - run: cargo build --release -p ergo-aeron-cluster
@@ -345,7 +354,7 @@ jobs:
           toolchain: "1.99.0"
 
       - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
       - run: cargo bench -p ergo-sbe-benchmarks --no-run
       - run: cargo bench -p ergo-aeron-cluster --no-run

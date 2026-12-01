@@ -1,0 +1,74 @@
+[package]
+name = "ergo-aeron-tools"
+description = "Read an Aeron media driver's counters, streams, errors and loss without a client, or join a stream through a guarded embedded driver: a front-end-free core, a command line and a terminal UI (ergo-aeron)"
+keywords = ["aeron", "monitoring", "tui", "counters", "low-latency"]
+categories = ["command-line-utilities", "development-tools::debugging"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+# Not published until the owner has used it (spec decision D1).
+publish = false
+
+[features]
+default = ["cli", "tui", "static"]
+# The `ergo-aeron` subcommands (one per tab).
+cli = ["dep:clap", "dep:ctrlc"]
+# The terminal UI `ergo-aeron` opens with no subcommand.
+tui = ["cli", "dep:ratatui"]
+# Aeron's C is linked into the binary, so `ergo-aeron` runs from wherever it is
+# copied, with no libaeron beside it (the workspace rule, `check-rusteron-static.sh`).
+# Builds Aeron's static library from source (CMake and a C compiler; no Java).
+# `default-features = false` links it dynamically instead, via rpath to the
+# build tree's libaeron.
+static = ["rusteron-client/static", "rusteron-media-driver/static"]
+# Schemas from an HTTPS URL as well as files and directories.
+http = ["ergo-sbe-inspect/http"]
+# Test seams on the embedded viewer (`Viewer::pretend_channel_status`). Never
+# on in a build of the binary or the library: only the crate's own tests enable
+# it, through the dev-dependency on itself below.
+test-seams = []
+
+[[bin]]
+name = "ergo-aeron"
+path = "src/bin/ergo-aeron.rs"
+required-features = ["cli"]
+
+[dependencies]
+# Attached mode reads the CnC file only (counters, error log, loss report,
+# metadata): no client is started, so the driver gains no client and no
+# subscriber. Embedded mode (`--embedded`) starts a client on its own driver.
+rusteron-client = { workspace = true }
+# Embedded mode's own media driver (spec 8.7), in a directory of its own.
+rusteron-media-driver = { workspace = true }
+# Decodes the Messages tab's payloads with the schemas given at start.
+ergo-sbe-inspect = { path = "../sbe/inspect", default-features = false }
+# The preview pane's search (spec 8.6: regex in the preview).
+regex = "1.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+clap = { version = "4.6", features = ["derive"], optional = true }
+# Its crossterm backend (re-exported as `ratatui::crossterm`) reads the keys.
+ratatui = { version = "0.30.2", optional = true }
+# The command line stops an embedded driver cleanly on SIGINT, SIGTERM and
+# SIGHUP, so its directory is removed.
+ctrlc = { version = "3.5", features = ["termination"], optional = true }
+
+[dev-dependencies]
+# The crate's own tests turn its test seams on (Cargo builds the crate once
+# with the dev-dependency's features for `cargo test`; a plain build has none).
+ergo-aeron-tools = { path = ".", default-features = false, features = ["test-seams"] }
+proptest = "=1.12.0"
+# The terminal tests draw on ratatui's test backend; the command-line tests
+# parse with clap. Dev-only, so the core's tree (T20) stays free of both.
+ratatui = "0.30.2"
+clap = { version = "4.6", features = ["derive"] }
+# A driver for the tests and the `fixture_driver` example.
+rusteron-media-driver = { workspace = true, features = ["static"] }
+
+[lints]
+workspace = true

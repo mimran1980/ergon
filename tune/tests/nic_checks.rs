@@ -1,4 +1,4 @@
-//! The NIC checks N1-N4 against fixture trees, with a stand-in for the
+//! The NIC checks N1-N5 against fixture trees, with a stand-in for the
 //! kernel's ethtool answers, and the cache that keeps those answers until
 //! the interface resets.
 #![cfg(feature = "nic")]
@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use common::{azure, c7i_tuned, c9g_tuned, debian_default, pod};
 use ergon_tune::{
-    Coalesce, Ethtool, EthtoolCache, EthtoolError, Finding, Host, Netlink, Rings, Severity, Status,
-    n1_adaptive_rx, n2_deferred_irqs, n3_azure_vf, n4_rx_ring,
+    Coalesce, Ethtool, EthtoolCache, EthtoolError, Finding, Host, HotSet, Netlink, Rings, Role,
+    Severity, Status, n1_adaptive_rx, n2_deferred_irqs, n3_azure_vf, n4_rx_ring, n5_irq_headroom,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -311,17 +311,18 @@ fn n3_checks_azure_interfaces_for_a_vf_that_is_up() -> R {
         assert!(v.is_warning(), "{i}: {v:?}");
         assert!(v.message.contains(why), "{}", v.message);
         assert!(v.message.contains("synthetic VMBus path"), "{}", v.message);
-        // The command Azure documents, with the arguments it needs, and
-        // its precondition (manage-accelerated-networking).
+        // The node-level fix, without any provider's command.
         assert!(
-            v.message.contains(
-                "az network nic update --name <NIC> --resource-group <resource group> \
-                 --accelerated-networking true"
-            ),
+            v.message.contains("SR-IOV / accelerated networking"),
             "{}",
             v.message
         );
-        assert!(v.message.contains("deallocate"), "{}", v.message);
+        assert!(
+            v.message.contains("the provider's console or API"),
+            "{}",
+            v.message
+        );
+        assert!(v.message.contains("with the VM stopped"), "{}", v.message);
     }
     // Only `up` is up: a VF whose link is below it is not carrying traffic.
     for state in ["lowerlayerdown", "dormant", "notpresent"] {
@@ -411,5 +412,101 @@ fn the_netlink_client_answers_only_for_the_running_linux_host() -> R {
     if !cfg!(target_os = "linux") {
         assert_eq!(n.coalesce(&Host::system(), 1), Err(EthtoolError::NotLinux));
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- N5
+
+#[test]
+fn n5_warns_when_adaptive_is_off_and_irqs_share_a_hot_cpu() -> R {
+    // c7i_tuned: ens6's IRQs on CPU 0; put the loop there too.
+    let f = c7i_tuned("n5-hot")?;
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Ok(adaptive(false)));
+    });
+    let hot = HotSet::new().with(0, Role::Loop);
+    let v = n5_irq_headroom(&f.host(), "ens6", &mut cache, &hot);
+    assert_eq!(v.id, "N5");
+    assert!(v.is_finding(), "{v}");
+    // x86: information (the placement was measured on Graviton).
+    assert_eq!(v.severity, Severity::Info, "{v}");
+    for part in [
+        "adaptive RX is off",
+        "CPU 0 (loop)",
+        "spare core",
+        "adaptive-rx on",
+        "re-pin after every ENA reset",
+        "node",
+        "never the pod's",
+    ] {
+        assert!(v.message.contains(part), "{part:?} not in {v}");
+    }
+    Ok(())
+}
+
+#[test]
+fn n5_warns_on_graviton_with_higher_severity() -> R {
+    // c9g_tuned: ens6's IRQs on CPU 0; loop there too.
+    let f = c9g_tuned("n5-graviton")?;
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Ok(adaptive(false)));
+    });
+    let hot = HotSet::new().with(0, Role::Loop);
+    let v = n5_irq_headroom(&f.host(), "ens6", &mut cache, &hot);
+    assert_eq!((v.id, v.severity), ("N5", Severity::Warn), "{v}");
+    assert!(v.is_warning(), "{v}");
+    Ok(())
+}
+
+#[test]
+fn n5_is_ok_when_irqs_are_off_the_hot_cpus_or_moderation_is_on() -> R {
+    let f = c7i_tuned("n5-ok")?;
+    // Loop on CPU 2, IRQs on CPU 0: off the hot CPUs.
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Ok(adaptive(false)));
+    });
+    let hot = HotSet::new().with(2, Role::Loop);
+    let v = n5_irq_headroom(&f.host(), "ens6", &mut cache, &hot);
+    assert_eq!(v.status, Status::Ok, "{v}");
+    assert!(v.message.contains("off the hot CPUs"), "{v}");
+    // Moderation on: N1's concern, not N5's.
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Ok(adaptive(true)));
+    });
+    let v = n5_irq_headroom(&f.host(), "ens6", &mut cache, &hot);
+    assert_eq!(v.status, Status::Ok, "{v}");
+    assert!(v.message.contains("adaptive RX is on"), "{v}");
+    Ok(())
+}
+
+#[test]
+fn n5_is_ok_for_other_drivers_and_unknown_without_an_answer() -> R {
+    let a = azure("n5-azure")?;
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Ok(adaptive(false)));
+    });
+    let hot = HotSet::new().with(0, Role::Loop);
+    let v = n5_irq_headroom(&a.host(), "eth1", &mut cache, &hot);
+    assert_eq!(v.status, Status::Ok, "{v}");
+    assert!(v.message.contains("hv_netvsc"), "{v}");
+    let f = c7i_tuned("n5-timeout")?;
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Err(EthtoolError::Kernel(EOPNOTSUPP)));
+    });
+    let v = n5_irq_headroom(&f.host(), "ens6", &mut cache, &hot);
+    assert_eq!(v.status, Status::Ok, "{v}");
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Err(EthtoolError::Kernel(ENODEV)));
+    });
+    assert!(n5_irq_headroom(&f.host(), "ens6", &mut cache, &hot).is_unknown());
+    Ok(())
+}
+
+#[test]
+fn n5_is_unknown_without_a_device() -> R {
+    let p = pod("n5-pod")?;
+    let mut cache = cache_with(|_| {});
+    let hot = HotSet::new().with(0, Role::Loop);
+    assert!(n5_irq_headroom(&p.host(), "eth0", &mut cache, &hot).is_unknown());
     Ok(())
 }

@@ -18,6 +18,21 @@
 The EKS lane is verified for 0.1.2; 0.1.3 to 0.1.5 leave CPU placement unchanged. Do not invent the figures of
 any benchmark row still open below.
 
+## Next release (0.1.6)
+
+Prepared with ergon 0.1.42; **publish pending**. Nothing in this section is evidence of a publish: no image or
+chart 0.1.6 has been pushed, so it has no digest, no `--version` output and no pulled-image check. The table
+above stays 0.1.5's until the publish run (section 6, steps 4 and 5) is done.
+
+| what | value |
+|---|---|
+| prepared in the tree | `Chart.yaml` `version` and `appVersion` `0.1.6`, the chart's default image tag `0.1.6`, the install commands in the README, the chart README, the book and `examples/try`, and the chart render test, which pins chart and image 0.1.6 |
+| changed since 0.1.5 | the `ergon.io/shared-burst-cpus` resource (a pod reserves little and spreads over more shared CPUs; a second device plugin socket registers it). Hot-pod refusals are one line with every failed node check in fix order, and `ergon-cpus explain` runs every hot-node check on a node with PASS, FAIL or SKIP, what was observed, what was expected and the fix. Kubernetes Events (`ErgonSharedCpusRefused`, `ErgonSharedCpusWarned`) on a refused hot pod (chart `events.enabled`, default on, renders `--events`; an older image has no `--events`) and `hotContract.mode` `enforce` or `warn`. SMT-aware node-contract rows `smt-whole-cores` and `smt-full-pcpus-only`, SKIP without SMT, which read the kubelet's argv, `/configz` and its file with drop-ins; the chart passes the host paths of the kubelet file and drop-in directory as `--kubelet-config-host-path` and `--kubelet-config-dir-host-path`. A guide to the `ergon-tune` checks in the book, in the order to tune a node before the plugin goes on it |
+| not done | the publish run, the digests, `--version` on amd64 and arm64 and `helm install` of the pushed chart. EKS was not re-run for 0.1.6, so the EKS lane above still describes 0.1.2 |
+
+After the publish run, replace the 0.1.5 rows above and the README and book status with 0.1.6's digests, run
+and `--version` lines, and delete this section.
+
 ## 1. Code defects
 
 All four are fixed. Each one could put a container on the wrong CPUs or

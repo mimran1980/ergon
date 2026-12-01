@@ -1,0 +1,6 @@
+$ ergo-aeron counters --stream 1001 --format table
+id  type  value  per s  since mark  label
+50     1  98304      -           -  type 1: 5 77 1001 aeron:ipc?term-length=65536
+51    12  97920      -           -  type 12: 5 77 1001 aeron:ipc?term-length=65536
+52     4  65536      -           -  type 4: 7 77 1001 aeron:ipc
+53     4  97920      -           -  type 4: 9 77 1001 aeron:ipc

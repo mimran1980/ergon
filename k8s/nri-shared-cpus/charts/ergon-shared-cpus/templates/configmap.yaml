@@ -16,12 +16,21 @@ data:
 {{- end }}
     nodeProfileLabel: {{ .Values.config.nodeProfileLabel | quote }}
     profiles:
+{{- /* The binary refuses a top-level hotContract beside profiles: each profile that sets no mode takes the top-level one. */}}
+{{- $top := "enforce" }}
+{{- if .Values.config.hotContract }}
+{{- $top = .Values.config.hotContract.mode | default "enforce" }}
+{{- end }}
 {{- range $name, $p := .Values.config.profiles }}
 {{- if not $p.sharedCpus }}
 {{- fail (printf "profile %s needs sharedCpus" $name) }}
 {{- end }}
+{{- $e := deepCopy $p }}
+{{- if not (and $e.hotContract $e.hotContract.mode) }}
+{{- $_ := set $e "hotContract" (dict "mode" $top) }}
+{{- end }}
       {{ $name }}:
-{{- include "ergon-shared-cpus.configBody" $p | nindent 8 }}
+{{- include "ergon-shared-cpus.configBody" $e | nindent 8 }}
 {{- end }}
 {{- else }}
 {{- if .Values.config.nodeProfileLabel }}

@@ -20,3 +20,8 @@ CarDecoder { serialNumber: 1234, modelYear: 2013, available: true, code: A, extr
 ```
 
 Truncated / incomplete buffers omit missing tails rather than panicking.
+
+No compiled codec for the bytes? `ergo-sbe-inspect` reads them at run time
+from the schema file and prints the same field names and leaf values, plus the
+fields `Display` skips; containers differ on purpose
+([Inspect bytes with no codec](../../inspect/overview.md#the-three-outputs)).

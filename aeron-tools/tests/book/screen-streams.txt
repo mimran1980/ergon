@@ -1,0 +1,8 @@
+ergo-aeron  [READ ONLY]  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms
+ALARM  Sender flow control limits, i.e. back-pressure events: rose by 3 to 3
+ Counters   Streams   Errors   Loss   Driver   Messages
+? help   / filter   Space pause   m mark   s sort   q quit
+stream   session   pub pos   pub limit   snd pos   snd limit   rcv hwm   rcv pos   subscribers (id@pos)   slowest   behind   headroom %   channel
+1001     77        97920     98304       -         -           -         -         7@65536 9@97920        7         32384    1.2          aeron:ipc?term-length=65536
+2002     5         1048576   1179648     1046528   1179648     -         -         13@1040384             13        8192     94.1         aeron:udp?endpoint=10.0.0.1:40123
+

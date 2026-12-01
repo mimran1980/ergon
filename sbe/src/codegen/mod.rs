@@ -1889,16 +1889,44 @@ fn validate_selectors(
                         || el.sets.iter().any(|s| s[0].name == name)))
         })
     };
+    // Built only on the error path: the suggestion list is never allocated
+    // for a schema whose selectors all resolve.
+    let did_you_mean = |reason: &str, name: &str, enums_only: bool, aliases: &[&str]| {
+        let names = elements.iter().flat_map(|el| {
+            let others = (!enums_only)
+                .then(|| {
+                    el.composites
+                        .iter()
+                        .map(|c| &c[0].name)
+                        .chain(el.sets.iter().map(|s| &s[0].name))
+                })
+                .into_iter()
+                .flatten();
+            el.enums
+                .iter()
+                .map(|e| &e[0].name)
+                .chain(others)
+                .map(String::as_str)
+        });
+        let near = crate::schema_attrs::near_names(name, names.chain(aliases.iter().copied()));
+        if near.is_empty() {
+            return reason.to_owned();
+        }
+        let list: Vec<String> = near.iter().map(|n| format!("`{n}`")).collect();
+        format!("{reason} (did you mean {}?)", list.join(", "))
+    };
     for sel in &config.null_as_option {
         let reason = match sel {
             crate::ConversionSelector::NamedType(name) if declares(name, true) => continue,
-            crate::ConversionSelector::NamedType(_) => "names no enum in the schema",
-            _ => "only named_type(<enum>) is applied",
+            crate::ConversionSelector::NamedType(name) => {
+                did_you_mean("names no enum in the schema", name, true, &[])
+            }
+            _ => "only named_type(<enum>) is applied".into(),
         };
         return Err(GenerateError::InvalidConfiguration {
             option: "null_as_option".into(),
             value: format!("{sel:?}"),
-            reason: reason.into(),
+            reason,
         });
     }
     if !config.has_conversions() {
@@ -1914,7 +1942,19 @@ fn validate_selectors(
             {
                 continue;
             }
-            crate::ConversionSelector::NamedType(_) => format!("no matching type found in {scope}"),
+            crate::ConversionSelector::NamedType(name) => {
+                // A field's primitive alias also resolves a `NamedType`, so it is a valid answer.
+                let aliases: Vec<&str> = fields
+                    .iter()
+                    .filter_map(|f| f.type_alias.as_deref())
+                    .collect();
+                did_you_mean(
+                    &format!("no matching type found in {scope}"),
+                    name,
+                    false,
+                    &aliases,
+                )
+            }
             _ if matches_field => continue,
             _ => "matches no field in the schema".into(),
         };

@@ -33,6 +33,20 @@ const (
 	// OptInPrefix + container name is the fallback pod annotation
 	// (config annotationOptIn); the value is millicpus.
 	OptInPrefix = "cpu-shared.ergon.io/"
+
+	// ResourceBurst is the kubelet extended resource that carries the burst,
+	// in whole CPUs: how many shared CPUs the container may spread over,
+	// while the node reservation stays at Resource. It is a carrier: the
+	// kubelet forces request == limit on an extended resource, and the number
+	// is applied by the NRI plugin, never by the scheduler. The node
+	// advertises config.BurstIDsPerCPU IDs per shared CPU.
+	ResourceBurst = "ergon.io/shared-burst-cpus"
+	// BurstAnnotation is the container annotation the device plugin sets for
+	// ResourceBurst. Pod authors cannot set container annotations.
+	BurstAnnotation = "ergon.io/shared-burst-cpus"
+	// OptInBurstPrefix + container name is the fallback pod annotation for
+	// the burst in whole CPUs (config annotationOptIn), beside OptInPrefix.
+	OptInBurstPrefix = "cpu-shared-burst.ergon.io/"
 	// AffinityPrefix + container name is the pod annotation that turns the
 	// start-affinity hook off for one container ("all") or keeps it ("shared").
 	// A hot container cannot select "all": the hook stays on.
@@ -84,6 +98,9 @@ const (
 	EnvShared = "ERGON_SHARED_CPUS"
 	// EnvMilli is the millicpus asked for.
 	EnvMilli = "ERGON_SHARED_MILLICPUS"
+	// EnvBurst is the burst in whole CPUs. Set only when the container asked
+	// for a burst.
+	EnvBurst = "ERGON_SHARED_BURST_CPUS"
 	// EnvHelper is the network I/O layer's name for EnvShared.
 	EnvHelper = "ERGON_HELPER_CPUS"
 	// EnvOpenShiftIsolated is CRI-O's name for the exclusive CPUs (with ranges).

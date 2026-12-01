@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Exhaustion: holds 510 of the 512 burst IDs beside pod-burst (2). The plugin
+# refuses it (too wide); the scheduler still counts its request.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: burst-fill
+  namespace: ergon-e2e
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "50"
+          ergon.io/shared-burst-cpus: "510"
+        limits:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "50"
+          ergon.io/shared-burst-cpus: "510"

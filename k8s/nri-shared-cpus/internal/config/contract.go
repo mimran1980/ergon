@@ -42,6 +42,13 @@ type Sources struct {
 	// a conflict check, not a merge: a checked flag (or field) that disagrees
 	// with the merged configuration refuses. Drop-ins go in KubeletConfigDir.
 	Overrides string
+	// KubeletConfigHostPath and KubeletConfigDirHostPath are where the node
+	// has the mounted KubeletConfig and KubeletConfigDir (the plugin pod sees
+	// them under /host). The kubelet's argv names its --config and
+	// --config-dir by host path; with these the plugin can tell whether the
+	// mounted files are the kubelet's own. Empty means unknown.
+	KubeletConfigHostPath    string
+	KubeletConfigDirHostPath string
 }
 
 // Report is one evaluation of Sources against a shared helper set.
@@ -55,6 +62,8 @@ type Report struct {
 	AllowedIRQ cpuset.Set
 	// Isolated is the kernel isolcpus set, used for the exclusive-CPU check.
 	Isolated cpuset.Set
+	// Checks is every check, in the order to fix them.
+	Checks []Check
 }
 
 // Err joins the refusals. A clean report returns nil.
@@ -68,17 +77,20 @@ func (r Report) Err() error {
 // kubeletBody is the subset of KubeletConfiguration this check reads.
 // Pointers distinguish "absent" from an explicit false.
 type kubeletBody struct {
-	CPUManagerPolicy   string          `json:"cpuManagerPolicy"`
-	CPUCFSQuota        *bool           `json:"cpuCFSQuota"`
-	ReservedSystemCPUs string          `json:"reservedSystemCPUs"`
-	FeatureGates       map[string]bool `json:"featureGates"`
+	CPUManagerPolicy        string            `json:"cpuManagerPolicy"`
+	CPUManagerPolicyOptions map[string]string `json:"cpuManagerPolicyOptions"`
+	CPUCFSQuota             *bool             `json:"cpuCFSQuota"`
+	ReservedSystemCPUs      string            `json:"reservedSystemCPUs"`
+	FeatureGates            map[string]bool   `json:"featureGates"`
 }
 
 // Evaluate reads Sources and checks shared against the node contract:
 // shared CPUs online, not isolated and not in nohz_full; shared ⊆
 // reservedSystemCPUs; static CPU manager; cpuCFSQuota not disabled;
-// DisableCPUQuotaWithExclusiveCPUs not explicitly false; NIC requested and
-// effective affinity inside the IRQ destination. Other interrupts are notes.
+// DisableCPUQuotaWithExclusiveCPUs not explicitly false; on an SMT node the
+// shared and reserved CPUs are whole cores and the kubelet runs static with
+// full-pcpus-only (skipped without SMT); NIC requested and effective affinity
+// inside the IRQ destination. Other interrupts are notes.
 func Evaluate(src Sources, shared cpuset.Set) (Report, error) {
 	var rep Report
 	cpuDir := filepath.Join(src.SysRoot, "devices/system/cpu")
@@ -95,55 +107,93 @@ func Evaluate(src Sources, shared cpuset.Set) (Report, error) {
 		return rep, fmt.Errorf("node contract: %w", err)
 	}
 	rep.Isolated = isolated
-	if missing := shared.Difference(online); !missing.IsEmpty() {
-		rep.Refusals = append(rep.Refusals, fmt.Sprintf("offline shared CPUs: %s", missing))
+	siblings, err := cpuset.ReadSiblings(src.SysRoot, online)
+	if err != nil {
+		return rep, fmt.Errorf("node contract: %w", err)
 	}
-	if both := shared.Intersection(isolated); !both.IsEmpty() {
-		rep.Refusals = append(rep.Refusals, fmt.Sprintf("isolcpus shared CPUs: %s", both))
-	}
-	if both := shared.Intersection(nohz); !both.IsEmpty() {
-		rep.Refusals = append(rep.Refusals, fmt.Sprintf("shared/nohz overlap: %s", both))
-	}
+	// A core's offline threads do not count: a node booted with nosmt is not SMT.
+	siblings = onlineSiblings(siblings, online)
 
+	// The checks are appended in the order to fix them: what hides the rest
+	// (the kubelet file) first, the node's boot line and IRQs last.
 	body, reserved, kubeErr := loadKubelet(src.KubeletConfig, src.KubeletConfigDir)
 	if kubeErr != "" {
-		rep.Refusals = append(rep.Refusals, kubeErr)
+		rep.Checks = append(rep.Checks, failCheck("kubelet-config", kubeErr,
+			"a readable KubeletConfiguration at --kubelet-config",
+			"mount the kubelet config read-only into the plugin pod (chart hostContract.kubeletConfig) and make it parse"))
 	} else {
-		rep.Refusals = append(rep.Refusals, kubeletRefusals(body, reserved, shared)...)
-		rep.AllowedIRQ = irqDestination(reserved, shared)
+		rep.Checks = append(rep.Checks, passCheck("kubelet-config", "read "+src.KubeletConfig,
+			"a readable KubeletConfiguration at --kubelet-config"))
+		// On an SMT node the running kubelet's own flags overlay the file for
+		// every row that checks the kubelet's configuration; elsewhere the
+		// file alone, as before.
+		var eff effectiveKubelet
+		effBody, effReserved := body, reserved
+		if hasSMT(siblings) {
+			eff = effectiveSettings(src, body, reserved)
+			effBody, effReserved = eff.body, eff.reserved
+		}
+		rep.Checks = append(rep.Checks, kubeletChecks(effBody, effReserved, shared)...)
+		rep.Checks = append(rep.Checks, smtChecks(eff, shared, siblings)...)
+		rep.AllowedIRQ = irqDestination(effReserved, shared)
 		if src.ConfigZ != "" {
-			if msg := configZAgrees(src.ConfigZ, body, reserved); msg != "" {
-				rep.Refusals = append(rep.Refusals, msg)
-			}
+			rep.Checks = append(rep.Checks, agreeCheck("kubelet-configz", configZAgrees(src.ConfigZ, effBody, effReserved, hasSMT(siblings)),
+				"the /configz copy agrees with the kubelet config file and flags",
+				"refresh the configz copy, or fix the kubelet config so the two match"))
 		}
 		if src.Overrides != "" {
-			if msg := overridesAgree(src.Overrides, body, reserved); msg != "" {
-				rep.Refusals = append(rep.Refusals, msg)
-			}
+			rep.Checks = append(rep.Checks, agreeCheck("kubelet-overrides", overridesAgree(src.Overrides, body, reserved),
+				"flags agree with the kubelet config file",
+				"kubelet flags override the file: drop the flag or make it agree with the file"))
 		}
-		nicRefusals, notes, nicErr := checkNICAffinity(src, rep.AllowedIRQ)
+	}
+	rep.Checks = append(rep.Checks, sharedCPUChecks(shared, online, isolated, nohz)...)
+	if kubeErr == "" {
+		nic, notes, nicErr := checkNICAffinity(src, rep.AllowedIRQ)
 		if nicErr != nil {
 			return rep, fmt.Errorf("node contract: %w", nicErr)
 		}
-		rep.Refusals = append(rep.Refusals, nicRefusals...)
+		rep.Checks = append(rep.Checks, nic)
 		rep.Notes = notes
+	}
+	for _, c := range rep.Checks {
+		if c.Status == Fail {
+			rep.Refusals = append(rep.Refusals, c.Detail)
+		}
 	}
 	return rep, nil
 }
 
-// CheckContract is the hot-create check: Evaluate plus "every exclusive CPU
-// is in the kernel isolated set". An empty exclusive set has nothing to check.
-func CheckContract(src Sources, shared, exclusive cpuset.Set) error {
+// RunContract is the hot-create check as a list: Evaluate plus "every
+// exclusive CPU is in the kernel isolated set". With no exclusive CPUs that
+// last check is skipped, never passed. The plugin and `ergon-cpus explain` both
+// read this list.
+func RunContract(src Sources, shared, exclusive cpuset.Set) ([]Check, error) {
 	rep, err := Evaluate(src, shared)
+	if err != nil {
+		return nil, err
+	}
+	return append(rep.Checks, exclusiveCheck(rep.Isolated, exclusive)), nil
+}
+
+// CheckContract is the hot-create check. A failure is a *ContractError that
+// carries the failed checks, ranked; its Error text is every failure's full
+// detail, and Short is the one-line message for the pod.
+func CheckContract(src Sources, shared, exclusive cpuset.Set) error {
+	checks, err := RunContract(src, shared, exclusive)
 	if err != nil {
 		return err
 	}
-	if !exclusive.IsEmpty() {
-		if missing := exclusive.Difference(rep.Isolated); !missing.IsEmpty() {
-			rep.Refusals = append(rep.Refusals, fmt.Sprintf("exclusive CPU not isolated: %s", missing))
+	var failed []Check
+	for _, c := range checks {
+		if c.Status == Fail {
+			failed = append(failed, c)
 		}
 	}
-	return rep.Err()
+	if len(failed) == 0 {
+		return nil
+	}
+	return &ContractError{Checks: failed}
 }
 
 func loadKubelet(path, dir string) (kubeletBody, cpuset.Set, string) {
@@ -301,7 +351,7 @@ func readKubeletFile(path string) (kubeletBody, error) {
 }
 
 // checkedFields are the json names kubeletBody reads.
-var checkedFields = []string{"cpuManagerPolicy", "cpuCFSQuota", "reservedSystemCPUs", "featureGates"}
+var checkedFields = []string{"cpuManagerPolicy", "cpuManagerPolicyOptions", "cpuCFSQuota", "reservedSystemCPUs", "featureGates"}
 
 // dropMiscasedFields deletes keys that match a checked field only when case
 // is ignored. The kubelet decodes its --config file case-sensitively
@@ -331,25 +381,6 @@ func decodeBody(obj map[string]any) (kubeletBody, error) {
 	return body, nil
 }
 
-func kubeletRefusals(body kubeletBody, reserved, shared cpuset.Set) []string {
-	var out []string
-	if body.CPUManagerPolicy != "static" {
-		out = append(out, fmt.Sprintf("cpuManagerPolicy is %q, want static", body.CPUManagerPolicy))
-	}
-	if body.CPUCFSQuota != nil && !*body.CPUCFSQuota {
-		out = append(out, "cpuCFSQuota disabled")
-	}
-	if body.FeatureGates != nil {
-		if v, ok := body.FeatureGates["DisableCPUQuotaWithExclusiveCPUs"]; ok && !v {
-			out = append(out, "DisableCPUQuotaWithExclusiveCPUs is false")
-		}
-	}
-	if !shared.IsSubsetOf(reserved) {
-		out = append(out, fmt.Sprintf("reserved-set mismatch: shared %s is outside reservedSystemCPUs %s", shared, reserved))
-	}
-	return out
-}
-
 // irqDestination is H \ S. When that is empty the only housekeeping CPU is
 // also the helper CPU, and NIC affinity may sit on it.
 func irqDestination(reserved, shared cpuset.Set) cpuset.Set {
@@ -360,7 +391,10 @@ func irqDestination(reserved, shared cpuset.Set) cpuset.Set {
 	return dest
 }
 
-func configZAgrees(path string, file kubeletBody, reserved cpuset.Set) string {
+// configZAgrees compares /configz with the kubelet file. The full-pcpus-only
+// option is compared only on an SMT node: without SMT it does nothing, and a
+// node that sets it only by flag must not start refusing hot pods for it.
+func configZAgrees(path string, file kubeletBody, reserved cpuset.Set, smt bool) string {
 	body, err := readKubeletFile(path)
 	if err != nil {
 		return fmt.Sprintf("configz: %v", err)
@@ -372,6 +406,9 @@ func configZAgrees(path string, file kubeletBody, reserved cpuset.Set) string {
 	var diff []string
 	if body.CPUManagerPolicy != file.CPUManagerPolicy {
 		diff = append(diff, "cpuManagerPolicy")
+	}
+	if smt && optionOn(body.CPUManagerPolicyOptions[fullPCPUsOption]) != optionOn(file.CPUManagerPolicyOptions[fullPCPUsOption]) {
+		diff = append(diff, "cpuManagerPolicyOptions")
 	}
 	if quotaDisabled(body.CPUCFSQuota) != quotaDisabled(file.CPUCFSQuota) {
 		diff = append(diff, "cpuCFSQuota")
@@ -529,6 +566,20 @@ func parseBoolFlag(s string) (bool, bool) {
 	}
 }
 
+// parseKubeletBool reads a bool as the kubelet reads a policy option value,
+// with strconv.ParseBool: there is no "yes".
+func parseKubeletBool(s string) (bool, bool) {
+	b, err := strconv.ParseBool(s)
+	return b, err == nil
+}
+
+// optionOn is whether a kubelet policy option value switches the option on;
+// an unset or unparsable value is off.
+func optionOn(v string) bool {
+	b, _ := parseKubeletBool(v)
+	return b
+}
+
 func parseMaybeCPUList(s string) (cpuset.Set, error) {
 	if strings.TrimSpace(s) == "" {
 		return cpuset.Set{}, nil
@@ -543,13 +594,25 @@ func parseMaybeCPUList(s string) (cpuset.Set, error) {
 // channels/<relid>/cpu, so that CPU is the channel's affinity, requested and
 // effective. Missing inventory or an unreadable NIC mask is a refusal. Other
 // /proc/irq entries are notes.
-func checkNICAffinity(src Sources, allowed cpuset.Set) (refusals, notes []string, err error) {
-	nics, err := hardwareNICs(src.SysRoot)
+func checkNICAffinity(src Sources, allowed cpuset.Set) (check Check, notes []string, err error) {
+	refusals, notes, summary, err := nicRefusals(src, allowed)
 	if err != nil {
-		return []string{err.Error()}, nil, nil
+		return Check{}, nil, err
+	}
+	return nicAffinityCheck(refusals, summary, allowed), notes, nil
+}
+
+// nicRefusals is the NIC walk behind checkNICAffinity. summary names each NIC
+// and how many interrupts (or VMBus channels) it was checked on.
+func nicRefusals(src Sources, allowed cpuset.Set) (refusals, notes []string, summary string, err error) {
+	nics, err := hardwareNICs(src.SysRoot, src.ProcRoot)
+	if err != nil {
+		return []string{err.Error()}, nil, "", nil
 	}
 	nicIRQs := map[int]bool{}
+	var parts []string
 	for _, n := range nics {
+		parts = append(parts, fmt.Sprintf("%s (%d)", n.name, len(n.irqs)+len(n.channels)))
 		for _, irq := range n.irqs {
 			nicIRQs[irq] = true
 			req, reqErr := readIRQAffinity(src.ProcRoot, irq, false)
@@ -578,9 +641,9 @@ func checkNICAffinity(src Sources, allowed cpuset.Set) (refusals, notes []string
 	}
 	notes, err = otherIRQNotes(src.ProcRoot, nicIRQs)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	return refusals, notes, nil
+	return refusals, notes, strings.Join(parts, ", "), nil
 }
 
 type nicInfo struct {
@@ -596,7 +659,7 @@ type vmbusChannel struct {
 	path  string
 }
 
-func hardwareNICs(sysRoot string) ([]nicInfo, error) {
+func hardwareNICs(sysRoot, procRoot string) ([]nicInfo, error) {
 	netDir := filepath.Join(sysRoot, "class/net")
 	entries, err := os.ReadDir(netDir)
 	if err != nil {
@@ -625,7 +688,7 @@ func hardwareNICs(sysRoot string) ([]nicInfo, error) {
 			}
 		}
 		if len(irqs) == 0 && len(channels) == 0 {
-			return nil, fmt.Errorf("NIC %s: no NIC interrupt found", name)
+			return nil, fmt.Errorf("NIC %s: no NIC interrupt found: %s", name, nicEvidence(sysRoot, procRoot, name))
 		}
 		out = append(out, nicInfo{name: name, irqs: irqs, channels: channels})
 	}

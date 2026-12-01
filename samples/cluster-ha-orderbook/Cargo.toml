@@ -25,10 +25,12 @@ ergo-sbe = { path = "../../sbe" }
 
 [dependencies.rusteron-media-driver]
 version = "=0.3.3" # exact: fresh locks must match scripts/aeron-pin.txt
+features = ["static"]
 optional = true
 
 [dependencies.rusteron-client]
 version = "=0.3.3"
+features = ["static"]
 optional = true
 
 [dependencies.serial_test]

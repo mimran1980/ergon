@@ -25,24 +25,25 @@ pub const SILENCE: &str = "(ERGON_HOST_CHECKS=off silences host-check warnings)"
 
 /// The checks whose unknown result does not stop a
 /// [`HostCheckPolicy::Require`] start. Each reads a subsystem the node may
-/// not have (THP, tmpfs, NUMA, `memory.high`, a NIC knob, the time daemon a
-/// pod cannot see, or node-wide noise such as debugfs, other PID namespaces
-/// and steal accounting where the node lets a process see it), so missing
-/// evidence means a host without it, not a gap in a proof.
-const SUBSYSTEM_CHECKS: [&str; 21] = [
+/// not have (THP, tmpfs, NUMA, `memory.high`, a NIC knob, cpufreq, the time
+/// daemon a pod cannot see, or node-wide noise such as debugfs, other PID
+/// namespaces and steal accounting where the node lets a process see it), so
+/// missing evidence means a host without it, not a gap in a proof.
+const SUBSYSTEM_CHECKS: [&str; 23] = [
     "T3", "T4", "T5", "T6", "T11", "T13", "T14", "T15", "T16", "T17", "T18", "T19", "T20", "T21",
-    "K6", "K7", "N1", "N2", "N3", "N4", "M4",
+    "T25", "K6", "K7", "N1", "N2", "N3", "N4", "N5", "M4",
 ];
 
 /// Whether an unknown result of check `id` stops a
 /// [`HostCheckPolicy::Require`] start.
 ///
 /// A check that proves a property of this pod or process (its CPUs are its
-/// own and isolated, no CPU quota, its helpers have a core) blocks when it
-/// cannot be answered, because unproven is not fine. A check of a subsystem
-/// the node may not have (T3, T4, T5, T6, T11, T13-T21, K6, K7, N1-N4, M4)
-/// does not. Every other id blocks, a caller's own included, so an
-/// unclassified id fails closed.
+/// own and isolated, no CPU quota, its helpers have a core, its pinning map
+/// matches the declared instance family) blocks when it cannot be answered,
+/// because unproven is not fine. A check of a subsystem the node may not
+/// have (T3, T4, T5, T6, T11, T13-T21, T25, K6, K7, N1-N5, M4) does not.
+/// Every other id blocks, a caller's own included, so an unclassified id
+/// fails closed.
 #[must_use]
 pub fn unknown_stops_require(id: &str) -> bool {
     !SUBSYSTEM_CHECKS.contains(&id)

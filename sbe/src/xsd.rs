@@ -107,6 +107,16 @@ fn is_extension(child: roxmltree::Node<'_, '_>) -> bool {
 /// core elements). Semantic checks (duplicate ids, type resolution, …) remain
 /// in [`crate::parse`] / resolve.
 ///
+/// # Errors
+///
+/// [`XsdValidationError::MalformedXml`] if `xml` is not well-formed XML,
+/// [`XsdValidationError::BadRoot`] if the root element is not `messageSchema`,
+/// [`XsdValidationError::MissingAttribute`] if `messageSchema` lacks an
+/// unprefixed `id`, [`XsdValidationError::UnexpectedElement`] if a child
+/// element is not allowed under its parent by the SBE element model, or
+/// [`XsdValidationError::UnexpectedAttribute`] if an unprefixed attribute is
+/// not recognised on a core element.
+///
 /// # Example
 ///
 /// ```rust

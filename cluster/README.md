@@ -219,9 +219,24 @@ fn decode_chained() -> Result<(), Box<dyn std::error::Error>> {
 ## Features and harness
 
 <!-- ANCHOR: harness -->
-The published crate has no extra features. Java Cluster launch support lives in
-the unpublished workspace crate `ergo-aeron-cluster-test-harness` and requires
-a JDK (17 or newer; CI runs Temurin 25) plus locally built Aeron artifacts. See
+The published crate has one feature, `static`, on by default. It turns on
+rusteron's `static` feature, which links Aeron's C into your binary, so the binary
+runs with no `libaeron` library on the loader path. To link Aeron dynamically
+instead, depend on the crate with `default-features = false`; then `libaeron` must
+be on the loader path (`cargo run` and `cargo test` put it there):
+
+```toml
+ergo-aeron-cluster = { version = "0.1", default-features = false }
+```
+
+rusteron builds Aeron's C from source either way, so the build needs CMake and a C
+compiler. On Linux, `static` also links `libuuid` (Debian and Ubuntu: `uuid-dev`)
+and `libatomic` (shipped with gcc); `libbsd` (`libbsd-dev`) is needed with or
+without it.
+
+Java Cluster launch support lives in the unpublished workspace crate
+`ergo-aeron-cluster-test-harness` and requires a JDK (17 or newer; CI runs
+Temurin 25) plus locally built Aeron artifacts. See
 [Java for Archive and Cluster](https://mimran1980.github.io/ergon/deploy/java.html)
 for which Java to run the cluster on and the recommended JVM and Aeron settings:
 

@@ -33,6 +33,16 @@
         }
       }
     },
+    "events": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "true passes --events, mounts a service-account token and creates a ClusterRole that may only create Events, so a refused or warned hot pod gets a Warning Event."
+        }
+      }
+    },
     "imagePullSecrets": { "type": "array" },
     "nameOverride": { "type": "string" },
     "fullnameOverride": { "type": "string" },
@@ -83,6 +93,7 @@
           "pattern": "^(off|auto|/dev/ptp[^/]*)$"
         },
         "hugepagesAeronDir": { "type": "string", "pattern": "^$|^/" },
+        "hotContract": { "$ref": "#/definitions/hotContract" },
         "nodeProfileLabel": { "type": "string" },
         "profiles": {
           "type": "object",
@@ -177,7 +188,19 @@
         },
         "seccompProfilePath": { "type": "string" },
         "ptp": { "type": "string", "pattern": "^(off|auto|/dev/ptp[^/]*)$" },
-        "hugepagesAeronDir": { "type": "string", "pattern": "^$|^/" }
+        "hugepagesAeronDir": { "type": "string", "pattern": "^$|^/" },
+        "hotContract": { "$ref": "#/definitions/hotContract" }
+      }
+    },
+    "hotContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["enforce", "warn"],
+          "description": "enforce refuses a hot create when the node contract fails. warn logs, posts the pod event, sets the contract gauge to 0 and lets the create proceed."
+        }
       }
     },
     "hostDir": {

@@ -54,6 +54,21 @@ invent a kubelet config the plugin would then trust.
 {{- end -}}
 
 {{/*
+"true" when pod Events are on, else empty. events is on by default; an unset
+or null events block means the default, so nothing dereferences it directly.
+*/}}
+{{- define "ergon-shared-cpus.eventsEnabled" -}}
+{{- if dig "enabled" true (default (dict) .Values.events) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+"true" when the DaemonSet needs the service-account token: events or profiles.
+*/}}
+{{- define "ergon-shared-cpus.needsToken" -}}
+{{- if or .Values.config.profiles (include "ergon-shared-cpus.eventsEnabled" .) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
 The DaemonSet writes hostPaths, so the namespace needs the privileged Pod
 Security Standard. Always the chart's own namespace.
 */}}
@@ -73,6 +88,15 @@ defaultAffinity: {{ .defaultAffinity | default "shared" | quote }}
 hookPath: {{ .hookPath | default "/opt/ergon/bin/ergon-cpus" | quote }}
 annotationOptIn: {{ .annotationOptIn | default false }}
 metricsAddress: {{ .metricsAddress | default ":9466" | quote }}
+{{- $mode := "enforce" }}
+{{- if .hotContract }}
+{{- $mode = .hotContract.mode | default "enforce" }}
+{{- end }}
+{{- /* enforce is the binary's default: leaving the block out keeps the file readable by an image that does not know it. */}}
+{{- if ne $mode "enforce" }}
+hotContract:
+  mode: {{ $mode | quote }}
+{{- end }}
 devRoot: {{ .devRoot | default "/host/dev" | quote }}
 {{- $io := "off" }}
 {{- if .seccomp }}

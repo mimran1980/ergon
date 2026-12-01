@@ -7,6 +7,54 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p ergo-sbe --all-features --no-deps
 cargo clippy -p ergo-sbe --all-targets --all-features -- -D warnings
 ```
 
+`ergo-sbe-inspect` has its own lane (`test-lanes.tsv`): `cargo test -p
+ergo-sbe-inspect --all-features` runs its oracle-parity tests (every field the
+generated `Display` prints must appear in the runtime output), corpus,
+property and robustness tests, the `sbe-inspect` filter's tests (input it
+does not recognise comes out byte for byte, streams cut at every byte give the
+same output), the schema-URL tests against a local server the test starts,
+and the tests that write the output shown in the
+[inspect chapters](../inspect/overview.md). Its fuzz target `inspect_bytes` is
+built with the other fuzz targets and is not one of the six replayed at
+release.
+
+`ergo-aeron-tools` has its own lane too, run in both of its builds: the default
+one, which links Aeron in like every crate in the repository (`just
+check-aeron-tools`, also part of `just check-local`), and the dynamic one, which
+finds `libaeron` by rpath (`just check-aeron-tools-dynamic`, part of `just
+test`). Each is clippy with `-D warnings` and `cargo test -p ergo-aeron-tools --
+--test-threads=1`, the second with `--no-default-features --features cli,tui`.
+The workspace-wide `--all-features` runs exclude the crate, because they would
+turn `static` on and leave the dynamic build untested. Both builds compile Aeron's C sources, so both need CMake and a
+C compiler, and neither builds the Aeron jars. The lane runs its core tests
+(every tab's view state driven by actions alone, with no terminal), the key-table and terminal
+drawing tests, property tests over hostile values in a read (any counter
+value, time or text), crafted-file tests (copies of a live driver's files with
+a label length, an error log entry or a loss report entry made to lie, and a
+heartbeat that cannot be read: the binary must refuse or note them, not
+crash), and reader and command-line tests against an embedded C media driver
+the tests start. The passive tap is tested there too: messages read whole and
+in order, reassembled, skipped and counted once the driver has cleaned them
+(never torn), on a publication and on an image of a second driver, and a
+lying log file refused. T14 publishes four term windows with a paused tap
+attached and asserts no back pressure and no new counter, beside a control
+that attaches a subscription that stops polling and must see back pressure;
+`messages --follow` into a pipe nobody reads is held to the same test.
+The log inspector is tested on a live driver's log, which pins the metadata
+offsets, and on hand-built logs with lying frame lengths, metadata and tail
+counters. `driver terminate` runs only against drivers the tests start in
+their own directories: one whose termination validator allows the request
+(it must stop), one that denies it (it must still run, exit 1), and T15 walks
+the action table, giving each action every refused combination of `--write`
+and `--confirm`, and checks that the allowing driver never heard a request.
+Aeron's C readers trust the lengths in a file, so `read`
+checks the counter label lengths, the error log entries and the loss report
+entries itself before calling them; the other `cnc.dat` fields are checked
+only by Aeron (its file-size and version checks), and a file rewritten by
+something other than the driver between the check and the read is not covered.
+`just policy` checks that the crate with no features has no terminal or
+command-line crate in its dependency tree.
+
 `just test` in the monorepo also runs doctests, `docs_validation_test` (README
 fences + generated-API smoke), and rustdoc with `-D warnings`.
 

@@ -284,8 +284,11 @@ profiles and `BENCH_REPEATS` invocations (default 5) of `just bench` or
 under `bin/<slot>/<profile>/`, with the same working directory and arguments
 for every arm and an environment of only `HOME`, `PATH`, an equal-length
 `CRITERION_HOME`, `DYLD_FALLBACK_LIBRARY_PATH` and `LD_LIBRARY_PATH` (both the
-binary's own directory, which holds a copy of the Aeron client library the
-cluster bench loads) and, for the cluster suite, `ERGON_BENCH_ARM_ORDER`. Paths
+binary's own directory, which holds a copy of the Aeron client library a
+dynamically linked cluster bench loads) and, for the cluster suite,
+`ERGON_BENCH_ARM_ORDER`. The cluster bench links Aeron statically, so an A/B
+against a base built before that change compares dynamic against static Aeron
+calls and is not like for like. Paths
 differ between arms only in the equal-length slot name. Neither cargo, the
 arm's runner nor its gate runs. Each run's Criterion repeats are copied out as
 soon as it ends. The tool deletes nothing: worktrees and results stay under

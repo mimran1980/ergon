@@ -35,7 +35,7 @@ Checks of a Linux host's low-latency settings, for start-up and housekeeping.
 | T7 | no hot thread under `SCHED_FIFO` or `SCHED_RR` |
 | T8 | no two busy threads on one CPU or one physical core |
 | T9 | no CPU quota on the process's cgroup (a Kubernetes CPU limit, `docker run --cpus`); `ThrottleWatch` reads its throttling counters while the loop runs. Fix on Kubernetes: kubelet 1.33+, `cpuManagerPolicy: static`, a Guaranteed pod and a whole-number CPU request, so the kubelet drops the quota itself. Never `cpuCFSQuota: false`: it removes every pod's CPU limit on the node |
-| T10 | SMT (hyperthreading) off on x86 (Graviton and arm64 pass: one vCPU is one physical core). On x86 a Kubernetes `cpu: 2` is one physical core, and a busy sibling slows the loop: the two share the core's execution units (not measured here). The fix is on the node: EKS/EC2 `CpuOptions: ThreadsPerCore: 1`, self-managed `nosmt`, or an Azure size without SMT (Fasv6, Falsv6, Famsv6, Dpsv6, Dplsv6) |
+| T10 | SMT (hyperthreading) off on x86 (Graviton and arm64 pass: one vCPU is one physical core). On x86 a Kubernetes `cpu: 2` is one physical core, and a busy sibling slows the loop: the two share the core's execution units (not measured here). The fix is on the node: EKS/EC2 `CpuOptions: ThreadsPerCore: 1`, self-managed `nosmt`, or an instance type without SMT |
 | K1-K7 | inside a Kubernetes pod only, with T7 and T9: Guaranteed `QoS`, exclusive CPUs (the static CPU manager, not the shared pool), the loop's SMT sibling inside the pod's cpuset, a CPU for the helper threads (`ERGON_SHARED_CPUS`/`ERGON_HELPER_CPUS`), the capabilities the caller says it uses (`Needs`: busy polling, `SCHED_FIFO`, `mlockall`), no `memory.high`, and, when the caller names the NIC (`Needs::with_nic`), its NUMA node. Each finding says whether the fix goes in the pod spec or on the node, with the exact setting |
 | T11 | how `CLOCK_REALTIME` is kept: PTP-grade (chronyd locked to a PTP hardware clock, or phc2sys) is ok; NTP-disciplined or unsynchronised warns, with the chrony `refclock PHC` line for the host's PHC (a node setting); a correction still being slewed out, an error bound wider than 1 ms or a pending leap second warns. What the process cannot see (in a pod: the daemons and chronyd's port) is unknown, never a warning |
 | T12 | the kernel's clock source: the counter (`tsc`, `arch_sys_counter`) is ok; a hypervisor's view of it (`kvm-clock`, Hyper-V's TSC page) is info; anything else (`hpet`, `acpi_pm`) on x86-64 or 64-bit Arm warns: every `CLOCK_REALTIME` and `CLOCK_MONOTONIC` read is a system call. On another architecture a source other than `tsc` or `arch_sys_counter` is unknown |
@@ -51,7 +51,10 @@ Checks of a Linux host's low-latency settings, for start-up and housekeeping.
 | T22 | No Aeron affinity setting named as before Aeron 1.54 (`AERON_DRIVER_CPUSET_AFFINITY`, `AERON_DRIVER_CPUSET_WARNINGS_AS_ERRORS`): 1.54 ignores those names. Fix: rename to `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` and `AERON_THREAD_AFFINITY_FAIL_ON_VALIDATION_ERRORS` |
 | T23 | `AERON_DIR` on hugetlbfs has `AERON_FILE_PAGE_SIZE=2097152` and `AERON_TERM_BUFFER_SPARSE_FILE=false`. The nri-shared-cpus plugin sets both when `hugepages.ergon.io/<container>` is `2M` and the container has a `hugepages-2Mi` limit. The process still sets `AERON_DIR` to `$ERGON_HUGEPAGES_DIR/aeron`. The address, the gateway and the PCI address are never filled in |
 | T24 | a DPDK NIC pair, injected by a NIC device plugin not shipped here, for a caller on DPDK: `RUSTERON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}` missing, empty or unparsable warns with the exact keys; all three set, the finding prints the copy lines built from them (copied, never guessed). Off when this process is not on DPDK, ok with no pair granted: no device plugin granted a pair, not a guessed address. Reads only: no export, no bind, no `AERON_DIR`, never unknown |
-| N1-N4 (`nic`) | ENA adaptive RX moderation, deferred interrupts without a busy poller, the Azure accelerated-networking VF, the kernel RX ring |
+| T25 | the CPU frequency governor `performance` on every online CPU that has one (`cpufreq/scaling_governor`): another governor drops a CPU's frequency between bursts, so a hot core's next busy-spin pays the ramp. Fix on the node: `cpupower frequency-set -g performance` or boot with `cpufreq.default_governor=performance` (a privileged DaemonSet or the node image on Kubernetes). No cpufreq on arm64 (Graviton) is ok; on x86 it is unknown |
+| T26 | with `--family` (`c7i`, `c7a`, `c8g`, `c9g`): the host's CPU vendor and threads per core match the declared instance family, every CPU of the pinning map is online, and no two busy threads of the map share a physical core. A mismatch warns, an unreadable vendor or layout is unknown, and both stop `require`. The fix names one CPU per physical core and the launch option (`ThreadsPerCore: 1` on c7i); on Kubernetes the kubelet's `full-pcpus-only` on the node |
+| T27 | the ports an application listens on (`t27_ephemeral_overlap(host, listen)`): a listen range that overlaps `net.ipv4.ip_local_port_range` and is not covered by `net.ipv4.ip_local_reserved_ports` warns, because the kernel can hand a listen port to an outgoing connection and the listening app then fails with `Address already in use`. The fix names the unreserved overlap and the exact `net.ipv4.ip_local_reserved_ports=` sysctl line, or moves the listen range below the ephemeral range |
+| N1-N5 (`nic`) | ENA adaptive RX moderation, deferred interrupts without a busy poller, the Hyper-V accelerated-networking VF, the kernel RX ring, and with ENA's moderation off its interrupts off the busy-spinning CPUs (N5: a warning on Graviton, info elsewhere) |
 
 A finding names its fix. T1 on a stock host with its loop on CPU 2 of 8
 gives `isolcpus=nohz,domain,managed_irq,2 nohz_full=2 rcu_nocbs=2 irqaffinity=0-1,3-7`.
@@ -70,12 +73,13 @@ Callers read one switch, `ERGON_HOST_CHECKS`, through
 `require` is a readiness gate, not a blanket refusal. It refuses on a warning
 (a check fired) and on an unproven check whose job is to prove a property
 of this pod or process: its CPUs are its own, they are isolated, there is no
-CPU quota, its helpers have a core. Starting on an unproven claim is the false
+CPU quota, its helpers have a core, its pinning map fits the declared
+instance family (T26). Starting on an unproven claim is the false
 pass those checks exist to stop. An unknown of a check whose subsystem the
 node may not have (`memory.high`, a NUMA node, a NIC knob, THP) is
 printed and allowed through: that is a real host, and refusing there would
 stop every start on it. `unknown_stops_require(id)` says which: T3, T4, T5,
-T6, T11, T13-T21, K6, K7, N1-N4 and M4 do not block; every other id does, a
+T6, T11, T13-T21, T25, K6, K7, N1-N5 and M4 do not block; every other id does, a
 caller's own included.
 Under `require`, T10 refuses every x86 host with SMT on, and K2 refuses a
 stock static-CPU-manager pod: it proves exclusive CPUs only from an isolated
@@ -85,11 +89,20 @@ Every printed warning line ends with `(ERGON_HOST_CHECKS=off silences host-check
 warnings)`. A caller may make `off` stronger and run no check at all. The
 caller reads the switch; the checks stay pure functions over a `Host`.
 
+## With ergon-shared-cpus
+
+`k8s/nri-shared-cpus` ([README](../k8s/nri-shared-cpus/README.md)) hands a pod
+its exclusive CPUs and the node's shared housekeeping CPUs; it does not tune
+the node. Its pods rely on T1, T2, T8, T9 and K1 to K7 (QoS, exclusive CPUs,
+SMT sibling, helper CPU, capabilities, `memory.high`, NUMA node): the helper
+CPU in `ERGON_SHARED_CPUS` is the plugin's own. Check the node with
+`ergon-tune` first, then `ergon-cpus explain` in the plugin pod.
+
 ## When to use it
 
 | Use it for | Not for |
 |---|---|
-| start-up, before a latency-sensitive loop | the hot path: checks read files and allocate; N1 and N4 make netlink exchanges with 100 ms send and receive timeouts each |
+| start-up, before a latency-sensitive loop | the hot path: checks read files and allocate; N1, N4 and N5 make netlink exchanges with 100 ms send and receive timeouts each |
 | housekeeping: an ENA reset turns adaptive moderation back on and moves queue interrupts; `ThrottleWatch::check` sees a CPU quota stopping the container; `ClockWatch::check` sees time sync or the clock source change; `FaultWatch::check` sees a hot thread fault | tuning a host: it only reads |
 | CI or review, against a captured or hand-made `/sys` and `/proc` tree | hosts other than Linux: every reader reports unknown |
 
@@ -112,12 +125,12 @@ caller reads the switch; the checks stay pure functions over a `Host`.
   safe Rust.
 - **Runs on fixtures.** Every read goes through a `Host`: the running host
   (`Host::system()`) or a tree standing for its `/` (`Host::at`), on any OS.
-  Kernel queries (T4's `statfs`, T11's `adjtimex`, N1's and N4's ethtool)
+  Kernel queries (T4's `statfs`, T11's `adjtimex`, N1's, N4's and N5's ethtool)
   reach only the running host; on a tree they report unknown.
 - **Evidence named.** Each finding's `evidence` names its source: kernel,
   driver, Kubernetes or vendor documentation, and "not measured here".
   Hosts differ: measure yours.
-- **Only what the table lists.** CPU frequency is not checked. T20 never
+- **Only what the table lists.** T20 never
   opens `/dev/cpu_dma_latency` (opening it registers a request), so a
   process holding it is not seen.
 
@@ -136,6 +149,7 @@ ergon-tune --root /host --hot 2-7 --require     # a pod with the node's / at /ho
 |---|---|
 | `--hot CPUS` | the busy-spinning CPUs; default the node's isolated ones |
 | `--nic NAME\|PCI` | a data NIC (`ens6`) or DPDK port (`0000:00:06.0`): adds T2, T6, T20; repeatable |
+| `--family NAME` | the instance family (`c7i`, `c7a`, `c8g`, `c9g`): adds T26, which checks the layout and the `--hot` map against it |
 | `--tcp` | the app sends latency-sensitive TCP: T21 warns |
 | `--busy-poll` | sockets busy-poll: K5 asks for `CAP_NET_ADMIN` |
 | `--component io\|md\|rt` | who spins, for T3's severity (default `md`) |
@@ -151,7 +165,7 @@ its fix; a summary line ends the output. Exit status: 0 reported, 1 refused
 
 ```toml
 [dependencies]
-ergon-tune = "0.1"   # features = ["nic"] for N1-N4
+ergon-tune = "0.1"   # features = ["nic"] for N1-N5
 ```
 
 At start-up, name the CPUs that busy-spin and log what the checks find.
@@ -239,7 +253,7 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-- Feature `nic` adds N1-N4. N1 and N4 ask the kernel over ethtool's generic
+- Feature `nic` adds N1-N5. N1, N4 and N5 ask the kernel over ethtool's generic
   netlink, unprivileged.
 - The only dependency is [rustix](https://crates.io/crates/rustix), on Linux.
 

@@ -1,0 +1,171 @@
+# Driver tabs and Aeron's own tools
+
+Each driver tab stands in for one of the tools that ship with Aeron 1.54.3,
+reading the same files, so it works wherever those tools do; Messages has no
+Aeron counterpart ([Live messages](messages.md)):
+
+{{#include ../../../aeron-tools/tests/book/parity.md}}
+
+Two commands are not tabs: the log inspector, and the one action that
+writes, both from tables in the code:
+
+{{#include ../../../aeron-tools/tests/book/tools.md}}
+
+All of them read `cnc.dat` in the driver's directory (and `loss-report.dat`
+for Loss), mapped read-only; Messages and `log` also read the stream's log
+file. No client is started (in embedded mode only the tool's own driver gets
+one, [Attached or embedded](modes.md)), and nothing is written unless `driver
+terminate` is given `--write` ([below](#terminate)).
+
+Aeron's C reader trusts the lengths a file carries, and a wrong one crashes
+it, so `ergo-aeron` checks them first. A counter label that does not fit its
+record, a counter value that does not fit the values buffer, or a to-driver
+buffer Aeron cannot read a heartbeat from, refuses the read (exit status 2,
+`cannot read the Aeron driver at ...: ...`); that is not "driver gone". A
+driver that closed cleanly leaves its directory with the
+heartbeat cleared, which is `ALARM` (driver gone). A
+damaged error log or loss report is left out and named in the read's notes,
+which turn the health line to `WARN`. A label that is not UTF-8 is shown with
+the bad bytes replaced by `U+FFFD`, and warns the same way.
+
+## Counters
+
+One row per allocated counter: id, type id, value, change per second since the
+previous read, change since the mark, and label. Counters are running totals,
+so the rate and the mark are what show a test's effect.
+
+## Streams
+
+One row per stream, keyed as `BacklogStat` keys it: session and stream id, on
+IPC or on the network. The publisher's channel is shown; subscribers may have
+written the same channel differently (`aeron:ipc` against
+`aeron:ipc?term-length=65536`) and still count on the same row.
+
+| Column | From |
+|---|---|
+| `pub pos`, `pub limit` | the publisher's position and limit: it cannot publish past the limit |
+| `snd pos`, `snd limit` | a network publication's sender position and flow-control limit |
+| `rcv hwm`, `rcv pos` | a network image's receiver high-water mark and position |
+| `subscribers (id@pos)` | every subscriber on this driver: registration id and position |
+| `slowest`, `behind` | the subscriber furthest behind what it follows (the publisher for IPC and spies, the receiver's high-water mark for an image), and by how many bytes |
+| `headroom %` | how far the publisher is from back pressure, as a share of its window: `(limit - position) / (limit - base)`; 0 once it has reached the limit |
+
+The base is what moves the limit on. On IPC it is the lowest subscriber; on a
+network publication it is the lowest of the sender and any spy on this
+driver. So an IPC row with headroom near 0 and one subscriber far `behind`
+names the subscriber holding the publisher back.
+
+`slowest` is the subscriber with the most bytes `behind` (never below 0: a
+subscriber read ahead of its head is 0 behind). When several tie, as when all
+have caught up, it is the one at the lowest position, then the lowest
+registration id, so the same read always names the same subscriber.
+
+## Errors and Loss
+
+Errors lists each distinct error the driver logged, with its count and its
+first and last time (UTC); a multi-line error is joined with ` | `. Loss
+lists, per stream and source, the gaps a receiver filled and the bytes lost.
+
+## Driver
+
+The pid, the Aeron version the driver reports, the `CnC` layout version, the
+start time, the age of the driver's heartbeat, the client liveness timeout,
+and the buffer lengths. The driver stamps its heartbeat about once a second.
+
+## Log inspector
+
+`ergo-aeron log --stream N` reads the stream's log file (a publication's,
+else an image's) as Aeron's `LogInspector` does, and `--file PATH` reads a
+log file with no driver, such as a copy. It prints the log's metadata, each
+term partition's tail counter, then every frame header from the start of
+each term with its payload:
+
+```text
+{{#include ../../../aeron-tools/tests/book/log.txt}}
+```
+
+The two unused partitions hold the term ids the driver starts them with, so
+their positions are negative, as `LogInspector` shows them. Each term's walk
+stops at the first frame that is not whole, with a note: a zero length, a
+frame still being written (negative length), a length below the 32-byte
+header, or one that runs past the term. A zero length is either not written
+yet or already cleaned. An IPC publication's driver zeroes the term right
+behind its slowest subscriber, so on a stream whose subscribers keep up the
+start of the active term is zeros and the frames lie further on. A network
+publication's driver cleans only up to one term length behind the sender's
+position (or its slowest receiver's), so the active term's frames stay
+readable. `--scan-over-zeroes` skips empty slots
+and finds them, and does not print the slots (`LogInspector` prints each). `--dump
+BYTES` caps the payload per frame (default: 65536, an MTU; `--dump-all` shows
+every byte, however long a frame a damaged or hostile file claims) and
+`--ascii` prints it as text, every control character as `?`. Frames print one
+at a time, the table with fixed column widths, so memory stays flat however
+large the log. A file that is not a regular file (a FIFO, a device) is refused.
+The metadata is checked before
+use (term length and page size powers of two in range, the file length they
+make, MTU and window in range), and a log that fails is refused with the
+reason. On the Streams tab,
+`Enter` shows the log's main fields (path, term length, MTU, initial term id,
+active index, end-of-stream position and each tail) above the row's own
+columns.
+
+## Terminate
+
+`ergo-aeron driver terminate` asks the driver to stop, as `DriverTool
+terminate` does: it writes a terminate command into the driver's to-driver
+buffer, so it needs `cnc.dat` writable. It is refused, with exit status 2 and
+nothing sent, unless it is given both `--write` and `--confirm PID@START_MS`,
+the driver's pid and its start time in milliseconds from the `CnC` file, both
+as `ergo-aeron driver --format json` shows them. The start time is there
+because the pid alone names nothing in a container, where a driver started as
+the entry point is pid 1 in every pod. A bare pid, or `1`, is refused with a
+message that prints the exact token to use. Without `--write` it is refused
+before the driver's files are read; a wrong token (from a wrong
+`--aeron-dir`, say) is refused after a read-only read. The pid and start time
+are read again just before the request is written, and a driver that
+restarted in between is not asked. A driver whose heartbeat is already older
+than its liveness timeout is not running: that is refused too, with nothing
+sent.
+
+One narrow race stays. After that last check, Aeron's own
+`request_driver_termination` opens `cnc.dat` again by path to write the
+command, and the tool cannot hand it the file it already checked (comparing
+the file's device and inode before the write would not help: the swap can come
+after the last look). If the driver exits and another starts in the same
+directory in those microseconds, the new one receives the request. It still
+needs an allowing termination validator to act on it. In a script: use the
+`--confirm` token of this run (never a fixed one), keep the directory
+dedicated to one driver (no supervisor restarting a driver there while the
+request is in flight), and check afterwards, with `ergo-aeron driver`, that it
+is the driver you meant that stopped and no other runs.
+
+The driver decides. Aeron's default termination validator denies every
+request. The C driver `aeronmd` started with
+`AERON_DRIVER_TERMINATION_VALIDATOR=allow` runs its termination hook, which
+stops it; a driver embedded in an application stops only if that
+application's hook does. `ergo-aeron` waits up to `--wait MS` (default 5000) and says which
+happened: exit 0 only once the driver has stopped (its `cnc.dat` gone, its
+heartbeat cleared by a clean close, or another driver started there); exit 1
+when it still runs, when it does not answer (its heartbeat is older than its
+liveness timeout but its files are still there: it may be paused, so do not
+start another driver in the same directory), or when its `CnC` file is there
+but unreadable.
+
+## Health
+
+The line under the status, and the `health` subcommand, give one verdict:
+
+| Verdict | When |
+|---|---|
+| `ALARM` | the heartbeat is older than the client liveness timeout (driver gone); the last read failed (on the screen: the `health` subcommand exits 2 with the reason and prints no verdict); or a watched counter rose between the last two reads |
+| `WARN` | a watched counter is non-zero since the driver started or since the mark; the driver's `CnC` version, Aeron version or number of system counters differs from the Aeron this tool was built with, so labels may not match; or part of a read failed |
+| `OK` | none of these |
+
+Watched counters, which stay at zero on a healthy driver: sender flow-control
+limits (back-pressure events), unblocked publications and control commands,
+client liveness timeouts, invalid packets, short sends, retransmit pool
+overflow, images rejected, error frames received, the three proxy fail
+counts, the conductor, sender and receiver cycle-time threshold counts, and an
+archive's error count and cycle-time threshold count. When one is flagged, the
+reasons also list the non-zero maximum cycle times (conductor, sender,
+receiver, archive) and the archive recorder's maximum write time.

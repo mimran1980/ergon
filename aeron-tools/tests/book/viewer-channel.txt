@@ -1,0 +1,12 @@
+typed:   aeron:udp?endpoint=192.0.2.10:40456|control=192.0.2.1:40457
+joined:  aeron:udp?endpoint=192.0.2.10:40456|control=192.0.2.1:40457|reliable=false|tether=false|group=false|untethered-window-limit-timeout=500ms|untethered-resting-timeout=1s
+
+typed:   aeron:udp?endpoint=192.0.2.10:40456|control=192.0.2.1:40457|reliable=true|tether=true|gtag=7
+joined:  aeron:udp?endpoint=192.0.2.10:40456|control=192.0.2.1:40457|reliable=false|tether=false|group=false|untethered-window-limit-timeout=500ms|untethered-resting-timeout=1s
+
+typed:   aeron:udp?endpoint=224.0.1.1:40456|interface=192.0.2.10|fc=min
+refused: fc=min: under min flow control any receiver can hold the publisher, so embedded mode refuses to join (attach to the publisher's driver instead)
+
+typed:   aeron:ipc
+refused: an IPC stream belongs to its own driver; read it attached (--aeron-dir), which is passive
+

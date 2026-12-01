@@ -36,6 +36,8 @@ type Plan struct {
 	Allowed cpuset.Set
 	// Milli is ERGON_SHARED_MILLICPUS, 0 when unset.
 	Milli int
+	// Burst is ERGON_SHARED_BURST_CPUS (whole CPUs), 0 when unset.
+	Burst int
 }
 
 // FromEnv reads the plugin's env and checks both lists against the CPUs the
@@ -85,6 +87,13 @@ func FromEnv(env []string, cgroupCPUs, sysRoot string) (*Plan, error) {
 			return nil, fmt.Errorf("%s=%q is not a number of millicpus", names.EnvMilli, v)
 		}
 		p.Milli = m
+	}
+	if v, ok := get(names.EnvBurst); ok {
+		b, err := strconv.Atoi(v)
+		if err != nil || b < 1 {
+			return nil, fmt.Errorf("%s=%q is not a number of CPUs", names.EnvBurst, v)
+		}
+		p.Burst = b
 	}
 	iso, err := cpuset.Parse(isoText)
 	if err != nil {

@@ -602,7 +602,23 @@ fn book_fences_compile() -> Result<(), Box<dyn std::error::Error>> {
         // Cluster pages need `ergo-aeron-cluster` (Aeron/rusteron). This
         // harness compiles fences against ergo-sbe only; cluster recipes are
         // compile-checked as `rust,no_run` doctests on that crate.
+        // Inspect pages need `ergo-sbe-inspect`; their fences are `{{#include}}`s
+        // of `sbe/inspect/examples/*.rs`, which cargo compiles with that crate.
         if md_path.components().any(|c| c.as_os_str() == "cluster") {
+            skipped += 1;
+            continue;
+        }
+        if md_path.components().any(|c| c.as_os_str() == "inspect") {
+            // Any other fence there would be compiled nowhere.
+            let md = fs::read_to_string(md_path)?;
+            for (line, body) in extract_all_rust_fences(&md) {
+                assert!(
+                    body.trim()
+                        .starts_with("{{#include ../../../sbe/inspect/examples/"),
+                    "{}:{line}: an inspect page's Rust fence must include sbe/inspect/examples/*.rs",
+                    md_path.display()
+                );
+            }
             skipped += 1;
             continue;
         }
