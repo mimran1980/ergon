@@ -1117,6 +1117,7 @@ impl Viewer {
         let assemblers = &mut self.assemblers;
         let mut broken = 0_u64;
         let mut out: Vec<Captured> = Vec::new();
+        let mut empty = 0_u8;
         while read < max_bytes {
             let before = read;
             subscription
@@ -1147,8 +1148,16 @@ impl Viewer {
                     FRAGMENTS,
                 )
                 .map_err(aeron_error)?;
+            // A poll that only crosses the padding frame a publisher writes at
+            // the end of a term delivers nothing, with the next term's frames
+            // waiting: one empty poll is not the end, two in a row are.
             if read == before {
-                break;
+                empty += 1;
+                if empty == 2 {
+                    break;
+                }
+            } else {
+                empty = 0;
             }
         }
         batch.messages = out;

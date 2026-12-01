@@ -641,7 +641,10 @@ fn a_frozen_viewer_leaves_within_its_bound_and_rejoins_live_while_the_publisher_
     let frozen_to = seq;
     // Frozen longer than the viewer's lag check period (10 ms). Its driver
     // drops nobody (the viewer is the only subscriber of its image): the
-    // leave below is the viewer's own, and the only guard there is.
+    // leave below is the viewer's own, and the only guard there is. Its
+    // receiver has taken what it will (three quarters of its 32 KiB window
+    // at least) before the thaw.
+    wait_for_lag(e.dir(), 3301, 24 * 1024)?;
     std::thread::sleep(Duration::from_millis(50));
     // Thawed: its receiver is at the edge of its window (32 KiB on these
     // terms), where it drops frames and the stream would not resume, so the first poll leaves at once, reading none of the backlog,
@@ -805,6 +808,7 @@ fn a_viewer_behind_by_more_than_half_the_receiver_window_leaves() -> TestResult 
     let mut left_at = None;
     for round in 1..=6 {
         burst(&f, &mut seq, 80, 1024)?;
+        wait_for_lag(e.dir(), 3305, 80 * FRAME_1K)?;
         std::thread::sleep(Duration::from_millis(50));
         let polled = viewer.poll(1 << 20)?;
         if !polled.left.is_empty() {
@@ -857,6 +861,9 @@ fn a_short_lag_on_a_small_term_is_caught_up_not_left() -> TestResult {
     for round in 1..=5 {
         // Past the bound by the time of the first check of the round.
         burst(&f, &mut seq, 20, 1024)?;
+        // The burst has reached the viewer's driver (a busy host can take
+        // longer than any fixed sleep), and a lag check is due.
+        wait_for_lag(e.dir(), 3307, 20 * FRAME_1K)?;
         std::thread::sleep(Duration::from_millis(15));
         let lagging = viewer.poll(1 << 20)?;
         assert!(
@@ -874,6 +881,69 @@ fn a_short_lag_on_a_small_term_is_caught_up_not_left() -> TestResult {
         let quiet = viewer.poll(1 << 20)?;
         assert!(quiet.left.is_empty(), "round {round}: {:?}", quiet.left);
     }
+    Ok(())
+}
+
+/// A publisher whose next message does not fit what is left of its term
+/// writes a padding frame over that space and the message in the next term. A
+/// viewer that has read everything before the padding then finds only the
+/// padding in the first read of the backlog, which holds no message: its poll
+/// must go on to the term after it, not return an empty batch with 20 messages
+/// waiting (seen on a busy host, where the join took longer, so the burst
+/// landed with the viewer exactly there).
+#[test]
+fn a_padding_frame_ahead_of_the_backlog_does_not_end_the_poll() -> TestResult {
+    const TERM: i64 = 64 * 1024;
+    let f = feed("emb-padding", 3340)?;
+    let e = Embedded::start(&scratch("padding"))?;
+    let typed = format!(
+        "aeron:udp?endpoint=localhost:{}|control=localhost:{}",
+        port()?,
+        f.control
+    );
+    let mut viewer = Viewer::open(e.dir(), &typed, 3340, None)?;
+    let mut seq = join(&f, &mut viewer)?;
+    // Fill the term, leaving less of it than one 1056-byte frame.
+    // The viewer reads each frame before the next goes out, so it stands
+    // where the padding will be and its receiver's window never fills.
+    loop {
+        let left = TERM - f.publication.position() % TERM;
+        let len = if left >= 2 * FRAME_1K {
+            1024
+        } else {
+            usize::try_from(left - 544 - 32)?
+        };
+        offer(
+            &f.publication,
+            &message(seq, len),
+            &f.fast,
+            Duration::from_secs(1),
+        )?
+        .ok_or("held")?;
+        seq += 1;
+        let end = f.publication.position();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !viewer_at(&read(e.dir(), now_ms())?, 3340, end) {
+            assert!(Instant::now() < until, "the viewer never reached {end}");
+            let b = viewer.poll(1 << 20)?;
+            assert!(b.left.is_empty(), "left while filling: {:?}", b.left);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if left < 2 * FRAME_1K {
+            break;
+        }
+    }
+    let left = TERM - f.publication.position() % TERM;
+    assert!(
+        (1..FRAME_1K).contains(&left),
+        "{left} bytes of the term left"
+    );
+    burst(&f, &mut seq, 20, 1024)?;
+    wait_for_lag(e.dir(), 3340, 20 * FRAME_1K)?;
+    std::thread::sleep(Duration::from_millis(15));
+    let polled = viewer.poll(1 << 20)?;
+    assert!(polled.left.is_empty(), "left: {:?}", polled.left);
+    assert_eq!(polled.messages.len(), 20, "the backlog was not read");
     Ok(())
 }
 
@@ -1205,6 +1275,39 @@ fn viewer_lag(s: &Snapshot, stream: i32) -> Option<i64> {
     };
     let ready = on(5).map(|c| c.value).max()?;
     on(4).map(|c| ready.saturating_sub(c.value)).max()
+}
+
+/// Whether the viewer's subscription on `stream` has read up to `position`.
+fn viewer_at(s: &Snapshot, stream: i32, position: i64) -> bool {
+    s.counters.iter().any(|c| {
+        c.type_id == 4
+            && c.value == position
+            && c.stream.as_ref().is_some_and(|k| k.stream_id == stream)
+    })
+}
+
+/// The bytes one 1024-byte message takes in a term: 32 of header, aligned to 32.
+const FRAME_1K: i64 = 1056;
+
+/// Wait up to ten seconds until the viewer's subscription on `stream`, in the
+/// driver in `dir`, is at least `bytes` behind its receiver: what the
+/// publisher sent has reached the viewer's driver. The read touches the `CnC`
+/// file only, so no viewer check runs meanwhile. A fixed sleep before a poll
+/// guesses the delivery time, and a busy host makes the guess wrong. Fails
+/// with the last lag read.
+fn wait_for_lag(dir: &Path, stream: i32, bytes: i64) -> TestResult {
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut seen = None;
+    while Instant::now() < until {
+        if let Ok(s) = read(dir, now_ms()) {
+            seen = viewer_lag(&s, stream);
+            if seen.is_some_and(|lag| lag >= bytes) {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Err(format!("stream {stream}: only {seen:?} of {bytes} bytes delivered in 10 s").into())
 }
 
 #[test]
