@@ -1,6 +1,7 @@
 //! Plain-data snapshots of a media driver, and the attached-mode reader that
 //! takes them from the driver's `CnC` file.
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,6 +33,24 @@ pub struct Snapshot {
     pub losses: Vec<LossEntry>,
     /// Parts of the read that failed while the rest worked, one line each.
     pub notes: Vec<String>,
+    /// What each counter's record holds beyond [`Counter`]: key bytes,
+    /// registration id and owner id, by counter id. The links between
+    /// counters ([`crate::links`]) read it. Never serialised, so no output
+    /// changes with it.
+    #[serde(skip)]
+    pub details: BTreeMap<i32, CounterDetail>,
+}
+
+/// A counter record's key, registration id and owner id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CounterDetail {
+    /// The key bytes, as the counter's type lays them out.
+    pub key: Vec<u8>,
+    /// The registration id Aeron stored for the counter (0 when none).
+    pub registration_id: i64,
+    /// The id of the client that owns the counter, or -1 when it has none
+    /// (the driver's own counters).
+    pub owner_id: i64,
 }
 
 impl Snapshot {
@@ -225,24 +244,33 @@ pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
             .map(|b| format!("counter {}: the label is not UTF-8", b.id)),
     );
     let mut counters = Vec::new();
-    cnc.counters_reader()
-        .foreach_counter_fn(|value, id, type_id, key: &[u8], label: &str| {
-            // rusteron hands over "" for a label that is not UTF-8.
-            let label = bad_labels
-                .iter()
-                .find(|b| b.id == id)
-                .map_or_else(|| label.to_owned(), |b| b.text.clone());
-            counters.push(Counter {
-                id,
-                type_id,
-                value,
-                label,
-                stream: STREAM_TYPES
-                    .contains(&type_id)
-                    .then(|| stream_key(key))
-                    .flatten(),
-            });
+    let mut details = BTreeMap::new();
+    let reader = cnc.counters_reader();
+    reader.foreach_counter_fn(|value, id, type_id, key: &[u8], label: &str| {
+        details.insert(
+            id,
+            CounterDetail {
+                key: key.to_vec(),
+                registration_id: reader.counter_registration_id(id).unwrap_or(0),
+                owner_id: reader.counter_owner_id(id).unwrap_or(-1),
+            },
+        );
+        // rusteron hands over "" for a label that is not UTF-8.
+        let label = bad_labels
+            .iter()
+            .find(|b| b.id == id)
+            .map_or_else(|| label.to_owned(), |b| b.text.clone());
+        counters.push(Counter {
+            id,
+            type_id,
+            value,
+            label,
+            stream: STREAM_TYPES
+                .contains(&type_id)
+                .then(|| stream_key(key))
+                .flatten(),
         });
+    });
     driver.aeron_version = counters
         .iter()
         .find(|c| c.type_id == 0 && c.label.starts_with(AERON_VERSION_LABEL))
@@ -256,6 +284,7 @@ pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
         errors,
         losses,
         notes,
+        details,
     })
 }
 

@@ -318,18 +318,7 @@ impl Parser<'_> {
     fn value(&mut self) -> Result<Node, String> {
         self.ws();
         match self.peek() {
-            Some(b'"') => {
-                let s = self.string()?;
-                // A generated group entry's `Display` is quoted inside a Vec<String>.
-                if s.starts_with("{ ") && s.ends_with('}') {
-                    let mut inner = Parser {
-                        s: s.as_bytes(),
-                        i: 0,
-                    };
-                    return inner.value();
-                }
-                Ok(Node::Str(s))
-            }
+            Some(b'"') => Ok(Node::Str(self.string()?)),
             Some(b'[') => {
                 self.i += 1;
                 let mut items = Vec::new();
@@ -502,25 +491,10 @@ pub fn same(d: &Node, c: &Node) -> bool {
             })
         }
         (Node::List(xs), Node::List(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_item(x, y))
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
         }
         (Node::Struct(xs), Node::Struct(ys)) => contains_in_order(xs, ys).is_ok(),
         _ => false,
-    }
-}
-
-/// A list item. A group entry's generated `Display` prints fixed fields, then
-/// var data, then nested groups (`sbe/src/codegen/group_decoder.rs`), which is
-/// not wire order, so entry pairs are matched by name; message and composite
-/// pairs keep the order check.
-fn same_item(d: &Node, c: &Node) -> bool {
-    match (d, c) {
-        (Node::Struct(xs), Node::Struct(ys)) => xs.iter().all(|(key, value)| {
-            ys.iter()
-                .find(|(k, _)| k == key)
-                .is_some_and(|(_, got)| same(value, got))
-        }),
-        _ => same(d, c),
     }
 }
 

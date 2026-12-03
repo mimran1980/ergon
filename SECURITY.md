@@ -29,8 +29,8 @@ Solo-maintained: no guaranteed response time.
 | `ergo-aeron-cluster` | client-side wire handling |
 | `ergon-tune` | parsing of host files it reads |
 
-Out of scope: the `simple-binary-encoding` and `aeron` submodules (report
-upstream), and the unpublished samples, benchmarks and harnesses.
+Out of scope: the `simple-binary-encoding` submodule and the downloaded Aeron
+jars (report upstream), and the unpublished samples, benchmarks and harnesses.
 
 ## Generated codec trust tiers
 

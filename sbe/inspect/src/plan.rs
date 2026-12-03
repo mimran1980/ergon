@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use ergo_sbe::{ByteOrder, Ir, Presence, PrimitiveType, Signal, Token};
 
-use crate::reading::SchemaRef;
+use crate::reading::{FieldSchema, SchemaRef};
 
 /// Deepest group or composite nesting accepted. A schema is untrusted input,
 /// and the walker recurses once per level.
@@ -71,7 +71,25 @@ pub struct FieldPlan {
     pub name: String,
     pub offset: usize,
     pub since_version: u16,
+    /// The SBE `semanticType` of the field, if it declares one.
+    pub semantic_type: Option<String>,
+    /// The name of the field's type: a composite, enum or set name, or the
+    /// `<type>` alias of a primitive field.
+    pub type_name: Option<String>,
+    /// The field's description, if it has one.
+    pub description: Option<String>,
     pub kind: FieldKind,
+}
+
+impl FieldPlan {
+    /// What the schema says about the field.
+    pub fn schema(&self) -> FieldSchema {
+        FieldSchema {
+            semantic_type: self.semantic_type.clone(),
+            type_name: self.type_name.clone(),
+            description: self.description.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -345,6 +363,29 @@ impl<'t> Compiler<'t> {
         let begin = &item[0];
         let enc = &begin.encoding;
         let inner = item.get(1).filter(|_| item.len() > 2);
+        // What the schema says about the field: its semantic type, the name
+        // of its type and its description. A composite, enum or set carries
+        // its own semantic type and description, which the field takes when
+        // it declares none.
+        let (semantic_type, type_name, description) = match inner.map(|t| t.signal) {
+            Some(Signal::BeginComposite | Signal::BeginEnum | Signal::BeginSet) => {
+                let ty = &item[1];
+                (
+                    enc.semantic_type
+                        .clone()
+                        .or_else(|| ty.encoding.semantic_type.clone()),
+                    Some(ty.name.clone()),
+                    enc.description
+                        .clone()
+                        .or_else(|| ty.encoding.description.clone()),
+                )
+            }
+            _ => (
+                enc.semantic_type.clone(),
+                enc.referenced_type.clone(),
+                enc.description.clone(),
+            ),
+        };
         let kind = if enc.presence == Presence::Constant {
             let chars = enc.primitive_type == Some(PrimitiveType::Char);
             let value = enc.constant_value.clone().unwrap_or_default();
@@ -415,6 +456,9 @@ impl<'t> Compiler<'t> {
             name: begin.name.clone(),
             offset: enc.offset.unwrap_or(0),
             since_version: enc.since_version,
+            semantic_type,
+            type_name,
+            description,
             kind,
         })
     }

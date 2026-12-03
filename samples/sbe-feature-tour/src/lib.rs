@@ -556,7 +556,7 @@ pub fn demo_display_debug(valid_car: &[u8]) -> Result<(), Box<dyn std::error::Er
         r#"manufacturer: "Honda""#,
         r#"model: "Civic VTi""#,
         r#"activationCode: "abcdef""#,
-        r#"usageDescription: Urban"#,
+        r#"usageDescription: "Urban""#,
         "speed: 30",
         "mpg: 35.9",
         "octaneRating: 95",

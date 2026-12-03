@@ -28,8 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let schema_path = schema_dir.join(xml);
         if !schema_path.exists() {
             panic!(
-                "SBE schema not found at {}. \
-                 For Aeron schemas run `git submodule update --init aeron`.",
+                "SBE schema not found at {}. The Aeron schemas are vendored in cluster/schemas/.",
                 schema_path.display()
             );
         }

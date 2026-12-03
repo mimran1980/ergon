@@ -10,9 +10,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-# Not in the release publish set yet: the first publish waits for the owner's
-# confirmation (spec decision D1), so check-publish-set.sh stays unchanged.
-publish = false
+readme = "README.md"
+documentation = "https://docs.rs/ergo-sbe-inspect"
+include = ["src/**/*.rs", "README.md", "LICENSE", "Cargo.toml"]
 
 [features]
 default = ["cli"]
@@ -45,6 +45,9 @@ ergo-sbe-inspect-oracle = { path = "oracle" }
 proptest = "=1.12.0"
 # Checks that the `json` output parses.
 serde_json = "1"
+
+[package.metadata.docs.rs]
+features = ["http"]
 
 [lints]
 workspace = true

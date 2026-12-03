@@ -4,9 +4,9 @@
 
 | Component | Version | Notes |
 |-----------|---------|-------|
-| Aeron Java/C media driver | 1.54.3 | `aeron` submodule tag; archive + consensus module |
+| Aeron Java/C media driver | 1.54.3 | Maven Central release jars pinned in `.upstream-pins`; archive + consensus module |
 | Aeron Cluster Java | 1.54.3 | clustered service container |
-| rusteron (Rust bindings) | 0.3.3 (workspace `Cargo.toml`) | `rusteron-client`, `rusteron-media-driver`; bundles Aeron C 1.54.3 (the tutorial sample also uses `rusteron-archive`). `ergo-aeron-cluster` turns rusteron's `static` feature on by default, so a binary links Aeron's C statically and runs without a `libaeron` beside it; `default-features = false` links it dynamically instead. rusteron builds Aeron's C from source with CMake and a C compiler either way. `static` also links `libuuid` and `libatomic` on Linux (`libbsd` is linked on Linux with or without it). `rusteron-archive` also needs Java and Gradle at build time to build the Aeron archive jars, when they are not already built ([Java](../deploy/java.md)) |
+| rusteron (Rust bindings) | 0.3.6 (workspace `Cargo.toml`) | `rusteron-client`, `rusteron-media-driver`; bundles Aeron C 1.54.3 (the tutorial sample also uses `rusteron-archive`). `ergo-aeron-cluster` turns rusteron's `static` feature on by default, so a binary links Aeron's C statically and runs without a `libaeron` beside it; `default-features = false` links it dynamically instead. rusteron builds Aeron's C from source with CMake and a C compiler either way. `static` also links `libuuid` and `libatomic` on Linux (`libbsd` is linked on Linux with or without it). `rusteron-archive` also needs Java and Gradle at build time to build the Aeron archive jars, when they are not already built ([Java](../deploy/java.md)) |
 | ergo-sbe (codec generator) | 0.1.x | schema 111 session + mark codecs |
 | Rust | 1.99+ | the workspace `rust-version` (the cluster `Cargo.toml` declares none); edition 2024. CI builds the cluster crate with 1.99.0; the MSRV job checks `ergo-sbe` only |
 | OS | Linux x86-64 and arm64 | CI runs the cluster unit tests on `ubuntu-24.04` and `ubuntu-24.04-arm`, and the live-cluster harness on `ubuntu-24.04` only. macOS is not run in CI |
@@ -57,8 +57,8 @@ The harness (`cluster-test-harness/tests/`) runs in `ci.yml`
 (`aeron-cluster-integration`, Aeron 1.54.3, Java 25) and in
 `cluster-compatibility.yml` (Aeron 1.46.8, Java 21, when the cluster crate,
 the harness, `sbe/src/`, a manifest, `Cargo.lock`, the toolchain pin, the
-Aeron submodule or the recipes it runs change; `scripts/check-workflow-paths.sh`
-fails if its filter drops one).
+Aeron jar pins or fetch script, or the recipes it runs change;
+`scripts/check-workflow-paths.sh` fails if its filter drops one).
 
 | Covered | Test file |
 |---|---|

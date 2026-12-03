@@ -2,6 +2,60 @@
 
 ## [Unreleased]
 
+## [0.1.43] — 2026-12-03
+
+This release publishes `ergo-sbe-inspect` and `ergo-aeron-tools` for the first time,
+with `ergo-sbe`, `ergo-aeron-cluster` and `ergon-tune`. `ergo-cpus` stays unpublished.
+
+### Added
+
+- Publish `ergo-sbe-inspect` (the `sbe-inspect` filter) and `ergo-aeron-tools`
+  (`ergo-aeron`), each with a README.
+- Add read-only Aeron Archive views to `ergo-aeron`: the Recordings tab (`--control URI`,
+  `c` or `F12`), `recordings`, `recording ID`, `recording-lag`, and archive directory
+  reads with disk use (`--archive-dir DIR`). The `archive` feature is on by default and
+  needs JDK 17 or newer to build; leave it out to build without a JDK.
+- Add `ergo-aeron replay ID` and a Payload tab: a recording's messages, decoded.
+- Add value interpretation to `ergo-aeron messages` and its Messages tab (`--interpret`,
+  `i`, `--converters FILE`): numbers shown beside their meaning, such as a UTC time.
+- Add a confirmation gate and an action log for writes: `ergo-aeron driver terminate`
+  now has `--dry-run`, an `--action-log` and a terminal UI action (`--write`, then `a` or
+  `F2`). In `ergo_aeron_tools::actions`, `gate` takes a `Target` and the aeron directory,
+  and `request_termination` takes only the logged approval.
+  A write that cannot be logged is now refused, `--write --confirm` included.
+- Add colour and icons to `ergo-aeron` (`--color`, `--icons`).
+- Add `ergo-aeron counters --explain` and the book page "What each counter means".
+
+### Changed
+
+- Require rusteron 0.3.6 or a newer 0.3 (Aeron 1.54.3, as before).
+- A generated decoder's `Display` and `Debug` print group entries as nested structures,
+  not a list of quoted strings, so `{:#?}` indents them. Nested groups print before var
+  data, var data is quoted, a failed entry shows its `DecodeError`, and an `Option` enum
+  prints `Some(Buy)`. Group entry decoders now implement `Debug`.
+- Treat a composite member of an optional enum type (or `encodingType` typedef) as
+  optional, as sbe-tool 1.42 does: a null composite writes the enum's null, not zero.
+  `SCHEMA_SHA256` changes for a schema with such an enum.
+- Reopen a stream with its schemas from `ergo-aeron`'s picker, and report a damaged or
+  unwritable history file once.
+- Replace the `aeron` submodule with Maven Central jars pinned in `.upstream-pins`.
+  `just build-aeron-jars` is now `just fetch-aeron-jars`.
+
+### Fixed
+
+- Fix the null image of an optional composite field taking a `nullValue` from a
+  same-named member of a nested composite.
+- Accept `presence` on `<enum>`, `<set>` and `<composite>`, and `offset` on `<enum>` and
+  `<set>`, in the opt-in XSD validation, as sbe-tool does.
+- Fix `ergo-aeron` mixing up recordings of publications that share a session id and
+  stream id on different channels.
+- Fix `ergo-aeron --embedded` ending a poll early at a term end, and reporting a
+  channel error when its driver went away.
+
+### Known limitations
+
+- Over UDP, `ergo-aeron`'s embedded viewer can lose data at a term end without saying so.
+
 ## [0.1.42] — 2026-12-01
 
 `ergo-sbe-inspect`, `ergo-aeron-tools` and `ergo-cpus` are in the repository and not

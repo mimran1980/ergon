@@ -146,9 +146,39 @@ pub const KEYS: &[Binding] = &[
     },
     Binding {
         action: Action::Watch,
-        help: "Streams tab: show the selected stream's messages",
+        help: "show the selected stream's (or recording's) messages",
         vim: &[&[Char('w')]],
         plain: &[Key::F(4)],
+    },
+    Binding {
+        action: Action::Interpret,
+        help: "Messages tab: show what the values mean",
+        vim: &[&[Char('i')]],
+        plain: &[Key::Char('i')],
+    },
+    Binding {
+        action: Action::Related,
+        help: "Counters: mark the next link in the detail (owner, stream, ...)",
+        vim: &[&[Char('r')]],
+        plain: &[Key::F(8)],
+    },
+    Binding {
+        action: Action::Follow,
+        help: "Counters: jump to the marked link, on the tab and row it names",
+        vim: &[&[Char('f')]],
+        plain: &[Key::F(9)],
+    },
+    Binding {
+        action: Action::DetailDown,
+        help: "Counters: scroll the open detail down",
+        vim: &[&[Char(']')]],
+        plain: &[Key::F(10)],
+    },
+    Binding {
+        action: Action::DetailUp,
+        help: "Counters: scroll the open detail up",
+        vim: &[&[Char('[')]],
+        plain: &[Key::F(11)],
     },
     Binding {
         action: Action::Back,
@@ -197,6 +227,18 @@ pub const KEYS: &[Binding] = &[
         help: "open a stream, channel or schema used before (history)",
         vim: &[&[Char('o')]],
         plain: &[Key::F(7)],
+    },
+    Binding {
+        action: Action::Connect,
+        help: "connect to the archive seen in the counters (again: other channel)",
+        vim: &[&[Char('c')]],
+        plain: &[Key::F(12)],
+    },
+    Binding {
+        action: Action::Writes,
+        help: "--write: this tab's write actions",
+        vim: &[&[Char('a')]],
+        plain: &[Key::F(2)],
     },
     Binding {
         action: Action::Help,

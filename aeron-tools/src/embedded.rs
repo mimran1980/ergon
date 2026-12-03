@@ -595,21 +595,45 @@ const CONDUCTOR_FAILED: i32 = 11;
 /// client conductor thread: it only stores into atomics (no allocation, no
 /// lock, no output), and the text is made by the polling thread.
 #[derive(Debug, Default)]
-struct ClientErrors {
+pub(crate) struct ClientErrors {
     /// The code of the last fatal error, 0 for none.
     fatal: AtomicI32,
     /// Errors that were not fatal.
     transient: AtomicU32,
+    /// Test seam (feature `test-seams`): while set, the handler waits before
+    /// it records a fatal error, which Aeron raises only after it has closed
+    /// the client's subscriptions.
+    #[cfg(feature = "test-seams")]
+    hold: AtomicBool,
+    /// Test seam: the handler is waiting on `hold` with a fatal error.
+    #[cfg(feature = "test-seams")]
+    held: AtomicBool,
 }
 
 impl ClientErrors {
     /// Called by Aeron's handler with every error the client raises.
-    fn record(&self, code: i32, _message: &str) {
+    pub(crate) fn record(&self, code: i32, _message: &str) {
         if FATAL_CLIENT_ERRORS.contains(&code) || code == CONDUCTOR_FAILED {
+            #[cfg(feature = "test-seams")]
+            {
+                self.held.store(true, Ordering::Release);
+                while self.hold.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
             self.fatal.store(code, Ordering::Release);
         } else {
             self.transient.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// The fatal error if there is one, else how many errors were raised.
+    #[cfg(feature = "archive")]
+    pub(crate) fn summary(&self) -> Option<String> {
+        self.fatal().or_else(|| {
+            let n = self.transient.load(Ordering::Relaxed);
+            (n > 0).then(|| format!("client errors raised: {n}"))
+        })
     }
 
     /// The error that ended the client, if one did, as text.
@@ -826,6 +850,25 @@ impl Viewer {
         self.channel_status_seam = status;
     }
 
+    /// Test seam (feature `test-seams`): hold Aeron's error handler where it
+    /// has a fatal error and has not recorded it yet, or let it go. Aeron
+    /// closes the client's subscriptions before it raises that error, so this
+    /// keeps a test in the window between the two.
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn hold_fatal_client_error(&self, hold: bool) {
+        self.failure.hold.store(hold, Ordering::Release);
+    }
+
+    /// Test seam (feature `test-seams`): whether the handler is held with a
+    /// fatal error (see [`Viewer::hold_fatal_client_error`]).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fatal_client_error_held(&self) -> bool {
+        self.failure.held.load(Ordering::Acquire)
+    }
+
     /// Whether the viewer holds a subscription now (it does not while it
     /// waits to rejoin after leaving).
     #[must_use]
@@ -981,6 +1024,14 @@ impl Viewer {
             .channel_status_indicator_id()
             .is_ok_and(|id| id >= 0);
         let udp = self.channel.to_bytes().starts_with(b"aeron:udp");
+        // A closed subscription reads -1 too (`NO_ID_ALLOCATED`), and Aeron's
+        // client conductor closes them all before it raises the fatal error
+        // that the next poll returns, so that is no channel error. Read after
+        // the status: a close is never undone, so a subscription open here
+        // was open when the status was read.
+        if subscription.is_closed() {
+            return None;
+        }
         errored_channel(status, has_counter, udp).then(|| {
             "its receive channel is in error (Aeron channel status ERRORED): no frame will arrive"
                 .to_owned()
@@ -1187,6 +1238,20 @@ mod tests {
         // A later fatal error replaces an earlier one.
         errors.record(1002, "service interval exceeded");
         assert!(errors.fatal().unwrap_or_default().contains("1002"));
+    }
+
+    /// What the archive reader adds to a failed request: the fatal error when
+    /// there is one, else how many errors the client raised, else nothing.
+    #[cfg(feature = "archive")]
+    #[test]
+    fn the_summary_says_the_fatal_error_else_the_count_else_nothing() {
+        let errors = ClientErrors::default();
+        assert_eq!(errors.summary(), None);
+        errors.record(1004, "client to driver buffer full");
+        errors.record(5, "something else");
+        assert_eq!(errors.summary().as_deref(), Some("client errors raised: 2"));
+        errors.record(1000, "MediaDriver keepalive");
+        assert!(errors.summary().unwrap_or_default().contains("1000"));
     }
 
     /// -1 is two things in Aeron: `ERRORED`, and `NO_ID_ALLOCATED` for a

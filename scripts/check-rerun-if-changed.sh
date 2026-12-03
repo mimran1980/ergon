@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Every literal rerun-if-changed path in a build.rs must exist. Interpolated
-# paths are skipped. Paths under a git submodule are exempt: aeron's jar
-# directory is produced by Gradle and is not in the repo.
+# paths are skipped. Paths under a git submodule are exempt: they are not
+# there until the submodule is checked out.
 # Fixture mode: set RERUN_ROOT to a directory that is not a git checkout.
 # The real mode uses git ls-files so untracked fixtures are invisible.
 set -euo pipefail

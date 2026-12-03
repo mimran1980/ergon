@@ -6,11 +6,12 @@ decode. It is [`ergo-sbe-inspect`](overview.md) as a pipe filter, in the
 manner of `c++filt`: put it in any pipeline and only what it recognises
 changes.
 
-It is not on crates.io yet. Install it from the repository root:
+Install it (Rust 1.99 or newer):
 
 ```sh
-cargo install --path sbe/inspect                   # schema files and directories
-cargo install --path sbe/inspect --features http   # also https:// schema URLs
+cargo install ergo-sbe-inspect                   # schema files and directories
+cargo install ergo-sbe-inspect --features http   # also https:// schema URLs
+cargo install --path sbe/inspect                 # from a checkout of the repository
 ```
 
 The `http` feature uses the platform's TLS and certificate store; on Linux it

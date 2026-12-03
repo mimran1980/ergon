@@ -18,11 +18,9 @@ every helper on it.
 
 Source: `k8s/nri-shared-cpus/`.
 
-Status: published as tag `0.1.5`. Anyone can pull the image and the chart. The commands
-below name `0.1.6`, which is prepared with the 0.1.42 release and not yet published: until
-its publish run is done, install `0.1.5` (the digests and checks below are `0.1.5`'s).
+Status: published as tag `0.1.6`. Anyone can pull the image and the chart.
 The kind e2e passed at its source. **Verified on EKS AL2023** (Kubernetes
-1.36, `c8g.xlarge`) with the same plugin and chart source as published 0.1.2 (`85098f8b`; 0.1.3 to 0.1.5 leave CPU placement unchanged, not re-run on EKS), built from that source and pushed to the run's ECR: the NRI socket, nodeadm's TOML
+1.36, `c8g.xlarge`) with the same plugin and chart source as published 0.1.2 (`85098f8b`; 0.1.3 to 0.1.5 leave CPU placement unchanged, 0.1.6 adds the shared-burst resource; not re-run on EKS), built from that source and pushed to the run's ECR: the NRI socket, nodeadm's TOML
 merge, the kubelet drop-in merge, `/opt` writable, `system-node-critical`
 outside `kube-system`. Latency of the spin loop is measured on one Azure VM.
 Related projects (credited): `k8s/nri-shared-cpus/README.md`.
@@ -87,16 +85,16 @@ label (for example `nodeSelector.eks\.amazonaws\.com/nodegroup=trading`):
 Helm merges maps, so the default key stays unless it is set to `null`.
 
 Check the pulled image. This prints the index digest
-`sha256:e52d38f8ffa87627a52d72307a25211b67f243fbf7e61c4b55a18e6512e853e2`:
+`sha256:2b384eded978bf638bc5da981fda0538ef24edffb35229889e284e5bd1bbff91`:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.5
+docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.6
 ```
 
 Chart digest
-`sha256:0e38d621cb87c0428fefe201c0d9e8657bbd684c709f245134de26558a51f66b`.
+`sha256:407602c1216952c71076c21cac4becd69c0f43841c9b0591815a6f428514bc8d`.
 `image.digest` renders `repository@digest`; an empty digest keeps
-`repository:tag`, and the default tag is the chart's `appVersion` (`0.1.6`; the digests above are `0.1.5`'s).
+`repository:tag`, and the default tag is the chart's `appVersion` (`0.1.6`).
 
 The chart renders every field `config.File` accepts, with
 `seccomp.ioUring` and `ptp` quoted `"off"`. The plugin leaves
@@ -164,7 +162,7 @@ not measure latency. Kind on Docker Desktop has no hugepage pool, no NIC
 PHC and no `cpuset.cpus.exclusive` partition to demonstrate, and this
 sample does not ask for those grants.
 
-Run end to end on kind against chart 0.1.4; not re-run against 0.1.5.
+Run end to end on kind against the published chart 0.1.6 (2026-12-01).
 
 The 21-step `test/e2e.sh` is a different run. It builds
 `ergon-shared-cpus:dev` from this tree. It does not pull the public chart.
@@ -360,9 +358,9 @@ The plugin is public. No image pull secret.
 
 | what | address |
 |---|---|
-| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.5` (and `:latest`) |
-| digest of `0.1.5` and `latest` | `sha256:e52d38f8ffa87627a52d72307a25211b67f243fbf7e61c4b55a18e6512e853e2` |
-| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.5` |
+| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.6` (and `:latest`) |
+| digest of `0.1.6` and `latest` | `sha256:2b384eded978bf638bc5da981fda0538ef24edffb35229889e284e5bd1bbff91` |
+| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6` |
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \

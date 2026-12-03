@@ -274,6 +274,46 @@ fn custom_message_header_layout_is_byte_identical_and_cross_decodable() {
     );
 }
 
+/// Upstream's `rust-custom-header.xml` (SBE 1.42): a header composite under its
+/// own name with an extra `uint32` member. The header bytes are the ones
+/// upstream's `custom_header_test.rs` asserts. The pinned sbe-tool 1.41.0
+/// generates Rust that does not compile for this schema, so there is no
+/// `sbe_tool_reference` package to dual-encode against yet.
+#[test]
+fn custom_named_header_matches_upstream_bytes() {
+    let (_, src) = common::generate(&schema("rust-custom-header.xml"), "custom_header");
+    common::compile_and_run(
+        "custom_named_header",
+        &src,
+        r###"
+        const HEADER: [u8; 12] = [8, 0, 7, 0, 42, 0, 3, 0, 123, 0, 0, 0];
+        const OFFSET: usize = 5;
+        assert_eq!(TestMessageEncoder::HEADER_LENGTH, 12);
+
+        let mut buf = [0xABu8; 64];
+        buf[OFFSET..OFFSET + 12].copy_from_slice(&CustomMessageHeader::new(8, 7, 42, 3, 123).0);
+        let mut enc = TestMessageEncoder::wrap(&mut buf, OFFSET);
+        enc.value(456);
+        assert_eq!(&buf[OFFSET..OFFSET + 12], &HEADER);
+        assert_eq!(&buf[OFFSET + 12..OFFSET + 20], &456u64.to_le_bytes());
+
+        let header = CustomMessageHeader(buf[OFFSET..OFFSET + 12].try_into().unwrap());
+        assert_eq!(header.block_length(), 8);
+        assert_eq!(header.template_id(), 7);
+        assert_eq!(header.schema_id(), 42);
+        assert_eq!(header.version(), 3);
+        assert_eq!(header.extra(), 123);
+        let dec = TestMessageDecoder::try_from(&buf[OFFSET..OFFSET + 20]).unwrap();
+        assert_eq!(dec.value(), 456);
+
+        // The default header write leaves the extra member zero, not dirty.
+        let mut buf = [0xABu8; 64];
+        let _ = TestMessageEncoder::wrap_and_apply_header(&mut buf, 0);
+        assert_eq!(&buf[..12], &[8, 0, 7, 0, 42, 0, 3, 0, 0, 0, 0, 0]);
+        "###,
+    );
+}
+
 #[test]
 fn custom_big_endian_message_header_layout_is_byte_identical_and_cross_decodable() {
     dual_encode_run(

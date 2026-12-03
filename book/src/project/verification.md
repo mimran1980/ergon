@@ -18,15 +18,20 @@ and the tests that write the output shown in the
 built with the other fuzz targets and is not one of the six replayed at
 release.
 
-`ergo-aeron-tools` has its own lane too, run in both of its builds: the default
+`ergo-aeron-tools` has its own lane too, run in three builds: the default
 one, which links Aeron in like every crate in the repository (`just
-check-aeron-tools`, also part of `just check-local`), and the dynamic one, which
-finds `libaeron` by rpath (`just check-aeron-tools-dynamic`, part of `just
-test`). Each is clippy with `-D warnings` and `cargo test -p ergo-aeron-tools --
---test-threads=1`, the second with `--no-default-features --features cli,tui`.
-The workspace-wide `--all-features` runs exclude the crate, because they would
-turn `static` on and leave the dynamic build untested. Both builds compile Aeron's C sources, so both need CMake and a
-C compiler, and neither builds the Aeron jars. The lane runs its core tests
+check-aeron-tools`, also part of `just check-local`), the dynamic one, which
+loads `libaeron` at run time from the loader path cargo sets (`just
+check-aeron-tools-dynamic`, part of `just test`), and the one without the archive control reader (`just
+check-aeron-tools-no-archive`, part of `just test`). Each is clippy with `-D
+warnings` and `cargo test -p ergo-aeron-tools -- --test-threads=1`, the second
+with `--no-default-features --features cli,tui,archive`, the third with
+`--no-default-features --features cli,tui,static`. The workspace-wide
+`--all-features` runs exclude the crate, because they would turn `static` on and
+leave the other two builds untested. All three compile Aeron's C sources, so all
+need CMake and a C compiler; the first two need a JDK 17 or newer for rusteron's
+archive client (the feature `archive`), the third needs none. None needs the
+Aeron jars of `just fetch-aeron-jars`. The lane runs its core tests
 (every tab's view state driven by actions alone, with no terminal), the key-table and terminal
 drawing tests, property tests over hostile values in a read (any counter
 value, time or text), crafted-file tests (copies of a live driver's files with
@@ -53,7 +58,18 @@ entries itself before calling them; the other `cnc.dat` fields are checked
 only by Aeron (its file-size and version checks), and a file rewritten by
 something other than the driver between the check and the read is not covered.
 `just policy` checks that the crate with no features has no terminal or
-command-line crate in its dependency tree.
+command-line crate in its dependency tree. The archive tabs' offline reader is
+tested on a fixture archive a real Java archive made (`tests/archive/fixture/`):
+its reading must equal what `ArchiveTool` printed for it (descriptors, states,
+counts, the mark file, every frame), every `archive-dir` command must succeed on a
+read-only copy and change no byte or modification time, and catalogue, mark file,
+segment and frame lengths that lie, FIFOs and symbolic links must be refused or
+noted. The crate's `java-tests` lane (`just test-aeron-tools-archive`, part of
+`just test`, after `just fetch-aeron-jars`) starts its own Java archive per test:
+it checks that `ArchiveTool` still prints the stored outputs for the fixture
+(`ERGO_AERON_BLESS=1` remakes both), that the online reader lists what the
+catalogue holds, and, with a subscription on the archive's control stream, that
+the tool sent read requests only and the archive's files did not change.
 
 `just test` in the monorepo also runs doctests, `docs_validation_test` (README
 fences + generated-API smoke), and rustdoc with `-D warnings`.
@@ -87,6 +103,13 @@ What the workspace publishes, what it takes from crates.io, and the order of
 the steps:
 
 {{#include ../diagrams/ergon-release.html}}
+
+The publish order is `ergo-sbe`, `ergo-aeron-cluster`, `ergon-tune`,
+`ergo-sbe-inspect`, `ergo-aeron-tools`. `ergo-sbe`, `ergo-sbe-inspect` and
+`ergo-aeron-tools` are dry-run in one `cargo publish`, because neither
+dependency is on crates.io at the new version yet. The `ergo-aeron-tools`
+verify build compiles Aeron's C and runs its Gradle, so it needs CMake, a C
+compiler, libclang and a JDK 17 or newer.
 
 `just policy` and the cheap gates in `just preflight` run at the same time
 (`scripts/run-parallel.sh`); every script runs to the end and any failure

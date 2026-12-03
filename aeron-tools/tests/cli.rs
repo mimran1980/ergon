@@ -36,6 +36,35 @@ struct CarStream {
 
 /// Stream `stream` with `n` car messages published.
 fn car_stream(name: &str, stream: i32, n: usize) -> Result<CarStream, Box<dyn std::error::Error>> {
+    let car = std::fs::read(format!("{ROOT}/../sbe/inspect/tests/book/car.bin"))?;
+    stream_with(name, stream, n, &car)
+}
+
+/// The trade schema: a timestamp, a price and a side.
+fn trade_schema() -> String {
+    format!("{ROOT}/tests/fixtures/interpret.xml")
+}
+
+/// One trade: a timestamp in nanoseconds, a price and a side.
+fn trade() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&17u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&42u16.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&1_764_547_200_000_000_000i64.to_le_bytes());
+    bytes.extend_from_slice(&123_450_000_000i64.to_le_bytes());
+    bytes.push(1);
+    bytes
+}
+
+/// Stream `stream` with `n` messages of `payload` published.
+fn stream_with(
+    name: &str,
+    stream: i32,
+    n: usize,
+    payload: &[u8],
+) -> Result<CarStream, Box<dyn std::error::Error>> {
     let fx = Fixture::start(name)?;
     let (ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
@@ -47,18 +76,18 @@ fn car_stream(name: &str, stream: i32, n: usize) -> Result<CarStream, Box<dyn st
         Duration::from_secs(5),
     )?;
     let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
-    let car = std::fs::read(format!("{ROOT}/../sbe/inspect/tests/book/car.bin"))?;
     let until = Instant::now() + Duration::from_secs(5);
     let mut sent = 0;
     while sent < n && Instant::now() < until {
-        if p.offer(&car).is_ok() {
+        if p.offer(payload).is_ok() {
             sent += 1;
         }
     }
+    let want = term_bytes(payload) * i64::try_from(n).unwrap_or(0);
     fx.wait_for(|s| {
         s.counters
             .iter()
-            .any(|c| c.type_id == 12 && c.value >= 160 * i64::try_from(n).unwrap_or(0))
+            .any(|c| c.type_id == 12 && c.value >= want)
     })?;
     Ok(CarStream {
         _p: p,
@@ -67,6 +96,14 @@ fn car_stream(name: &str, stream: i32, n: usize) -> Result<CarStream, Box<dyn st
         _ctx: ctx,
         fx,
     })
+}
+
+/// The bytes the driver's IPC term holds one message of `payload` in: the
+/// payload, the 32-byte frame header, and the padding to a 32-byte
+/// boundary. The publication position counter counts these.
+fn term_bytes(payload: &[u8]) -> i64 {
+    let framed = i64::try_from(payload.len()).unwrap_or(0) + 32;
+    (framed + 31) / 32 * 32
 }
 
 #[test]
@@ -144,6 +181,225 @@ fn messages_prints_the_streams_retained_messages_in_every_format() -> TestResult
         .split_whitespace()
         .collect();
     assert_eq!((row[0], row[1], row[3]), ("Car", "3", "108"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn messages_interprets_its_values_when_asked() -> TestResult {
+    let stream = stream_with("cli-interpret", 3010, 1, &trade())?;
+    let dir = stream.fx.dir.display().to_string();
+    let schema = trade_schema();
+    let base = [
+        "messages",
+        "--aeron-dir",
+        dir.as_str(),
+        "--stream",
+        "3010",
+        "--schema",
+        schema.as_str(),
+    ];
+
+    // Without the flag, the values are as they are on the wire.
+    let mut plain = base.to_vec();
+    plain.extend(["--format", "compact"]);
+    let plain = run(&plain)?;
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let text = String::from_utf8(plain.stdout)?;
+    assert!(text.contains("ts: 1764547200000000000,"), "{text}");
+    assert!(!text.contains("->"), "{text}");
+
+    // With it: the raw value first, what it means next to it, and a guess
+    // marked with a question mark.
+    let mut with = base.to_vec();
+    with.extend(["--interpret", "--format", "compact"]);
+    let out = run(&with)?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)?;
+    assert!(
+        text.contains("ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("value: 123450000000 -> 1234.5 (1e-8, schema)"),
+        "{text}"
+    );
+
+    // The JSON carries the raw value and what it means.
+    let mut with = base.to_vec();
+    with.extend(["--interpret", "--format", "json"]);
+    let out = run(&with)?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8(out.stdout)?;
+    let v: serde_json::Value = serde_json::from_str(line.trim())?;
+    assert_eq!(v["interpreted"]["ts"]["raw"], 1_764_547_200_000_000_000i64);
+    assert_eq!(
+        v["interpreted"]["ts"]["interpreted"]["value"],
+        "2025-12-01 00:00:00.000000000 UTC"
+    );
+    assert_eq!(v["interpreted"]["ts"]["interpreted"]["how"], "name");
+    assert_eq!(v["interpreted"]["price.value"]["raw"], 123_450_000_000i64);
+    assert_eq!(
+        v["interpreted"]["price.value"]["interpreted"]["value"],
+        "1234.5"
+    );
+
+    // The pretty form says it too, one field per line.
+    let mut with = base.to_vec();
+    with.extend(["--interpret", "--format", "pretty"]);
+    let out = run(&with)?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)?;
+    assert!(
+        text.contains("ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn messages_reads_a_converters_file_named_by_the_flag_or_the_environment() -> TestResult {
+    let stream = stream_with("cli-converters", 3011, 1, &trade())?;
+    let dir = stream.fx.dir.display().to_string();
+    let schema = trade_schema();
+    let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-converters.toml");
+    std::fs::write(
+        &file,
+        "[[rule]]\nmessage = \"Trade\"\nfield = \"ts\"\nconverter = \"epoch\"\nunit = \"ns\"\n\n\
+         [[rule]]\ntype = \"Side\"\nconverter = \"enum\"\n\n\
+         [[rule]]\ntype = \"Price\"\nconverter = \"scaled\"\nexponent = -6\n",
+    )?;
+    let base = [
+        "messages",
+        "--aeron-dir",
+        dir.as_str(),
+        "--stream",
+        "3011",
+        "--schema",
+        schema.as_str(),
+        "--format",
+        "compact",
+    ];
+
+    // The flag names the file: its rules win over the standard ones.
+    let mut with = base.to_vec();
+    with.extend(["--converters", file.to_str().unwrap_or_default()]);
+    let out = run(&with)?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)?;
+    assert!(
+        text.contains(
+            "ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, converter)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("side: 1 -> BUY (converter)"), "{text}");
+    assert!(
+        text.contains("value: 123450000000 -> 123450 (1e-6, converter)"),
+        "{text}"
+    );
+
+    // The environment variable is the fallback for the flag.
+    let out = common::ergo_aeron()
+        .env("ERGO_AERON_CONVERTERS", &file)
+        .args(base)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)?;
+    assert!(
+        text.contains(
+            "ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, converter)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("side: 1 -> BUY (converter)"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_converters_file_that_cannot_be_read_is_an_error_naming_it() -> TestResult {
+    let stream = stream_with("cli-converters-bad", 3012, 1, &trade())?;
+    let dir = stream.fx.dir.display().to_string();
+    let schema = trade_schema();
+    let missing = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-file.toml");
+
+    // A file that is not there: the path is named, and nothing is printed.
+    let out = run(&[
+        "messages",
+        "--aeron-dir",
+        &dir,
+        "--stream",
+        "3012",
+        "--schema",
+        &schema,
+        "--converters",
+        missing.to_str().unwrap_or_default(),
+    ])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stdout, b"");
+    let err = String::from_utf8(out.stderr)?;
+    assert!(err.contains(missing.to_str().unwrap_or_default()), "{err}");
+    assert!(err.starts_with("ergo-aeron: "), "{err}");
+
+    // A rule that is not valid: the file, the line and the field are named.
+    let bad = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-bad-converters.toml");
+    std::fs::write(&bad, "[[rule]]\ntype = \"Side\"\nconverter = \"nope\"\n")?;
+    let out = run(&[
+        "messages",
+        "--aeron-dir",
+        &dir,
+        "--stream",
+        "3012",
+        "--schema",
+        &schema,
+        "--converters",
+        bad.to_str().unwrap_or_default(),
+    ])?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr)?;
+    assert!(err.contains(bad.to_str().unwrap_or_default()), "{err}");
+    assert!(err.contains("converter: unknown converter 'nope'"), "{err}");
+
+    // The environment variable names it too: a file that is not there is an
+    // error, not a shrug.
+    let out = common::ergo_aeron()
+        .env("ERGO_AERON_CONVERTERS", &missing)
+        .args([
+            "messages",
+            "--aeron-dir",
+            &dir,
+            "--stream",
+            "3012",
+            "--schema",
+            &schema,
+        ])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr)?;
+    assert!(err.contains(missing.to_str().unwrap_or_default()), "{err}");
     Ok(())
 }
 
@@ -272,7 +528,9 @@ fn every_tab_has_a_subcommand_that_prints_that_tab() -> TestResult {
             "{:?}",
             t.subcommand
         );
-        let args = Args::try_parse_from(["ergo-aeron", t.subcommand])?;
+        // `replay` names the recording it replays.
+        let id: &[&str] = if t.tab == Tab::Payload { &["0"] } else { &[] };
+        let args = Args::try_parse_from([&["ergo-aeron", t.subcommand], id].concat())?;
         let command = args.command.ok_or("no subcommand")?;
         assert_eq!(command.tab(), Some(t.tab));
     }
@@ -298,8 +556,12 @@ fn each_subcommand_prints_the_cores_table_and_json() -> TestResult {
         mark: None,
     };
     // `messages` reads a stream's log, not the driver's counters: its own
-    // tests are below.
-    for t in TABS.iter().filter(|t| t.tab != Tab::Messages) {
+    // tests are below. The archive tabs read an archive (`tests/archive*.rs`
+    // and the java lane).
+    for t in TABS
+        .iter()
+        .filter(|t| t.tab != Tab::Messages && !t.tab.is_archive())
+    {
         let out = run(&[t.subcommand, "--aeron-dir", &dir, "--format", "table"])?;
         assert!(
             out.status.success(),

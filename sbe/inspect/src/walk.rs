@@ -10,8 +10,8 @@ use ergo_sbe::{ByteOrder, PrimitiveType};
 use crate::detect::Detector;
 use crate::plan::{BlockPlan, DataPlan, FieldKind, FieldPlan, GroupPlan, HeaderPlan, SchemaPlan};
 use crate::reading::{
-    Data, ENTRIES_PER_UNIT, Evidence, EvidenceKind, Field, Group, HardRule, Header, Limit,
-    MatchClass, Message, Reading, Stop, Truncation, Value,
+    Data, ENTRIES_PER_UNIT, Evidence, EvidenceKind, Field, FieldSchema, Group, HardRule, Header,
+    Limit, MatchClass, Message, Reading, Stop, Truncation, Value,
 };
 
 /// Read an unsigned integer of `prim`'s width at `at`; `None` past the end.
@@ -335,6 +335,7 @@ impl Detector<'_> {
             out.push(Field {
                 name: group.name.clone(),
                 value,
+                schema: FieldSchema::default(),
             });
         }
         for data in &block.data {
@@ -345,6 +346,7 @@ impl Detector<'_> {
             out.push(Field {
                 name: data.name.clone(),
                 value,
+                schema: FieldSchema::default(),
             });
         }
     }
@@ -582,6 +584,7 @@ impl Walk<'_> {
                 Field {
                     name: f.name.clone(),
                     value,
+                    schema: f.schema(),
                 }
             })
             .collect();
@@ -675,6 +678,7 @@ impl Walk<'_> {
                                 value: span.map_or(Value::Absent, |b| {
                                     self.value(&m.kind, b, &inner, &m.name)
                                 }),
+                                schema: m.schema(),
                             }
                         })
                         .collect(),

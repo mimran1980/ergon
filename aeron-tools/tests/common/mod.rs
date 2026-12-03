@@ -19,8 +19,16 @@ pub fn state_home() -> std::path::PathBuf {
 /// The `ergo-aeron` binary with stdin closed and `XDG_STATE_HOME` set to
 /// [`state_home`], so no test writes the user's history.
 pub fn ergo_aeron() -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ergo-aeron"));
+    // `ERGO_AERON_BIN` runs the tests against another build (an older one,
+    // to see a new test fail there first).
+    let bin = std::env::var_os("ERGO_AERON_BIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ergo-aeron").into());
+    let mut command = std::process::Command::new(bin);
+    // An exported colour variable would dress the tables the tests compare.
     command
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("CLICOLOR")
         .env("XDG_STATE_HOME", state_home())
         .stdin(std::process::Stdio::null());
     command
@@ -79,6 +87,7 @@ pub fn healthy(taken_ms: i64) -> Snapshot {
         errors: Vec::new(),
         losses: Vec::new(),
         notes: Vec::new(),
+        details: std::collections::BTreeMap::new(),
     }
 }
 
@@ -87,6 +96,24 @@ pub fn set(s: &mut Snapshot, id: i32, value: i64) {
     if let Some(c) = s.counters.iter_mut().find(|c| c.id == id) {
         c.value = value;
     }
+}
+
+/// A driver with three IPC streams: 1 healthy, 2 lagging (its publisher has
+/// a tenth of its window left) and 3 dead (a publication nobody subscribes to).
+pub fn three_streams() -> Snapshot {
+    let mut s = healthy(10_000);
+    let ipc = "aeron:ipc";
+    s.counters.extend([
+        position(100, 12, 1, (11, 1), ipc, 500),
+        position(101, 1, 1, (11, 1), ipc, 1000),
+        position(102, 4, 2, (11, 1), ipc, 500),
+        position(110, 12, 3, (12, 2), ipc, 900),
+        position(111, 1, 3, (12, 2), ipc, 1000),
+        position(112, 4, 4, (12, 2), ipc, 0),
+        position(120, 12, 5, (13, 3), ipc, 5),
+        position(121, 1, 5, (13, 3), ipc, 1000),
+    ]);
+    s
 }
 
 /// A stream position counter.

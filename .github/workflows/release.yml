@@ -38,8 +38,8 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
 
       # Java 25 runs the release-check's Aeron Archive and Cluster (the newest
-      # LTS in Aeron 1.54.3's CI matrix) and builds Aeron's and SBE's jars:
-      # Gradle 9.9.2 (Aeron) and 9.8.1 (SBE), which run on 17 to 27.
+      # LTS in Aeron 1.54.3's CI matrix) and runs the Gradle builds of
+      # rusteron-archive (9.9.2) and SBE (9.8.1), which run on 17 to 27.
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -92,20 +92,38 @@ jobs:
             sleep 10
           done
 
+      # Everything below publishes at the version cargo-release committed
+      # above. The crates share one workspace version, so a second
+      # `cargo release` would bump it again, past the published ergo-sbe.
       - name: Publish ergo-aeron-cluster
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           CARGO_HTTP_MULTIPLEXING: false
-        run: |
-          cargo release "${{ github.event.inputs.release_type }}" \
-            -p ergo-aeron-cluster --execute --no-confirm --verbose
+        run: cargo publish -p ergo-aeron-cluster
 
-      # At the version cargo-release committed above.
       - name: Publish ergon-tune
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           CARGO_HTTP_MULTIPLEXING: false
         run: cargo publish -p ergon-tune
+
+      # ergo-aeron-tools depends on ergo-sbe-inspect, so wait for the index.
+      - name: Publish ergo-sbe-inspect and ergo-aeron-tools
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_HTTP_MULTIPLEXING: false
+        run: |
+          cargo publish -p ergo-sbe-inspect
+          VERSION=$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
+            | jq -r '.packages[] | select(.name == "ergo-sbe-inspect") | .version')
+          # The sparse index is what cargo resolves from, not the REST API.
+          for i in $(seq 1 30); do
+            curl -sf -m 10 -A ergon-release https://index.crates.io/er/go/ergo-sbe-inspect \
+              | grep -F "\"vers\":\"$VERSION\"" >/dev/null && break
+            [ "$i" = 30 ] && { echo "ergo-sbe-inspect $VERSION not in the index" >&2; exit 1; }
+            sleep 10
+          done
+          cargo publish -p ergo-aeron-tools
 
       - name: Push to GitHub
         uses: ad-m/github-push-action@v1.3.0
@@ -113,7 +131,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           branch: main
           tags: true
-          # v1 defaults this to on-demand; the aeron and sbe submodules are upstream and never pushed from here.
+          # v1 defaults this to on-demand; the sbe submodule is upstream and never pushed from here.
           push_to_submodules: "no"
 
       - name: Extract version

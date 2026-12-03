@@ -7,7 +7,7 @@
 #   - the filter names everything the job compiles or runs: the workspace and
 #     member manifests, the lockfile, the toolchain pin, the cluster crate,
 #     its schemas, the Java harness, the SBE sources it generates from, the
-#     recipes it calls, and the Aeron submodule (its gitlink).
+#     recipes it calls, and the Aeron jar pins and fetch script.
 # Usage: check-workflow-paths.sh [--root DIR]
 set -euo pipefail
 
@@ -35,8 +35,8 @@ REQUIRED = [
     "cluster-test-harness/**",
     "justfile",
     "just/aeron.just",
-    ".gitmodules",
-    "aeron",
+    ".upstream-pins",
+    "scripts/fetch-aeron-jars.sh",
     ".github/workflows/cluster-compatibility.yml",
 ]
 

@@ -154,6 +154,68 @@ fn c3_an_unpolled_subscriber_shows_as_the_one_holding_the_publisher() -> TestRes
     Ok(())
 }
 
+/// A real driver's counter records carry the keys and ids the links need:
+/// the driver's own counters have no owner, a client's stream counters are
+/// owned by it, and its heartbeat counter names the same client.
+#[test]
+fn a_live_read_carries_keys_registration_ids_and_owners_for_the_links() -> TestResult {
+    use ergo_aeron_tools::links::{Target, ids_of, related};
+    let fx = Fixture::start("details")?;
+    let (_ctx, aeron) = fx.client()?;
+    let _sub = aeron.add_subscription(
+        c"aeron:ipc",
+        1001,
+        rusteron_client::Handlers::NONE,
+        rusteron_client::Handlers::NONE,
+        Duration::from_secs(3),
+    )?;
+    let _publication = aeron.add_publication(c"aeron:ipc", 1001, Duration::from_secs(3))?;
+    let s = fx.wait_for(|s| {
+        s.counters.iter().any(|c| c.type_id == 12) && s.counters.iter().any(|c| c.type_id == 11)
+    })?;
+    assert_eq!(
+        s.details.len(),
+        s.counters.len(),
+        "a record for every counter"
+    );
+    for c in s.counters.iter().filter(|c| c.type_id == 0) {
+        assert_eq!(s.details[&c.id].owner_id, -1, "system counter {}", c.id);
+    }
+    let pub_pos = s
+        .counters
+        .iter()
+        .find(|c| c.type_id == 12 && c.stream.as_ref().is_some_and(|k| k.stream_id == 1001))
+        .ok_or("no pub-pos")?;
+    let ids = ids_of(&s, pub_pos.id);
+    let client = ids
+        .owner_id
+        .ok_or("the publication's counter has no owner")?;
+    assert_eq!(ids.stream_id, Some(1001));
+    assert_eq!(
+        ids.registration_id,
+        pub_pos.stream.as_ref().map(|k| k.registration_id)
+    );
+    let beat = s
+        .counters
+        .iter()
+        .find(|c| c.type_id == 11 && ids_of(&s, c.id).client_id == Some(client))
+        .ok_or("no heartbeat counter for the owning client")?;
+    let links = related(&s, pub_pos.id);
+    assert!(
+        links
+            .iter()
+            .any(|l| l.label == "owner" && l.target == Some(Target::Counter(beat.id))),
+        "{links:?}"
+    );
+    assert!(
+        links
+            .iter()
+            .any(|l| l.label == "sibling" && l.text.contains("sub-pos")),
+        "{links:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_driver_error_reaches_the_error_tab() -> TestResult {
     let fx = Fixture::start("errors")?;

@@ -30,7 +30,8 @@
 //!
 //! Vendor extensions the published XSD does not declare but sbe-tool accepts
 //! (`characterEncoding` on `<data>`, `unit` on a top-level `<type>`, `jsonValue` on
-//! `<validValue>` / `<choice>`, `package` on `<types>`) are permitted, as are
+//! `<validValue>` / `<choice>`, `package` on `<types>`, `presence` on `<enum>`,
+//! `<set>` and `<composite>`, `nullValue` on `<enum>`) are permitted, as are
 //! all namespaced attributes (`xsi:*`, `xi:*`, and vendor namespaces such as
 //! an exchange's `mbx:*`). Rejecting those would fail real-world schemas.
 //! The published XSD itself rejects every undeclared attribute, namespaced
@@ -268,6 +269,8 @@ fn validate_composite(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidation
             "sinceVersion",
             "deprecated",
             "offset",
+            // Read by sbe-tool's `Type` constructor; absent from the XSD.
+            "presence",
         ],
     )?;
     for child in node.children().filter(|n| n.is_element()) {
@@ -332,6 +335,10 @@ fn validate_set(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError>
             "sinceVersion",
             "deprecated",
             "semanticType",
+            // `offset` is in the XSD's `alignmentAttributes`; `presence` is
+            // read by sbe-tool's `Type` constructor and absent from the XSD.
+            "offset",
+            "presence",
         ],
     )?;
     for child in node.children().filter(|n| n.is_element()) {
@@ -599,6 +606,148 @@ mod tests {
                 attr
             }) if element == "enum" && attr == "surprise"
         ));
+    }
+
+    /// A schema holding `types` after the message header, with an empty message.
+    fn types_schema(types: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+            <messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+              <types>
+                <composite name="messageHeader">
+                  <type name="blockLength" primitiveType="uint16"/>
+                  <type name="templateId" primitiveType="uint16"/>
+                  <type name="schemaId" primitiveType="uint16"/>
+                  <type name="version" primitiveType="uint16"/>
+                </composite>
+                {types}
+              </types>
+              <message name="M" id="1"/>
+            </messageSchema>"#
+        )
+    }
+
+    /// sbe-tool's `Type` constructor reads `presence` on every type element
+    /// and its `EnumTypeTest` uses `presence="optional"` on an `<enum>`; the
+    /// published XSD omits the attribute on enums, and sbe-tool wins.
+    #[test]
+    fn accepts_presence_on_enum() -> Result<(), Box<dyn std::error::Error>> {
+        for presence in ["required", "optional", "constant"] {
+            let xml = types_schema(&format!(
+                r#"<enum name="Code" encodingType="uint8" presence="{presence}" nullValue="255">
+                  <validValue name="Ok">0</validValue>
+                </enum>"#
+            ));
+            validate_against_sbe_xsd(&xml)?;
+        }
+        let xml = types_schema(
+            r#"<enum name="Code" encodingType="uint8" presence="optional" nullValue="255">
+              <validValue name="Ok">0</validValue>
+            </enum>"#,
+        );
+        crate::parse(crate::SchemaSource::xml(&xml).with_xsd_validation())?;
+        Ok(())
+    }
+
+    /// Attributes sbe-tool never reads on an `<enum>` stay rejected.
+    #[test]
+    fn rejects_attributes_sbe_tool_does_not_read_on_enum() {
+        for attr in [
+            r#"primitiveType="uint8""#,
+            r#"length="2""#,
+            r#"minValue="0""#,
+        ] {
+            let xml = types_schema(&format!(
+                r#"<enum name="Code" encodingType="uint8" presence="optional" {attr}>
+                  <validValue name="Ok">0</validValue>
+                </enum>"#
+            ));
+            let name = attr.split('=').next().unwrap_or_default();
+            assert!(
+                matches!(
+                    validate_against_sbe_xsd(&xml),
+                    Err(XsdValidationError::UnexpectedAttribute { element, attr })
+                        if element == "enum" && attr == name
+                ),
+                "{attr}"
+            );
+        }
+    }
+
+    /// The XSD's `alignmentAttributes` give `offset` to enums and sets, and
+    /// sbe-tool's `Type` constructor reads it.
+    #[test]
+    fn accepts_offset_on_enum_and_set() -> Result<(), Box<dyn std::error::Error>> {
+        let xml = types_schema(
+            r#"<composite name="Body">
+                <enum name="Code" encodingType="uint8" offset="0">
+                  <validValue name="Ok">0</validValue>
+                </enum>
+                <set name="Flags" encodingType="uint8" offset="1">
+                  <choice name="A">0</choice>
+                </set>
+              </composite>
+              <enum name="TopCode" encodingType="uint8" offset="0">
+                <validValue name="Ok">0</validValue>
+              </enum>
+              <set name="TopFlags" encodingType="uint8" offset="0">
+                <choice name="A">0</choice>
+              </set>"#,
+        );
+        validate_against_sbe_xsd(&xml)?;
+        Ok(())
+    }
+
+    /// `presence` on a `<set>` or `<composite>` is read by sbe-tool's `Type`
+    /// constructor too (`CompositeType` even rejects `optional` on var-data
+    /// composites), so the validator accepts it there as on an enum.
+    #[test]
+    fn accepts_presence_on_set() -> Result<(), Box<dyn std::error::Error>> {
+        validate_against_sbe_xsd(&types_schema(
+            r#"<set name="Flags" encodingType="uint8" presence="optional">
+                <choice name="A">0</choice>
+              </set>"#,
+        ))?;
+        Ok(())
+    }
+
+    /// See [`accepts_presence_on_set`].
+    #[test]
+    fn accepts_presence_on_composite() -> Result<(), Box<dyn std::error::Error>> {
+        validate_against_sbe_xsd(&types_schema(
+            r#"<composite name="Pair" presence="optional">
+                <type name="a" primitiveType="uint8"/>
+              </composite>"#,
+        ))?;
+        Ok(())
+    }
+
+    /// Attributes sbe-tool does not read on a `<set>` or `<composite>` stay rejected.
+    #[test]
+    fn rejects_attributes_sbe_tool_does_not_read_on_set_and_composite() {
+        let set = types_schema(
+            r#"<set name="Flags" encodingType="uint8" nullValue="255">
+                <choice name="A">0</choice>
+              </set>"#,
+        );
+        let composite = types_schema(
+            r#"<composite name="Pair" primitiveType="uint8">
+                <type name="a" primitiveType="uint8"/>
+              </composite>"#,
+        );
+        for (xml, want, bad) in [
+            (set, "set", "nullValue"),
+            (composite, "composite", "primitiveType"),
+        ] {
+            assert!(
+                matches!(
+                    validate_against_sbe_xsd(&xml),
+                    Err(XsdValidationError::UnexpectedAttribute { element, attr })
+                        if element == want && attr == bad
+                ),
+                "{want}"
+            );
+        }
     }
 
     /// Pins the documented scope: unprefixed attributes are checked on

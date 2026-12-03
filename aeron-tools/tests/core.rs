@@ -246,9 +246,134 @@ fn tabs_cycle_and_each_keeps_its_own_view() {
     m.apply(Action::SelectTab(0));
     assert_eq!(m.screen().selected, Some(1), "Counters kept its selection");
     for (i, info) in TABS.iter().enumerate() {
+        let before = m.tab();
         m.apply(Action::SelectTab(i));
-        assert_eq!(m.screen().tab, Some(info.tab));
+        // An archive tab is there only with its source (spec 9).
+        let want = if info.tab.is_archive() {
+            before
+        } else {
+            info.tab
+        };
+        assert_eq!(m.screen().tab, Some(want));
     }
+}
+
+#[test]
+fn the_archive_tabs_show_only_with_their_source() {
+    let shown = |m: &Monitor| m.screen().tabs;
+    let m = Monitor::new(BUILT);
+    assert!(shown(&m).iter().all(|t| !t.is_archive()));
+    let mut m = Monitor::new(BUILT).with_archive_tabs(&[Tab::ArchiveDir]);
+    assert_eq!(shown(&m).last(), Some(&Tab::ArchiveDir));
+    assert!(!shown(&m).contains(&Tab::Recordings));
+    // The cycle skips the hidden Recordings tab both ways.
+    m.apply(Action::PrevTab);
+    assert_eq!(m.tab(), Tab::ArchiveDir);
+    m.apply(Action::PrevTab);
+    assert_eq!(m.tab(), Tab::Messages);
+    m.apply(Action::NextTab);
+    m.apply(Action::NextTab);
+    assert_eq!(m.tab(), Tab::Counters);
+    let m =
+        Monitor::new(BUILT).with_archive_tabs(&[Tab::Recordings, Tab::ArchiveDir, Tab::Streams]);
+    let archive: Vec<Tab> = shown(&m).into_iter().filter(|t| t.is_archive()).collect();
+    // The control session brings the Payload tab with the Recordings tab.
+    assert_eq!(archive, [Tab::Recordings, Tab::Payload, Tab::ArchiveDir]);
+}
+
+#[test]
+fn an_archive_tab_takes_its_rows_keeps_its_selection_and_adds_the_lag() {
+    use ergo_aeron_tools::archive_dir::RECORDING_COLUMNS;
+    let rows = |ids: &[&str]| ergo_aeron_tools::Table {
+        columns: RECORDING_COLUMNS.iter().map(|c| c.0).collect(),
+        numeric: RECORDING_COLUMNS.iter().map(|c| c.2).collect(),
+        rows: ids
+            .iter()
+            .map(|id| {
+                let mut r = vec![(*id).to_owned(), "VALID".into(), "1001".into(), "55".into()];
+                r.resize(RECORDING_COLUMNS.len(), "-".into());
+                r
+            })
+            .collect(),
+    };
+    let mut s = small(10_000, 100);
+    s.counters
+        .push(position(90, 12, 7, (55, 1001), "aeron:ipc", 8192));
+    s.counters.push(Counter {
+        id: 91,
+        type_id: 100,
+        value: 6144,
+        label: "rec-pos: 4 55 1001 aeron:ipc".into(),
+        stream: None,
+    });
+    let mut m = monitor_with(s).with_archive_tabs(&[Tab::Recordings]);
+    let at = TABS
+        .iter()
+        .position(|t| t.tab == Tab::Recordings)
+        .unwrap_or(0);
+    m.apply(Action::SelectTab(at));
+    m.take_archive(Tab::Recordings, rows(&["3", "4"]), "archive 42".into());
+    m.apply(Action::Down);
+    let s = m.screen();
+    assert_eq!(s.messages, "archive 42");
+    let lag = s.table.columns.iter().position(|c| *c == "lag");
+    let row = &s.table.rows[1];
+    assert_eq!(row[0], "4");
+    assert_eq!(
+        lag.map(|i| row[i].as_str()),
+        Some("2048"),
+        "C4 from the counters"
+    );
+    assert_eq!(s.table.rows[0][lag.unwrap_or(0)], "-", "no counter: no lag");
+    // A new read with a recording inserted before: the selection stays on 4.
+    m.take_archive(Tab::Recordings, rows(&["1", "3", "4"]), "archive 42".into());
+    let s = m.screen();
+    assert_eq!(
+        s.selected.map(|i| s.table.rows[i][0].clone()),
+        Some("4".into())
+    );
+    // Paused, the tab keeps what it showed.
+    m.apply(Action::Pause);
+    m.take_archive(Tab::Recordings, rows(&["9"]), "later".into());
+    assert_eq!(m.screen().table.rows.len(), 3);
+}
+
+#[test]
+fn the_recordings_tab_shows_the_lag_of_its_own_archive_not_another_with_the_same_recording_id() {
+    use ergo_aeron_tools::archive_dir::RECORDING_COLUMNS;
+    let mut row = vec!["3".to_owned(), "VALID".into(), "1001".into(), "55".into()];
+    row.resize(RECORDING_COLUMNS.len(), "-".into());
+    let rows = ergo_aeron_tools::Table {
+        columns: RECORDING_COLUMNS.iter().map(|c| c.0).collect(),
+        numeric: RECORDING_COLUMNS.iter().map(|c| c.2).collect(),
+        rows: vec![row],
+    };
+    let mut s = small(10_000, 100);
+    s.counters
+        .push(position(90, 12, 7, (55, 1001), "aeron:ipc", 8192));
+    for (id, archive, value) in [(91, 7, 8000), (92, 42, 6144)] {
+        s.counters.push(Counter {
+            id,
+            type_id: 100,
+            value,
+            label: format!("rec-pos: 3 55 1001 aeron:ipc - archiveId={archive}"),
+            stream: None,
+        });
+    }
+    let mut m = monitor_with(s).with_archive_tabs(&[Tab::Recordings]);
+    let at = TABS
+        .iter()
+        .position(|t| t.tab == Tab::Recordings)
+        .unwrap_or(0);
+    m.apply(Action::SelectTab(at));
+    m.take_archive(
+        Tab::Recordings,
+        rows,
+        "archive 42 on aeron:ipc stream 10: 1 recordings".into(),
+    );
+    let s = m.screen();
+    let lag = s.table.columns.iter().position(|c| *c == "lag");
+    assert_eq!(lag.map(|i| s.table.rows[0][i].as_str()), Some("2048"));
 }
 
 #[test]

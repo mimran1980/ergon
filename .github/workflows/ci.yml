@@ -39,6 +39,7 @@ jobs:
           bash scripts/tests/test-bench-historic.sh
           bash scripts/tests/test-bench-ab.sh
           bash scripts/tests/test-stale-deny-ignores.sh
+          bash scripts/tests/test-ignored-locks.sh
           bash scripts/tests/test-no-grep-q-pipefail.sh
           bash scripts/tests/test-cluster-ergo-sbe-features.sh
           bash scripts/tests/test-book-content.sh
@@ -50,6 +51,7 @@ jobs:
           ./scripts/check-ci-network-and-coverage.sh
           ./scripts/check-mutation-config.sh
           ./scripts/check-stale-deny-ignores.sh
+          ./scripts/check-ignored-locks.sh
           ./scripts/check-cluster-ergo-sbe-features.sh
           ./scripts/check-rerun-if-changed.sh
           ./scripts/check-workflow-paths.sh
@@ -74,16 +76,27 @@ jobs:
           toolchain: "1.99.0"
           components: rustfmt, clippy
 
+      # Java 25 (LTS), as in the test job: rusteron-archive's build, which
+      # only ergo-aeron-tools takes (in its default `archive` feature), runs
+      # Aeron's Gradle (9.9.2, which runs on 17 to 27) when the registry has
+      # no Aeron jars yet.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
       - run: cargo fmt --all --check
-      # ergo-aeron-tools is linted in both of its forms below: a workspace
+      # ergo-aeron-tools is linted in its three forms below: a workspace
       # `--all-features` run turns on its `static` feature and so never lints
-      # the dynamic build. Both build Aeron's C sources with CMake and
-      # the runner's C compiler, as ergo-aeron-cluster's clippy does; no Java.
+      # the dynamic build or the one without the archive control reader. All
+      # build Aeron's C sources with CMake and the runner's C compiler, as
+      # ergo-aeron-cluster's clippy does.
       - run: cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- -D warnings
       - run: cargo clippy -p ergo-aeron-tools --all-targets -- -D warnings
-      - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui -- -D warnings
+      - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,archive -- -D warnings
+      - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,static -- -D warnings
       - run: cargo clippy -p ergo-aeron-cluster --all-targets -- -D warnings
-      # rusteron's bundled Aeron and the aeron submodule pin are one release.
+      # rusteron's bundled Aeron and the .upstream-pins release are one.
       # The check runs cargo metadata offline, which needs every platform's
       # crates (clippy fetches only this host's), so fetch them all first.
       - run: cargo fetch --locked
@@ -236,9 +249,8 @@ jobs:
           toolchain: "1.99.0"
 
       # Java 25, the newest LTS in Aeron 1.54.3's own CI matrix (17, 21, 25),
-      # both builds the jars (Gradle 9.9.2 runs on 17 to 27; the classes are
-      # Java 17 bytecode either way) and runs Archive and Cluster. The harness
-      # takes java from JAVA_HOME, which setup-java sets.
+      # runs Archive and Cluster. The harness takes java from JAVA_HOME, which
+      # setup-java sets.
       - uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
@@ -247,8 +259,8 @@ jobs:
       - name: Install native build dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
-      - name: Build Aeron jars
-        run: cd aeron && ./gradlew :aeron-cluster:jar :aeron-archive:jar :aeron-all:jar :aeron-samples:jar
+      - name: Fetch Aeron jars
+        run: ./scripts/fetch-aeron-jars.sh
 
       - name: Harness clippy
         run: cargo clippy -p ergo-aeron-cluster-test-harness --all-targets -- -D warnings
@@ -268,6 +280,45 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo run --quiet
+
+  # ergo-aeron-tools' java lane (`java-tests/`, `just test-aeron-tools-archive`):
+  # a real Java Aeron Archive, the archive reader against it and `ArchiveTool`'s
+  # stored outputs. It needs the Aeron release jars, a JDK and the static
+  # Aeron build, and no CI job ran it, so a break in the archive reader or in
+  # the online reader reached main unnoticed.
+  aeron-tools-archive:
+    needs: gate
+    runs-on: ubuntu-24.04
+    # The static Aeron C build (CMake), rusteron-archive's
+    # own Gradle build and the tests, which start and stop an archive each.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+
+      # Java 25 (LTS): the newest in Aeron 1.54.3's own CI matrix (17, 21, 25).
+      # It runs rusteron-archive's Gradle build (Gradle 9.9.2: 17 to 27) and
+      # the archive the tests start (they take java from JAVA_HOME, which
+      # setup-java sets).
+      - uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - uses: extractions/setup-just@v4
+
+      # libbsd-dev and uuid-dev for Aeron's C sources, which the default
+      # (static) build compiles with CMake and the runner's C compiler.
+      - name: Install native build dependencies
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
+
+      - name: Archive java lane (just test-aeron-tools-archive)
+        run: just test-aeron-tools-archive
 
   samples:
     needs: gate
@@ -362,7 +413,7 @@ jobs:
   package:
     needs: gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -372,8 +423,17 @@ jobs:
         with:
           toolchain: "1.99.0"
 
+      # ergo-aeron-tools' verify build compiles Aeron's C and runs its Gradle.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install native build dependencies
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
+
       - run: cargo package -p ergo-sbe
-      - run: cargo publish -p ergo-sbe --dry-run
+      - run: cargo publish -p ergo-sbe -p ergo-sbe-inspect -p ergo-aeron-tools --dry-run
 
   audit:
     needs: gate

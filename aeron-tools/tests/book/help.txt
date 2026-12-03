@@ -3,30 +3,44 @@ Read an Aeron media driver's counters, streams, errors and loss without a client
 Usage: ergo-aeron [OPTIONS] [COMMAND]
 
 Commands:
-  counters  Every counter: value, change per second (with --watch) and label (`AeronStat`)
-  streams   One row per stream: positions, backlog, slowest subscriber, headroom
-  errors    The driver's distinct errors (`ErrorStat`)
-  loss      The driver's loss report (`LossStat`)
-  driver    Pid, versions, buffer lengths and heartbeat age (`DriverTool`)
-  log       A stream's log file as it lies: metadata, term tails and every frame header (`LogInspector`)
-  messages  One stream's messages, read from its log file with no subscription (the publisher cannot notice), decoded with --schema. Starts with what the driver still keeps. With --embedded --channel: joined as a guarded receiver through the tool's own driver instead
-  history   The directories, streams, channels and schema sources used before, newest first; `history clear` forgets them
-  health    One verdict from two reads; exit status 1 when it is ALARM
-  snapshot  Everything as one JSON document, for a support bundle
-  help      Print this message or the help of the given subcommand(s)
+  counters       Every counter: value, change per second (with --watch) and label (`AeronStat`)
+  streams        One row per stream: positions, backlog, slowest subscriber, headroom
+  errors         The driver's distinct errors (`ErrorStat`)
+  loss           The driver's loss report (`LossStat`)
+  driver         Pid, versions, buffer lengths and heartbeat age (`DriverTool`)
+  log            A stream's log file as it lies: metadata, term tails and every frame header (`LogInspector`)
+  messages       One stream's messages, read from its log file with no subscription (the publisher cannot notice), decoded with --schema. Starts with what the driver still keeps. With --embedded --channel: joined as a guarded receiver through the tool's own driver instead
+  recordings     The recordings an archive lists on its control session (needs --control): positions, start and stop, stream, session, channel
+  recording      One recording's descriptor and its four positions (needs --control)
+  recording-lag  Each active recording's lag behind its stream (C4), from the archive's driver's counters only: no archive session, no client
+  replay         One recording's messages, replayed to this tool through the control session (needs --control) and decoded with --schema: what it holds now, or with --follow also what is recorded next. The archive sends it on the control response channel; nothing it holds changes
+  archive-dir    An archive directory read as files, never written (needs --archive-dir): `ArchiveTool`'s read commands. With no action, the catalogue header, the mark file and every entry
+  history        The directories, streams, channels and schema sources used before, newest first; `history clear` forgets them
+  health         One verdict from two reads; exit status 1 when it is ALARM
+  snapshot       Everything as one JSON document, for a support bundle
+  help           Print this message or the help of the given subcommand(s)
 
 Options:
-      --aeron-dir <AERON_DIR>  The driver's aeron directory (default: `AERON_DIR`, else Aeron's default)
-      --format <FORMAT>        Output format (default: table on a terminal, json in a pipe) [possible values: table, json, compact, pretty, raw]
-      --watch <SECONDS>        Print again every this many seconds, with rates, until interrupted (not `health`)
-      --schema <FILE|DIR|URL>  An SBE schema for the Messages tab: a file, a directory of `*.xml`, or an HTTPS URL (with the `http` feature). Repeat for more
-      --interval <MS>          Terminal UI: milliseconds between reads [default: 1000]
-      --stream <STREAM_ID>     Terminal UI: open on this stream's messages
-      --session <SESSION_ID>   Terminal UI: with --stream, this session of it
-      --channel <URI>          Terminal UI, embedded mode: join --stream on this channel URI
-      --embedded               Start a media driver of the tool's own, in a new directory removed on exit, to join streams named by --channel as a receiver (never started silently). Its stats tabs show that driver unless --aeron-dir names another
-      --embedded-dir <DIR>     Embedded mode: the new directory for its driver; must not exist (default: a fresh one beside Aeron's default directory)
-      --no-history             Read and write no history (directories, streams, channels and schema sources used before)
-      --write                  Allow write actions (`driver terminate`); each also needs --confirm. Without it ergo-aeron only reads
-  -h, --help                   Print help (see more with '--help')
-  -V, --version                Print version
+      --aeron-dir <AERON_DIR>       The driver's aeron directory (default: `AERON_DIR`, else Aeron's default)
+      --format <FORMAT>             Output format (default: table on a terminal, json in a pipe) [possible values: table, json, compact, pretty, raw]
+      --watch <SECONDS>             Print again every this many seconds, with rates, until interrupted (not `health`)
+      --schema <FILE|DIR|URL>       An SBE schema for the Messages tab: a file, a directory of `*.xml`, or an HTTPS URL (with the `http` feature). Repeat for more
+      --interpret                   Show what the decoded values mean, beside the raw value: a timestamp as a date, a price as a decimal. A guess is marked with a `?`
+      --converters <FILE>           A converters file: the rules that say what a value means (TOML). It asks for the interpretation too. The environment variable `ERGO_AERON_CONVERTERS` names one when this is not given
+      --interval <MS>               Terminal UI: milliseconds between reads [default: 1000]
+      --stream <STREAM_ID>          Terminal UI: open on this stream's messages
+      --session <SESSION_ID>        Terminal UI: with --stream, this session of it
+      --channel <URI>               Terminal UI, embedded mode: join --stream on this channel URI
+      --embedded                    Start a media driver of the tool's own, in a new directory removed on exit, to join streams named by --channel as a receiver (never started silently). Its stats tabs show that driver unless --aeron-dir names another
+      --embedded-dir <DIR>          Embedded mode: the new directory for its driver; must not exist (default: a fresh one beside Aeron's default directory)
+      --no-history                  Read and write no history (directories, streams, channels and schema sources used before)
+      --color <COLOR>               Colour and icons on tables and `health`, never on json (`auto`: a terminal, off with `NO_COLOR`, on with `CLICOLOR_FORCE`; `never` is plain) [default: auto] [possible values: auto, always, never]
+      --icons <ICONS>               Icon set (`auto`: `ERGO_AERON_ICONS`, else the locale, fonts and terminal; a Nerd Font installed is not one in use, so then pick `emoji`) [default: auto] [possible values: auto, nerd, emoji, unicode, ascii]
+      --write                       Allow write actions (`driver terminate`); each also needs --confirm (in the terminal UI, the token typed). Without it ergo-aeron only reads
+      --action-log <PATH>           Where each write's intent and result are logged (default: `ergo-aeron/actions.log` under `XDG_STATE_HOME`, else `~/.local/state`). A write that cannot be logged is refused
+      --archive-dir <DIR>           An Aeron Archive's directory, read as files and never written: the Archive dir tab and `archive-dir` (the archive may be running or stopped)
+      --control <URI>               An Aeron Archive's control request channel: the Recordings tab, `recordings` and `recording`, through a client on the tool's own driver with --embedded, else on the attached driver. Read requests only
+      --control-stream <STREAM_ID>  The archive's control stream id [default: 10]
+      --control-response <URI>      The channel the archive's responses come back on (default: `aeron:ipc` for an IPC control channel, else `aeron:udp?endpoint=localhost:0`)
+  -h, --help                        Print help (see more with '--help')
+  -V, --version                     Print version

@@ -1,0 +1,2 @@
+             archive             recording       stream      session      counter              recorded            source pos  lag
+                  42                     7         3001           88           71               1277952               1310720  32768

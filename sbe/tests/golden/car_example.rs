@@ -3918,36 +3918,38 @@ impl<'a> core::fmt::Debug for CarDecoder<'a> {
             let v = self.engine_value();
             d.field("engine", &v);
         }
-        if let Ok(_g) = self.fuel_figures() {
-            let entries: Vec<String> = _g
-                .filter_map(|r| r.ok())
-                .map(|e| format!("{e}"))
+        if let Ok(group) = self.fuel_figures() {
+            let entries: Vec<_> = group.collect();
+            let shown: Vec<_> = entries
+                .iter()
+                .map(|e| e.as_ref().map_or_else(|e| e as &dyn core::fmt::Debug, |e| e))
                 .collect();
-            d.field("fuelFigures", &entries);
+            d.field("fuelFigures", &shown);
         }
-        if let Ok(_g) = self.performance_figures() {
-            let entries: Vec<String> = _g
-                .filter_map(|r| r.ok())
-                .map(|e| format!("{e}"))
+        if let Ok(group) = self.performance_figures() {
+            let entries: Vec<_> = group.collect();
+            let shown: Vec<_> = entries
+                .iter()
+                .map(|e| e.as_ref().map_or_else(|e| e as &dyn core::fmt::Debug, |e| e))
                 .collect();
-            d.field("performanceFigures", &entries);
+            d.field("performanceFigures", &shown);
         }
-        if let Ok(_data) = self.manufacturer() {
-            match std::str::from_utf8(_data) {
-                Ok(_s) => d.field("manufacturer", &_s),
-                Err(_) => d.field("manufacturer", &format!("<{} bytes>", _data.len())),
+        if let Ok(data) = self.manufacturer() {
+            match std::str::from_utf8(data) {
+                Ok(s) => d.field("manufacturer", &s),
+                Err(_) => d.field("manufacturer", &format!("<{} bytes>", data.len())),
             };
         }
-        if let Ok(_data) = self.model() {
-            match std::str::from_utf8(_data) {
-                Ok(_s) => d.field("model", &_s),
-                Err(_) => d.field("model", &format!("<{} bytes>", _data.len())),
+        if let Ok(data) = self.model() {
+            match std::str::from_utf8(data) {
+                Ok(s) => d.field("model", &s),
+                Err(_) => d.field("model", &format!("<{} bytes>", data.len())),
             };
         }
-        if let Ok(_data) = self.activation_code() {
-            match std::str::from_utf8(_data) {
-                Ok(_s) => d.field("activationCode", &_s),
-                Err(_) => d.field("activationCode", &format!("<{} bytes>", _data.len())),
+        if let Ok(data) = self.activation_code() {
+            match std::str::from_utf8(data) {
+                Ok(s) => d.field("activationCode", &s),
+                Err(_) => d.field("activationCode", &format!("<{} bytes>", data.len())),
             };
         }
         d.finish()
@@ -4641,22 +4643,21 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
 }
 impl<'a> core::fmt::Display for FuelFiguresEntryDecoder<'a> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{{ ")?;
-        {
-            let v = self.speed();
-            write!(f, "speed: {:?}", v)?;
+        core::fmt::Debug::fmt(self, f)
+    }
+}
+impl<'a> core::fmt::Debug for FuelFiguresEntryDecoder<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut d = f.debug_struct("FuelFiguresEntryDecoder");
+        d.field("speed", &self.speed());
+        d.field("mpg", &self.mpg());
+        if let Ok(data) = self.usage_description() {
+            match std::str::from_utf8(data) {
+                Ok(s) => d.field("usageDescription", &s),
+                Err(_) => d.field("usageDescription", &format!("<{} bytes>", data.len())),
+            };
         }
-        {
-            let v = self.mpg();
-            write!(f, ", mpg: {:?}", v)?;
-        }
-        if let Ok(d) = self.usage_description() {
-            match std::str::from_utf8(d) {
-                Ok(s) => write!(f, ", usageDescription: {}", s)?,
-                Err(_) => write!(f, ", usageDescription: <{} bytes>", d.len())?,
-            }
-        }
-        write!(f, " }}")
+        d.finish()
     }
 }
 /// Consuming decoder stage — drop without `into_*` / `skip_*`
@@ -5561,22 +5562,17 @@ impl<'a> PerformanceFiguresEntryDecoder<'a> {
 }
 impl<'a> core::fmt::Display for PerformanceFiguresEntryDecoder<'a> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{{ ")?;
-        {
-            let v = self.octane_rating();
-            write!(f, "octaneRating: {:?}", v)?;
+        core::fmt::Debug::fmt(self, f)
+    }
+}
+impl<'a> core::fmt::Debug for PerformanceFiguresEntryDecoder<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut d = f.debug_struct("PerformanceFiguresEntryDecoder");
+        d.field("octaneRating", &self.octane_rating());
+        if let Ok(group) = self.acceleration() {
+            d.field("acceleration", &group.collect::<Vec<_>>());
         }
-        write!(f, ", acceleration: [")?;
-        if let Ok(ng_decoder) = self.acceleration() {
-            for (i, entry) in ng_decoder.enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{}", entry)?;
-            }
-        }
-        write!(f, "]")?;
-        write!(f, " }}")
+        d.finish()
     }
 }
 #[doc = concat!(
@@ -6137,16 +6133,15 @@ impl<'a> PerformanceFiguresAccelerationEntryDecoder<'a> {
 }
 impl<'a> core::fmt::Display for PerformanceFiguresAccelerationEntryDecoder<'a> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{{ ")?;
-        {
-            let v = self.mph();
-            write!(f, "mph: {:?}", v)?;
-        }
-        {
-            let v = self.seconds();
-            write!(f, ", seconds: {:?}", v)?;
-        }
-        write!(f, " }}")
+        core::fmt::Debug::fmt(self, f)
+    }
+}
+impl<'a> core::fmt::Debug for PerformanceFiguresAccelerationEntryDecoder<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut d = f.debug_struct("PerformanceFiguresAccelerationEntryDecoder");
+        d.field("mph", &self.mph());
+        d.field("seconds", &self.seconds());
+        d.finish()
     }
 }
 /// Consuming decoder stage — drop without `into_*` / `skip_*`

@@ -4,36 +4,35 @@
 #     found through `cargo metadata`, so a [patch] or path source counts), and
 #     in every other Cargo.lock in the tree, such as the samples' (gitignored,
 #     resolved by `just build`),
-#   - the `aeron` submodule: its gitlink in the index must be the commit
-#     scripts/aeron-pin.txt records for its version; when aeron/ is checked out,
-#     its HEAD and aeron/version.txt must match the pin as well, its tracked
-#     files must have no local changes, and the version in the name of every
-#     jar Gradle left in its build/libs (the harness's classpath) must match.
-# The jars carry no byte hashes: the pinned commit built by another JDK 17
-# update gives different bytes, so the pin and this check are the guarantee;
-# jar contents are not read.
-# The submodule need not be checked out. No network (cargo runs --offline
-# --locked) and no Java.
+#   - .upstream-pins: its aeron= release, with a sha256 for each of that
+#     release's jars the tests load, and every jar cached under
+#     target/aeron-jars/ must match its pinned sha256.
+# No jar need be cached. No network (cargo runs --offline --locked) and no Java.
 # Fixture mode: set AERON_VERSION_ROOT to another git checkout.
 set -euo pipefail
 
 root=${AERON_VERSION_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 
 python3 - "$root" <<'PY'
-import json, os, pathlib, re, subprocess, sys, tomllib
+import hashlib, json, os, pathlib, re, subprocess, sys, tomllib
 
 root = pathlib.Path(sys.argv[1]).resolve()
 NAME = "check-aeron-version"
 # The rusteron crates that package Aeron's sources. Others (rusteron-code-gen)
 # count only if they carry aeron/version.txt.
 BUNDLING = {"rusteron-client", "rusteron-archive", "rusteron-media-driver"}
-JARS = ("aeron-all", "aeron-cluster", "aeron-archive")
-PIN = "scripts/aeron-pin.txt"
+PIN = ".upstream-pins"
+# The files of the aeron= release that the tests load.
+REQUIRED = (
+    "aeron-all-{}.jar",
+    "aeron-all-{}-sources.jar",
+    "aeron-cluster-{}.jar",
+    "aeron-archive-{}.jar",
+    "aeron-samples-{}.jar",
+)
 
 versions = []  # (version, source)
-commits = []  # (commit, source)
 problems = []
-notes = []
 
 
 def show(path):
@@ -52,27 +51,35 @@ def run(*args, cwd=root):
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
 
 
-# Pin: one "<version> <commit>" line.
-pin_version = pin_commit = None
+# Pins: one aeron=<version> line and "<jar>=<sha256>" lines.
+pins = {}  # jar name -> sha256
+releases = []
 try:
-    lines = [
-        line.strip()
-        for line in (root / PIN).read_text().splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
+    lines = (root / PIN).read_text().splitlines()
 except FileNotFoundError:
-    lines = []
+    lines = None
     problems.append(f"{PIN} is missing")
-if lines:
-    match = re.fullmatch(r"(\S+)\s+([0-9a-f]{40})", lines[0])
-    if len(lines) != 1 or match is None:
-        problems.append(f'{PIN} must hold exactly one "<version> <40-hex commit>" line')
+for line in lines or []:
+    line = line.strip()
+    # sbe= and rusteron_aeron= are the upstream watch's, not Aeron jar pins.
+    if not line or line.startswith(("#", "sbe=", "rusteron_aeron=")):
+        continue
+    if match := re.fullmatch(r"aeron=([0-9.]+)", line):
+        releases.append(match.group(1))
+    elif match := re.fullmatch(r"(aeron-[a-z0-9.-]+\.jar)=([0-9a-f]{64})", line):
+        if match.group(1) in pins:
+            problems.append(f"{PIN} pins {match.group(1)} twice")
+        pins[match.group(1)] = match.group(2)
     else:
-        pin_version, pin_commit = match.groups()
-        versions.append((pin_version, f"{PIN} (aeron submodule pin)"))
-        commits.append((pin_commit, f"{PIN} (aeron submodule pin)"))
-elif (root / PIN).exists():
-    problems.append(f"{PIN} holds no pin line")
+        problems.append(f"{PIN}: malformed line: {line}")
+if lines is not None:
+    if len(releases) != 1:
+        problems.append(f"{PIN} must hold exactly one aeron=<version> line")
+    else:
+        versions.append((releases[0], PIN))
+        for jar in (name.format(releases[0]) for name in REQUIRED):
+            if jar not in pins:
+                problems.append(f"{PIN} has no sha256 for {jar}")
 
 # rusteron: every rusteron-* package in Cargo.lock and in every other
 # Cargo.lock in the tree (the samples' are gitignored and resolved by
@@ -186,85 +193,25 @@ if (
 ):
     problems.append("no rusteron crate in Cargo.lock bundles Aeron (aeron/version.txt)")
 
-# Submodule gitlink, from the index: what HEAD has on a clean checkout and what
-# a commit would record during a bump.
-staged = run("git", "ls-files", "--stage", "--", "aeron")
-match = re.match(r"160000 ([0-9a-f]{40}) 0\taeron$", staged.stdout.strip())
-if staged.returncode != 0 or match is None:
-    problems.append(f"no aeron gitlink in the git index of {root} ({staged.stderr.strip() or 'git ls-files found none'})")
-else:
-    commits.append((match.group(1), "aeron gitlink (git index)"))
-
-# A checked-out submodule must sit on the pin. Only consult git inside aeron/
-# when aeron/.git exists, or git would answer for the superproject.
-aeron = root / "aeron"
-if (aeron / ".git").exists():
-    head = run("git", "rev-parse", "HEAD", cwd=aeron)
-    if head.returncode != 0:
-        problems.append(f"cannot read the HEAD of aeron/: {head.stderr.strip()}")
-    else:
-        commits.append((head.stdout.strip(), "aeron/ checkout HEAD"))
-    stamp = aeron / "version.txt"
-    if stamp.is_file():
-        versions.append((stamp.read_text().strip(), "aeron/version.txt (checkout)"))
-    else:
-        problems.append("aeron/ is checked out but has no version.txt")
-    # Local edits to tracked files leave HEAD and version.txt on the pin, and
-    # Gradle names a jar built from them for the pin, so the tree must be
-    # clean. Untracked and ignored files (Gradle's build/ output) do not count.
-    # --no-optional-locks: a read-only check must not rewrite aeron's index.
-    status = run(
-        "git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", cwd=aeron
-    )
-    if status.returncode != 0:
-        problems.append(f"cannot read the status of aeron/: {status.stderr.strip()}")
-    elif changed := status.stdout.splitlines():
-        shown = changed[:5] + ([f"... and {len(changed) - 5} more"] if len(changed) > 5 else [])
-        problems.append(
-            "aeron/ has local changes to tracked files (git -C aeron status), so it, and any jar "
-            "built from it, is not the pinned release:\n        "
-            + "\n        ".join(shown)
-            + "\n      From the repo root, `git submodule update --force aeron` restores the pinned "
-            "tree (discarding them), then `just build-aeron-jars` rebuilds the jars."
-        )
-elif aeron.is_dir() and any(aeron.iterdir()):
-    problems.append("aeron/ has files but no .git, so its commit cannot be checked")
-else:
-    notes.append("aeron/ not checked out: gitlink checked against the pin only")
-
-# Built jars: the cluster harness puts every jar in these build/libs on its
-# classpath and loads whichever aeron-all-*.jar it lists first, and Gradle
-# leaves an earlier pin's jars in place, so each must be the pinned release.
-for module in JARS + ("aeron-samples",):
-    for jar in sorted((aeron / module / "build" / "libs").glob("*.jar")):
-        built = re.fullmatch(re.escape(module) + r"-(.+?)(?:-(?:sources|javadoc|tests))?\.jar", jar.name)
-        if built is None:
-            problems.append(f"{show(jar)} is not named {module}-<version>.jar")
-        else:
-            versions.append((built.group(1), f"{show(jar)} (built)"))
+# Cached jars: the tests load these.
+cached = sorted((root / "target" / "aeron-jars").glob("*/*.jar"))
+for jar in cached:
+    if jar.name not in pins:
+        problems.append(f"{show(jar)} has no sha256 in {PIN}")
+    elif hashlib.sha256(jar.read_bytes()).hexdigest() != pins[jar.name]:
+        problems.append(f"{show(jar)} does not match its sha256 in {PIN}")
 
 distinct = sorted({v for v, _ in versions})
 if len(distinct) > 1:
     problems.append("Aeron versions disagree: " + ", ".join(distinct))
-if len({c for c, _ in commits}) > 1:
-    problems.append("aeron commits disagree: " + ", ".join(sorted({c for c, _ in commits})))
-
 if problems:
     print(f"{NAME}: FAIL")
     for version, source in versions:
         print(f"  version {version:<10} {source}")
-    for commit, source in commits:
-        print(f"  commit  {commit}  {source}")
-    for note in notes:
-        print(f"  note: {note}")
     for problem in problems:
         print(f"  - {problem}")
     sys.exit(1)
-print(f"{NAME}: PASS (Aeron {distinct[0]} at {commits[0][0][:12]}; {len(versions)} versions, {len(commits)} commits agree)")
+print(f"{NAME}: PASS (Aeron {distinct[0]}; {len(versions)} versions agree; {len(cached)} cached jars match)")
 for version, source in versions:
     print(f"  version {version:<10} {source}")
-for commit, source in commits:
-    print(f"  commit  {commit}  {source}")
-for note in notes:
-    print(f"  note: {note}")
 PY

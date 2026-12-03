@@ -64,8 +64,11 @@ pub const FIELD_LIKE: &[&str] = &[
 /// `<enum>`.
 ///
 /// `nullValue` is a schema-declared wire sentinel (sbe-tool accepts it and
-/// codegen emits it). The published XSD omits it; the validator still must
-/// accept it so XSD-validated parsing matches plain `parse`.
+/// codegen emits it). `presence` is read by sbe-tool's `Type` constructor on
+/// every type element and checked for `optional` on enums. The published XSD
+/// omits both from `enumType`; the validator still must accept them so
+/// XSD-validated parsing matches plain `parse` and sbe-tool. `offset` is in
+/// the XSD's `alignmentAttributes`, which `enumType` includes.
 pub const ENUM: &[&str] = &[
     "name",
     "encodingType",
@@ -74,6 +77,8 @@ pub const ENUM: &[&str] = &[
     "deprecated",
     "semanticType",
     "nullValue",
+    "presence",
+    "offset",
 ];
 
 /// `<group>`.

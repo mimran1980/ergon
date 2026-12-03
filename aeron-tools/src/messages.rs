@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use ergo_sbe_inspect::{Catalogue, Framing, Inspector, Reading};
+use ergo_sbe_inspect::{Catalogue, Field, Framing, Inspector, Reading};
 use serde_json::{Value, json};
 
+use crate::interpret::{self, Interpreter};
 use crate::tables::{Table, clean, utc};
 use crate::tap::{Batch, Captured};
 
@@ -28,7 +29,7 @@ pub const COLUMNS: [&str; 6] = [
 ];
 
 /// One tapped message, decoded once when it arrives.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Decoded {
     /// Stream position of its first frame.
     pub position: i64,
@@ -47,6 +48,9 @@ pub struct Decoded {
     pub name: String,
     /// The `compact` reading on one line, safe to print.
     pub line: String,
+    /// What the fields mean, by the field's path in the message. Empty when
+    /// nothing was interpreted.
+    pub interpreted: interpret::Interpretations,
 }
 
 /// The first bytes as hex, for a payload no schema reads.
@@ -70,10 +74,27 @@ fn read<'a>(catalogue: &Catalogue, bytes: &'a [u8]) -> Reading<'a> {
 }
 
 /// Decode `m`, read at `seen_ms`, with `catalogue` (none: shown as bytes).
+///
+/// The values stay as they are: nothing is interpreted.
 #[must_use]
 pub fn decode(catalogue: Option<&Catalogue>, m: Captured, seen_ms: i64) -> Decoded {
-    let (class, name, line) = catalogue.map_or_else(
-        || ("Unknown", "?".to_owned(), hex(&m.bytes)),
+    decode_with(catalogue, None, m, seen_ms)
+}
+
+/// Decode `m`, read at `seen_ms`, with `catalogue` and an `interpreter`.
+///
+/// With no interpreter the values stay as they are, and the reading is the
+/// same as [`decode`] gives. With one, every value it can make sense of is
+/// shown beside the raw value.
+#[must_use]
+pub fn decode_with(
+    catalogue: Option<&Catalogue>,
+    interpreter: Option<&Interpreter>,
+    m: Captured,
+    seen_ms: i64,
+) -> Decoded {
+    let (class, name, line, meanings) = catalogue.map_or_else(
+        || ("Unknown", "?".to_owned(), hex(&m.bytes), BTreeMap::new()),
         |c| {
             let r = read(c, &m.bytes);
             let (class, name) = match &r {
@@ -83,13 +104,22 @@ pub fn decode(catalogue: Option<&Catalogue>, m: Captured, seen_ms: i64) -> Decod
                 Reading::Ambiguous(_) => ("Ambiguous", "?".to_owned()),
                 Reading::Framed(_) | Reading::Unknown(_) => ("Unknown", "?".to_owned()),
             };
+            let meanings = match (&r, interpreter) {
+                (Reading::Message(msg), Some(interpreter)) => interpreter.interpret(msg),
+                _ => BTreeMap::new(),
+            };
+            // Each field that was interpreted shows what it means beside its
+            // raw value.
+            let hook = |path: &str, _field: &Field<'_>| {
+                meanings.get(path).map(interpret::Interpretation::text)
+            };
             let line = r
-                .compact()
+                .compact_with(&hook)
                 .to_string()
                 .lines()
                 .collect::<Vec<_>>()
                 .join(" | ");
-            (class, name, line)
+            (class, name, line, meanings)
         },
     );
     Decoded {
@@ -101,6 +131,7 @@ pub fn decode(catalogue: Option<&Catalogue>, m: Captured, seen_ms: i64) -> Decod
         class,
         name,
         line: clean(&line),
+        interpreted: meanings,
     }
 }
 
@@ -128,6 +159,9 @@ pub fn table<'a>(messages: impl Iterator<Item = &'a Decoded>) -> Table {
 
 /// The preview pane's text: where the message sits, then the `pretty`
 /// reading, one line each.
+///
+/// A field that was interpreted shows its raw value and what it means, and
+/// how that was worked out.
 #[must_use]
 pub fn preview(catalogue: Option<&Catalogue>, d: &Decoded) -> Vec<String> {
     let mut lines = vec![format!(
@@ -139,7 +173,16 @@ pub fn preview(catalogue: Option<&Catalogue>, d: &Decoded) -> Vec<String> {
         d.bytes.len()
     )];
     if let Some(c) = catalogue {
-        lines.extend(read(c, &d.bytes).pretty().to_string().lines().map(clean));
+        let hook = |path: &str, _field: &Field<'_>| {
+            d.interpreted.get(path).map(interpret::Interpretation::text)
+        };
+        lines.extend(
+            read(c, &d.bytes)
+                .pretty_with(&hook)
+                .to_string()
+                .lines()
+                .map(clean),
+        );
         return lines;
     }
     lines.push("no schema loaded (--schema FILE|DIR): the bytes".into());
@@ -171,7 +214,40 @@ pub fn json(catalogue: Option<&Catalogue>, d: &Decoded) -> Value {
         "message": d.name,
         "decoded": d.line,
         "reading": reading,
+        "interpreted": interpreted_json(d),
     })
+}
+
+/// What the fields mean, as JSON: the raw value and what it means, by the
+/// field's path in the message.
+fn interpreted_json(d: &Decoded) -> Value {
+    let mut out = serde_json::Map::new();
+    for (path, interpretation) in &d.interpreted {
+        out.insert(
+            path.clone(),
+            json!({
+                "raw": raw_json(&interpretation.raw),
+                "interpreted": {
+                    "value": interpretation.interpreted.value,
+                    "kind": interpretation.interpreted.kind.as_str(),
+                    "how": interpretation.interpreted.how.as_str(),
+                    "unit": interpretation.interpreted.unit,
+                },
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
+/// A raw value as JSON.
+fn raw_json(value: &interpret::Value) -> Value {
+    match value {
+        interpret::Value::Int(x) => json!(x),
+        interpret::Value::UInt(x) => json!(x),
+        interpret::Value::Float(x) => json!(x),
+        interpret::Value::Double(x) => json!(x),
+        interpret::Value::Enum { raw, .. } | interpret::Value::Flags { raw, .. } => json!(raw),
+    }
 }
 
 /// The message as a 4-byte little-endian length then its bytes: a framing
@@ -202,6 +278,8 @@ struct Kind {
 #[derive(Clone, Debug, Default)]
 pub struct Messages {
     catalogue: Option<Arc<Catalogue>>,
+    /// The rules that say what the values mean (none: they stay raw).
+    interpreter: Option<Arc<Interpreter>>,
     /// The ring, oldest first.
     pub ring: VecDeque<Decoded>,
     /// What is tapped, once a tap is open.
@@ -247,10 +325,42 @@ impl Messages {
         self.catalogue = Some(catalogue);
     }
 
+    /// Say what the values mean with `interpreter` (none: they stay raw).
+    ///
+    /// The messages already in the ring are read again, so the list shows
+    /// their meanings too.
+    pub fn set_interpreter(&mut self, interpreter: Option<Arc<Interpreter>>) {
+        self.interpreter = interpreter;
+        let catalogue = self.catalogue.clone();
+        let interpreter = self.interpreter.clone();
+        for d in &mut self.ring {
+            let captured = Captured {
+                position: d.position,
+                session_id: d.session_id,
+                stream_id: d.stream_id,
+                bytes: d.bytes.clone(),
+            };
+            *d = decode_with(
+                catalogue.as_deref(),
+                interpreter.as_deref(),
+                captured,
+                d.seen_ms,
+            );
+        }
+    }
+
+    /// The rules that say what the values mean.
+    #[must_use]
+    pub fn interpreter(&self) -> Option<&Interpreter> {
+        self.interpreter.as_deref()
+    }
+
     /// A new tap opened on `label`: start again.
     pub fn open(&mut self, label: String) {
         let note = self.note.take();
+        let interpreter = self.interpreter.take();
         *self = Self::new(self.catalogue.take());
+        self.interpreter = interpreter;
         self.label = Some(label);
         self.note = note;
     }
@@ -270,7 +380,12 @@ impl Messages {
         // RING stay in the list.
         let older = n.saturating_sub(RING);
         for (i, m) in batch.messages.into_iter().enumerate() {
-            let d = decode(self.catalogue.as_deref(), m, seen_ms);
+            let d = decode_with(
+                self.catalogue.as_deref(),
+                self.interpreter.as_deref(),
+                m,
+                seen_ms,
+            );
             let k = self.kinds.entry(d.name.clone()).or_default();
             k.count += 1;
             k.bytes += u64::try_from(d.bytes.len()).unwrap_or(0);
@@ -350,6 +465,9 @@ impl Messages {
                 }
                 if let Some(why) = failure {
                     let _ = write!(s, "  stopped: {why}");
+                }
+                if self.interpreter.is_some() {
+                    s.push_str("  interpret");
                 }
                 clean(&s)
             }

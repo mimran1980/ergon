@@ -7,14 +7,14 @@ check-aeron-cluster:
     cd cluster && cargo test --lib
 
 # Cluster integration tests (requires a JDK 17 or newer, 25 recommended, and
-# built Aeron jars — run `just build-aeron-jars` once first; slow). The
+# Aeron release jars — the harness build script fetches them; slow). The
 # harness runs $JAVA_HOME/bin/java, else java on PATH.
-# Cluster integration tests (Java 25 and built Aeron jars; slow)
+# Cluster integration tests (Java 25 and the Aeron release jars; slow)
 test-aeron-cluster-harness:
     cargo test -p ergo-aeron-cluster-test-harness -- --test-threads=1
 
-# Run once before the test-harness tests. Aeron's Gradle 9.9.2 runs on JDK 17
-# to 27 ($JAVA_HOME, else java on PATH).
-# Build the Aeron cluster test jars (JDK 17 to 27; 25 recommended)
-build-aeron-jars:
-    cd aeron && ./gradlew :aeron-cluster:jar :aeron-archive:jar :aeron-all:jar
+# Maven Central's jars of the release .upstream-pins names, sha256-checked,
+# into target/aeron-jars/<version>/. A no-op, offline included, once fetched.
+# Fetch the pinned Aeron release jars
+fetch-aeron-jars:
+    ./scripts/fetch-aeron-jars.sh

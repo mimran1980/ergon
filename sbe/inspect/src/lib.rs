@@ -9,6 +9,17 @@
 //! The walker interprets ergo-sbe's token IR ([`ergo_sbe::Ir`]); it adds no
 //! generated code and no decoder lane.
 //!
+//! # Features
+//!
+//! | Feature | Default | Adds |
+//! |---|---|---|
+//! | `cli` | yes | the `sbe-inspect` pipe filter binary; library users set `default-features = false` |
+//! | `http` | no | schemas from HTTPS URLs (`CatalogueBuilder::url`), with the platform's TLS and certificate store (OpenSSL headers on Linux) |
+//!
+//! The [`filter`] module is the binary's own logic over any reader and writer.
+//!
+//! # Example
+//!
 //! ```rust
 //! # fn main() -> Result<(), ergo_sbe_inspect::CatalogueError> {
 //! use ergo_sbe_inspect::{Catalogue, Inspector, Reading};
@@ -52,8 +63,8 @@ pub use error::CatalogueError;
 pub use fetch::{Fetch, FetchError};
 pub use inspector::Inspector;
 pub use reading::{
-    Ambiguous, Data, ENTRIES_PER_UNIT, Evidence, EvidenceKind, Field, Framed, Framing, Group,
-    HardRule, Header, LengthPrefix, Limit, Limits, MatchClass, Message, PrefixWidth, Reading,
-    Record, SchemaRef, Stop, Truncation, Unknown, Value, Work,
+    Ambiguous, Data, ENTRIES_PER_UNIT, Evidence, EvidenceKind, Field, FieldSchema, Framed, Framing,
+    Group, HardRule, Header, LengthPrefix, Limit, Limits, MatchClass, Message, PrefixWidth,
+    Reading, Record, SchemaRef, Stop, Truncation, Unknown, Value, Work,
 };
-pub use render::{Compact, Json, Pretty};
+pub use render::{Compact, Json, Pretty, PrettyWith};

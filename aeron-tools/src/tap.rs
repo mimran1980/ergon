@@ -29,7 +29,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -168,6 +168,12 @@ pub enum TapError {
     /// client or subscription ([`crate::embedded::Viewer`]).
     #[error("{}", crate::line(.0))]
     Viewer(String),
+    /// A recording's replay has nothing more to give.
+    #[error("replayed to position {0}")]
+    Replayed(i64),
+    /// A recording could not be replayed ([`crate::archive::replay`]).
+    #[error("{}", crate::line(.0))]
+    Replay(String),
 }
 
 /// Which log the tap reads.
@@ -956,8 +962,9 @@ pub(crate) fn read_layout_meta(log: &mut File) -> Result<(Layout, [u8; META_READ
 /// A tap read every millisecond on a thread of its own, into a bounded queue.
 ///
 /// A front end that draws slowly loses messages (counted in
-/// [`Batch::dropped`]), never the publisher. Dropping the feed stops the
-/// thread.
+/// [`Batch::dropped`]), never the publisher; a replay's feed
+/// ([`Feed::replay`]) waits instead and loses none. Dropping the feed stops
+/// the thread.
 #[derive(Debug)]
 pub struct Feed {
     label: String,
@@ -966,6 +973,8 @@ pub struct Feed {
     /// Set by the reader thread when it dies of a panic, until reported.
     died: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Batches one [`Feed::drain`] takes at most.
+    most: usize,
 }
 
 /// Sets its flag when the thread that holds it is unwinding from a panic.
@@ -981,15 +990,82 @@ impl Drop for Unwinding {
 
 /// Batches the reader thread holds for the front end.
 const QUEUE: usize = 64;
+/// Batches one drain of a waiting feed takes: about 4 MiB of stream.
+const WAITING_DRAIN: usize = 4;
 /// Stream bytes one poll reads at most.
 const POLL_BYTES: usize = 1 << 20;
+
+/// What the reader thread does when the front end's queue is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Full {
+    /// Count the batch as dropped: a live stream does not wait.
+    Drop,
+    /// Wait for room: a replay's publisher is the tool's own.
+    Wait,
+}
+
+/// Queue `item`; with [`Full::Wait`], wait for room until the feed is dropped
+/// (which sets `stopped`, so a wait never blocks the drop).
+fn send(
+    tx: &SyncSender<Result<Batch, TapError>>,
+    mut item: Result<Batch, TapError>,
+    full: Full,
+    stopped: &AtomicBool,
+) -> Result<(), TrySendError<Result<Batch, TapError>>> {
+    loop {
+        match tx.try_send(item) {
+            Err(TrySendError::Full(again))
+                if full == Full::Wait && !stopped.load(Ordering::Relaxed) =>
+            {
+                item = again;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => return other,
+        }
+    }
+}
 
 impl Feed {
     /// Start reading `tap` on its own thread.
     #[must_use]
     pub fn spawn(mut tap: Tap) -> Self {
         let label = tap.label().to_owned();
-        Self::run(label, move || Ok(move |n| tap.poll(n)))
+        Self::run(label, Full::Drop, move || Ok(move |n| tap.poll(n)))
+    }
+
+    /// Replay what `wanted` asks of recording `id` from `control`'s archive,
+    /// through a client on the driver in `dir`, on its own thread
+    /// ([`crate::archive::replay`]). The session is made on that thread; a
+    /// failure to make it is the feed's last word.
+    #[must_use]
+    pub fn replay(
+        dir: &Path,
+        control: crate::archive::Control,
+        id: i64,
+        wanted: crate::archive::replay::Wanted,
+    ) -> Self {
+        let label = format!("recording {id} replay");
+        #[cfg(feature = "archive")]
+        {
+            let dir = dir.to_path_buf();
+            Self::run(label, Full::Wait, move || {
+                let failed = |e: crate::archive::ArchiveError| TapError::Replay(e.to_string());
+                let mut replay =
+                    crate::archive::Online::connect(&dir, &control, Duration::from_secs(10))
+                        .and_then(|session| session.replay(id, wanted))
+                        .map_err(failed)?;
+                Ok(move |n| replay.poll(n))
+            })
+        }
+        #[cfg(not(feature = "archive"))]
+        {
+            let _ = (dir, control, wanted);
+            Self::run(label, Full::Wait, || {
+                Err::<fn(usize) -> Result<Batch, TapError>, _>(TapError::Replay(
+                    crate::archive::NO_READER.into(),
+                ))
+            })
+        }
     }
 
     /// Embedded mode: join stream `stream` on channel `uri` through the
@@ -1000,14 +1076,14 @@ impl Feed {
     pub fn viewer(dir: &Path, uri: &str, stream: i32, session: Option<i32>) -> Self {
         let (dir, uri) = (dir.to_path_buf(), uri.to_owned());
         let label = clean(&format!("stream {stream} {uri} (embedded receiver)"));
-        Self::run(label, move || {
+        Self::run(label, Full::Drop, move || {
             let mut viewer = crate::embedded::Viewer::open(&dir, &uri, stream, session)?;
             Ok(move |n| viewer.poll(n))
         })
     }
 
     /// Run `open`, then poll what it returns on a thread of its own.
-    fn run<P, O>(label: String, open: O) -> Self
+    fn run<P, O>(label: String, full: Full, open: O) -> Self
     where
         P: FnMut(usize) -> Result<Batch, TapError>,
         O: FnOnce() -> Result<P, TapError> + Send + 'static,
@@ -1036,7 +1112,7 @@ impl Feed {
                         b.dropped += lost.dropped;
                         lost.left.append(&mut b.left);
                         b.left = std::mem::take(&mut lost.left);
-                        match tx.try_send(Ok(b)) {
+                        match send(&tx, Ok(b), full, &stopped) {
                             Ok(()) => lost = Batch::default(),
                             Err(TrySendError::Full(Ok(b))) => {
                                 lost.skipped = b.skipped;
@@ -1050,18 +1126,8 @@ impl Feed {
                         }
                     }
                     Err(e) => {
-                        // The last word: waits for room (never blocks a
-                        // drop of the feed, which sets `stopped`).
-                        let mut failure = Err(e);
-                        while !stopped.load(Ordering::Relaxed) {
-                            match tx.try_send(failure) {
-                                Err(TrySendError::Full(again)) => {
-                                    failure = again;
-                                    std::thread::sleep(Duration::from_millis(1));
-                                }
-                                _ => return,
-                            }
-                        }
+                        // The last word always waits for room.
+                        let _ = send(&tx, Err(e), Full::Wait, &stopped);
                         return;
                     }
                 }
@@ -1073,6 +1139,13 @@ impl Feed {
             stop,
             died,
             thread: Some(thread),
+            // A feed that waits keeps the rest for the next call, so its
+            // caller does bounded work each time. One that drops is emptied:
+            // what stayed queued would be lost.
+            most: match full {
+                Full::Wait => WAITING_DRAIN,
+                Full::Drop => usize::MAX,
+            },
         }
     }
 
@@ -1082,12 +1155,13 @@ impl Feed {
         &self.label
     }
 
-    /// Everything the thread has read since the last call, and, once, an
-    /// error if the thread died of a panic (it would otherwise read as a
-    /// stream with nothing to say).
+    /// What the thread has read since the last call (a [`Feed::replay`] hands
+    /// over a few batches a call and holds its replay back for the rest),
+    /// and, once, an error if the thread died of a panic (it would otherwise
+    /// read as a stream with nothing to say).
     #[must_use]
     pub fn drain(&self) -> Vec<Result<Batch, TapError>> {
-        let mut all: Vec<_> = self.rx.try_iter().collect();
+        let mut all: Vec<_> = self.rx.try_iter().take(self.most).collect();
         if self.died.swap(false, Ordering::Relaxed) {
             all.push(Err(TapError::Viewer(
                 "the reader thread stopped after a panic; nothing more will be read".to_owned(),
@@ -1116,7 +1190,7 @@ mod tests {
     /// as if the stream had nothing to say.
     #[test]
     fn a_reader_thread_that_panics_is_reported_not_silent() {
-        let feed = Feed::run("dying".to_owned(), || {
+        let feed = Feed::run("dying".to_owned(), super::Full::Drop, || {
             Ok(|_: usize| -> Result<Batch, TapError> {
                 std::panic::resume_unwind(Box::new("died"))
             })
@@ -1136,6 +1210,23 @@ mod tests {
         assert!(text.contains("reader thread"), "{text}");
         // Once: the thread is gone, and so is the news.
         assert!(feed.drain().is_empty());
+    }
+
+    /// A replay waits for the front end, so one drain takes a few batches:
+    /// the screen decodes a bounded amount per frame however fast it refills.
+    #[test]
+    fn one_drain_of_a_waiting_feed_is_bounded() {
+        let feed = Feed::run("fast".to_owned(), super::Full::Wait, || {
+            Ok(|_: usize| -> Result<Batch, TapError> {
+                Ok(Batch {
+                    skipped: 1,
+                    ..Batch::default()
+                })
+            })
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let n = feed.drain().len();
+        assert!((1..=4).contains(&n), "{n} batches in one drain");
     }
 
     #[test]

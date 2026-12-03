@@ -1845,20 +1845,18 @@ pub(crate) fn generate_group_decoder(
     // getter for Display — the plain accessor is renamed to `*_wire` (or
     // removed) once a domain type is registered, so it no longer exists
     // under that name. Shared by the Primitive, Enum, and Set branches.
-    fn domain_display_write(f_name: &str, field_name: &str, sep: &str) -> proc_macro2::TokenStream {
+    fn domain_debug_field(f_name: &str, field_name: &str) -> proc_macro2::TokenStream {
         let try_ident = domain_accessor_ident(f_name, &[]);
-        let fmt_str = format!("{sep}{field_name}: {{:?}}");
         quote::quote! {
-            { if let Ok(v) = self.#try_ident() { write!(f, #fmt_str, v)?; } }
+            if let Ok(v) = self.#try_ident() { d.field(#field_name, &v); }
         }
     }
 
-    let mut entry_display_body = proc_macro2::TokenStream::new();
-    let mut entry_display_out_idx = 0usize;
+    let mut entry_debug_body = proc_macro2::TokenStream::new();
     for f in &g.fields {
         let f_name = to_snake_case(&f.name);
         let f_ident = syn::Ident::new(&f_name, proc_macro2::Span::call_site());
-        let sep = if entry_display_out_idx == 0 { "" } else { ", " };
+        let name_lit = syn::LitStr::new(&f.name, proc_macro2::Span::call_site());
         match &f.field_type {
             FieldType::Primitive(prim, length) => {
                 if f.presence == Presence::Constant || length.is_some() {
@@ -1869,7 +1867,7 @@ pub(crate) fn generate_group_decoder(
                 // exists under that name once a domain type is registered —
                 // matches the message-level Primitive branch's handling).
                 if find_domain_type(f, domain_types).is_some() {
-                    entry_display_body.extend(domain_display_write(&f_name, &f.name, sep));
+                    entry_debug_body.extend(domain_debug_field(&f_name, &f.name));
                 } else {
                     // A conversion renames the raw getter to `*_wire` even
                     // without a domain type, so the bare name may not exist.
@@ -1878,12 +1876,10 @@ pub(crate) fn generate_group_decoder(
                     } else {
                         f_ident.clone()
                     };
-                    let fmt_str = format!("{sep}{}: {{:?}}", f.name);
-                    entry_display_body.extend(quote::quote! {
-                        { let v = self.#raw_ident(); write!(f, #fmt_str, v)?; }
+                    entry_debug_body.extend(quote::quote! {
+                        d.field(#name_lit, &self.#raw_ident());
                     });
                 }
-                entry_display_out_idx += 1;
             }
             FieldType::Enum {
                 name: enum_name, ..
@@ -1895,14 +1891,20 @@ pub(crate) fn generate_group_decoder(
                 // enum (e.g. bool) uses the fallible domain getter; the
                 // plain accessor no longer exists under that name.
                 if find_domain_type(f, domain_types).is_some() {
-                    entry_display_body.extend(domain_display_write(&f_name, &f.name, sep));
+                    entry_debug_body.extend(domain_debug_field(&f_name, &f.name));
+                } else if f.since_version > 0
+                    || enum_uses_null_as_option(enum_name, null_as_option, all_enums_as_option)
+                {
+                    // The accessor is an `Option`: print it bare, as a message does.
+                    entry_debug_body.extend(quote::quote! {
+                        d.field(#name_lit, &self.#f_ident());
+                    });
                 } else {
-                    let fmt_str = format!("{sep}{}: {enum_name}::{{e:?}}", f.name);
-                    entry_display_body.extend(quote::quote! {
-                        { let e = self.#f_ident(); write!(f, #fmt_str)?; }
+                    let fmt_str = format!("{enum_name}::{{:?}}");
+                    entry_debug_body.extend(quote::quote! {
+                        d.field(#name_lit, &format_args!(#fmt_str, self.#f_ident()));
                     });
                 }
-                entry_display_out_idx += 1;
             }
             FieldType::Set { .. } => {
                 if f.presence == Presence::Constant {
@@ -1912,20 +1914,18 @@ pub(crate) fn generate_group_decoder(
                 // only require Debug on the domain type — same rule as
                 // Primitive/Enum. The bitset's own Display is used otherwise.
                 if find_domain_type(f, domain_types).is_some() {
-                    entry_display_body.extend(domain_display_write(&f_name, &f.name, sep));
+                    entry_debug_body.extend(domain_debug_field(&f_name, &f.name));
+                } else if f.since_version > 0 {
+                    entry_debug_body.extend(quote::quote! {
+                        if let Some(v) = self.#f_ident() {
+                            d.field(#name_lit, &format_args!("{}", v));
+                        }
+                    });
                 } else {
-                    let fmt_str = format!("{sep}{}: {{}}", f.name);
-                    if f.since_version > 0 {
-                        entry_display_body.extend(quote::quote! {
-                            if let Some(v) = self.#f_ident() { write!(f, #fmt_str, v)?; }
-                        });
-                    } else {
-                        entry_display_body.extend(quote::quote! {
-                            { let v = self.#f_ident(); write!(f, #fmt_str, v)?; }
-                        });
-                    }
+                    entry_debug_body.extend(quote::quote! {
+                        d.field(#name_lit, &format_args!("{}", self.#f_ident()));
+                    });
                 }
-                entry_display_out_idx += 1;
             }
             FieldType::Composite { .. } => {
                 if f.presence == Presence::Constant {
@@ -1936,8 +1936,6 @@ pub(crate) fn generate_group_decoder(
                 if find_domain_type(f, domain_types).is_some() {
                     // A caller's domain type is only ever required to be
                     // `Debug` — never assume `Display`.
-                    let fmt_str = format!("{sep}{}: {{:?}}", f.name);
-                    let err_fmt = format!("{sep}{}: <?>", f.name);
                     // Go through the generated domain getter rather than
                     // re-deriving the conversion here. Re-deriving fed it the
                     // raw `*_value()`, which is `Option<T>` for a
@@ -1945,82 +1943,33 @@ pub(crate) fn generate_group_decoder(
                     // impl exists and the entry would not compile.
                     let try_ident = domain_accessor_ident(&f_name, &[]);
                     if f.since_version > 0 {
-                        entry_display_body.extend(quote::quote! {
+                        entry_debug_body.extend(quote::quote! {
                             match self.#try_ident() {
-                                Ok(Some(v)) => write!(f, #fmt_str, v)?,
+                                Ok(Some(v)) => { d.field(#name_lit, &v); }
                                 Ok(None) => {}
-                                Err(_) => write!(f, #err_fmt)?,
+                                Err(_) => { d.field(#name_lit, &format_args!("<?>")); }
                             }
                         });
                     } else {
-                        entry_display_body.extend(quote::quote! {
+                        entry_debug_body.extend(quote::quote! {
                             match self.#try_ident() {
-                                Ok(v) => write!(f, #fmt_str, v)?,
-                                Err(_) => write!(f, #err_fmt)?,
-                            }
+                                Ok(v) => d.field(#name_lit, &v),
+                                Err(_) => d.field(#name_lit, &format_args!("<?>")),
+                            };
                         });
                     }
                 } else {
-                    let fmt_str = format!("{sep}{}: {{:?}}", f.name);
-                    entry_display_body.extend(quote::quote! {
-                        { write!(f, #fmt_str, self.#f_value())?; }
+                    entry_debug_body.extend(quote::quote! {
+                        d.field(#name_lit, &self.#f_value());
                     });
                 }
-                entry_display_out_idx += 1;
             }
         }
     }
-    // Entry varData fields in Display — try UTF-8 first, fall back to bytes.
-    for vd in &g.var_data {
-        let vd_snake = to_snake_case(&vd.name);
-        let vd_ident = syn::Ident::new(&vd_snake, proc_macro2::Span::call_site());
-        let sep = if entry_display_out_idx == 0 { "" } else { ", " };
-        let fmt_str = format!("{sep}{}: {{}}", vd.name);
-        let err_fmt = format!("{sep}{}: <{{}} bytes>", vd.name);
-        entry_display_body.extend(quote::quote! {
-            if let Ok(d) = self.#vd_ident() {
-                match std::str::from_utf8(d) {
-                    Ok(s) => write!(f, #fmt_str, s)?,
-                    Err(_) => write!(f, #err_fmt, d.len())?,
-                }
-            }
-        });
-        entry_display_out_idx += 1;
-    }
-    for ng in &g.groups {
-        let ng_snake = to_snake_case(&ng.name);
-        let ng_ident = syn::Ident::new(&ng_snake, proc_macro2::Span::call_site());
-        let sep = if entry_display_out_idx == 0 { "" } else { ", " };
-        let fmt_open = format!("{sep}{}: [", ng.name);
-        if ng.has_fixed_stride() {
-            entry_display_body.extend(quote::quote! {
-                write!(f, #fmt_open)?;
-                if let Ok(ng_decoder) = self.#ng_ident() {
-                    for (i, entry) in ng_decoder.enumerate() {
-                        if i > 0 { write!(f, ", ")?; }
-                        write!(f, "{}", entry)?;
-                    }
-                }
-                write!(f, "]")?;
-            });
-        } else {
-            // Nested group with tail: entries are Result-wrapped
-            entry_display_body.extend(quote::quote! {
-                write!(f, #fmt_open)?;
-                if let Ok(ng_decoder) = self.#ng_ident() {
-                    for (i, result) in ng_decoder.enumerate() {
-                        if i > 0 { write!(f, ", ")?; }
-                        match result {
-                            Ok(entry) => write!(f, "{}", entry)?,
-                            Err(_) => write!(f, "{{err}}")?,
-                        }
-                    }
-                }
-                write!(f, "]")?;
-            });
-        }
-        entry_display_out_idx += 1;
-    }
+    entry_debug_body.extend(super::decoder_display::tail_debug_stmts(
+        &g.groups,
+        &g.var_data,
+    ));
 
     if let Some(ref desc) = g.description {
         ts.extend(doc_attr_tokens(desc));
@@ -2057,15 +2006,10 @@ pub(crate) fn generate_group_decoder(
     // Same gate as the message decoder's Display: `with_display_debug(false)`
     // must not emit formatting code anywhere, entries included.
     if enable_display_debug {
-        ts.extend(quote::quote! {
-            impl<'a> core::fmt::Display for #entry_decoder_ident<'a> {
-                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                    write!(f, "{{ ")?;
-                    #entry_display_body
-                    write!(f, " }}")
-                }
-            }
-        });
+        ts.extend(super::decoder_display::display_via_debug_impls(
+            &entry_decoder_ident,
+            &entry_debug_body,
+        ));
     }
 
     // Recursively generate nested group decoders — scope under parent group name

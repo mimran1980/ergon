@@ -9,8 +9,7 @@ named by its channel as a guarded receiver ([Attached or embedded](modes.md)). D
 payload, and its match class (`Exact`, `TemplateOnly`, `Inferred`) says how
 sure the reading is.
 
-Here `ergo-aeron` stands for `cargo run -p ergo-aeron-tools --bin ergo-aeron --`
-([why](overview.md)).
+`ergo-aeron` is the installed binary ([Install](overview.md#install)).
 
 ## Choosing a stream and schemas
 
@@ -67,6 +66,97 @@ movement keys scroll it, and `/` searches it with a regular expression
 current one reversed, and `n` and `N` move between them. Esc while typing
 the pattern clears it; otherwise Esc closes the preview. No key changes the
 text.
+
+## What the values mean
+
+A decoded number says what is on the wire: `ts: 1764547200000000000`. With
+`--interpret` the tool also says what it means: `ts: 1764547200000000000 ->
+2025-12-01 00:00:00.000000000 UTC (ns, name?)`. The brackets say how it was
+worked out: `converter` (one of yours), `schema` (the schema's `semanticType`,
+the name of its type, or a unit in its description), `name?` (the field's
+name) or `range?` (the value alone). A `?` marks a guess.
+
+The rules, and the first that matches wins:
+
+| Order | Rule | Example |
+|---|---|---|
+| 1 | a converter you registered | every field of type `Price` |
+| 2 | the schema | `semanticType="UTCTimestamp"`, a type named `Price`, "price in 1e-8" |
+| 3 | the field's name | `ts`, `tradePrice`, `orderQty`, `spreadBps`, `fillPct` |
+| 4 | the value | a plain integer between 2000-01-01 and 2030-12-31 |
+
+A count or an id is never read as a date (`orderId`, `timestampCount`,
+`size`), and a null sentinel (`i64::MIN`, `u64::MAX`, the schema's null
+value) is never interpreted.
+
+Without `--interpret`, and with no converters file named, the values are as
+they are on the wire, byte for byte as before.
+
+In the terminal UI `i` turns the meanings on and off, and the message's
+preview says how each value was worked out:
+
+```text
+  ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)
+```
+
+The JSON of a message carries the same, under `interpreted`: the raw value
+and what it means, by the field's path in the message.
+
+```json
+{
+  "interpreted": {
+    "ts": {
+      "raw": 1764547200000000000,
+      "interpreted": {
+        "value": "2025-12-01 00:00:00.000000000 UTC",
+        "kind": "timestamp",
+        "how": "name",
+        "unit": "ns"
+      }
+    }
+  }
+}
+```
+
+### Your own converters
+
+A program of your own compiles its converters in, with the builder API of
+`ergo_aeron_tools::interpret`:
+
+```text
+Interpreter::builder()
+    .convert_type("Price", scaled(-8))       // every field of type Price
+    .convert_field("Trade", "ts", epoch_ns()) // one field of one message
+    .convert_name_suffix("_bps", bps())       // every field whose name ends so
+    .build()
+```
+
+A converters file says the same, in TOML. `--converters FILE` (or the
+environment variable `ERGO_AERON_CONVERTERS`) reads it, and asks for the
+interpretation too:
+
+```toml
+[[rule]]
+type = "Price"
+converter = "scaled"
+exponent = -8
+
+[[rule]]
+message = "Trade"
+field = "ts"
+converter = "epoch"
+unit = "ns"
+
+[[rule]]
+suffix = "_bps"
+converter = "bps"
+```
+
+The built-in converters are `epoch` (`s`, `ms`, `us`, `ns`), `scaled` (an
+exponent), `plain` (decimal places), `enum`, `flags`, `bps`, `percent`,
+`hex`, `duration` and `ipv4`. A rule that does not make sense is refused
+with the file, the line and the field, and a file that cannot be read is
+refused with its path: neither is ignored.
 
 ## In a pipe
 

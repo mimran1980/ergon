@@ -1,0 +1,5 @@
+Archive error log:
+
+0 distinct errors observed
+
+Aeron driver error log (directory: aeron):

@@ -42,6 +42,7 @@ SHAPES = [
     ("tsMs",       "uint64",    'semanticType="UTCTimestamp" timeUnit="millisecond"', "millisecond timestamp, built-in chrono domain type"),
     ("aOpt",       "OptPair16", "",                            "optional fixed array (element null in every slot)"),
     ("cOpt",       "Pair",      'presence="optional"',        "optional composite (field-level presence)"),
+    ("cEnumOpt",   "Fill",      'presence="optional"',        "optional composite holding enum-type-optional members"),
     ("xLink",      "uint64",    'ext:exponent="xLinkExp"',    "mantissa linked to its exponent field"),
     ("xDef",       "int64",     'ext:jsonDefaultValue="-1" ext:jsonOmitNull="true"', "field with extension defaults"),
 ]
@@ -167,6 +168,14 @@ HEADER = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
             <validValue name="Buy">0</validValue>
             <validValue name="Sell">1</validValue>
         </enum>
+        <enum name="Liquidity" encodingType="uint8" presence="optional" nullValue="200">
+            <validValue name="Maker">0</validValue>
+        </enum>
+        <composite name="Fill">
+            <ref name="liquidity" type="Liquidity"/>
+            <ref name="side" type="Side"/>
+            <ref name="opts" type="Opts"/>
+        </composite>
         <composite name="Bounds">
             <type name="lo" primitiveType="float" presence="optional" nullValue="-Infinity"/>
             <type name="hi" primitiveType="double" presence="optional" nullValue="-1.0"/>

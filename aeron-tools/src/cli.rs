@@ -11,19 +11,22 @@ use ergo_sbe_inspect::{Catalogue, CatalogueBuilder};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::actions::{ACTIONS, Liveness, gate, liveness, require_write};
+use crate::actions::{Outcome, Refusal, TERMINATE, Terminate, require_write, terminate_plan};
 use crate::embedded::Embedded;
 use crate::health::{Built, Verdict, judge};
 use crate::history::{Entry, History, Kind};
+use crate::interpret::{self, Interpreter};
 use crate::log::{DEFAULT_DUMP, Log, Options};
 use crate::messages::{Decoded, Messages};
 use crate::snapshot::{Snapshot, default_dir, now_ms, pulse, read};
+use crate::style::{ColorWhen, IconChoice, Look, health_text, render_table};
 use crate::tables::{Source, Tab, clean, json, snapshot_json, table};
 use crate::tap::{Start, Tap, TapError};
 
 /// `ergo-aeron`: Aeron driver counters, streams, errors and loss, read from
 /// the driver's files with no Aeron client. With no subcommand on a
 /// terminal it opens the terminal UI.
+#[allow(clippy::struct_excessive_bools)] // independent switches from the command line
 #[derive(Debug, Parser)]
 #[command(name = "ergo-aeron", version, about, long_about = None)]
 pub struct Args {
@@ -40,6 +43,15 @@ pub struct Args {
     /// or an HTTPS URL (with the `http` feature). Repeat for more.
     #[arg(long, global = true, value_name = "FILE|DIR|URL")]
     pub schema: Vec<String>,
+    /// Show what the decoded values mean, beside the raw value: a timestamp
+    /// as a date, a price as a decimal. A guess is marked with a `?`.
+    #[arg(long, global = true)]
+    pub interpret: bool,
+    /// A converters file: the rules that say what a value means (TOML). It
+    /// asks for the interpretation too. The environment variable
+    /// `ERGO_AERON_CONVERTERS` names one when this is not given.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub converters: Option<PathBuf>,
     /// Terminal UI: milliseconds between reads.
     #[arg(long, default_value_t = 1000, value_name = "MS")]
     pub interval: u64,
@@ -66,13 +78,57 @@ pub struct Args {
     /// sources used before).
     #[arg(long, global = true)]
     pub no_history: bool,
-    /// Allow write actions (`driver terminate`); each also needs --confirm.
-    /// Without it ergo-aeron only reads.
+    /// Colour and icons on tables and `health`, never on json (`auto`: a terminal, off with `NO_COLOR`, on with `CLICOLOR_FORCE`; `never` is plain)
+    #[arg(long, global = true, value_enum, default_value_t = ColorWhen::Auto)]
+    pub color: ColorWhen,
+    /// Icon set (`auto`: `ERGO_AERON_ICONS`, else the locale, fonts and terminal; a Nerd Font installed is not one in use, so then pick `emoji`)
+    #[arg(long, global = true, value_enum, default_value_t = IconChoice::Auto)]
+    pub icons: IconChoice,
+    /// The look the binary resolved from the flags, the environment and
+    /// whether stdout is a terminal; `None` when [`Self::look`] is to use the
+    /// flags alone.
+    #[arg(skip)]
+    pub look: Option<Look>,
+    /// Allow write actions (`driver terminate`); each also needs --confirm
+    /// (in the terminal UI, the token typed). Without it ergo-aeron only reads.
     #[arg(long, global = true)]
     pub write: bool,
+    /// Where each write's intent and result are logged (default:
+    /// `ergo-aeron/actions.log` under `XDG_STATE_HOME`, else
+    /// `~/.local/state`). A write that cannot be logged is refused.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub action_log: Option<PathBuf>,
+    /// An Aeron Archive's directory, read as files and never written: the
+    /// Archive dir tab and `archive-dir` (the archive may be running or stopped).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub archive_dir: Option<PathBuf>,
+    /// An Aeron Archive's control request channel: the Recordings tab,
+    /// `recordings` and `recording`, through a client on the tool's own driver
+    /// with --embedded, else on the attached driver. Read requests only.
+    #[arg(long, global = true, value_name = "URI")]
+    pub control: Option<String>,
+    /// The archive's control stream id.
+    #[arg(long, global = true, value_name = "STREAM_ID", default_value_t = crate::archive::DEFAULT_CONTROL_STREAM)]
+    pub control_stream: i32,
+    /// The channel the archive's responses come back on (default:
+    /// `aeron:ipc` for an IPC control channel, else
+    /// `aeron:udp?endpoint=localhost:0`).
+    #[arg(long, global = true, value_name = "URI")]
+    pub control_response: Option<String>,
     /// What to print; none opens the terminal UI.
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Args {
+    /// How output is dressed: the look the binary resolved, else what the
+    /// flags alone say (`--color always` dresses it, anything else is plain),
+    /// so a library caller never gets colour it did not ask for.
+    #[must_use]
+    pub fn look(&self) -> Look {
+        self.look
+            .unwrap_or_else(|| Look::forced(self.color, self.icons))
+    }
 }
 
 /// Output formats.
@@ -105,6 +161,12 @@ pub enum Command {
         /// Only stream counters whose channel contains this text.
         #[arg(long)]
         channel: Option<String>,
+        /// Explain each counter: what it counts, what its value means,
+        /// normal and worrying values, what to check next, its ids and what
+        /// it links to (json: `description`, `meaning`, `normal`,
+        /// `worrying`, `support`, `related` and more).
+        #[arg(long)]
+        explain: bool,
     },
     /// One row per stream: positions, backlog, slowest subscriber, headroom.
     Streams,
@@ -171,6 +233,57 @@ pub enum Command {
         #[arg(long, conflicts_with = "follow")]
         counts: bool,
     },
+    /// The recordings an archive lists on its control session (needs
+    /// --control): positions, start and stop, stream, session, channel.
+    Recordings {
+        /// Only recordings whose original channel contains this text (needs --stream).
+        #[arg(long, requires = "stream")]
+        channel: Option<String>,
+        /// Only recordings of this stream (needs --channel; `aeron:` matches every channel).
+        #[arg(long, requires = "channel")]
+        stream: Option<i32>,
+        /// The first recording id listed.
+        #[arg(long, default_value_t = 0)]
+        from: i64,
+        /// The most recordings listed (at most 10000 per request).
+        #[arg(long, default_value_t = 1000)]
+        count: i32,
+    },
+    /// One recording's descriptor and its four positions (needs --control).
+    Recording {
+        /// The recording id.
+        id: i64,
+    },
+    /// Each active recording's lag behind its stream (C4), from the
+    /// archive's driver's counters only: no archive session, no client.
+    RecordingLag,
+    /// One recording's messages, replayed to this tool through the control
+    /// session (needs --control) and decoded with --schema: what it holds
+    /// now, or with --follow also what is recorded next. The archive sends it
+    /// on the control response channel; nothing it holds changes.
+    Replay {
+        /// The recording id.
+        id: i64,
+        /// Start at this position, which must be where a frame starts
+        /// (default: the recording's start).
+        #[arg(long, value_name = "POSITION")]
+        from: Option<i64>,
+        /// Replay at most this many bytes of the recording.
+        #[arg(long, value_name = "BYTES", conflicts_with = "follow")]
+        length: Option<i64>,
+        /// Keep printing as the recording grows, until it stops or an
+        /// interrupt.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// An archive directory read as files, never written (needs
+    /// --archive-dir): `ArchiveTool`'s read commands. With no action, the
+    /// catalogue header, the mark file and every entry.
+    ArchiveDir {
+        /// What to read.
+        #[command(subcommand)]
+        action: Option<ArchiveDirAction>,
+    },
     /// The directories, streams, channels and schema sources used before,
     /// newest first; `history clear` forgets them.
     History {
@@ -211,6 +324,60 @@ pub enum DriverAction {
         /// Milliseconds to wait for the driver to stop.
         #[arg(long, default_value_t = 5000, value_name = "MS")]
         wait: u64,
+        /// Print what would be done and the token that confirms it, then
+        /// stop: nothing is sent or logged, whatever else is given.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+/// `archive-dir`'s reads, as `ArchiveTool` names them. Each opens the
+/// directory's files read-only and writes nothing.
+#[derive(Debug, Subcommand)]
+pub enum ArchiveDirAction {
+    /// The VALID entries, or entry ID in any state.
+    Describe {
+        /// One recording id.
+        id: Option<i64>,
+    },
+    /// Every entry, with its state.
+    DescribeAll,
+    /// How many entries are VALID.
+    CountEntries,
+    /// The catalogue's capacity in bytes (its file length).
+    Capacity,
+    /// The archive's pid, from its mark file.
+    Pid,
+    /// The archive's error log, from its mark file (not the driver's:
+    /// `ergo-aeron errors --aeron-dir` reads that).
+    Errors,
+    /// Each entry, then the frames of each VALID recording from its segment
+    /// files.
+    Dump {
+        /// Frames per recording, at most (default: all, as `ArchiveTool`).
+        #[arg(long, value_name = "FRAMES")]
+        limit: Option<u64>,
+        /// Payload bytes shown per frame, at most (default: 65536).
+        #[arg(long, value_name = "BYTES")]
+        dump: Option<usize>,
+    },
+    /// `ArchiveTool verify`'s checks, reporting only: no entry is marked and
+    /// no file truncated. Exit status 1 when one would be marked INVALID.
+    Verify {
+        /// One recording id.
+        id: Option<i64>,
+        /// Check every segment file, not only each recording's last (`-a`).
+        #[arg(short = 'a', long)]
+        all_segments: bool,
+    },
+    /// The segment files, with their length and the bytes allocated to them.
+    Segments,
+    /// Disk use (C5): free space on the archive's volume, bytes per
+    /// recording and per stream, growth between two reads, time until full.
+    Disk {
+        /// Milliseconds between the two reads.
+        #[arg(long, default_value_t = 1000, value_name = "MS")]
+        between: u64,
     },
 }
 
@@ -232,7 +399,13 @@ impl Command {
             Self::Loss => Some(Tab::Loss),
             Self::Driver { action: None } => Some(Tab::Driver),
             Self::Messages { .. } => Some(Tab::Messages),
+            Self::Recordings { .. } => Some(Tab::Recordings),
+            Self::Replay { .. } => Some(Tab::Payload),
+            Self::ArchiveDir { action: None } => Some(Tab::ArchiveDir),
             Self::Driver { action: Some(_) }
+            | Self::Recording { .. }
+            | Self::RecordingLag
+            | Self::ArchiveDir { action: Some(_) }
             | Self::Log { .. }
             | Self::Health { .. }
             | Self::History { .. }
@@ -261,11 +434,36 @@ pub fn dir(args: &Args) -> Result<PathBuf, crate::Error> {
         .map_or_else(|| default_dir().map(PathBuf::from), Ok)
 }
 
+/// The archive control session `--control` asks for, if it was given.
+#[must_use]
+pub fn control(args: &Args) -> Option<crate::archive::Control> {
+    args.control.clone().map(|channel| crate::archive::Control {
+        channel,
+        stream_id: args.control_stream,
+        response: args.control_response.clone(),
+    })
+}
+
+/// The whole read, kept for `counters --explain`: a counter's owner and
+/// siblings are found in it however the filters cut the list.
+fn explained_read(command: &Command, read: &Snapshot) -> Option<Snapshot> {
+    matches!(command, Command::Counters { explain: true, .. }).then(|| read.clone())
+}
+
+/// `tab` as JSON, each counter explained when `whole` is given.
+fn explained_json(tab: Tab, src: Source<'_>, whole: Option<&Snapshot>) -> Vec<serde_json::Value> {
+    whole.map_or_else(
+        || json(tab, src),
+        |w| crate::explain::explained(json(tab, src), w),
+    )
+}
+
 fn filter(command: &Command, mut s: Snapshot) -> Snapshot {
     if let Command::Counters {
         type_id,
         stream,
         channel,
+        ..
     } = command
     {
         s.retain_counters(*type_id, *stream, channel.as_deref());
@@ -349,11 +547,41 @@ pub fn run_remembering<W: Write>(
     if let Command::History { action } = command {
         return show_history(args, action.as_ref(), out, terminal, history);
     }
+    // Files only: no driver, attached or embedded, is needed or started.
+    if let Command::ArchiveDir { action } = command {
+        let status = match crate::archive_cli::archive_dir(args, action.as_ref(), out, terminal) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+            other => other,
+        };
+        if let (Some(dir), Ok(0 | 1)) = (&args.archive_dir, &status) {
+            history.remember(Entry {
+                kind: Kind::ArchiveDir,
+                value: dir.display().to_string(),
+                stream: None,
+                schemas: Vec::new(),
+                at_ms: now_ms(),
+            });
+            history.save();
+        }
+        return status;
+    }
     let channel = match command {
         Command::Messages { channel, .. } => channel.as_deref(),
         _ => None,
     };
     // Refused before any driver starts.
+    if args.embedded
+        && matches!(
+            command,
+            Command::Recordings { .. } | Command::Recording { .. } | Command::Replay { .. }
+        )
+        && let Some(Err(why)) = control(args)
+            .as_ref()
+            .map(crate::archive::Control::check_embedded)
+    {
+        report(why);
+        return Ok(2);
+    }
     if let Some(uri) = channel {
         if !args.embedded {
             report("a channel is joined in embedded mode only: add --embedded");
@@ -405,6 +633,18 @@ pub fn run_remembering<W: Write>(
     status
 }
 
+/// Remember an archive's control channel and stream ([`Kind::Control`]); the
+/// history leaves out a channel with any key that is not Aeron's.
+fn remember_control(history: &mut History, channel: &str, stream: i32) {
+    history.remember(Entry {
+        kind: Kind::Control,
+        value: channel.to_owned(),
+        stream: Some(stream),
+        schemas: Vec::new(),
+        at_ms: now_ms(),
+    });
+}
+
 /// `history`: the entries as a table or JSON lines, or `history clear`.
 fn show_history<W: Write>(
     args: &Args,
@@ -429,7 +669,9 @@ fn show_history<W: Write>(
         Format::Json
     }) {
         Format::Json => history.json().iter().try_for_each(|v| writeln!(out, "{v}")),
-        Format::Table => out.write_all(history.table().render().as_bytes()),
+        Format::Table => {
+            out.write_all(render_table(&history.table(), None, &args.look()).as_bytes())
+        }
         Format::Compact | Format::Pretty | Format::Raw => {
             report("history prints --format table or json");
             return Ok(2);
@@ -497,8 +739,33 @@ fn run_on<W: Write>(
             log(args, &dir, source, options, out, terminal)
         }
         Command::Driver {
-            action: Some(DriverAction::Terminate { confirm, wait }),
-        } => terminate(args, &dir, confirm.as_deref(), *wait, out),
+            action:
+                Some(DriverAction::Terminate {
+                    confirm,
+                    wait,
+                    dry_run,
+                }),
+        } => {
+            let ask = (confirm.as_deref(), *dry_run, *wait);
+            if embedded.is_some_and(|own| crate::writer::own_driver(&dir, own.dir())) {
+                report(crate::writer::OWN_DRIVER);
+                Ok(2)
+            } else {
+                terminate(args, &dir, ask, out)
+            }
+        }
+        Command::Recordings { .. }
+        | Command::Recording { .. }
+        | Command::RecordingLag
+        | Command::Replay { .. } => {
+            // The session goes through the tool's own driver when there is one.
+            let via = embedded.map_or(dir.as_path(), Embedded::dir);
+            let status = crate::archive_cli::online(args, command, (&dir, via), out, terminal);
+            if let (Some(channel), Ok(0)) = (&args.control, &status) {
+                remember_control(history, channel, args.control_stream);
+            }
+            status
+        }
         _ => {
             return run_with(args, command, out, terminal, || {
                 read(&dir, now_ms()).map_err(|e| hinted(args, e))
@@ -559,7 +826,8 @@ fn log<W: Write>(
     if format == Format::Json {
         writeln!(out, "{}", json!({ "metadata": meta }))?;
     } else {
-        out.write_all(crate::log::metadata_table(&meta).render().as_bytes())?;
+        let table = crate::log::metadata_table(&meta);
+        out.write_all(render_table(&table, None, &args.look()).as_bytes())?;
         writeln!(out)?;
     }
     // Each frame is printed as it is read, so memory stays flat however long
@@ -595,103 +863,88 @@ struct FrameLine<'a> {
     frame: &'a crate::log::Frame,
 }
 
-/// `driver terminate`: gate, request, then wait up to `wait_ms` for the
-/// driver to stop. 0 only when it stopped (its files gone, its heartbeat
-/// cleared or another driver started there); 1 when it still runs, does not
-/// answer or cannot be read; 2 when refused.
+/// `driver terminate`, given (`--confirm`, `--dry-run`, `--wait`): the
+/// preview, else [`crate::actions::terminate`]. 0 only when the driver
+/// stopped (or for a dry run); 1 when the request was sent and it still runs,
+/// does not answer or cannot be read; 2 when refused, with nothing sent.
 fn terminate<W: Write>(
     args: &Args,
     dir: &std::path::Path,
-    confirm: Option<&str>,
-    wait_ms: u64,
+    (confirm, dry_run, wait_ms): (Option<&str>, bool, u64),
     out: &mut W,
 ) -> io::Result<i32> {
-    let Some(action) = ACTIONS
-        .iter()
-        .find(|a| a.command == ["driver", "terminate"])
-    else {
-        report("driver terminate is not in the action table");
-        return Ok(2);
-    };
     // Read-only is refused before the driver's files are even read.
-    if let Err(refused) = require_write(action, args.write) {
+    if !dry_run && let Err(refused) = require_write(&TERMINATE, args.write) {
         report(refused);
         return Ok(2);
     }
-    let before = match pulse(dir) {
+    let previewed = match pulse(dir) {
         Ok(p) => p,
         Err(e) => {
             report(e);
             return Ok(2);
         }
     };
-    let pid = before.pid;
-    let approved = match gate(action, args.write, confirm, &before) {
-        Ok(a) => a,
-        Err(refused) => {
-            report(refused);
-            return Ok(2);
+    let plan = terminate_plan(dir, &previewed, now_ms(), args.action_log.as_deref());
+    let preview = std::iter::once(plan.label).chain(plan.lines.iter().map(String::as_str));
+    if dry_run {
+        for line in preview {
+            writeln!(out, "{line}")?;
         }
+        return Ok(0);
+    }
+    let log = args
+        .action_log
+        .clone()
+        .or_else(crate::action_log::default_path);
+    let attempt = Terminate {
+        dir,
+        write: args.write,
+        confirm,
+        previewed,
+        log: log.as_deref(),
+        wait: Duration::from_millis(wait_ms),
     };
-    // A driver that has not beaten within its liveness timeout is not
-    // running: there is nobody to ask, and nothing is sent to a dead ring.
-    let age_ms = before.heartbeat_age_ms(now_ms());
-    if before.heartbeat_ms < 0 || age_ms > before.liveness_ms() {
-        report(format_args!(
-            "driver pid {pid} is not running before the request: its heartbeat is {age_ms} ms old (liveness timeout {} ms); nothing was sent",
-            before.liveness_ms()
-        ));
-        return Ok(2);
-    }
-    if let Err(e) = crate::actions::request_termination(dir, approved) {
-        report(e);
-        return Ok(2);
-    }
     // The status lines never decide the result: a reader that closed the
     // pipe must not turn a driver that still runs into exit 0.
-    let _ = writeln!(
-        out,
-        "termination requested of driver pid {pid} in {}",
-        clean(&dir.display().to_string())
-    )
-    .and_then(|()| out.flush());
-    let until = Instant::now() + Duration::from_millis(wait_ms);
-    loop {
-        let state = liveness(dir, &before);
-        if state == Liveness::Stopped {
-            let _ = writeln!(out, "driver pid {pid} has stopped").and_then(|()| out.flush());
-            return Ok(0);
+    let done = crate::actions::terminate(&attempt, crate::embedded::interrupted, || {
+        let _ = writeln!(
+            out,
+            "termination requested of driver pid {} in {}",
+            previewed.pid,
+            clean(&dir.display().to_string())
+        )
+        .and_then(|()| out.flush());
+    });
+    let status = match &done.outcome {
+        Outcome::Done(text) => {
+            let _ = writeln!(out, "{text}").and_then(|()| out.flush());
+            0
         }
-        if Instant::now() >= until {
-            report(not_stopped(pid, wait_ms, state));
-            return Ok(1);
+        Outcome::Unconfirmed(text) => {
+            report(text);
+            1
         }
-        if crate::embedded::interrupted() {
-            // The request is already in the driver's ring: say so, never
-            // leave it looking as if nothing was sent.
-            report(format_args!(
-                "interrupted while waiting: termination was requested of driver pid {pid} and is not confirmed; it may still stop, so check with `ergo-aeron driver` before starting another driver in the same directory"
-            ));
-            return Ok(1);
+        Outcome::Refused(why) => {
+            report(why);
+            // `--write` with no `--confirm` shows what would be confirmed.
+            if matches!(why, Refusal::NoConfirm { .. }) {
+                for line in preview {
+                    let _ = writeln!(io::stderr(), "{line}");
+                }
+            }
+            2
         }
-        crate::embedded::nap(Duration::from_millis(20));
+    };
+    if let Some(path) = &done.log {
+        report(format_args!("action log: {}", path.display()));
     }
-}
-
-/// The line for a driver that did not stop within the wait: only a stopped
-/// driver is exit 0, so each other state says what it is.
-fn not_stopped(pid: i64, wait_ms: u64, state: Liveness) -> String {
-    match state {
-        Liveness::NotResponding { age_ms } => format!(
-            "driver pid {pid} is not responding after {wait_ms} ms: its heartbeat is {age_ms} ms old, but its files are still there, so it may be paused, not stopped; check before starting another driver in the same directory"
-        ),
-        Liveness::Unknown => format!(
-            "cannot tell whether driver pid {pid} stopped after {wait_ms} ms: its CnC file is there but cannot be read"
-        ),
-        Liveness::Running | Liveness::Stopped => format!(
-            "driver pid {pid} is still running after {wait_ms} ms: its termination validator may deny the request (Aeron's default; start the driver with AERON_DRIVER_TERMINATION_VALIDATOR=allow to allow it)"
-        ),
+    if let Some(why) = &done.log_failure {
+        report(format_args!(
+            "the result could not be written to the action log: {why}"
+        ));
     }
+    Ok(status)
 }
 
 /// The schemas `--schema` names, or `None` when it names none. Files that a
@@ -702,6 +955,31 @@ fn not_stopped(pid: i64, wait_ms: u64, state: Liveness) -> String {
 /// Why a schema did not load.
 pub fn schemas(args: &Args) -> Result<Option<Arc<Catalogue>>, String> {
     catalogue(&args.schema)
+}
+
+/// The rules that say what the values mean: `None` when nothing asks for
+/// them.
+///
+/// `--interpret` asks for the standard rules: what the schema says, what the
+/// field's name says, and what the value alone says. `--converters FILE` (or
+/// the environment variable `ERGO_AERON_CONVERTERS`, the fallback) names a
+/// converters file, and asks for the interpretation too.
+///
+/// # Errors
+///
+/// Why the converters file could not be read: the error names the file, and
+/// the line and the field of a rule that is not valid.
+pub fn interpreter(args: &Args) -> Result<Option<Arc<Interpreter>>, interpret::toml::Error> {
+    let file = args
+        .converters
+        .clone()
+        .or_else(|| std::env::var_os(interpret::toml::ENV).map(PathBuf::from))
+        .filter(|path| !path.as_os_str().is_empty());
+    match file {
+        Some(path) => Ok(Some(Arc::new(interpret::toml::from_file(&path)?))),
+        None if args.interpret => Ok(Some(Arc::new(Interpreter::standard()))),
+        None => Ok(None),
+    }
 }
 
 /// The schemas `sources` name (files, directories of `*.xml`, HTTPS URLs
@@ -966,6 +1244,15 @@ fn messages<W: Write>(
         report("messages has --follow, not --watch");
         return Ok(2);
     }
+    // The rules that say what the values mean: a converters file that cannot
+    // be read is an error, never a shrug.
+    let interpreter = match interpreter(args) {
+        Ok(i) => i,
+        Err(e) => {
+            report(e);
+            return Ok(2);
+        }
+    };
     let catalogue = match schemas(args) {
         Ok(c) => c,
         Err(e) => {
@@ -979,6 +1266,7 @@ fn messages<W: Write>(
     // Remembered now: a --follow run ends by interrupt or a closed pipe.
     history.save();
     let mut held = Messages::new(catalogue);
+    held.set_interpreter(interpreter);
     held.rate(now_ms());
     let mut header = true;
     let mut losses = Losses::default();
@@ -1027,7 +1315,9 @@ fn messages<W: Write>(
             let decoded: Vec<Decoded> = batch
                 .messages
                 .into_iter()
-                .map(|m| crate::messages::decode(held.catalogue(), m, seen))
+                .map(|m| {
+                    crate::messages::decode_with(held.catalogue(), held.interpreter(), m, seen)
+                })
                 .collect();
             print_messages(held.catalogue(), &decoded, format, &mut header, out)?;
         }
@@ -1041,13 +1331,18 @@ fn messages<W: Write>(
     }
     if q.counts {
         held.rate(now_ms());
-        print_counts(&held, format, out)?;
+        print_counts(&held, format, args.look(), out)?;
     }
     Ok(0)
 }
 
 /// The per-type counts (C6): a table, or one JSON object per type.
-fn print_counts<W: Write>(held: &Messages, format: Format, out: &mut W) -> io::Result<()> {
+fn print_counts<W: Write>(
+    held: &Messages,
+    format: Format,
+    look: Look,
+    out: &mut W,
+) -> io::Result<()> {
     let t = held.types();
     if format == Format::Json {
         for row in &t.rows {
@@ -1060,12 +1355,12 @@ fn print_counts<W: Write>(held: &Messages, format: Format, out: &mut W) -> io::R
             writeln!(out, "{}", serde_json::Value::Object(v))?;
         }
     } else {
-        out.write_all(t.render().as_bytes())?;
+        out.write_all(render_table(&t, None, &look).as_bytes())?;
     }
     out.flush()
 }
 
-fn print_messages<W: Write>(
+pub(crate) fn print_messages<W: Write>(
     catalogue: Option<&Catalogue>,
     decoded: &[Decoded],
     format: Format,
@@ -1131,6 +1426,23 @@ pub fn run_with<W: Write>(
     }
 }
 
+/// Whether `command` prints from reads of the driver alone (what
+/// [`run_with`] feeds it), not a stream, a log, an archive or an action.
+const fn on_reads_alone(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Messages { .. }
+            | Command::Log { .. }
+            | Command::Driver { action: Some(_) }
+            | Command::History { .. }
+            | Command::Recordings { .. }
+            | Command::Recording { .. }
+            | Command::RecordingLag
+            | Command::Replay { .. }
+            | Command::ArchiveDir { .. }
+    )
+}
+
 fn print<W: Write>(
     args: &Args,
     command: &Command,
@@ -1149,14 +1461,10 @@ fn print<W: Write>(
     } else {
         Format::Json
     });
-    if matches!(
-        command,
-        Command::Messages { .. }
-            | Command::Log { .. }
-            | Command::Driver { action: Some(_) }
-            | Command::History { .. }
-    ) {
-        report("messages, log, history and driver actions do not run on driver reads alone");
+    if !on_reads_alone(command) {
+        report(
+            "messages, log, history, the archive commands and driver actions do not run on driver reads alone",
+        );
         return Ok(2);
     }
     if !matches!(format, Format::Table | Format::Json) {
@@ -1190,7 +1498,7 @@ fn print<W: Write>(
             Format::Json => writeln!(out, "{}", json!(health))?,
             // Refused above: compact, pretty and raw are for messages.
             Format::Table | Format::Compact | Format::Pretty | Format::Raw => {
-                writeln!(out, "{health}")?;
+                writeln!(out, "{}", health_text(&health, &args.look()))?;
             }
         }
         out.flush()?;
@@ -1198,9 +1506,11 @@ fn print<W: Write>(
     }
     let mut previous: Option<Snapshot> = None;
     loop {
-        let Ok(now) = read_or_report().map(|s| filter(command, s)) else {
+        let Ok(read) = read_or_report() else {
             return Ok(2);
         };
+        let whole = explained_read(command, &read);
+        let now = filter(command, read);
         let src = Source {
             now: &now,
             previous: previous.as_ref(),
@@ -1208,7 +1518,7 @@ fn print<W: Write>(
         };
         match (command.tab(), format) {
             (Some(tab), Format::Json) => {
-                for v in json(tab, src) {
+                for v in explained_json(tab, src, whole.as_ref()) {
                     writeln!(out, "{v}")?;
                 }
             }
@@ -1216,7 +1526,11 @@ fn print<W: Write>(
                 if previous.is_some() {
                     writeln!(out)?;
                 }
-                out.write_all(table(tab, src).render().as_bytes())?;
+                let shown = table(tab, src);
+                out.write_all(render_table(&shown, Some(tab), &args.look()).as_bytes())?;
+                if let Some(w) = &whole {
+                    out.write_all(crate::explain::blocks(&now, w).as_bytes())?;
+                }
             }
             (None, _) => {
                 writeln!(out, "{}", snapshot_json(&now, previous.as_ref(), built))?;

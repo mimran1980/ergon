@@ -19,12 +19,12 @@ Exit criteria: [Road to 1.0](https://mimran1980.github.io/ergon/project/road-to-
 
 | Package | Get it |
 |---|---|
-| Helm chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.5` |
-| Image (amd64, arm64) | `docker pull ghcr.io/mimran1980/ergon-shared-cpus:0.1.5` |
+| Helm chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6` |
+| Image (amd64, arm64) | `docker pull ghcr.io/mimran1980/ergon-shared-cpus:0.1.6` |
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.5 -n ergon-system --create-namespace \
+  --version 0.1.6 -n ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set hostContract.kubeletConfig.enabled=true \
   --set hostContract.sys.enabled=true \
@@ -55,6 +55,8 @@ AL2023; a helper's wake-up wait on the shared CPU is measured there.
 | [`sbe/`](sbe/) | `ergo-sbe` | Generates Rust codecs from SBE schema XML in `build.rs` |
 | [`cluster/`](cluster/) | `ergo-aeron-cluster` | Aeron Cluster client. Experimental, not a production substitute |
 | [`tune/`](tune/) | `ergon-tune` | Reads the host's low-latency settings and reports findings; changes nothing |
+| [`sbe/inspect/`](sbe/inspect/) | `ergo-sbe-inspect` | Decodes SBE bytes at run time with no compile step; the `sbe-inspect` pipe filter |
+| [`aeron-tools/`](aeron-tools/) | `ergo-aeron-tools` | `ergo-aeron`: an Aeron media driver's counters, streams, errors, loss and messages, and an Aeron Archive's recordings, in a terminal or a pipe |
 | [`k8s/nri-shared-cpus`](k8s/nri-shared-cpus/README.md) | Helm chart | Gives a pod its exclusive CPUs plus the node's shared CPUs |
 | [`k8s/nri-latency-pods`](k8s/nri-latency-pods/) | node and admission setup | Node tuning, an admission policy and pod annotations for latency pods (EKS AL2023) |
 
@@ -69,13 +71,14 @@ does what, and how to call it: the
 
 ## Set up
 
-Rust 1.99 or newer. The Aeron and SBE upstreams are submodules:
+Rust 1.99 or newer. The SBE upstream is a submodule; the Aeron jars are
+downloaded from Maven Central, checked against `.upstream-pins`:
 
 ```sh
 git submodule update --init --recursive
 just policy
 just check-products
-just test        # full suite; builds the Aeron Java jars
+just test        # full suite; fetches the Aeron Java jars
 ```
 
 Every check and what CI runs: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -97,7 +100,9 @@ Every check and what CI runs: [CONTRIBUTING.md](CONTRIBUTING.md).
   deployment
 - API: [ergo-sbe](https://docs.rs/ergo-sbe/),
   [ergo-aeron-cluster](https://docs.rs/ergo-aeron-cluster/),
-  [ergon-tune](https://docs.rs/ergon-tune/)
+  [ergon-tune](https://docs.rs/ergon-tune/),
+  [ergo-sbe-inspect](https://docs.rs/ergo-sbe-inspect/),
+  [ergo-aeron-tools](https://docs.rs/ergo-aeron-tools/)
 - [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md)
 
 Apache-2.0.

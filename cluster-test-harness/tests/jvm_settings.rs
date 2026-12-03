@@ -6,7 +6,6 @@
 
 mod common;
 
-use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -83,71 +82,42 @@ fn property_flags() -> Result<Vec<OsString>, Box<dyn Error>> {
         .collect())
 }
 
-/// The Aeron commit ergon pins: the `aeron` gitlink in the repository's HEAD.
-/// Not the checkout, which the Aeron 1.46.8 compatibility job moves to an
-/// older release than the one `low-latency.properties` is written for.
-fn pinned_aeron(root: &Path) -> Result<String, Box<dyn Error>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-tree", "HEAD", "aeron"])
-        .output()?;
-    let listing = String::from_utf8(output.stdout)?;
-    // `160000 commit <sha>\taeron`
-    match listing.split_whitespace().collect::<Vec<_>>().as_slice() {
-        [_, "commit", sha, "aeron"] if output.status.success() => Ok((*sha).to_owned()),
-        _ => Err(format!(
-            "no aeron gitlink in HEAD ({}): {listing}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into()),
-    }
-}
-
 /// Aeron ignores a property it does not read, so a misspelt name in
 /// `low-latency.properties` would change nothing and fail nothing: each name
-/// must be a string literal in the main sources of the Aeron commit ergon
-/// pins.
+/// must be a string literal in the client, driver, archive or cluster sources
+/// of the Aeron release ergon pins (not of an older one the compatibility job
+/// runs the cluster on).
 #[test]
 fn every_latency_property_is_one_aeron_reads() -> Result<(), Box<dyn Error>> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let commit = pinned_aeron(&root)?;
+    let jar = env!("HARNESS_AERON_SOURCES_JAR");
     let properties = properties()?;
     assert!(
         !properties.is_empty(),
         "low-latency.properties sets nothing"
     );
 
-    let mut grep = Command::new("git");
-    grep.arg("-C")
-        .arg(root.join("aeron"))
-        .args(["grep", "--no-color", "-h", "-o", "-F"]);
-    for (name, _) in &properties {
-        grep.arg("-e").arg(format!("\"{name}\""));
-    }
-    grep.arg(&commit).arg("--").args([
-        "aeron-client/src/main/java",
-        "aeron-driver/src/main/java",
-        "aeron-archive/src/main/java",
-        "aeron-cluster/src/main/java",
-    ]);
-    let output = grep.output()?;
-    // git grep exits 1 when nothing matches, and above 1 on an error.
-    if !matches!(output.status.code(), Some(0 | 1)) {
+    // The jar also holds samples, the response client and generated codecs.
+    let output = Command::new("unzip")
+        .args(["-p", jar, "io/aeron/*.java", "-x"])
+        .args([
+            "io/aeron/samples/*",
+            "io/aeron/response/*",
+            "io/aeron/*/codecs/*",
+        ])
+        .output()?;
+    if !output.status.success() {
         return Err(format!(
-            "git grep in aeron at {commit} failed ({}): {}",
+            "unzip -p {jar} failed ({}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         )
         .into());
     }
-    let found = String::from_utf8(output.stdout)?;
-    let found: BTreeSet<&str> = found.lines().collect();
+    let sources = String::from_utf8_lossy(&output.stdout);
     for (name, _) in &properties {
         assert!(
-            found.contains(format!("\"{name}\"").as_str()),
-            "low-latency.properties sets {name}, which no main source of Aeron {commit} names"
+            sources.contains(&format!("\"{name}\"")),
+            "low-latency.properties sets {name}, which no source in {jar} names"
         );
     }
     Ok(())

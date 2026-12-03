@@ -11,8 +11,7 @@ default and the only passive one.
 | Effect on publishers | none ([why](passive-tap.md)) | it is a real receiver; see the guards below |
 | Good for | the host or pod where the driver runs | a machine with no driver on the stream's network |
 
-Here `ergo-aeron` stands for `cargo run -p ergo-aeron-tools --bin ergo-aeron --`
-([why](overview.md)).
+`ergo-aeron` is the installed binary ([Install](overview.md#install)).
 
 ## Embedded mode
 
@@ -109,7 +108,9 @@ the Messages tab's status line), and rejoins at the live position a second
 later. If its driver is still closing the endpoint it left and says to retry,
 it tries again 100 ms later, at most 20 times; after that the error, with the
 driver's words, ends the stream. A gap from loss is not lag: it does not
-count. A fatal error from Aeron's client (the driver went away, or the
+count. Known limitation: over UDP the embedded viewer can lose data at a term
+end without saying so.
+A fatal error from Aeron's client (the driver went away, or the
 process was suspended for longer than the driver timeout) ends the stream the
 same way, through the next read, so the directory is removed and the terminal
 restored; Aeron's own handler would have exited the process. So does a
@@ -154,6 +155,7 @@ refused here: read them attached, which is passive.
 | aeron directories that were read (attached) | `history` |
 | a stream of an attached driver, or a channel and stream joined embedded, with the schema sources loaded with it | the screen's picker (`o` or `F7`), which reopens it with those schemas; `messages` without `--schema` offers them on standard error |
 | schema sources: file paths, directories and URLs, never the schema text | the picker loads one (a URL only at start, with `--schema`); a path no longer there shows as `schema (missing)` and is skipped when a stream's schemas are reloaded |
+| archive directories (`--archive-dir`) and archive control channels with their stream (`--control`) | `history`; a control channel is kept only when every parameter is one of Aeron's own, so a value typed where a credential might go is never written |
 
 ```text
 {{#include ../../../aeron-tools/tests/book/history.txt}}
@@ -165,7 +167,8 @@ The file is `$XDG_STATE_HOME/ergo-aeron/history.json`, else
 schema sources per stream. It holds names only: no message, and no URL with
 user information, a query or a fragment, where a credential would sit. A
 channel URI is kept as typed (no Aeron 1.54 channel parameter is a
-credential).
+credential); an archive control channel only when every parameter is one of
+Aeron's own, so a value typed under any other key is never written.
 
 Each run writes the whole file through a temporary file of its own name,
 renamed into place, so two runs saving at once never leave a torn file. The

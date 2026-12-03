@@ -26,6 +26,31 @@ pub enum Tab {
     Driver,
     /// One stream's messages, read passively from its log file and decoded.
     Messages,
+    /// An archive's recordings, read on its control session (`--control`),
+    /// with each active recording's lag (C4).
+    Recordings,
+    /// One recording's messages, replayed through the control session and
+    /// decoded.
+    Payload,
+    /// An archive directory read as files (`--archive-dir`): the catalogue,
+    /// the mark file, and disk use (C5).
+    ArchiveDir,
+}
+
+impl Tab {
+    /// Whether this tab is an archive tab, shown only when its source
+    /// (`--control` or `--archive-dir`) was given.
+    #[must_use]
+    pub const fn is_archive(self) -> bool {
+        matches!(self, Self::Recordings | Self::Payload | Self::ArchiveDir)
+    }
+
+    /// Whether this tab lists decoded messages, with their preview and the
+    /// counts per type.
+    #[must_use]
+    pub const fn is_messages(self) -> bool {
+        matches!(self, Self::Messages | Self::Payload)
+    }
 }
 
 /// One row of the tab table: the terminal's tabs and the subcommands both
@@ -45,7 +70,7 @@ pub struct TabInfo {
 }
 
 /// The tab table, in screen order.
-pub const TABS: [TabInfo; 6] = [
+pub const TABS: [TabInfo; 9] = [
     TabInfo {
         tab: Tab::Counters,
         title: "Counters",
@@ -87,6 +112,27 @@ pub const TABS: [TabInfo; 6] = [
         subcommand: "messages",
         aeron_tool: "none (LogInspector reads the same log file, offline)",
         about: "one stream's messages, read from its log file with no subscription, decoded with the schemas given; counts per message type",
+    },
+    TabInfo {
+        tab: Tab::Recordings,
+        title: "Recordings",
+        subcommand: "recordings",
+        aeron_tool: "none (the archive client's listRecordings and position queries)",
+        about: "an archive's recordings from its control session, read requests only: positions, start and stop, stream, channel, session; each active recording's lag",
+    },
+    TabInfo {
+        tab: Tab::Payload,
+        title: "Payload",
+        subcommand: "replay",
+        aeron_tool: "none (the archive client's startReplay)",
+        about: "one recording's messages, replayed through the control session and decoded with the schemas given; live while it records",
+    },
+    TabInfo {
+        tab: Tab::ArchiveDir,
+        title: "Archive dir",
+        subcommand: "archive-dir",
+        aeron_tool: "ArchiveTool (describe, describe-all, count-entries, capacity, pid, errors, dump, verify without marking)",
+        about: "an archive directory read as files, never written: catalogue, mark file, segment files, disk use and time until full",
     },
 ];
 
@@ -176,9 +222,13 @@ impl Source<'_> {
     }
 }
 
-/// UTC time of `ms` since the epoch: `YYYY-MM-DD HH:MM:SS.mmm`.
+/// The UTC calendar parts of `ms` since the epoch: the year, month, day,
+/// hour, minute, second and millisecond.
+///
+/// A reader that shows a timestamp with its own precision (microseconds,
+/// nanoseconds) takes the seconds and the fraction from here.
 #[must_use]
-pub fn utc(ms: i64) -> String {
+pub fn utc_parts(ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
     let days = ms.div_euclid(86_400_000);
     let rest = ms.rem_euclid(86_400_000);
     // Howard Hinnant's days-to-civil.
@@ -191,13 +241,22 @@ pub fn utc(ms: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03}",
-        rest / 3_600_000,
-        rest / 60_000 % 60,
-        rest / 1000 % 60,
-        rest % 1000
+    (
+        year,
+        u32::try_from(month).unwrap_or(0),
+        u32::try_from(day).unwrap_or(0),
+        u32::try_from(rest / 3_600_000).unwrap_or(0),
+        u32::try_from(rest / 60_000 % 60).unwrap_or(0),
+        u32::try_from(rest / 1000 % 60).unwrap_or(0),
+        u32::try_from(rest % 1000).unwrap_or(0),
     )
+}
+
+/// UTC time of `ms` since the epoch: `YYYY-MM-DD HH:MM:SS.mmm`.
+#[must_use]
+pub fn utc(ms: i64) -> String {
+    let (year, month, day, hour, minute, second, milli) = utc_parts(ms);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{milli:03}")
 }
 
 fn opt<T: ToString>(v: Option<T>) -> String {
@@ -243,14 +302,18 @@ pub fn clean(s: &str) -> String {
 
 /// What identifies a row of `tab` across reads, so a selection can follow it.
 ///
-/// The counter id; stream, session and medium (IPC or network) of a stream,
-/// not its channel text, which changes when its publication appears; an
-/// error's text; a loss row's session, stream, channel and source; a driver
-/// field's name.
+/// The counter id; stream, session and channel of a stream, not its channel
+/// text, which changes when its publication appears; an error's text; a loss
+/// row's session, stream, channel and source; a driver field's name.
 #[must_use]
 pub fn row_key(tab: Tab, row: &[String]) -> String {
     let columns: &[usize] = match tab {
-        Tab::Counters | Tab::Driver | Tab::Messages => &[0],
+        Tab::Counters
+        | Tab::Driver
+        | Tab::Messages
+        | Tab::Recordings
+        | Tab::Payload
+        | Tab::ArchiveDir => &[0],
         Tab::Streams => &[0, 1],
         Tab::Errors => &[3],
         Tab::Loss => &[4, 5, 6, 7],
@@ -263,6 +326,12 @@ pub fn row_key(tab: Tab, row: &[String]) -> String {
     if tab == Tab::Streams {
         let ipc = row.last().is_some_and(|c| c.starts_with(IPC_PREFIX));
         key.push_str(if ipc { "\u{1f}ipc" } else { "\u{1f}net" });
+        // Two streams can share a session id and a stream id: the channel
+        // tells them apart.
+        if let Some(channel) = row.last() {
+            key.push('\u{1f}');
+            key.push_str(&crate::streams::channel_identity(channel));
+        }
     }
     key
 }
@@ -351,7 +420,20 @@ fn raw_table(tab: Tab, src: Source<'_>) -> Table {
         Tab::Driver => driver_table(s),
         // Its rows come from the tap, not from a read of the driver
         // (`Monitor` fills them; the command line prints them itself).
-        Tab::Messages => crate::messages::table(std::iter::empty()),
+        Tab::Messages | Tab::Payload => crate::messages::table(std::iter::empty()),
+        // Their rows come from the archive, not the driver (`Monitor` holds
+        // what the front end read; the command line prints them itself).
+        Tab::Recordings | Tab::ArchiveDir => Table {
+            columns: crate::archive_dir::RECORDING_COLUMNS
+                .iter()
+                .map(|c| c.0)
+                .collect(),
+            numeric: crate::archive_dir::RECORDING_COLUMNS
+                .iter()
+                .map(|c| c.2)
+                .collect(),
+            rows: Vec::new(),
+        },
     }
 }
 
@@ -474,6 +556,6 @@ pub fn json(tab: Tab, src: Source<'_>) -> Vec<Value> {
             "driver": s.driver,
             "heartbeat_age_ms": s.heartbeat_age_ms(),
         })],
-        Tab::Messages => Vec::new(),
+        Tab::Messages | Tab::Recordings | Tab::Payload | Tab::ArchiveDir => Vec::new(),
     }
 }

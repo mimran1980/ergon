@@ -1,0 +1,683 @@
+//! The archive tabs' command-line forms (spec 8.5): `archive-dir`,
+//! `recordings`, `recording` and `recording-lag`. Each prints the core's
+//! rows as it reads them, so memory stays flat however long the catalogue.
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::json;
+
+#[cfg(feature = "archive")]
+use crate::archive::replay::{ReplayFrom, Wanted};
+#[cfg(feature = "archive")]
+use crate::archive::{Control, MAX_LIST, Online, detail, find_lag};
+use crate::archive::{LAG_COLUMNS, lag_line, lags};
+use crate::archive_dir::{
+    Catalog, DISK_COLUMNS, Descriptor, FRAME_COLUMNS, Frames, Mark, RECORDING_COLUMNS,
+    SEGMENT_COLUMNS, State, VerifyOptions, disk_line, disk_read, disk_rows, frame_row, mark_fields,
+    recording_cells, segment_row, segments, verify,
+};
+use crate::cli::{ArchiveDirAction, Args, Command, Format, report};
+#[cfg(feature = "archive")]
+use crate::cli::{interpreter, print_messages, schemas};
+use crate::log::DEFAULT_DUMP;
+#[cfg(feature = "archive")]
+use crate::messages::Decoded;
+use crate::snapshot::{now_ms, read};
+use crate::style::{Look, fixed_row, render_table};
+use crate::tables::{Tab, Table, clean};
+#[cfg(feature = "archive")]
+use crate::tap::TapError;
+
+/// How long a control session may take to connect.
+#[cfg(feature = "archive")]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn format(args: &Args, terminal: bool, what: &str) -> Option<Format> {
+    let f = args.format.unwrap_or(if terminal {
+        Format::Table
+    } else {
+        Format::Json
+    });
+    if !matches!(f, Format::Table | Format::Json) || args.watch.is_some() {
+        report(format_args!(
+            "{what} prints --format table or json, once (no --watch)"
+        ));
+        return None;
+    }
+    Some(f)
+}
+
+fn fields_table(rows: Vec<(String, String)>) -> Table {
+    Table {
+        columns: vec!["field", "value"],
+        numeric: vec![false, false],
+        rows: rows.into_iter().map(|(k, v)| vec![k, v]).collect(),
+    }
+}
+
+/// A fixed-width table's header line, dressed by `look`; `tab` says whether
+/// the rows under it carry an icon column.
+fn fixed_header(look: Look, tab: Option<Tab>, columns: &[(&str, usize, bool)]) -> String {
+    crate::style::fixed_header(&look, tab, &crate::archive_dir::fixed_header(columns))
+}
+
+/// One descriptor as a row of the recordings table of `tab`.
+fn recording_row(look: Look, tab: Tab, d: &Descriptor) -> String {
+    fixed_row(&look, tab, &RECORDING_COLUMNS, &recording_cells(d))
+}
+
+/// Print one descriptor as a table row or a JSON line.
+fn descriptor_out<W: Write>(
+    out: &mut W,
+    (f, look): (Format, &Look),
+    tab: Tab,
+    d: &Descriptor,
+) -> io::Result<()> {
+    if f == Format::Json {
+        serde_json::to_writer(&mut *out, d).map_err(io::Error::from)?;
+        writeln!(out)
+    } else {
+        writeln!(out, "{}", recording_row(*look, tab, d))
+    }
+}
+
+/// `archive-dir`: the directory `--archive-dir` names, read as files.
+///
+/// Exit status 0; 1 when `verify` finds an entry Java would mark INVALID;
+/// 2 when the directory or a file cannot be read.
+pub fn archive_dir<W: Write>(
+    args: &Args,
+    action: Option<&ArchiveDirAction>,
+    out: &mut W,
+    terminal: bool,
+) -> io::Result<i32> {
+    let Some(dir) = args.archive_dir.as_deref() else {
+        report("archive-dir reads the directory --archive-dir DIR names");
+        return Ok(2);
+    };
+    let Some(f) = format(args, terminal, "archive-dir") else {
+        return Ok(2);
+    };
+    let status = match run(dir, action, out, (f, &args.look())) {
+        Ok(status) => status,
+        Err(Fail::Io(e)) => return Err(e),
+        Err(Fail::Read(why)) => {
+            report(why);
+            2
+        }
+    };
+    out.flush()?;
+    Ok(status)
+}
+
+/// A failed `archive-dir`: the output went away, or a file could not be read.
+enum Fail {
+    Io(io::Error),
+    Read(String),
+}
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<crate::archive_dir::DirError> for Fail {
+    fn from(e: crate::archive_dir::DirError) -> Self {
+        Self::Read(e.to_string())
+    }
+}
+
+/// `archive-dir` alone (the tab: header fields, then every entry),
+/// `describe-all`, `describe` (VALID entries) and `describe ID` (that one,
+/// any state).
+fn describe<W: Write>(
+    dir: &Path,
+    action: Option<&ArchiveDirAction>,
+    out: &mut W,
+    (f, look): (Format, &Look),
+) -> Result<i32, Fail> {
+    let json = f == Format::Json;
+    let catalog = Catalog::open(dir)?;
+    let only = match action {
+        Some(ArchiveDirAction::Describe { id }) => Some(*id),
+        _ => None,
+    };
+    if action.is_none() {
+        let mark = Mark::open(dir).map_err(report).ok();
+        let fields = mark_fields(mark.as_ref(), Some(&catalog));
+        if json {
+            let map: serde_json::Map<String, serde_json::Value> =
+                fields.into_iter().map(|(k, v)| (k, v.into())).collect();
+            writeln!(out, "{}", json!({ "archive": map }))?;
+        } else {
+            out.write_all(render_table(&fields_table(fields), None, look).as_bytes())?;
+            writeln!(out)?;
+        }
+    }
+    if !json {
+        let tab = Some(Tab::ArchiveDir);
+        writeln!(out, "{}", fixed_header(*look, tab, &RECORDING_COLUMNS))?;
+    }
+    let mut found = false;
+    for entry in catalog.entries() {
+        let d = entry?;
+        let shown = match only {
+            Some(Some(id)) => d.recording_id == id,
+            Some(None) => d.state() == State::Valid,
+            None => true,
+        };
+        if shown {
+            found = true;
+            descriptor_out(out, (f, look), Tab::ArchiveDir, &d)?;
+        }
+    }
+    match only {
+        Some(Some(id)) if !found => Err(Fail::Read(format!("no recording {id} in the catalogue"))),
+        _ => Ok(0),
+    }
+}
+
+fn run<W: Write>(
+    dir: &Path,
+    action: Option<&ArchiveDirAction>,
+    out: &mut W,
+    (f, look): (Format, &Look),
+) -> Result<i32, Fail> {
+    let json = f == Format::Json;
+    match action {
+        None | Some(ArchiveDirAction::DescribeAll | ArchiveDirAction::Describe { .. }) => {
+            describe(dir, action, out, (f, look))
+        }
+        Some(ArchiveDirAction::CountEntries) => {
+            let n = Catalog::open(dir)?.count_valid()?;
+            one(out, json, "count", n)
+        }
+        Some(ArchiveDirAction::Capacity) => {
+            one(out, json, "capacity", Catalog::open(dir)?.capacity)
+        }
+        Some(ArchiveDirAction::Pid) => {
+            let pid = Mark::open(dir)?.pid;
+            if json {
+                writeln!(out, "{}", json!({ "pid": pid }))?;
+            } else {
+                writeln!(out, "{pid}")?;
+            }
+            Ok(0)
+        }
+        Some(ArchiveDirAction::Errors) => {
+            let (errors, notes) = Mark::open(dir)?.errors()?;
+            for n in notes {
+                report(n);
+            }
+            if json {
+                for e in &errors {
+                    writeln!(out, "{}", json!(e))?;
+                }
+            } else {
+                let s = crate::snapshot::Snapshot {
+                    errors,
+                    ..crate::snapshot::Snapshot::default()
+                };
+                let src = crate::tables::Source {
+                    now: &s,
+                    previous: None,
+                    mark: None,
+                };
+                let shown = crate::tables::table(Tab::Errors, src);
+                out.write_all(render_table(&shown, Some(Tab::Errors), look).as_bytes())?;
+            }
+            Ok(0)
+        }
+        Some(ArchiveDirAction::Dump { limit, dump }) => {
+            dump_all(dir, out, (f, look), *limit, dump.unwrap_or(DEFAULT_DUMP))
+        }
+        Some(ArchiveDirAction::Verify { id, all_segments }) => {
+            let catalog = Catalog::open(dir)?;
+            let (findings, notes) = verify(
+                dir,
+                &catalog,
+                VerifyOptions {
+                    all_segments: *all_segments,
+                    recording_id: *id,
+                },
+            )?;
+            for n in notes {
+                report(n);
+            }
+            let mut status = 0;
+            for finding in &findings {
+                if finding.error {
+                    status = 1;
+                }
+                if json {
+                    writeln!(out, "{}", json!(finding))?;
+                } else {
+                    writeln!(out, "{}", clean(&finding.message))?;
+                }
+            }
+            Ok(status)
+        }
+        Some(ArchiveDirAction::Segments) => {
+            let (segs, notes) = segments(dir)?;
+            for n in notes {
+                report(n);
+            }
+            if !json {
+                writeln!(out, "{}", fixed_header(*look, None, &SEGMENT_COLUMNS))?;
+            }
+            for s in &segs {
+                if json {
+                    writeln!(out, "{}", json!(s))?;
+                } else {
+                    writeln!(out, "{}", segment_row(s))?;
+                }
+            }
+            Ok(0)
+        }
+        Some(ArchiveDirAction::Disk { between }) => disk(dir, out, (json, look), *between),
+    }
+}
+
+/// `archive-dir disk`: C5 from two reads `between` ms apart.
+fn disk<W: Write>(
+    dir: &Path,
+    out: &mut W,
+    (json, look): (bool, &Look),
+    between: u64,
+) -> Result<i32, Fail> {
+    let catalog = Catalog::open(dir)?;
+    let (before, _) = disk_read(dir, &catalog, now_ms())?;
+    crate::embedded::nap(Duration::from_millis(between));
+    let (now, notes) = disk_read(dir, &catalog, now_ms())?;
+    for n in notes {
+        report(n);
+    }
+    if !json {
+        writeln!(out, "{}", fixed_header(*look, None, &DISK_COLUMNS))?;
+    }
+    for r in disk_rows(&now, Some(&before)) {
+        if json {
+            writeln!(out, "{}", json!(r))?;
+        } else {
+            writeln!(out, "{}", disk_line(&r))?;
+        }
+    }
+    Ok(0)
+}
+
+fn one<W: Write, V: std::fmt::Display + serde::Serialize>(
+    out: &mut W,
+    json: bool,
+    key: &str,
+    v: V,
+) -> Result<i32, Fail> {
+    if json {
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_owned(), json!(v));
+        writeln!(out, "{}", serde_json::Value::Object(m))?;
+    } else {
+        writeln!(out, "{v}")?;
+    }
+    Ok(0)
+}
+
+/// `archive-dir dump`: each entry, then the frames of each VALID recording.
+fn dump_all<W: Write>(
+    dir: &Path,
+    out: &mut W,
+    (f, look): (Format, &Look),
+    limit: Option<u64>,
+    dump: usize,
+) -> Result<i32, Fail> {
+    let json = f == Format::Json;
+    let catalog = Catalog::open(dir)?;
+    let mut status = 0;
+    for entry in catalog.entries() {
+        let d = entry?;
+        if json {
+            writeln!(out, "{}", json!({ "recording": d }))?;
+        } else {
+            let tab = Some(Tab::ArchiveDir);
+            writeln!(out, "{}", fixed_header(*look, tab, &RECORDING_COLUMNS))?;
+            writeln!(out, "{}", recording_row(*look, Tab::ArchiveDir, &d))?;
+        }
+        if d.state() != State::Valid {
+            note(
+                out,
+                json,
+                d.recording_id,
+                &format!("skipping data: {}", d.state()),
+            )?;
+            continue;
+        }
+        if d.recorded() == Some(0) {
+            note(out, json, d.recording_id, "Recording is empty")?;
+            continue;
+        }
+        let mut frames = match Frames::new(dir, &d, dump) {
+            Ok(fr) => fr,
+            Err(why) => {
+                report(format_args!("recording {}: {why}", d.recording_id));
+                status = 2;
+                continue;
+            }
+        };
+        if !json {
+            writeln!(out, "{}", fixed_header(*look, None, &FRAME_COLUMNS))?;
+        }
+        let take = usize::try_from(limit.unwrap_or(u64::MAX)).unwrap_or(usize::MAX);
+        for frame in frames.by_ref().take(take) {
+            match frame {
+                Ok(fr) if json => writeln!(out, "{}", json!({ "frame": fr }))?,
+                Ok(fr) => writeln!(out, "{}", frame_row(&fr))?,
+                Err(why) => {
+                    report(format_args!("recording {}: {why}", d.recording_id));
+                    status = 2;
+                    break;
+                }
+            }
+        }
+        if let Some(why) = frames.ended_early() {
+            report(format_args!("recording {}: {why}", d.recording_id));
+            status = 2;
+        }
+        if !json {
+            writeln!(out)?;
+        }
+    }
+    Ok(status)
+}
+
+fn note<W: Write>(out: &mut W, json: bool, id: i64, text: &str) -> io::Result<()> {
+    if json {
+        writeln!(out, "{}", json!({ "recording_id": id, "note": text }))
+    } else {
+        writeln!(out, "(recordingId={id}) {text}\n")
+    }
+}
+
+/// The control session `--control` asks for.
+#[cfg(feature = "archive")]
+fn control(args: &Args) -> Option<Control> {
+    let control = crate::cli::control(args);
+    if control.is_none() {
+        report(
+            "recordings, recording and replay read an archive's control session: add --control URI",
+        );
+    }
+    control
+}
+
+/// `recording-lag`: C4 from the counters of the driver in `dir`.
+fn recording_lag<W: Write>(
+    dir: &Path,
+    out: &mut W,
+    (json, look): (bool, &Look),
+) -> io::Result<i32> {
+    let s = match read(dir, now_ms()) {
+        Ok(s) => s,
+        Err(e) => {
+            report(e);
+            return Ok(2);
+        }
+    };
+    if !json {
+        writeln!(out, "{}", fixed_header(*look, None, &LAG_COLUMNS))?;
+    }
+    for l in lags(&s) {
+        if json {
+            writeln!(out, "{}", json!(l))?;
+        } else {
+            writeln!(out, "{}", lag_line(&l))?;
+        }
+    }
+    out.flush()?;
+    Ok(0)
+}
+
+/// `replay ID`: print the messages as they arrive, until the replay ends or an
+/// interrupt. A slow output slows the replay, which loses nothing.
+#[cfg(feature = "archive")]
+fn replay<W: Write>(
+    args: &Args,
+    (id, wanted): (i64, Wanted),
+    via: &Path,
+    out: &mut W,
+    terminal: bool,
+) -> io::Result<i32> {
+    let format = args.format.unwrap_or(if terminal {
+        Format::Table
+    } else {
+        Format::Json
+    });
+    if format == Format::Raw && terminal {
+        report("--format raw writes binary: send it to a pipe or a file");
+        return Ok(2);
+    }
+    if args.watch.is_some() {
+        report("replay has --follow, not --watch");
+        return Ok(2);
+    }
+    let interpreter = match interpreter(args) {
+        Ok(i) => i,
+        Err(e) => {
+            report(e);
+            return Ok(2);
+        }
+    };
+    let catalogue = match schemas(args) {
+        Ok(c) => c,
+        Err(e) => {
+            report(e);
+            return Ok(2);
+        }
+    };
+    let Some(control) = control(args) else {
+        return Ok(2);
+    };
+    let started = Online::connect(via, &control, CONNECT_TIMEOUT)
+        .and_then(|session| session.replay(id, wanted));
+    let mut replay = match started {
+        Ok(r) => r,
+        Err(e) => {
+            report(e);
+            return Ok(2);
+        }
+    };
+    let mut header = true;
+    let mut broken = 0;
+    while !crate::embedded::interrupted() {
+        let batch = match replay.poll(1 << 20) {
+            Ok(b) => b,
+            Err(TapError::Replayed(_)) => break,
+            Err(e) => {
+                report(e);
+                return Ok(2);
+            }
+        };
+        broken += batch.broken;
+        if batch.messages.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let seen = now_ms();
+        let decoded: Vec<Decoded> = batch
+            .messages
+            .into_iter()
+            .map(|m| {
+                crate::messages::decode_with(catalogue.as_deref(), interpreter.as_deref(), m, seen)
+            })
+            .collect();
+        print_messages(catalogue.as_deref(), &decoded, format, &mut header, out)?;
+        out.flush()?;
+    }
+    if broken > 0 {
+        report(format_args!("{broken} fragmented messages were cut"));
+    }
+    Ok(0)
+}
+
+/// `recordings`, `recording ID`, `recording-lag` and `replay ID`: the counters
+/// are those of the driver in `dir`, and the control session goes through the driver in
+/// `via` (the tool's own with `--embedded`, so an attached driver gains no
+/// client, else `dir`).
+pub fn online<W: Write>(
+    args: &Args,
+    command: &Command,
+    (dir, via): (&Path, &Path),
+    out: &mut W,
+    terminal: bool,
+) -> io::Result<i32> {
+    // A replay prints messages, so it takes the formats `messages` takes.
+    if let Command::Replay {
+        id,
+        from,
+        length,
+        follow,
+    } = *command
+    {
+        #[cfg(feature = "archive")]
+        {
+            let wanted = Wanted {
+                from: from.map_or(ReplayFrom::Start, ReplayFrom::Position),
+                length,
+                follow,
+            };
+            return replay(args, (id, wanted), via, out, terminal);
+        }
+        #[cfg(not(feature = "archive"))]
+        {
+            let _ = (id, from, length, follow);
+            report(crate::archive::NO_READER);
+            return Ok(2);
+        }
+    }
+    let what = match command {
+        Command::Recordings { .. } => "recordings",
+        Command::Recording { .. } => "recording",
+        _ => "recording-lag",
+    };
+    let Some(f) = format(args, terminal, what) else {
+        return Ok(2);
+    };
+    let json = f == Format::Json;
+    let look = args.look();
+    if matches!(command, Command::RecordingLag) {
+        return recording_lag(dir, out, (json, &look));
+    }
+    // Without the `archive` feature there is no control reader to run them.
+    #[cfg(not(feature = "archive"))]
+    {
+        let _ = via;
+        report(crate::archive::NO_READER);
+        Ok(2)
+    }
+    #[cfg(feature = "archive")]
+    control_commands(args, command, (dir, via), (out, f))
+}
+
+/// `recordings` and `recording ID`, on the control session `--control` names.
+#[cfg(feature = "archive")]
+fn control_commands<W: Write>(
+    args: &Args,
+    command: &Command,
+    (dir, via): (&Path, &Path),
+    (out, f): (&mut W, Format),
+) -> io::Result<i32> {
+    let json = f == Format::Json;
+    let look = args.look();
+    // The archive's driver's counters, when the attached driver is it.
+    let Some(control) = control(args) else {
+        return Ok(2);
+    };
+    let session = match Online::connect(via, &control, CONNECT_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => {
+            report(e);
+            return Ok(2);
+        }
+    };
+    let archive_id = session.archive_id();
+    let lag_of = |id: i64| {
+        read(dir, now_ms()).ok().and_then(|s| {
+            let all = lags(&s);
+            find_lag(&all, Some(archive_id), id).cloned()
+        })
+    };
+    match command {
+        Command::Recordings {
+            channel,
+            stream,
+            from,
+            count,
+        } => {
+            let filter = channel.as_deref().zip(*stream);
+            // Ask for the most one request holds: what --count cuts can then be counted.
+            let list = match session.list(*from, MAX_LIST, filter) {
+                Ok(l) => l,
+                Err(e) => {
+                    report(e);
+                    return Ok(2);
+                }
+            };
+            let shown = usize::try_from((*count).clamp(0, MAX_LIST)).unwrap_or(0);
+            if !json {
+                let tab = Some(Tab::Recordings);
+                writeln!(out, "{}", fixed_header(look, tab, &RECORDING_COLUMNS))?;
+            }
+            for d in list.iter().take(shown) {
+                descriptor_out(out, (f, &look), Tab::Recordings, d)?;
+            }
+            if let Some(next) = list.get(shown) {
+                let more = list.len() - shown;
+                // A full request may have left more behind than it returned.
+                let or_more = if list.len() >= usize::try_from(MAX_LIST).unwrap_or(usize::MAX) {
+                    " or more"
+                } else {
+                    ""
+                };
+                report(format_args!(
+                    "{more}{or_more} more not shown (--count {count} cut the list); the next is recording {id}: --from {id}",
+                    id = next.recording_id
+                ));
+            }
+        }
+        Command::Recording { id } => {
+            let d = match session.recording(*id) {
+                Ok(Some(d)) => d,
+                Ok(None) => {
+                    report(format_args!("the archive has no recording {id}"));
+                    return Ok(2);
+                }
+                Err(e) => {
+                    report(e);
+                    return Ok(2);
+                }
+            };
+            let positions = match session.positions(*id) {
+                Ok(p) => p,
+                Err(e) => {
+                    report(e);
+                    return Ok(2);
+                }
+            };
+            let lag = lag_of(*id);
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({ "recording": d, "positions": positions, "lag": lag })
+                )?;
+            } else {
+                let fields = fields_table(detail(&d, Some(&positions), lag.as_ref()));
+                out.write_all(render_table(&fields, None, &look).as_bytes())?;
+            }
+        }
+        _ => {}
+    }
+    out.flush()?;
+    Ok(0)
+}

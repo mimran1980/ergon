@@ -17,6 +17,8 @@ use std::ffi::CString;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use common::TestResult;
@@ -36,11 +38,51 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
-/// A UDP port nothing on this host holds right now.
+/// A UDP port nothing on this host holds right now, from 20000 up to 30000:
+/// below every OS's ephemeral range, because the system hands a released
+/// ephemeral port to the next socket that asks (Aeron's own senders, the other
+/// tests, a second copy of this binary) before the test binds it, which
+/// failed a run with "Address already in use". Each process starts at a port
+/// picked by its pid and the clock and counts up, never back to one it gave
+/// out: a test that lets go of its port for a while (a viewer that left and
+/// rejoins) must not see it given to another test of the same process. Two
+/// copies of this binary started in the same millisecond can still pick
+/// ranges that overlap (seen twice in 200 runs of four copies at once); one
+/// `cargo test` runs it once.
 fn port() -> Result<u16, std::io::Error> {
-    Ok(std::net::UdpSocket::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    static FIRST: OnceLock<u16> = OnceLock::new();
+    const SPAN: u64 = 9_000;
+    const RUN: u16 = 200;
+    let first = *FIRST.get_or_init(|| {
+        let seed =
+            u64::from(std::process::id()).wrapping_mul(2_654_435_761) ^ now_ms().unsigned_abs();
+        20_000 + u16::try_from(seed % SPAN).unwrap_or(0)
+    });
+    loop {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed);
+        if offset >= RUN {
+            return Err(std::io::Error::other("this process used up its ports"));
+        }
+        let candidate = first + offset;
+        if std::net::UdpSocket::bind(("127.0.0.1", candidate)).is_ok() {
+            return Ok(candidate);
+        }
+    }
+}
+
+/// The tests' ports stay below every OS's ephemeral range (Linux starts at
+/// 32768, macOS and BSD at 49152), where no other socket is handed one, and
+/// none is given out twice.
+#[test]
+fn the_test_ports_are_outside_the_ephemeral_range_and_never_repeat() -> TestResult {
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..50 {
+        let p = port()?;
+        assert!(p < 32_768, "port {p} is in an ephemeral range");
+        assert!(seen.insert(p), "port {p} was given out twice");
+    }
+    Ok(())
 }
 
 /// The parameters of an `aeron:udp?...` URI, in a map (duplicates fail).
@@ -1604,6 +1646,57 @@ fn a_client_error_is_returned_by_the_next_poll_and_never_exits_the_process() -> 
     Ok(())
 }
 
+/// When the driver goes away, Aeron's client conductor closes every
+/// subscription first and only then raises the error (`MediaDriver has been
+/// shutdown`). A closed subscription reads channel status -1, the same number
+/// as an errored receive channel, so a poll in between reported "its receive
+/// channel is in error" and the client's own error came after it. The handler is held where it has the fatal
+/// error and has not recorded it, so the order is forced, not hoped for: in
+/// that window the poll says nothing yet, and the next one after the handler
+/// is released returns the client's error.
+#[test]
+fn a_closed_subscription_is_no_channel_error_before_the_client_error() -> TestResult {
+    let dir = scratch("client-error-order");
+    let e = Embedded::start(&dir)?;
+    let typed = format!("aeron:udp?endpoint=localhost:{}", port()?);
+    let mut viewer = Viewer::open(e.dir(), &typed, 3325, None)?;
+    viewer.check_every(Duration::from_millis(1));
+    viewer.hold_fatal_client_error(true);
+    drop(e);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !viewer.fatal_client_error_held() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let reached = viewer.fatal_client_error_held();
+    // Polls in the window; failures are asserted after the handler is let go,
+    // which Aeron's close waits for.
+    let mut in_window = Vec::new();
+    for _ in 0..20 {
+        in_window.push(viewer.poll(1 << 20).err().map(|why| why.to_string()));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    viewer.hold_fatal_client_error(false);
+    let until = Instant::now() + Duration::from_secs(5);
+    let said = loop {
+        match viewer.poll(1 << 20) {
+            Err(why) => break Some(why.to_string()),
+            Ok(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            Ok(_) => break None,
+        }
+    };
+    drop(viewer);
+    assert!(reached, "the client never raised its error");
+    assert_eq!(
+        in_window.iter().flatten().next(),
+        None,
+        "a poll returned an error before the client's was recorded"
+    );
+    let said = said.ok_or("the client's error never reached a poll")?;
+    assert!(said.contains("MediaDriver"), "{said}");
+    assert!(!dir.exists(), "{} left behind", dir.display());
+    Ok(())
+}
+
 /// The reviewer's case: the whole process is suspended (Ctrl-Z, a laptop
 /// asleep, a paused VM) for longer than the driver timeout. Its client
 /// conductor then finds the driver's heartbeat old and calls the error
@@ -1965,5 +2058,85 @@ fn a_group_tag_in_the_environment_never_makes_the_viewer_hold_a_tagged_publisher
     assert_eq!(status.code(), Some(0), "{said_text}");
     assert!(!dir.exists(), "{d} left behind");
     std::fs::remove_file(&said)?;
+    Ok(())
+}
+
+/// Aeron's client heartbeat counters (`AERON_COUNTER_CLIENT_HEARTBEAT_TIMESTAMP_TYPE_ID`):
+/// one per client attached to the driver at `dir`.
+#[cfg(feature = "archive")]
+const CLIENT_HEARTBEAT: i32 = 11;
+
+#[cfg(feature = "archive")]
+fn clients(dir: &Path) -> usize {
+    read(dir, now_ms()).map_or(0, |s| {
+        s.counters
+            .iter()
+            .filter(|c| c.type_id == CLIENT_HEARTBEAT)
+            .count()
+    })
+}
+
+/// Spec 8.7: with both modes the stats come from the attached driver and the
+/// archive session goes through the tool's own, so the attached driver (the
+/// production one) gains no client. No archive runs: the session fails to
+/// connect, which is all the driver counts need.
+#[cfg(feature = "archive")]
+#[test]
+fn with_both_modes_the_archive_session_goes_through_the_embedded_driver() -> TestResult {
+    let attached = Fixture::start("both-attached")?;
+    let own = scratch("both-own");
+    let control = format!("aeron:udp?endpoint=localhost:{}", port()?);
+    let mut child = common::ergo_aeron()
+        .arg("--aeron-dir")
+        .arg(&attached.dir)
+        .arg("--embedded")
+        .arg("--embedded-dir")
+        .arg(&own)
+        .args(["--control", &control, "recordings"])
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (mut on_attached, mut on_own) = (0, 0);
+    let until = Instant::now() + Duration::from_secs(30);
+    while child.try_wait()?.is_none() {
+        assert!(Instant::now() < until, "the command did not end in 30 s");
+        on_attached = on_attached.max(clients(&attached.dir));
+        on_own = on_own.max(clients(&own));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let out = child.wait_with_output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(on_attached, 0, "the attached driver gained a client");
+    assert!(on_own >= 1, "the tool's own driver never had a client");
+    assert!(!own.exists(), "{} left behind", own.display());
+    Ok(())
+}
+
+/// An archive whose control channel is `aeron:ipc` is reachable only through
+/// its own driver, so with `--embedded` it is refused before any driver
+/// starts, and says which flag to use instead.
+#[test]
+fn an_ipc_control_channel_is_refused_with_embedded_before_any_driver() -> TestResult {
+    let attached = Fixture::start("ipc-refused")?;
+    let own = scratch("ipc-refused-own");
+    let dir = attached.dir.display().to_string();
+    for args in [vec!["--aeron-dir", dir.as_str()], vec![]] {
+        let start = Instant::now();
+        let out = common::ergo_aeron()
+            .args(&args)
+            .arg("--embedded")
+            .arg("--embedded-dir")
+            .arg(&own)
+            .args(["--control", "aeron:ipc", "recordings"])
+            .output()?;
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert_eq!(err.trim_end().lines().count(), 1, "{err}");
+        assert!(
+            err.contains("aeron:ipc") && err.contains("--aeron-dir") && err.contains("--embedded"),
+            "{err}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5), "{err}");
+        assert!(!own.exists(), "a driver was started: {err}");
+    }
     Ok(())
 }

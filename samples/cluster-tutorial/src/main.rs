@@ -8,13 +8,13 @@
 //! 4. **Keep-alive** from the poll loop (`poll` itself never sends one)
 //! 5. **Close** the session cleanly
 //!
-//! Requires `just build-aeron-jars`. Seeds a
+//! Requires `just fetch-aeron-jars`. Seeds a
 //! single-node Java cluster via `TestCluster::single_node()`, connects the
 //! Rust client, sends a few messages, and verifies the cluster echoes them.
 //!
 //! Run:
 //! ```sh
-//! just build-aeron-jars
+//! just fetch-aeron-jars
 //! cargo run --manifest-path samples/cluster-tutorial/Cargo.toml
 //! ```
 

@@ -1,0 +1,130 @@
+# ergo-sbe-inspect
+
+Decode [SBE](https://github.com/aeron-io/simple-binary-encoding) bytes at run
+time, with no compile step. Load any number of schemas, give it bytes, and it
+says which message of which schema they most likely hold, how sure that is, and
+prints them. Two forms:
+
+- `sbe-inspect`, a pipe filter that decodes what it recognises and passes the
+  rest through byte for byte;
+- a library over [`ergo-sbe`](https://crates.io/crates/ergo-sbe)'s schema IR.
+
+Part of [ergon](https://github.com/mimran1980/ergon). 0.x alpha: any release
+may change the API. Written with heavy AI assistance
+([disclosure](https://mimran1980.github.io/ergon/project/ai-assistance.html)).
+
+## Install
+
+Rust 1.99 or newer.
+
+```sh
+cargo install ergo-sbe-inspect                   # schema files and directories
+cargo install ergo-sbe-inspect --features http   # also https:// schema URLs
+```
+
+## First three commands
+
+A one-message schema, saved as `ping.xml`:
+
+```xml
+<messageSchema package="demo" id="9" version="0">
+  <types><composite name="messageHeader">
+    <type name="blockLength" primitiveType="uint16"/>
+    <type name="templateId" primitiveType="uint16"/>
+    <type name="schemaId" primitiveType="uint16"/>
+    <type name="version" primitiveType="uint16"/>
+  </composite></types>
+  <message name="Ping" id="1"><field name="seq" id="1" type="uint32"/></message>
+</messageSchema>
+```
+
+One message (header: block length 4, template 1, schema 9, version 0; then
+`seq` = 7), decoded three ways:
+
+```sh
+printf '\004\000\001\000\011\000\000\000\007\000\000\000' > ping.bin
+sbe-inspect ping.xml --format compact < ping.bin
+```
+
+```text
+Exact Ping { seq: 7 }
+```
+
+```sh
+sbe-inspect ping.xml --format pretty < ping.bin
+```
+
+```text
+Ping  Exact  schema 9 v0 (demo)  template 1  wire v0 blockLength 4  12 bytes  complete  evidence: +header ids found, +version equal, +ends exactly
+  seq: 7
+```
+
+```sh
+sbe-inspect ping.xml --format json < ping.bin
+```
+
+```text
+{"type":"message","class":"Exact","message":"Ping","schema":{"package":"demo","id":9,"version":0},"template":1,"header":{"blockLength":4,"templateId":1,"schemaId":9,"version":0},"actingVersion":0,"actingBlockLength":4,"consumed":12,"complete":true,"truncated":null,"evidence":[{"kind":"header ids found","against":false,"at":""},{"kind":"version equal","against":false,"at":""},{"kind":"ends exactly","against":false,"at":""}],"fields":{"seq":7},"trailing":null}
+```
+
+Input it does not recognise comes out unchanged when standard output is not a
+terminal. `--strict` makes that exit status 1:
+
+| Exit | When |
+|---|---|
+| 0 | done, even when nothing was decoded |
+| 1 | `--strict`, and some input was not recognised |
+| 2 | bad arguments, a schema that does not load, or an I/O error |
+
+`sbe-inspect --help` lists every option; the
+[filter chapter](https://mimran1980.github.io/ergon/inspect/filter.html) covers
+framing, log lines, streaming and schema URLs.
+
+## As a library
+
+```toml
+[dependencies]
+ergo-sbe-inspect = { version = "0.1", default-features = false }
+```
+
+```rust,ignore
+let catalogue = Catalogue::builder().path("schemas/")?.build()?;
+let mut inspector = Inspector::new(&catalogue);
+let reading = inspector.inspect(&bytes); // never fails: unknown bytes are a reading
+println!("{}", reading.compact());
+```
+
+The [crate documentation](https://docs.rs/ergo-sbe-inspect) has a complete,
+tested example.
+
+## Features
+
+| Feature | Default | Adds | Needs |
+|---|---|---|---|
+| `cli` | yes | the `sbe-inspect` binary | |
+| `http` | no | `https://` schema URLs | the platform's TLS and certificate store; OpenSSL headers to build on Linux |
+
+## Safety
+
+The filter reads standard input and the schemas you name and writes standard
+output. It writes no file, except that with `http` a fetched schema is cached
+under `$XDG_CACHE_HOME/sbe-inspect` (else `~/.cache/sbe-inspect`). Every
+decoded string is escaped, so neither a payload nor a schema can send control
+characters to a terminal.
+
+## In a Kubernetes pod
+
+It is a filter, so it needs no capability, no shared memory and no network
+(without schema URLs). Put the schemas in a volume (a ConfigMap, say) and pipe
+into it. With schema URLs in a pod whose root filesystem is read-only, point
+`XDG_CACHE_HOME` at a writable volume (an `emptyDir`).
+
+To read a file that is in a pod with the filter on your own machine:
+
+```sh
+kubectl exec POD -- cat /data/capture.bin | sbe-inspect schemas/
+```
+
+## Licence
+
+Apache-2.0.

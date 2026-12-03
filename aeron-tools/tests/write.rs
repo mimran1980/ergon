@@ -11,13 +11,15 @@
 
 mod common;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::TestResult;
 use common::driver::Fixture;
-use ergo_aeron_tools::actions::request_termination;
+use ergo_aeron_tools::action_log;
+use ergo_aeron_tools::actions::{Target, request_termination};
 use ergo_aeron_tools::log::LOG;
 use ergo_aeron_tools::snapshot::{Pulse, pulse};
 use ergo_aeron_tools::{ACTIONS, Access, Refusal, gate, read};
@@ -117,7 +119,7 @@ fn command_paths(command: &clap::Command, path: &[String], out: &mut Vec<Vec<Str
 /// The commands that only read the driver, a stream's log or the screen: each
 /// one a person decided needs no gate. A new subcommand anywhere in the tree
 /// is neither here nor in `ACTIONS` until someone decides which it is.
-const READS: [&[&str]; 9] = [
+const READS: [&[&str]; 24] = [
     &["counters"],
     &["streams"],
     &["errors"],
@@ -127,6 +129,24 @@ const READS: [&[&str]; 9] = [
     &["messages"],
     &["health"],
     &["snapshot"],
+    // An archive's control session: read requests only (`archive::READ_REQUESTS`).
+    &["recordings"],
+    &["recording"],
+    &["recording-lag"],
+    // A replay to the tool itself: the archive reads, nothing it holds changes.
+    &["replay"],
+    // An archive directory's files, opened read-only.
+    &["archive-dir"],
+    &["archive-dir", "describe"],
+    &["archive-dir", "describe-all"],
+    &["archive-dir", "count-entries"],
+    &["archive-dir", "capacity"],
+    &["archive-dir", "pid"],
+    &["archive-dir", "errors"],
+    &["archive-dir", "dump"],
+    &["archive-dir", "verify"],
+    &["archive-dir", "segments"],
+    &["archive-dir", "disk"],
 ];
 
 /// The commands that write only the tool's own history file under the user's
@@ -179,14 +199,16 @@ fn t21_the_gate_on_the_core_alone() -> TestResult {
     };
     let token = "42@1700000000000";
     assert_eq!(driver.confirm_token(), token);
+    let driver = Target::driver(&driver);
+    assert_eq!(driver.token(), token);
     for action in &ACTIONS {
         let name = action.name();
         assert!(matches!(
-            gate(action, false, Some(token), &driver),
+            gate(action, false, Some(token), &driver, Path::new("unused")),
             Err(Refusal::ReadOnly { action }) if action == name
         ));
         assert!(matches!(
-            gate(action, true, None, &driver),
+            gate(action, true, None, &driver, Path::new("unused")),
             Err(Refusal::NoConfirm { token: t, .. }) if t == token
         ));
         // A bare pid or 1 (every container's pid), another start time or
@@ -206,24 +228,24 @@ fn t21_the_gate_on_the_core_alone() -> TestResult {
         ] {
             assert!(
                 matches!(
-                    gate(action, true, Some(given), &driver),
+                    gate(action, true, Some(given), &driver, Path::new("unused")),
                     Err(Refusal::Mismatch { token: t, .. }) if t == token
                 ),
                 "{given:?}"
             );
         }
-        let approved = gate(action, true, Some(token), &driver)?;
+        let approved = gate(action, true, Some(token), &driver, Path::new("unused"))?;
         assert_eq!(
-            (approved.pid(), approved.start_ms()),
-            (42, 1_700_000_000_000)
+            (approved.command(), approved.target()),
+            (action.command, &driver)
         );
         // A read has nothing to approve, so it can never yield a token.
         assert!(matches!(
-            gate(&LOG, true, Some(token), &driver),
+            gate(&LOG, true, Some(token), &driver, Path::new("unused")),
             Err(Refusal::NotAWrite { .. })
         ));
         assert!(matches!(
-            gate(&LOG, false, None, &driver),
+            gate(&LOG, false, None, &driver, Path::new("unused")),
             Err(Refusal::NotAWrite { .. })
         ));
     }
@@ -241,8 +263,15 @@ fn a_driver_that_changed_since_the_confirmation_gets_no_request() -> TestResult 
         ..real
     };
     let action = ACTIONS.first().ok_or("no action")?;
-    let wrong = gate(action, true, Some(&restarted.confirm_token()), &restarted)?;
-    let err = request_termination(&fx.dir, wrong)
+    let logs = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("write-changed-{}", std::process::id()));
+    let approve = |p: &Pulse, name: &str| {
+        let target = Target::driver(p);
+        let approved = gate(action, true, Some(&target.token()), &target, &fx.dir)?;
+        action_log::intent(&logs.join(name), approved)
+    };
+    let (_, sent) = request_termination(approve(&restarted, "wrong.log")?);
+    let err = sent
         .err()
         .ok_or("a request was sent to a driver that was not the confirmed one")?;
     assert!(
@@ -255,8 +284,8 @@ fn a_driver_that_changed_since_the_confirmation_gets_no_request() -> TestResult 
         "the request reached the driver"
     );
     // The same driver, confirmed as itself, is asked.
-    let right = gate(action, true, Some(&real.confirm_token()), &real)?;
-    request_termination(&fx.dir, right)?;
+    let (_, sent) = request_termination(approve(&real, "right.log")?);
+    sent?;
     let until = Instant::now() + Duration::from_secs(5);
     while !asked.load(Ordering::SeqCst) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
@@ -265,6 +294,40 @@ fn a_driver_that_changed_since_the_confirmation_gets_no_request() -> TestResult 
         asked.load(Ordering::SeqCst),
         "the confirmed driver was not asked"
     );
+    Ok(())
+}
+
+#[test]
+fn the_embedded_driver_of_the_tool_itself_is_not_written_to() -> TestResult {
+    let scratch =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("write-own-{}", std::process::id()));
+    std::fs::create_dir(&scratch)?;
+    let log = scratch.join("actions.log").display().to_string();
+    let own = scratch.join("own").display().to_string();
+    let embedded = |extra: &[&str]| -> Result<(Option<i32>, String), std::io::Error> {
+        let mut args = vec!["driver", "terminate", "--embedded", "--embedded-dir", &own];
+        args.extend(["--write", "--confirm", "1@1", "--action-log", &log]);
+        args.extend(extra);
+        let out = run(&args)?;
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        Ok((out.status.code(), err))
+    };
+    // Its own driver, whether or not --aeron-dir names the same directory:
+    // refused, and no token for it is offered.
+    for extra in [&[][..], &["--aeron-dir", &own][..]] {
+        let (code, err) = embedded(extra)?;
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains("no writes to the tool's own"), "{err}");
+        assert!(!err.contains("--confirm"), "a token was offered: {err}");
+    }
+    // Another driver, named by --aeron-dir, is gated as without --embedded.
+    let (fx, asked) = allowing("write-beside")?;
+    let other = fx.dir.display().to_string();
+    let (code, err) = embedded(&["--aeron-dir", &other])?;
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("does not match"), "{err}");
+    assert!(!Path::new(&log).exists());
+    assert!(!asked.load(Ordering::SeqCst));
     Ok(())
 }
 
@@ -400,11 +463,11 @@ fn terminate_with_no_driver_creates_nothing() -> TestResult {
 }
 
 #[test]
-fn the_terminal_ui_refuses_write() -> TestResult {
+fn the_terminal_ui_takes_write_and_still_needs_a_terminal() -> TestResult {
     let out = run(&["--write"])?;
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("no write actions"), "{err}");
+    assert!(err.contains("needs a terminal"), "{err}");
     Ok(())
 }
 

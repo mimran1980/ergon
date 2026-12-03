@@ -42,6 +42,12 @@ pub enum Kind {
     Channel,
     /// A schema source: a file, a directory or a URL.
     Schema,
+    /// An archive directory read offline.
+    ArchiveDir,
+    /// An archive's control request channel: `stream` is its control
+    /// stream id. Kept only when every parameter is an Aeron URI key
+    /// ([`aeron_uri_keys_only`]), so nothing typed as a credential is stored.
+    Control,
 }
 
 impl Kind {
@@ -53,8 +59,102 @@ impl Kind {
             Self::Stream => "stream",
             Self::Channel => "channel",
             Self::Schema => "schema",
+            Self::ArchiveDir => "archive-dir",
+            Self::Control => "control",
         }
     }
+}
+
+/// The parameter keys of an Aeron 1.54.3 channel URI (`aeron_uri.h`).
+const AERON_URI_KEYS: [&str; 40] = [
+    "reliable",
+    "ttl",
+    "endpoint",
+    "interface",
+    "control",
+    "control-mode",
+    "init-term-id",
+    "term-id",
+    "term-offset",
+    "alias",
+    "term-length",
+    "linger",
+    "mtu",
+    "sparse",
+    "eos",
+    "tether",
+    "tags",
+    "session-id",
+    "group",
+    "rejoin",
+    "fc",
+    "gtag",
+    "cc",
+    "ssc",
+    "ats",
+    "so-sndbuf",
+    "so-rcvbuf",
+    "so-tos",
+    "rcv-wnd",
+    "media-rcv-ts-offset",
+    "channel-rcv-ts-offset",
+    "channel-snd-ts-offset",
+    "response-correlation-id",
+    "nak-delay",
+    "untethered-window-limit-timeout",
+    "untethered-linger-timeout",
+    "untethered-resting-timeout",
+    "max-resend",
+    "stream-id",
+    "pub-wnd",
+];
+
+/// Whether `uri` is an `aeron:` URI whose every parameter key is Aeron's own.
+///
+/// A control channel is remembered only then: any other key might be where
+/// a credential was typed, so the channel is left out.
+#[must_use]
+pub fn aeron_uri_keys_only(uri: &str) -> bool {
+    redact(uri).1.is_empty() && uri.starts_with("aeron:")
+}
+
+/// `uri` safe to print, and the values hidden from it.
+///
+/// The value of every parameter whose key is not one of Aeron's (where a
+/// credential might have been typed) becomes `***`. Text that echoes `uri`
+/// is cleaned of the hidden values with [`hide`].
+#[must_use]
+pub fn redact(uri: &str) -> (String, Vec<String>) {
+    let Some((head, params)) = uri.split_once('?') else {
+        return (uri.to_owned(), Vec::new());
+    };
+    let mut hidden = Vec::new();
+    let shown: Vec<String> = params
+        .split('|')
+        .map(|p| match p.split_once('=') {
+            Some((k, _)) if AERON_URI_KEYS.contains(&k) => p.to_owned(),
+            Some((k, v)) => {
+                if !v.is_empty() {
+                    hidden.push(v.to_owned());
+                }
+                format!("{k}=***")
+            }
+            None if p.is_empty() => String::new(),
+            None => {
+                hidden.push(p.to_owned());
+                "***".to_owned()
+            }
+        })
+        .collect();
+    (format!("{head}?{}", shown.join("|")), hidden)
+}
+
+/// `text` with every one of `hidden` replaced by `***`.
+#[must_use]
+pub fn hide(text: &str, hidden: &[String]) -> String {
+    hidden
+        .iter()
+        .fold(text.to_owned(), |t, h| t.replace(h.as_str(), "***"))
 }
 
 /// One remembered thing.
@@ -191,7 +291,10 @@ impl History {
     /// with user information, a query or a fragment), holds a control
     /// character or is very long is left out.
     pub fn remember(&mut self, mut entry: Entry) {
-        if !self.is_on() || !keepable(&entry.value) {
+        if !self.is_on()
+            || !keepable(&entry.value)
+            || (entry.kind == Kind::Control && !aeron_uri_keys_only(&entry.value))
+        {
             return;
         }
         entry.schemas.retain(|s| keepable(s));
@@ -314,7 +417,7 @@ fn read(path: &Path) -> Result<Vec<Entry>, Option<String>> {
 }
 
 #[cfg(unix)]
-fn create_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -323,7 +426,7 @@ fn create_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 

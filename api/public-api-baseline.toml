@@ -55,4 +55,4 @@ composite_mappings = [
 snapshot = "api/generated/domain_mapping.txt"
 
 [metadata]
-packages = ["ergo-sbe", "ergo-aeron-cluster", "ergon-tune"]
+packages = ["ergo-sbe", "ergo-aeron-cluster", "ergon-tune", "ergo-sbe-inspect", "ergo-aeron-tools"]

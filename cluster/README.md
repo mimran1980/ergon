@@ -236,12 +236,12 @@ without it.
 
 Java Cluster launch support lives in the unpublished workspace crate
 `ergo-aeron-cluster-test-harness` and requires a JDK (17 or newer; CI runs
-Temurin 25) plus locally built Aeron artifacts. See
+Temurin 25) plus the Aeron release jars, which its build script downloads. See
 [Java for Archive and Cluster](https://mimran1980.github.io/ergon/deploy/java.html)
 for which Java to run the cluster on and the recommended JVM and Aeron settings:
 
 ```sh
-just build-aeron-jars
+just fetch-aeron-jars
 just test-aeron-cluster-harness
 ```
 

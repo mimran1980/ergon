@@ -9,9 +9,9 @@ Source: [`samples/cluster-tutorial/src/main.rs`](https://github.com/mimran1980/e
 See also: [Cluster client overview](../cluster/overview.md)
 
 ```sh
-just build-aeron-jars
+just fetch-aeron-jars
 cargo run --manifest-path samples/cluster-tutorial/Cargo.toml
 ```
 
-Requires a JDK 25 (17 or newer) and built Aeron artifacts; see
+Requires a JDK 25 (17 or newer) and the Aeron release jars; see
 [Java for Archive and Cluster](../deploy/java.md).

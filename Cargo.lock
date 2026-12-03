@@ -877,7 +877,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "ergo-aeron-cluster"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "criterion",
  "ergo-sbe",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-cluster-test-harness"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "ergo-aeron-cluster",
  "rusteron-client",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-tools"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "clap",
  "ctrlc",
@@ -910,8 +910,10 @@ dependencies = [
  "proptest",
  "ratatui",
  "regex",
+ "rusteron-archive",
  "rusteron-client",
  "rusteron-media-driver",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -919,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-cpus"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "rustix",
  "thiserror 2.0.21",
@@ -927,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "bytes",
  "chrono",
@@ -949,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-benchmarks"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "bytes",
  "chrono",
@@ -967,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-inspect"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "ergo-sbe",
  "ergo-sbe-inspect-oracle",
@@ -980,14 +982,14 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-inspect-oracle"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "ergo-sbe",
 ]
 
 [[package]]
 name = "ergon-tune"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "rustix",
 ]
@@ -2531,10 +2533,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusteron-client"
-version = "0.3.3"
+name = "rusteron-archive"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a06dff0608002a750f0ef1f172c58e04b771697f7076c719d2a856be68884067"
+checksum = "921007caa541ac5560cb8dfd8826abd4714cd6dfb8dac0d90205f4d8cc9f4e73"
+dependencies = [
+ "bindgen",
+ "cmake",
+ "dunce",
+ "log",
+ "pkg-config",
+ "proc-macro2",
+ "regex",
+ "rusteron-code-gen",
+ "walkdir",
+]
+
+[[package]]
+name = "rusteron-client"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e97347ce04bdefe5c0dda5f4addf40837bdf461c8df66684d4bb1824c906be13"
 dependencies = [
  "bindgen",
  "cmake",
@@ -2548,9 +2567,9 @@ dependencies = [
 
 [[package]]
 name = "rusteron-code-gen"
-version = "0.3.3"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b61326fe15e860dd64053dd952c9ff1b5d133c378e2012932fcda2fc1878d1fc"
+checksum = "3facc58ea289854f2aed0d69592a251c0868834596916ab8193be11ae3731749"
 dependencies = [
  "itertools 0.15.0",
  "log",
@@ -2563,9 +2582,9 @@ dependencies = [
 
 [[package]]
 name = "rusteron-media-driver"
-version = "0.3.3"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7888404f535d228df6fddf102070dacc2315662c1e3f88730ba5cb866e703bb1"
+checksum = "f87d545bae8617e80315192274074c1302dcbb01a76febdefbf61f6fd396d6d3"
 dependencies = [
  "bindgen",
  "cmake",

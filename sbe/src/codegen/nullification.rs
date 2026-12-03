@@ -5,7 +5,7 @@
 //! field (panics on group optionals) or take the first `N` LE bytes of a BE
 //! encoding (wrong high-order bytes).
 
-use crate::ir::{ByteOrder, Presence, PrimitiveType, Signal};
+use crate::ir::{ByteOrder, Presence, PrimitiveType};
 use crate::structured_ir::{
     FieldType, MemberType, MessageField, SchemaElements, parse_composite_members,
 };
@@ -205,9 +205,8 @@ fn composite_optional_null_stmts(
             "optional composite type '{type_name}' not found in schema"
         ));
     };
-    // Prefer structured members (correct nested offsets). Also consult the
-    // raw token stream for optional + nullValue on primitive members, since
-    // MemberType::Primitive may not always surface nullValue.
+    // Structured members: direct members only, with their nested offsets. A
+    // name lookup in the raw tokens would also see nested composites' members.
     let members = parse_composite_members(comp_tokens);
     let mut stmts = proc_macro2::TokenStream::new();
     for m in &members {
@@ -218,17 +217,13 @@ fn composite_optional_null_stmts(
                 prim,
                 length,
                 presence,
+                null_value,
                 ..
             } => {
                 if *presence != Presence::Optional {
                     continue;
                 }
-                // Look up nullValue from the matching BeginField token when present.
-                let null_val = comp_tokens
-                    .iter()
-                    .find(|t| t.signal == Signal::BeginField && t.name == m.name)
-                    .and_then(|t| t.encoding.null_value)
-                    .unwrap_or(0);
+                let null_val = null_value.unwrap_or(0);
                 let n = length.unwrap_or(1);
                 let elem_size = prim.size();
                 if !(1..=8).contains(&elem_size) {
@@ -261,22 +256,24 @@ fn composite_optional_null_stmts(
                     name, abs, buf_expr, byte_order, elements,
                 )?);
             }
-            MemberType::Enum { .. } | MemberType::Set { .. } => {
-                // Enum/set refs inside composites: parent span is zeroed; when
-                // the BeginField is optional with an explicit nullValue, stamp it.
-                if let Some(tok) = comp_tokens
+            MemberType::Enum {
+                name,
+                encoding_type,
+            } => {
+                // A member of an optional enum type gets the enum's null
+                // (sbe-tool 1.42); any other stays zeroed with the parent span.
+                if let Some(null_val) = elements
+                    .enums
                     .iter()
-                    .find(|t| t.signal == Signal::BeginField && t.name == m.name)
-                    && tok.encoding.presence == Presence::Optional
-                    && let Some(null_val) = tok.encoding.null_value
+                    .find(|e| e[0].name == *name && e[0].encoding.presence == Presence::Optional)
+                    .and_then(|e| e[0].encoding.null_value)
                 {
-                    let prim = tok.encoding.primitive_type.unwrap_or(PrimitiveType::UInt8);
-                    let mem_size = prim.size();
-                    if (1..=8).contains(&mem_size) {
-                        stmts.extend(write_null_at(buf_expr, abs, null_val, mem_size, byte_order));
-                    }
+                    let size = encoding_type.size();
+                    stmts.extend(write_null_at(buf_expr, abs, null_val, size, byte_order));
                 }
             }
+            // A set has no null.
+            MemberType::Set { .. } => {}
         }
     }
     Ok(stmts)

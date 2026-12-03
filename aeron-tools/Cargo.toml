@@ -10,23 +10,37 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-# Not published until the owner has used it (spec decision D1).
-publish = false
+readme = "README.md"
+documentation = "https://docs.rs/ergo-aeron-tools"
+include = ["src/**/*.rs", "README.md", "LICENSE", "Cargo.toml"]
 
 [features]
-default = ["cli", "tui", "static"]
+default = ["cli", "tui", "static", "archive"]
+# The archive control reader (`recordings`, `recording`, the Recordings tab's
+# `--control`). It is the only code that needs rusteron-archive, whose build
+# runs Aeron's Gradle and so needs a JDK 17 or newer; without it the crate
+# builds with no JDK, and a command that needs it says so. Everything else of
+# the archive tabs (`archive-dir`, `recording-lag`) works either way.
+archive = ["dep:rusteron-archive"]
 # The `ergo-aeron` subcommands (one per tab).
 cli = ["dep:clap", "dep:ctrlc"]
 # The terminal UI `ergo-aeron` opens with no subcommand.
 tui = ["cli", "dep:ratatui"]
 # Aeron's C is linked into the binary, so `ergo-aeron` runs from wherever it is
 # copied, with no libaeron beside it (the workspace rule, `check-rusteron-static.sh`).
-# Builds Aeron's static library from source (CMake and a C compiler; no Java).
-# `default-features = false` links it dynamically instead, via rpath to the
-# build tree's libaeron.
-static = ["rusteron-client/static", "rusteron-media-driver/static"]
+# Builds Aeron's static library from source (CMake and a C compiler). With
+# `archive` (the default) either form also needs a JDK 17 or newer:
+# rusteron-archive's build runs Aeron's Gradle once per cargo registry
+# (network on first use) for its codecs.
+# `default-features = false` links it dynamically instead: the program then
+# needs libaeron on the loader path (cargo run sets it; an installed binary
+# does not get it).
+static = ["rusteron-client/static", "rusteron-media-driver/static", "rusteron-archive?/static"]
 # Schemas from an HTTPS URL as well as files and directories.
 http = ["ergo-sbe-inspect/http"]
+# The java lane's tests (`java-tests/`): a real Java Aeron Archive (JDK 17 or
+# newer and the jars of `just fetch-aeron-jars`). Adds no code to the crate.
+java-tests = ["cli", "archive"]
 # Test seams on the embedded viewer (`Viewer::pretend_channel_status`). Never
 # on in a build of the binary or the library: only the crate's own tests enable
 # it, through the dev-dependency on itself below.
@@ -37,15 +51,29 @@ name = "ergo-aeron"
 path = "src/bin/ergo-aeron.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "archive_java"
+path = "java-tests/archive.rs"
+required-features = ["java-tests"]
+
 [dependencies]
-# Attached mode reads the CnC file only (counters, error log, loss report,
+# Attached mode's driver tabs read the CnC file only (counters, error log, loss report,
 # metadata): no client is started, so the driver gains no client and no
 # subscriber. Embedded mode (`--embedded`) starts a client on its own driver.
 rusteron-client = { workspace = true }
 # Embedded mode's own media driver (spec 8.7), in a directory of its own.
 rusteron-media-driver = { workspace = true }
+# The archive tabs' online source (`--control`): read requests on an archive
+# control session, through a client on the attached or the embedded driver.
+# Behind the `archive` feature (default on), so a build without it needs no JDK.
+rusteron-archive = { workspace = true, optional = true }
+# The archive tabs' offline source opens catalogue, mark and segment files
+# with no-follow and non-blocking flags and reads the archive volume's free
+# space, without `unsafe` (already in the lock through ergon-tune). `process`
+# gives the effective user id the action log's owner is checked against.
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "process"] }
 # Decodes the Messages tab's payloads with the schemas given at start.
-ergo-sbe-inspect = { path = "../sbe/inspect", default-features = false }
+ergo-sbe-inspect = { workspace = true }
 # The preview pane's search (spec 8.6: regex in the preview).
 regex = "1.13"
 serde = { version = "1", features = ["derive"] }
@@ -69,6 +97,13 @@ ratatui = "0.30.2"
 clap = { version = "4.6", features = ["derive"] }
 # A driver for the tests and the `fixture_driver` example.
 rusteron-media-driver = { workspace = true, features = ["static"] }
+
+# docs.rs skips the Aeron C build (rusteron's build scripts see DOCS_RS). Not
+# all-features: `test-seams` and `java-tests` are not for users.
+[package.metadata.docs.rs]
+features = ["http"]
+# The target rusteron documents itself on.
+default-target = "aarch64-apple-darwin"
 
 [lints]
 workspace = true

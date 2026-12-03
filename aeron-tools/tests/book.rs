@@ -86,9 +86,15 @@ fn the_parity_and_key_tables() -> TestResult {
     let mut tools = String::from(
         "| Command | Aeron 1.54.3 tool | Access | Needs `--confirm` | What it does |\n|---|---|---|---|---|\n",
     );
+    // What each write changes on disk and whether it can be undone (T17).
+    let mut writes = String::from(
+        "| Action | Reversible | Creates | Deletes | Frees | Grows |\n|---|---|---|---|---|---|\n",
+    );
+    let yes_no = |yes| if yes { "yes" } else { "no" };
     for a in std::iter::once(&ergo_aeron_tools::log::LOG).chain(&ergo_aeron_tools::ACTIONS) {
+        let forms: Vec<&str> = a.tokens.iter().map(|t| t.form()).collect();
         let confirm = if a.access == ergo_aeron_tools::Access::Write {
-            format!("the {}", a.target)
+            format!("the {} {}", a.target, forms.join(" or "))
         } else {
             "no".to_owned()
         };
@@ -101,8 +107,21 @@ fn the_parity_and_key_tables() -> TestResult {
             confirm,
             a.about
         )?;
+        if a.access == ergo_aeron_tools::Access::Write {
+            writeln!(
+                writes,
+                "| `{}` | {} | {} | {} | {} | {} |",
+                a.name(),
+                yes_no(a.reversible),
+                yes_no(a.creates),
+                a.deletes,
+                a.frees,
+                a.grows
+            )?;
+        }
     }
     check("tools.md", &tools)?;
+    check("writes.md", &writes)?;
     let mut keys = String::from("| Action | Vim | Plain |\n|---|---|---|\n");
     for b in KEYS {
         let vim: Vec<String> = b
@@ -428,4 +447,53 @@ fn the_history_command() -> TestResult {
         String::from_utf8_lossy(&out.stderr)
     );
     check("history.txt", &String::from_utf8(out.stdout)?)
+}
+
+/// The archive chapter's outputs: the binary on the Java-made fixture
+/// archive (`tests/archive/fixture/`), named `fixture` from its parent so no
+/// absolute path is printed, and recording lag from a hand-built read.
+#[test]
+fn the_archive_outputs() -> TestResult {
+    let archive = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/archive");
+    for (name, args) in [
+        ("archive-dir.txt", &[][..]),
+        (
+            "archive-dump.txt",
+            &["dump", "--limit", "2", "--dump", "16"],
+        ),
+        ("archive-verify.txt", &["verify"]),
+    ] {
+        let out = common::ergo_aeron()
+            .current_dir(&archive)
+            .args(["--archive-dir", "fixture", "archive-dir"])
+            .args(args)
+            .args(["--format", "table"])
+            .output()?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        check(name, &String::from_utf8(out.stdout)?)?;
+    }
+    let mut s = healthy(1_764_400_000_000);
+    s.counters.extend([
+        position(70, 12, 21, (88, 3001), "aeron:ipc", 1_310_720),
+        ergo_aeron_tools::Counter {
+            id: 71,
+            type_id: 100,
+            value: 1_277_952,
+            label: "rec-pos: 7 88 3001 aeron:ipc - archiveId=42".into(),
+            stream: None,
+        },
+    ]);
+    let mut text =
+        ergo_aeron_tools::archive_dir::fixed_header(&ergo_aeron_tools::archive::LAG_COLUMNS);
+    text.push('\n');
+    for l in ergo_aeron_tools::archive::lags(&s) {
+        text.push_str(&ergo_aeron_tools::archive::lag_line(&l));
+        text.push('\n');
+    }
+    check("recording-lag.txt", &text)
 }

@@ -92,6 +92,7 @@ const SHAPES: &[(&str, &str, &str)] = &[
     // their null image on `add()` at both group locations.
     ("a_opt", "[u16; 2]", "[u16; 2]"),
     ("c_opt", "Option<Pair>", "Option<Pair>"),
+    ("c_enum_opt", "Option<Fill>", "Option<Fill>"),
     // Extension exponent link: the pair helper mirrors the version-gated
     // accessor, so the v1 cell is `Option`.
     ("x_link", "u64", "Option<u64>"),

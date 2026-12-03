@@ -1,37 +1,23 @@
 # Release gate
 
-## Current release: 0.1.5
+## Current release: 0.1.6
 
 | what | value |
 |---|---|
-| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.5` (and `:latest`) |
-| image digest | index `sha256:e52d38f8ffa87627a52d72307a25211b67f243fbf7e61c4b55a18e6512e853e2` (amd64 `sha256:ec3116cc1def1c5a0c8b2290bf96c41de98cceccd23f8aeb5ec896f56f10b0e7`, arm64 `sha256:7a0de9430a9fd3476dbd90daf1cbb39d971a43578f0a9f288f71bc76699786e6`); the index carries the description, source and licence annotations |
-| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.5`, appVersion `0.1.5` |
-| chart digest | `sha256:0e38d621cb87c0428fefe201c0d9e8657bbd684c709f245134de26558a51f66b` |
-| source | `df9c4dc7`, Actions run [45031159176](https://github.com/mimran1980/ergon/actions/runs/45031159176) (unit, vet, static build, helm lint and template, push) |
-| `--version` (amd64, arm64) | `ergon-shared-cpus 0.1.5 df9c4dc77e3c489c36aabcc9f089c4ed0d3eee18 nri=v0.12.3` |
-| checked | `helm template` of the OCI chart renders image `:0.1.5`; `--version` pulled on amd64 and arm64 (2026-11-22); the publish run's unit, vet and static-build job passed at that source. The Go lane on an x86 host, the cgroup kernel lane and the kind e2e (18 steps, 0 failed) last ran at the 0.1.4 source, 2026-11-11 |
-| changed since 0.1.2 | 0.1.3: the `dpdk.ergon.io` NIC pair exports, Aeron's hugepage variables, and Aeron 1.54's cpuset-offsets name in `ergon-cpus`. 0.1.4: `ergon-cpus --ready-addr` (a readiness probe that also requires a `cpu-partition` pod's partition to be valid) and the opt-in SCHED_FIFO grant removed. 0.1.5: the NIC-pair variables are `ERGON_NIC_PAIR_ADDR_GATEWAY` and `ERGON_NIC_PAIR_PORT_IP_EAL`, from `ERGON_IO_FSTACK` and `ERGON_IO_SMOLTCP`. CPU placement and the hooks are unchanged, so the EKS lane and the benchmarks below, done at 0.1.2, still describe it; EKS was not re-run at 0.1.5 |
+| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.6` (and `:latest`, the same index digest) |
+| image digest | index `sha256:2b384eded978bf638bc5da981fda0538ef24edffb35229889e284e5bd1bbff91` (amd64 `sha256:cbbbad4c5f200b3eee7deef821fb54c321023bfb15f613bd39189f8328b695c2`, arm64 `sha256:354efb14fef7908e909813a4542a57eab023fbe147c5b57aaea17aa992b7ab66`); the index carries the description, source and licence annotations |
+| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6`, appVersion `0.1.6` |
+| chart digest | `sha256:407602c1216952c71076c21cac4becd69c0f43841c9b0591815a6f428514bc8d` |
+| source | `d174b1c5`, Actions run [46596731656](https://github.com/mimran1980/ergon/actions/runs/46596731656) (helm lint and template; unit, vet and static build; push to GHCR) |
+| `--version` (amd64, arm64) | `ergon-shared-cpus 0.1.6 d174b1c54369dfdfcde2f3ae570bb036247cf134 nri=v0.12.3` |
+| checked | `helm show chart` and `helm template` of the OCI chart: version and appVersion `0.1.6`, image `:0.1.6`; `--version` pulled and run on amd64 and arm64 (2026-12-01); the chart installed on a kind node (release step 8c, rc 0); the publish run's helm lint and template, unit, vet and static-build jobs at that source. At the merged candidate: the Go unit, vet and static-build lane (`scripts/check.sh --local`), the chart render variants, and the kind e2e, 22 of 22 steps, 0 failed, on an x86 host with SMT and on Graviton. The cgroup kernel lane was not re-run at 0.1.6 (last green 2026-10-18). EKS was not re-run at 0.1.6 (verified at 0.1.2) |
+| changed since 0.1.2 | 0.1.3: the `dpdk.ergon.io` NIC pair exports, Aeron's hugepage variables, and Aeron 1.54's cpuset-offsets name in `ergon-cpus`. 0.1.4: `ergon-cpus --ready-addr` (a readiness probe that also requires a `cpu-partition` pod's partition to be valid) and the opt-in SCHED_FIFO grant removed. 0.1.5: the NIC-pair variables are `ERGON_NIC_PAIR_ADDR_GATEWAY` and `ERGON_NIC_PAIR_PORT_IP_EAL`, from `ERGON_IO_FSTACK` and `ERGON_IO_SMOLTCP`. 0.1.6: the `ergon.io/shared-burst-cpus` resource (a pod reserves little and spreads over more shared CPUs; a second device plugin socket registers it). Hot-pod refusals are one line with every failed node check in fix order, and `ergon-cpus explain` runs every hot-node check on a node with PASS, FAIL or SKIP, what was observed, what was expected and the fix. Kubernetes Events (`ErgonSharedCpusRefused`, `ErgonSharedCpusWarned`) on a refused hot pod (chart `events.enabled`, default on, renders `--events`; an older image has no `--events`) and `hotContract.mode` `enforce` or `warn`. SMT-aware node-contract rows `smt-whole-cores` and `smt-full-pcpus-only`, SKIP without SMT, which read the kubelet's argv, `/configz` and its file with drop-ins; the chart passes the host paths of the kubelet file and drop-in directory as `--kubelet-config-host-path` and `--kubelet-config-dir-host-path`. A guide to the `ergon-tune` checks in the book, in the order to tune a node before the plugin goes on it. Up to 0.1.5 CPU placement and the hooks were unchanged; 0.1.6 adds the shared-burst resource, so the EKS lane and the benchmarks below, done at 0.1.2, do not cover it |
 | verified on EKS (0.1.2) | AL2023 `c8g.xlarge` spot, Kubernetes 1.36, kernel 6.18.54, containerd 2.3.5, runc 1.4.3, the same plugin and chart source as published 0.1.2 (`85098f8b`), built from that source and pushed to the run's ECR (not the GHCR image), runs `eks-nri-20261025-070515` and `eks-nri-20261025-082023` ([`lab/results/`](lab/results/)): the NRI socket, nodeadm's TOML merge, the kubelet drop-in merge, `/opt` writable, `system-node-critical` in `ergon-system`, the device plugin, the quiet-CPU boot unit. Hot pods were refused while a late ENI's IRQs sat on the shared CPU (fail closed, as designed; `create refused ... reason node-contract` in the plugin log) |
 | measured | the hot thread with helpers on the shared CPU (the checkout, on kind on one Azure Cobalt VM, THP `never` and the fair server off on the isolated CPUs): p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs, 0 involuntary switches a 60 s rep; the hypervisor's floor 3.5 to 5.5 µs. Shared-CPU scaling as designed ([BENCHMARKS.md](BENCHMARKS.md)) |
 
-The EKS lane is verified for 0.1.2; 0.1.3 to 0.1.5 leave CPU placement unchanged. Do not invent the figures of
+The EKS lane is verified for 0.1.2; 0.1.3 to 0.1.5 leave CPU placement unchanged and 0.1.6 adds the shared-burst
+resource, which EKS has not run. Do not invent the figures of
 any benchmark row still open below.
-
-## Next release (0.1.6)
-
-Prepared with ergon 0.1.42; **publish pending**. Nothing in this section is evidence of a publish: no image or
-chart 0.1.6 has been pushed, so it has no digest, no `--version` output and no pulled-image check. The table
-above stays 0.1.5's until the publish run (section 6, steps 4 and 5) is done.
-
-| what | value |
-|---|---|
-| prepared in the tree | `Chart.yaml` `version` and `appVersion` `0.1.6`, the chart's default image tag `0.1.6`, the install commands in the README, the chart README, the book and `examples/try`, and the chart render test, which pins chart and image 0.1.6 |
-| changed since 0.1.5 | the `ergon.io/shared-burst-cpus` resource (a pod reserves little and spreads over more shared CPUs; a second device plugin socket registers it). Hot-pod refusals are one line with every failed node check in fix order, and `ergon-cpus explain` runs every hot-node check on a node with PASS, FAIL or SKIP, what was observed, what was expected and the fix. Kubernetes Events (`ErgonSharedCpusRefused`, `ErgonSharedCpusWarned`) on a refused hot pod (chart `events.enabled`, default on, renders `--events`; an older image has no `--events`) and `hotContract.mode` `enforce` or `warn`. SMT-aware node-contract rows `smt-whole-cores` and `smt-full-pcpus-only`, SKIP without SMT, which read the kubelet's argv, `/configz` and its file with drop-ins; the chart passes the host paths of the kubelet file and drop-in directory as `--kubelet-config-host-path` and `--kubelet-config-dir-host-path`. A guide to the `ergon-tune` checks in the book, in the order to tune a node before the plugin goes on it |
-| not done | the publish run, the digests, `--version` on amd64 and arm64 and `helm install` of the pushed chart. EKS was not re-run for 0.1.6, so the EKS lane above still describes 0.1.2 |
-
-After the publish run, replace the 0.1.5 rows above and the README and book status with 0.1.6's digests, run
-and `--version` lines, and delete this section.
 
 ## 1. Code defects
 
@@ -63,7 +49,7 @@ adjustment in, as the runtime does), not on the create request.
 |---|---|---|
 | unit, vet, static amd64+arm64 | `scripts/check.sh --local` | green 2026-10-18 over the whole tree |
 | cgroup kernel lane (real cgroup v2, partition a real kernel will accept) | `scripts/check-cgroup.sh` | green 2026-10-18 over the whole tree |
-| kind e2e, 18 steps | `test/e2e.sh` | green 2026-10-18, `fails: 0` |
+| kind e2e, 22 steps | `test/e2e.sh` | green 2026-12-01 at the merged 0.1.6 candidate, `fails: 0`, on an x86 host with SMT and on Graviton |
 | EKS | a two-node EKS run | **verified** on both nodes of runs `eks-nri-20261025-070515` and `eks-nri-20261025-082023` ([`lab/results/`](lab/results/)): NRI socket (`ergon_shared_cpus_nri_connected 1`), nodeadm TOML merge (`containerd config dump` shows `default_validator enable = true`), kubelet drop-in merge (`--config-dir` on the kubelet; `ergon_shared_cpus_contract_ok 1` on node b, and on node a, where it was 0, a node-contract warning naming only the late ENI's IRQs, which the plugin checks only after the merged kubelet config passes), `/opt/ergon/bin/ergon-cpus` installed, `system-node-critical` Running in `ergon-system`, device plugin registered, `ergon-quiet-cpus.service` active with `--check` rc 0 |
 | AKS | — | not supported (no NRI enablement, no `reservedSystemCPUs`) |
 | CRI-O | — | not supported; use its own `shared_cpuset` |

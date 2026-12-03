@@ -58,7 +58,7 @@ cargo test --manifest-path samples/cluster-ha-orderbook/Cargo.toml \
   --lib --test ha_offline_pipeline
 
 # Full harness (needs Java)
-just build-aeron-jars
+just fetch-aeron-jars
 cargo test --manifest-path samples/cluster-ha-orderbook/Cargo.toml \
   --features test-harness
 ```

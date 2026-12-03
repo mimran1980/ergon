@@ -23,6 +23,15 @@ venue schema.”
 
 - An enum's null is its own `nullValue`, else its `encodingType` typedef's,
   else the primitive default (sbe-tool's `EnumType` precedence).
+- A composite member is optional when its enum, or the enum's `encodingType`
+  typedef, is `presence="optional"` (sbe-tool 1.42; 1.41 treats it as
+  required). The null image of an optional composite field writes the enum's
+  null there.
+- ergon takes a message or group field's presence from the field, not from its
+  enum: an enum field with no `presence` of its own is required even when the
+  `<enum>` is `presence="optional"`. sbe-tool differs: when the field has none,
+  it falls back to the enum's own presence (not the typedef's). ergon does not
+  do that yet.
 - An optional float or double is `None` when it holds the schema null: any NaN
   for a NaN null, otherwise `==` the null value, as sbe-tool's Rust decoder
   compares.

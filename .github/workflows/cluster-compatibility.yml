@@ -21,8 +21,8 @@ on:
       - 'cluster-test-harness/**'
       - 'justfile'
       - 'just/aeron.just'
-      - '.gitmodules'
-      - 'aeron'
+      - '.upstream-pins'
+      - 'scripts/fetch-aeron-jars.sh'
       - '.github/workflows/cluster-compatibility.yml'
   pull_request:
     branches: [main]
@@ -38,8 +38,8 @@ on:
       - 'cluster-test-harness/**'
       - 'justfile'
       - 'just/aeron.just'
-      - '.gitmodules'
-      - 'aeron'
+      - '.upstream-pins'
+      - 'scripts/fetch-aeron-jars.sh'
       - '.github/workflows/cluster-compatibility.yml'
 
 jobs:
@@ -49,12 +49,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Java 21, not the 25 the other cluster jobs run: Aeron 1.46.8's
-        # Gradle 8.10 predates Java 25 support, and that release was tested
-        # on 17 and 21 only, so 21 is the newest it supports. The harness
-        # takes java from JAVA_HOME.
+        # Java 21, not the 25 the other cluster jobs run: Aeron 1.46.8 was
+        # tested on 17 and 21 only, so 21 is the newest it supports. The
+        # harness takes java from JAVA_HOME.
         java: ["21"]
         aeron-version: ["1.46.8"]
+
+    # The harness build script fetches this release's jars (its sha256 are in
+    # .upstream-pins) and runs the cluster on them.
+    env:
+      ERGON_AERON_VERSION: ${{ matrix.aeron-version }}
 
     steps:
       - uses: actions/checkout@v4
@@ -74,16 +78,6 @@ jobs:
 
       - name: Install native build dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libclang-dev libbsd-dev uuid-dev
-
-      - name: Check out Aeron ${{ matrix.aeron-version }}
-        run: |
-          cd aeron
-          git fetch --tags
-          git checkout "${{ matrix.aeron-version }}"
-          cd ..
-
-      - name: Build Aeron JARs
-        run: just build-aeron-jars
 
       - name: Multi-node cluster tests
         run: just test-aeron-cluster-harness

@@ -45,6 +45,12 @@ pub const LOG: ActionInfo = ActionInfo {
     aeron_tool: "LogInspector",
     access: Access::Read,
     target: "",
+    tokens: &[],
+    reversible: true,
+    creates: false,
+    deletes: "nothing",
+    frees: "nothing",
+    grows: "nothing",
     about: "one stream's log file as it lies (metadata, term tails, every frame header and its payload), read with no client; also a log file given by path",
 };
 

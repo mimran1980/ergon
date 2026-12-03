@@ -9,6 +9,7 @@ CLAUDE.md
 tmp/
 # Local cargo registry when sandbox/host blocks ~/.cargo (do not commit).
 .cargo-local/
+# A checkout of the former `aeron` submodule may still be there.
 /aeron/
 /simple-binary-encoding/
 

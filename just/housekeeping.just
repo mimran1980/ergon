@@ -16,8 +16,7 @@ clean:
 
 # The source half of `clean`, which `just release` starts with: remove the
 # gitignored sample codegen (and make cargo regenerate it) and reset every
-# submodule to its pinned commit (`git clean -fdx` also removes Aeron jars
-# built from other sources). Cargo target directories are kept.
+# submodule to its pinned commit. Cargo target directories are kept.
 _reset-sources:
     #!/usr/bin/env bash
     set -euo pipefail

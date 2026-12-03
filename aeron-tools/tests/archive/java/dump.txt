@@ -1,0 +1,72 @@
+INFO: mark file exists: archive/archive-mark.dat
+<clock>
+[MarkFileHeader](sbeTemplateId=200|sbeSchemaId=100|sbeSchemaVersion=2|sbeBlockLength=128):version=196864|activityTimestamp=-1|startTimestamp=1796082904908|pid=82185|controlStreamId=10|localControlStreamId=10|eventsStreamId=30|headerLength=8192|errorBufferLength=1048576|archiveId=42|controlChannel=''|localControlChannel='aeron:ipc?term-length=64k'|eventsChannel=''|aeronDirectory='aeron'
+Catalog capacity in bytes: 65536
+
+Dumping up to 9223372036854775807 fragments per recording
+
+
+Recording 0
+  channel: aeron:ipc
+  streamId: 1001
+  stream length: 352
+[RecordingDescriptorHeader](sbeTemplateId=21|sbeSchemaId=101|sbeSchemaVersion=14|sbeBlockLength=32):length=160|state=VALID|checksum=0|reserved=0
+[RecordingDescriptor](sbeTemplateId=22|sbeSchemaId=101|sbeSchemaVersion=14|sbeBlockLength=80):controlSessionId=0|correlationId=0|recordingId=0|startTimestamp=1796082905466|stopTimestamp=1796082905490|startPosition=0|stopPosition=352|initialTermId=697683711|segmentFileLength=65536|termBufferLength=65536|mtuLength=1408|sessionId=1411926094|streamId=1001|strippedChannel='aeron:ipc'|originalChannel='aeron:ipc'|sourceIdentity='aeron:ipc'
+
+Frame at position [0] data at offset [32] with length = 11
+         +-------------------------------------------------+
+         |  0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f |
++--------+-------------------------------------------------+----------------+
+|00000000| 6d 65 73 73 61 67 65 20 30 3a 20                |message 0:      |
++--------+-------------------------------------------------+----------------+
+
+Frame at position [64] data at offset [96] with length = 18
+         +-------------------------------------------------+
+         |  0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f |
++--------+-------------------------------------------------+----------------+
+|00000000| 6d 65 73 73 61 67 65 20 31 3a 20 78 78 78 78 78 |message 1: xxxxx|
+|00000010| 78 78                                           |xx              |
++--------+-------------------------------------------------+----------------+
+
+Frame at position [128] data at offset [160] with length = 25
+         +-------------------------------------------------+
+         |  0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f |
++--------+-------------------------------------------------+----------------+
+|00000000| 6d 65 73 73 61 67 65 20 32 3a 20 78 78 78 78 78 |message 2: xxxxx|
+|00000010| 78 78 78 78 78 78 78 78 78                      |xxxxxxxxx       |
++--------+-------------------------------------------------+----------------+
+
+Frame at position [192] data at offset [224] with length = 32
+         +-------------------------------------------------+
+         |  0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f |
++--------+-------------------------------------------------+----------------+
+|00000000| 6d 65 73 73 61 67 65 20 33 3a 20 78 78 78 78 78 |message 3: xxxxx|
+|00000010| 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 |xxxxxxxxxxxxxxxx|
++--------+-------------------------------------------------+----------------+
+
+Frame at position [256] data at offset [288] with length = 39
+         +-------------------------------------------------+
+         |  0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f |
++--------+-------------------------------------------------+----------------+
+|00000000| 6d 65 73 73 61 67 65 20 34 3a 20 78 78 78 78 78 |message 4: xxxxx|
+|00000010| 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 |xxxxxxxxxxxxxxxx|
+|00000020| 78 78 78 78 78 78 78                            |xxxxxxx         |
++--------+-------------------------------------------------+----------------+
+
+
+Recording 1
+  channel: aeron:ipc
+  streamId: 1002
+  stream length: 3104
+[RecordingDescriptorHeader](sbeTemplateId=21|sbeSchemaId=101|sbeSchemaVersion=14|sbeBlockLength=32):length=160|state=INVALID|checksum=0|reserved=0
+[RecordingDescriptor](sbeTemplateId=22|sbeSchemaId=101|sbeSchemaVersion=14|sbeBlockLength=80):controlSessionId=0|correlationId=0|recordingId=1|startTimestamp=1796082905507|stopTimestamp=1796082905538|startPosition=0|stopPosition=3104|initialTermId=139508526|segmentFileLength=65536|termBufferLength=65536|mtuLength=1408|sessionId=1411926095|streamId=1002|strippedChannel='aeron:ipc'|originalChannel='aeron:ipc'|sourceIdentity='aeron:ipc'
+(recordingId=1) skipping data: INVALID
+
+
+Recording 2
+  channel: aeron:ipc
+  streamId: 1003
+  stream length: 0
+[RecordingDescriptorHeader](sbeTemplateId=21|sbeSchemaId=101|sbeSchemaVersion=14|sbeBlockLength=32):length=160|state=VALID|checksum=0|reserved=0
+[RecordingDescriptor](sbeTemplateId=22|sbeSchemaId=101|sbeSchemaVersion=14|sbeBlockLength=80):controlSessionId=0|correlationId=0|recordingId=2|startTimestamp=1796082905568|stopTimestamp=1796082905588|startPosition=0|stopPosition=0|initialTermId=1952838019|segmentFileLength=65536|termBufferLength=65536|mtuLength=1408|sessionId=1411926096|streamId=1003|strippedChannel='aeron:ipc'|originalChannel='aeron:ipc'|sourceIdentity='aeron:ipc'
+Recording is empty

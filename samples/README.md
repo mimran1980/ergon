@@ -172,7 +172,7 @@ cargo test --manifest-path samples/cluster-ha-orderbook/Cargo.toml \
 Java-backed samples require:
 
 ```sh
-just build-aeron-jars
+just fetch-aeron-jars
 cargo run --manifest-path samples/cluster-tutorial/Cargo.toml
 ```
 

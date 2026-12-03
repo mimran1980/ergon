@@ -6,10 +6,44 @@
 //! [`Snapshot`]s, the [`Monitor`] view state changed only by
 //! [`Monitor::apply`], the key table, the health line, and every tab as a
 //! text table or JSON, the log inspector ([`log`]), the gated write
-//! actions ([`actions`]), embedded mode's own driver and guarded receiver
-//! ([`embedded`], the one exception to "no client") and the history of
-//! what was used ([`history`]). The `ergo-aeron` binary adds a command line (`cli`
-//! feature) and a terminal UI (`tui` feature); neither holds behaviour.
+//! actions ([`actions`]) with their action log ([`action_log`]) and the
+//! terminal UI's confirm flow ([`writer`]), embedded mode's own driver and guarded receiver
+//! ([`embedded`], an exception to "no client"), the archive readers
+//! ([`archive_dir`] reads files; [`archive`]'s read-only control session is
+//! the other exception) and the history of what was used ([`history`]). The
+//! [`interpret`] module says what the Messages tab's values mean. Also here:
+//! the replay of an archive recording back to the tool (`archive::replay`,
+//! with the `archive` feature), the Recordings tab's detection of an archive
+//! from the driver's counters, what each counter means ([`counter_docs`]) and
+//! links to ([`explain`], [`links`]). The
+//! `ergo-aeron` binary adds a command line (`cli` feature) and a terminal UI
+//! (`tui` feature); neither holds behaviour. The colour and icon roles both
+//! draw with are the `style` module, which is presentation, not core, and
+//! needs the `cli` feature.
+//!
+//! # Features
+//!
+//! | Feature | Default | Adds | Needs to build |
+//! |---|---|---|---|
+//! | `cli` | yes | the `ergo-aeron` binary's subcommands | |
+//! | `tui` | yes | the terminal UI (turns on `cli`) | |
+//! | `static` | yes | Aeron's C linked into the binary | `CMake`, a C compiler, libclang |
+//! | `archive` | yes | the archive control reader (`recordings`, `recording`, `replay`, `--control`) | a JDK 17 or newer, and network the first time (Aeron's Gradle) |
+//! | `http` | no | schemas from HTTPS URLs | the platform's TLS library (OpenSSL headers on Linux) |
+//!
+//! Without `static` the Aeron C is still built from source (`CMake`, a C
+//! compiler, libclang) and the program needs `libaeron` on the loader path.
+//! `java-tests` and `test-seams` are for this crate's own tests.
+//! A library user who wants only the core sets `default-features = false` and
+//! adds the features wanted.
+//!
+//! # Writing
+//!
+//! Everything reads, except [`actions::ACTIONS`]. A write needs `--write` and
+//! `--confirm` naming the target instance, and [`actions::gate`] is the only
+//! way to get the [`Approved`] the writing function takes.
+//!
+//! # Example
 //!
 //! ```no_run
 //! use ergo_aeron_tools::{Monitor, Built, Tab, read, default_dir};
@@ -23,24 +57,38 @@
 //! # }
 //! ```
 
+pub mod action_log;
 pub mod actions;
+pub mod archive;
+#[cfg(feature = "cli")]
+mod archive_cli;
+pub mod archive_dir;
 #[cfg(feature = "cli")]
 pub mod cli;
+pub mod counter_docs;
 pub mod embedded;
+pub mod explain;
 pub mod fuzzy;
 pub(crate) mod guard;
 pub mod health;
 pub mod history;
+pub mod interpret;
 pub mod keys;
+pub mod links;
 pub mod log;
 pub mod messages;
 pub mod monitor;
 pub mod snapshot;
 pub mod streams;
+#[cfg(feature = "cli")]
+pub mod style;
 pub mod tables;
 pub mod tap;
 #[cfg(feature = "tui")]
 pub mod tui;
+#[cfg(feature = "tui")]
+mod tui_writer;
+pub mod writer;
 
 pub use actions::{ACTIONS, Access, ActionInfo, Approved, Refusal, gate, require_write};
 pub use health::{Built, Health, Verdict, judge, version_guard};

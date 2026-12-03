@@ -2,39 +2,23 @@ use std::path::{Path, PathBuf};
 
 use ergo_aeron_cluster::ClusterError;
 
-/// Locate a jar in the aeron Gradle build output.
+/// Locate a fetched Aeron jar: `<name_prefix><version>.jar`, such as
+/// `aeron-all-` for the release the harness was built against.
 ///
 /// # Errors
 ///
-/// [`ClusterError::ConnectFailed`] when no matching jar is found.
+/// [`ClusterError::ConnectFailed`] when that jar is not there.
 pub fn try_find_jar(name_prefix: &str) -> Result<PathBuf, ClusterError> {
-    let aeron = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("aeron");
-
-    for dir in &[
-        aeron.join("aeron-all/build/libs"),
-        aeron.join("aeron-cluster/build/libs"),
-        aeron.join("aeron-archive/build/libs"),
-        aeron.join("aeron-samples/build/libs"),
-    ] {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with(name_prefix)
-                    && Path::new(&name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-                    && !name.contains("sources")
-                    && !name.contains("javadoc")
-                {
-                    return Ok(entry.path());
-                }
-            }
-        }
+    let path = Path::new(env!("HARNESS_AERON_JARS_DIR")).join(format!(
+        "{name_prefix}{}.jar",
+        env!("HARNESS_AERON_VERSION")
+    ));
+    if path.is_file() {
+        return Ok(path);
     }
     Err(ClusterError::connect(format!(
-        "jar with prefix '{name_prefix}' not found. Run `just build-aeron-jars` first."
+        "jar {} not found. Run `just fetch-aeron-jars` first.",
+        path.display()
     )))
 }
 

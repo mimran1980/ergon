@@ -3,10 +3,14 @@
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use ergo_aeron_tools::embedded::{IDLE_SLEEP, IDLE_STRATEGY};
 use ergo_aeron_tools::{Snapshot, read};
-use rusteron_media_driver::{AeronDriver, AeronDriverContext, EmbeddedMediaDriver};
+use rusteron_media_driver::{
+    AeronDriver, AeronDriverContext, AeronThreadingMode, EmbeddedMediaDriver,
+};
 
 /// A running driver; stopped and its directory removed on drop.
 pub struct Fixture {
@@ -16,6 +20,20 @@ pub struct Fixture {
 }
 
 pub use ergo_aeron_tools::now_ms;
+
+/// The counters values buffer a test driver maps: Aeron's own default is
+/// 8 MiB, and the driver msyncs the whole `CnC` mapping (four times that,
+/// in the metadata buffer) when it starts: 48 MiB against 11 MiB here.
+/// Ten drivers starting at once put a driver's first cycle at 140 ms (one
+/// alone: 17 ms), past the 100 ms a driver's cycle may take.
+const COUNTERS_BUFFER_LENGTH: usize = 1024 * 1024;
+
+/// One driver starts at a time. A driver's start-up is charged to its
+/// first cycle (the conductor, the sender and the receiver all measure
+/// it), so ten starts at once put every driver's first cycle past the
+/// 100 ms the health test allows. The lock is held for the start only:
+/// the drivers themselves run on, in parallel.
+static START: Mutex<()> = Mutex::new(());
 
 /// Where a test driver's directory goes. On Linux that is memory, `/dev/shm`,
 /// where a real driver keeps its files: on a disk, a busy machine stalled all
@@ -42,6 +60,12 @@ impl Fixture {
         name: &str,
         configure: impl FnOnce(&AeronDriverContext) -> Result<(), Box<dyn std::error::Error>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // One start at a time: the start-up is charged to the driver's first
+        // cycle. A lock poisoned by a test that panicked inside still lets
+        // the next driver start.
+        let _start = START
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = driver_root().join(format!("aeron-tools-{name}-{}", std::process::id()));
         let cdir = CString::new(dir.display().to_string())?;
         let ctx = AeronDriverContext::new()?;
@@ -50,6 +74,16 @@ impl Fixture {
         ctx.set_dir_delete_on_shutdown(true)?;
         ctx.set_term_buffer_sparse_file(true)?;
         ctx.set_ipc_term_buffer_length(64 * 1024)?;
+        // The tool's own embedded driver runs this way (shared threading, a
+        // sleeping idle strategy), so the tests read the kind of driver the
+        // tool starts, and the driver's three agents become one, which
+        // leaves the machine quiet enough for the health test.
+        ctx.set_threading_mode(AeronThreadingMode::Shared)?;
+        // The argument first: setting the strategy loads it with the
+        // argument set at that moment.
+        ctx.set_shared_idle_strategy_init_args(&CString::new(IDLE_SLEEP)?)?;
+        ctx.set_shared_idle_strategy(&CString::new(IDLE_STRATEGY)?)?;
+        ctx.set_counters_buffer_length(COUNTERS_BUFFER_LENGTH)?;
         configure(&ctx)?;
         let driver = AeronDriver::launch_embedded_guard(ctx, false);
         let fixture = Self {

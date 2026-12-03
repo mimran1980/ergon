@@ -16,19 +16,23 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Sparkline, Table, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::health::Verdict;
+use crate::archive::replay::{REPLAY_TAIL, ReplayFrom, Wanted};
 use crate::history::{Entry, History, Kind};
 use crate::keys::{KEYS, Key};
 use crate::monitor::{Action, Monitor, Preview, Screen};
 use crate::snapshot::{now_ms, read};
+use crate::style::{Icon, Look, Role, cell_role, row_look, verdict_look};
 use crate::tables::{TABS, Tab, clean};
 use crate::tap::{Feed, Start, Tap};
+use crate::writer::{InFlight, View};
 
 /// Where things were drawn, for mouse hit-testing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Regions {
     /// Screen row of the tab bar, and each tab's column range.
     pub tabs: (u16, Vec<(u16, u16)>),
+    /// Each drawn tab's index in [`TABS`] (hidden archive tabs are not drawn).
+    pub tab_ids: Vec<usize>,
     /// Screen row of the table header, and each column's range.
     pub header: (u16, Vec<(u16, u16)>),
     /// The table body: first screen row and number of rows.
@@ -59,6 +63,7 @@ impl Regions {
                         .1
                         .iter()
                         .position(|&r| inside(m.column, r))
+                        .and_then(|at| self.tab_ids.get(at).copied())
                         .map(Action::SelectTab);
                 }
                 if m.row == self.header.0 {
@@ -108,15 +113,8 @@ pub fn key(e: &KeyEvent) -> Option<Key> {
     })
 }
 
-const fn verdict_style(v: Verdict) -> Style {
-    match v {
-        Verdict::Ok => Style::new().fg(Color::Green),
-        Verdict::Warn => Style::new().fg(Color::Yellow),
-        Verdict::Alarm => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-    }
-}
-
-fn cell(text: &str, hits: Option<&Vec<usize>>) -> Line<'static> {
+/// One cell: its characters in `base`, the filter's matches in bold yellow.
+fn cell(text: &str, hits: Option<&Vec<usize>>, base: Style) -> Line<'static> {
     let hit = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
     Line::from(
         clean(text)
@@ -126,7 +124,7 @@ fn cell(text: &str, hits: Option<&Vec<usize>>) -> Line<'static> {
                 let style = if hits.is_some_and(|h| h.contains(&i)) {
                     hit
                 } else {
-                    Style::new()
+                    base
                 };
                 Span::styled(c.to_string(), style)
             })
@@ -213,27 +211,35 @@ fn preview(frame: &mut Frame<'_>, area: Rect, p: &Preview) {
 }
 
 /// The pane right of the list: the row's detail, or a message's preview.
-fn side(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
+fn side(frame: &mut Frame<'_>, area: Rect, screen: &Screen, look: Look) {
     if let Some(p) = &screen.preview {
         preview(frame, area, p);
     } else if let Some(pairs) = &screen.detail {
         let text: Vec<Line<'_>> = pairs
             .iter()
-            .map(|(k, v)| Line::from(format!("{k}: {}", clean(v))))
+            .map(|(k, v)| {
+                Line::from(vec![
+                    Span::styled(format!("{k}:"), look.style(Role::Id)),
+                    Span::raw(format!(" {}", clean(v))),
+                ])
+            })
             .collect();
         frame.render_widget(
-            Paragraph::new(text).wrap(Wrap { trim: false }).block(
-                Block::new()
-                    .borders(Borders::LEFT)
-                    .title(" detail (Esc closes) "),
-            ),
+            Paragraph::new(text)
+                .wrap(Wrap { trim: false })
+                .scroll((u16::try_from(screen.detail_scroll).unwrap_or(u16::MAX), 0))
+                .block(
+                    Block::new()
+                        .borders(Borders::LEFT)
+                        .title(" detail (Esc closes) "),
+                ),
             area,
         );
     }
 }
 
 /// The Messages tab's counts per message type (C6), under the list.
-fn type_counts(frame: &mut Frame<'_>, area: Rect, t: &crate::tables::Table) {
+fn type_counts(frame: &mut Frame<'_>, area: Rect, t: &crate::tables::Table, look: Look) {
     let rows = t.rows.iter().map(|r| Row::new(r.iter().map(|c| clean(c))));
     let widths = [
         Constraint::Length(32),
@@ -243,7 +249,7 @@ fn type_counts(frame: &mut Frame<'_>, area: Rect, t: &crate::tables::Table) {
     ];
     frame.render_widget(
         Table::new(rows, widths)
-            .header(Row::new(t.columns.clone()).style(Style::new().add_modifier(Modifier::BOLD)))
+            .header(Row::new(t.columns.clone()).style(look.style(Role::Header)))
             .block(
                 Block::new()
                     .borders(Borders::TOP)
@@ -253,29 +259,117 @@ fn type_counts(frame: &mut Frame<'_>, area: Rect, t: &crate::tables::Table) {
     );
 }
 
-/// Draw `screen` into `frame`, returning where things went.
+/// Each drawn tab's index in [`TABS`]: the tabs [`Screen::tabs`] shows.
+fn drawn_tabs(screen: &Screen) -> Vec<usize> {
+    TABS.iter()
+        .enumerate()
+        .filter(|(_, t)| screen.tabs.contains(&t.tab))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The screen's rows: top line, health, tabs, filter, the tab's status line
+/// (Messages and the archive tabs), body, and the sparkline or type counts.
+fn rows(area: Rect, screen: &Screen) -> [Rect; 7] {
+    let types = u16::try_from(screen.types.rows.len().min(4)).unwrap_or(0);
+    let status = matches!(
+        screen.tab,
+        Some(Tab::Messages | Tab::Recordings | Tab::Payload | Tab::ArchiveDir)
+    );
+    let bottom = if !screen.history.is_empty() {
+        3
+    } else if types > 0 {
+        types + 2
+    } else {
+        0
+    };
+    Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(u16::from(status)),
+        Constraint::Min(2),
+        Constraint::Length(bottom),
+    ])
+    .areas(area)
+}
+
+/// Draw `screen` into `frame` in colour with no icon column, returning where
+/// things went: [`draw_with`] for the screen the book shows.
 pub fn draw(frame: &mut Frame<'_>, screen: &Screen) -> Regions {
+    draw_with(
+        frame,
+        screen,
+        &Look {
+            color: true,
+            icons: None,
+        },
+    )
+}
+
+/// The visible rows of the list, each cell in its role, and, with `icons`,
+/// the icon column's lines (a blank for the header first).
+fn list_rows(
+    screen: &Screen,
+    look: Look,
+    visible: u16,
+    icons: bool,
+) -> (Vec<Row<'_>>, Vec<Line<'static>>) {
+    let selected = look.style(Role::Selected);
+    let mut gutter = vec![Line::from("")];
+    let rows = screen
+        .table
+        .rows
+        .iter()
+        .enumerate()
+        .skip(screen.offset)
+        .take(usize::from(visible))
+        .map(|(i, row)| {
+            let hits = screen.hits.get(i);
+            let looked = screen
+                .tab
+                .and_then(|t| row_look(t, &screen.table.columns, row));
+            let r = Row::new(row.iter().enumerate().map(|(c, t)| {
+                let name = screen.table.columns.get(c).copied().unwrap_or("");
+                cell(
+                    t,
+                    hits.and_then(|h| h.get(c)),
+                    look.style(cell_role(name, looked)),
+                )
+            }));
+            if let (Some(set), true) = (look.icons, icons) {
+                let (icon, role) = looked.map_or((None, Role::Plain), |l| (Some(l.icon), l.role));
+                let text = icon.map_or_else(|| " ".repeat(set.width()), |i| set.cell(i));
+                let line = Line::from(Span::styled(text, look.style(role)));
+                gutter.push(if Some(i) == screen.selected {
+                    line.style(selected)
+                } else {
+                    line
+                });
+            }
+            if Some(i) == screen.selected {
+                r.style(selected)
+            } else {
+                r
+            }
+        })
+        .collect();
+    (rows, gutter)
+}
+
+/// Draw `screen` into `frame` dressed by `look`.
+///
+/// Roles are colours, and a tab whose rows carry a status gets an icon column
+/// left of the table, which moves the table right by its width and a space;
+/// [`Regions`] follows.
+pub fn draw_with(frame: &mut Frame<'_>, screen: &Screen, look: &Look) -> Regions {
     let area = frame.area();
     let spark = !screen.history.is_empty();
     let types = u16::try_from(screen.types.rows.len().min(4)).unwrap_or(0);
-    let messages = screen.tab == Some(Tab::Messages);
-    let [top, health, tabs, filter, status, body, bottom] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(u16::from(messages)),
-        Constraint::Min(2),
-        Constraint::Length(if spark {
-            3
-        } else if types > 0 {
-            types + 2
-        } else {
-            0
-        }),
-    ])
-    .areas(area);
-    let ranges = bars(frame, screen, [top, health, tabs, filter]);
+    let [top, health, tabs, filter, status, body, bottom] = rows(area, screen);
+    let messages = status.height > 0;
+    let ranges = bars(frame, screen, *look, [top, health, tabs, filter]);
     if messages {
         frame.render_widget(Paragraph::new(clean(&screen.messages)), status);
     }
@@ -286,7 +380,11 @@ pub fn draw(frame: &mut Frame<'_>, screen: &Screen) -> Regions {
     } else {
         (body, None)
     };
-    let w = widths(screen, list.width);
+    // The icon column, and a space, left of the table.
+    let gutter = u16::try_from(look.gutter(screen.tab)).unwrap_or(0);
+    let shift = if gutter > 0 { gutter + 1 } else { 0 }.min(list.width);
+    let grid = Rect::new(list.x + shift, list.y, list.width - shift, list.height);
+    let w = widths(screen, grid.width);
     let header = screen.table.columns.iter().enumerate().map(|(i, name)| {
         let mark = match screen.sort {
             Some((c, false)) if c == i => " ^",
@@ -295,39 +393,26 @@ pub fn draw(frame: &mut Frame<'_>, screen: &Screen) -> Regions {
         };
         format!("{name}{mark}")
     });
-    let header_ranges = column_ranges(list.x, &w);
+    let header_ranges = column_ranges(grid.x, &w);
     let rows_visible = list.height.saturating_sub(1);
-    let rows = screen
-        .table
-        .rows
-        .iter()
-        .enumerate()
-        .skip(screen.offset)
-        .take(usize::from(rows_visible))
-        .map(|(i, row)| {
-            let hits = screen.hits.get(i);
-            let r = Row::new(
-                row.iter()
-                    .enumerate()
-                    .map(|(c, t)| cell(t, hits.and_then(|h| h.get(c)))),
-            );
-            if Some(i) == screen.selected {
-                r.style(Style::new().add_modifier(Modifier::REVERSED))
-            } else {
-                r
-            }
-        });
+    let (rows, icons) = list_rows(screen, *look, rows_visible, gutter > 0);
+    if gutter > 0 {
+        frame.render_widget(
+            Paragraph::new(icons),
+            Rect::new(list.x, list.y, gutter, list.height),
+        );
+    }
     frame.render_widget(
         Table::new(rows, w.iter().map(|&x| Constraint::Length(x)))
-            .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
+            .header(Row::new(header).style(look.style(Role::Header)))
             .column_spacing(1),
-        list,
+        grid,
     );
     if let Some(area) = detail {
-        side(frame, area, screen);
+        side(frame, area, screen, *look);
     }
     if types > 0 && !spark {
-        type_counts(frame, bottom, &screen.types);
+        type_counts(frame, bottom, &screen.types, *look);
     }
     if spark {
         frame.render_widget(
@@ -347,12 +432,28 @@ pub fn draw(frame: &mut Frame<'_>, screen: &Screen) -> Regions {
     if let Some(p) = &screen.picker {
         picker(frame, area, p);
     }
+    if let Some(view) = &screen.writer {
+        // Below the tab bar and filter line, so `[WRITE]` stays in sight.
+        let below = Rect::new(
+            area.x,
+            body.y,
+            area.width,
+            area.bottom().saturating_sub(body.y),
+        );
+        crate::tui_writer::draw(frame, below, view, *look);
+    }
     Regions {
         tabs: (tabs.y, ranges),
+        tab_ids: drawn_tabs(screen),
         header: (list.y, header_ranges),
         body: (list.y + 1, rows_visible),
         list: (list.x, list.x.saturating_add(list.width)),
-        modal: screen.help || screen.picker.is_some(),
+        modal: screen.help
+            || screen.picker.is_some()
+            || matches!(
+                screen.writer,
+                Some(View::Menu { .. } | View::Confirm { .. })
+            ),
     }
 }
 
@@ -372,7 +473,7 @@ fn picker(frame: &mut Frame<'_>, area: Rect, p: &crate::monitor::Picker) {
             if c > 0 {
                 spans.push(Span::raw("  "));
             }
-            spans.extend(cell(text, hits.and_then(|h| h.get(c))).spans);
+            spans.extend(cell(text, hits.and_then(|h| h.get(c)), Style::new()).spans);
         }
         let line = Line::from(spans);
         lines.push(if i == p.selected {
@@ -406,23 +507,44 @@ fn picker(frame: &mut Frame<'_>, area: Rect, p: &crate::monitor::Picker) {
 fn bars(
     frame: &mut Frame<'_>,
     screen: &Screen,
+    look: Look,
     [top, health, tabs, filter]: [Rect; 4],
 ) -> Vec<(u16, u16)> {
-    let paused = if screen.paused { "  [PAUSED]" } else { "" };
-    let receiver = if screen.mode.receiver() {
-        "  [LIVE RECEIVER]"
-    } else {
-        ""
+    // A mark's text, with its icon in front when icons are on.
+    let mark = |icon: Icon, text: &str| {
+        look.icons.map_or_else(
+            || format!("  {text}"),
+            |set| format!("  {} {text}", set.cell(icon).trim_end()),
+        )
     };
-    frame.render_widget(
-        // The read-only, receiver and paused marks first, so a narrow
-        // terminal keeps them.
-        Paragraph::new(format!(
-            "ergo-aeron  [READ ONLY]{receiver}{paused}  {}",
-            clean(&screen.status)
-        )),
-        top,
-    );
+    let mut head = vec![
+        Span::styled("ergo-aeron", look.style(Role::Header)),
+        Span::raw("  "),
+        if screen.write {
+            Span::styled("[WRITE]", look.style(Role::Warn))
+        } else {
+            Span::styled("[READ ONLY]", look.style(Role::Ok))
+        },
+    ];
+    // The read-only, receiver and paused marks first, so a narrow
+    // terminal keeps them.
+    if screen.mode.receiver() {
+        head.push(Span::styled(
+            mark(Icon::Live, "[LIVE RECEIVER]"),
+            look.style(Role::Warn),
+        ));
+    }
+    if screen.paused {
+        head.push(Span::styled(
+            mark(Icon::Paused, "[PAUSED]"),
+            look.style(Role::Warn),
+        ));
+    }
+    head.push(Span::styled(
+        format!("  {}", clean(&screen.status)),
+        look.style(Role::Dim),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(head)), top);
     let first = screen.health.reasons.first().map_or("", String::as_str);
     let others = screen.health.reasons.len().saturating_sub(1);
     let tail = if others > 0 {
@@ -430,24 +552,27 @@ fn bars(
     } else {
         String::new()
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                screen.health.verdict.to_string(),
-                verdict_style(screen.health.verdict),
-            ),
-            Span::raw(format!("  {}{tail}", clean(first))),
-        ])),
-        health,
-    );
+    let (role, icon) = verdict_look(screen.health.verdict);
+    let mut verdict = look.style(role);
+    if role == Role::Error {
+        verdict = verdict.add_modifier(Modifier::BOLD);
+    }
+    let mut line = Vec::new();
+    if let Some(set) = look.icons {
+        line.push(Span::styled(set.cell(icon), verdict));
+        line.push(Span::raw(" "));
+    }
+    line.push(Span::styled(screen.health.verdict.to_string(), verdict));
+    line.push(Span::raw(format!("  {}{tail}", clean(first))));
+    frame.render_widget(Paragraph::new(Line::from(line)), health);
     let mut spans = Vec::new();
     let mut ranges = Vec::new();
     let mut x = tabs.x;
-    for info in &TABS {
+    for info in TABS.iter().filter(|t| screen.tabs.contains(&t.tab)) {
         let title = format!(" {} ", info.title);
         let width = u16::try_from(title.chars().count()).unwrap_or(0);
         let style = if Some(info.tab) == screen.tab {
-            Style::new().add_modifier(Modifier::REVERSED)
+            look.style(Role::Selected)
         } else {
             Style::new()
         };
@@ -457,15 +582,26 @@ fn bars(
         spans.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs);
-    let filter_text = match (&screen.preview, screen.editing) {
-        (Some(p), true) => format!("preview /{}_", clean(&p.query)),
-        (None, true) => format!("/{}_", clean(&screen.filter)),
-        _ if screen.filter.is_empty() => {
-            "? help   / filter   Space pause   m mark   s sort   q quit".into()
-        }
-        _ => format!("/{}   (Esc clears)", clean(&screen.filter)),
+    let (filter_text, filter_style) = match (&screen.preview, screen.editing) {
+        _ if screen.prompt.is_some() => (
+            format!(
+                "control channel: {}_   (Enter connects, Esc cancels)",
+                screen.prompt.as_deref().unwrap_or_default()
+            ),
+            Style::new(),
+        ),
+        (Some(p), true) => (format!("preview /{}_", clean(&p.query)), Style::new()),
+        (None, true) => (format!("/{}_", clean(&screen.filter)), Style::new()),
+        _ if screen.filter.is_empty() => (
+            "? help   / filter   Space pause   m mark   s sort   q quit".into(),
+            look.style(Role::Dim),
+        ),
+        _ => (
+            format!("/{}   (Esc clears)", clean(&screen.filter)),
+            Style::new(),
+        ),
     };
-    frame.render_widget(Paragraph::new(filter_text), filter);
+    frame.render_widget(Paragraph::new(filter_text).style(filter_style), filter);
     ranges
 }
 
@@ -581,6 +717,13 @@ pub struct Session<'a> {
     pub schemas: Vec<String>,
     /// Where opened streams, channels and schemas are remembered.
     pub history: &'a mut History,
+    /// The Recordings tab's archive (`--control`), reached through the
+    /// `embedded` driver when there is one, else through `dir`'s.
+    pub control: Option<crate::archive::Control>,
+    /// The Archive dir tab's directory (`--archive-dir`).
+    pub archive_dir: Option<&'a Path>,
+    /// Colours and icons.
+    pub look: Look,
 }
 
 /// Run the terminal UI until the user quits (or the process is
@@ -591,10 +734,15 @@ pub struct Session<'a> {
 /// A terminal I/O error.
 pub fn run(session: Session<'_>, monitor: Monitor) -> io::Result<()> {
     let mut terminal = ratatui::init();
+    let mut writes = InFlight::default();
     let result = execute!(io::stdout(), EnableMouseCapture)
-        .and_then(|()| event_loop(&mut terminal, session, monitor));
+        .and_then(|()| event_loop(&mut terminal, session, monitor, &mut writes));
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
+    // A write still waiting when the screen closed: say how it ended.
+    if let Some(line) = writes.finish() {
+        crate::cli::report(line);
+    }
     result
 }
 
@@ -685,19 +833,138 @@ fn load(s: &mut Session<'_>, monitor: &mut Monitor, more: &[String]) {
     }
 }
 
+/// The archive tabs' readers. They run on threads of their own: a slow archive
+/// never stalls the screen.
+fn archive_feed(s: &Session<'_>) -> crate::archive::ArchiveFeed {
+    // Through the tool's own driver when there is one (spec 8.7).
+    let via = s.embedded.unwrap_or(s.dir);
+    crate::archive::ArchiveFeed::start(via, s.control.clone(), s.archive_dir, s.interval)
+}
+
+/// Remember `control` and read the archive tabs again through it.
+fn connect(s: &mut Session<'_>, control: crate::archive::Control) -> crate::archive::ArchiveFeed {
+    s.history.remember(Entry {
+        kind: Kind::Control,
+        value: control.channel.clone(),
+        stream: Some(control.stream_id),
+        schemas: Vec::new(),
+        at_ms: now_ms(),
+    });
+    s.history.save();
+    s.control = Some(control);
+    archive_feed(s)
+}
+
+/// Replay recording `id` onto the Payload tab: its tail, then live while it
+/// records.
+fn open_replay(s: &Session<'_>, monitor: &mut Monitor, id: i64) -> Option<Feed> {
+    let control = s.control.clone()?;
+    // shortcut: up to a whole term plus REPLAY_TAIL is replayed and decoded on
+    // the screen thread, a few MiB a frame; with large terms that takes many
+    // frames, so decode off the screen thread if it is too slow.
+    let wanted = Wanted {
+        from: ReplayFrom::Tail(REPLAY_TAIL),
+        length: None,
+        follow: true,
+    };
+    // Through the tool's own driver when there is one, as the listing goes.
+    let feed = Feed::replay(s.embedded.unwrap_or(s.dir), control, id, wanted);
+    monitor.replaying(format!(
+        "{} (the last {} MiB and its term, then live)",
+        feed.label(),
+        REPLAY_TAIL >> 20
+    ));
+    Some(feed)
+}
+
+/// What `feed` read since the last frame, as one batch (the list is rebuilt
+/// once, not per batch), and why it stopped, if it did.
+fn drain(feed: &Feed) -> (crate::tap::Batch, Option<String>) {
+    let mut all = crate::tap::Batch::default();
+    let mut stopped = None;
+    for got in feed.drain() {
+        match got {
+            Ok(b) => {
+                all.messages.extend(b.messages);
+                all.skipped += b.skipped;
+                all.broken += b.broken;
+                all.dropped += b.dropped;
+                all.left.extend(b.left);
+            }
+            Err(e) => stopped = Some(e.to_string()),
+        }
+    }
+    (all, stopped)
+}
+
+/// Act on the history picker's entry: load its schemas, open its stream.
+fn picked(
+    s: &mut Session<'_>,
+    monitor: &mut Monitor,
+    feed: &mut Option<Feed>,
+    e: crate::history::Entry,
+) {
+    match e.kind {
+        Kind::Schema => load(s, monitor, &[e.value]),
+        Kind::Stream | Kind::Channel => {
+            load(s, monitor, &e.schemas);
+            let stream = e.stream.unwrap_or_default();
+            let what = if e.kind == Kind::Stream {
+                Open::Stream(stream, None)
+            } else {
+                Open::Channel {
+                    uri: e.value,
+                    stream,
+                    session: None,
+                }
+            };
+            drop(feed.take());
+            *feed = open(s, monitor, &what);
+        }
+        Kind::AeronDir | Kind::ArchiveDir | Kind::Control => {}
+    }
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     mut s: Session<'_>,
     mut monitor: Monitor,
+    writes: &mut InFlight,
 ) -> io::Result<()> {
     let mut next_read = Instant::now();
     let mut regions = Regions::default();
     let start = s.open.take();
     let mut feed = start.and_then(|what| open(&mut s, &mut monitor, &what));
+    let mut archive = (s.control.is_some() || s.archive_dir.is_some()).then(|| archive_feed(&s));
+    let mut replay: Option<Feed> = None;
     while !monitor.quit() && !crate::embedded::interrupted() {
         if Instant::now() >= next_read {
             monitor.poll(s.dir);
             next_read = Instant::now() + s.interval;
+        }
+        // The key on an archive seen in the counters: the only way a session
+        // starts without `--control`. Before the drain, so that no row of the
+        // old session is taken after the monitor dropped them.
+        if let Some(control) = monitor.take_connect_request() {
+            // A replay from the session before goes with it.
+            replay = None;
+            archive = Some(connect(&mut s, control));
+        }
+        for (tab, table, status) in archive.iter().flat_map(crate::archive::ArchiveFeed::drain) {
+            monitor.take_archive(tab, table, status);
+        }
+        if let Some(id) = monitor.take_replay_request() {
+            drop(replay.take());
+            replay = open_replay(&s, &mut monitor, id);
+        }
+        if let Some((all, stopped)) = replay.as_ref().map(drain) {
+            if !all.is_empty() {
+                monitor.take_replay(all, now_ms());
+            }
+            if let Some(why) = stopped {
+                monitor.replay_failed(why);
+                replay = None;
+            }
         }
         if let Some((n, session)) = monitor.take_tap_request() {
             // The old reader thread stops when its feed drops.
@@ -705,58 +972,28 @@ fn event_loop(
             feed = open(&mut s, &mut monitor, &Open::Stream(n, Some(session)));
         }
         if let Some(e) = monitor.take_pick() {
-            match e.kind {
-                Kind::Schema => load(&mut s, &mut monitor, &[e.value]),
-                Kind::Stream | Kind::Channel => {
-                    load(&mut s, &mut monitor, &e.schemas);
-                    let stream = e.stream.unwrap_or_default();
-                    let what = if e.kind == Kind::Stream {
-                        Open::Stream(stream, None)
-                    } else {
-                        Open::Channel {
-                            uri: e.value,
-                            stream,
-                            session: None,
-                        }
-                    };
-                    drop(feed.take());
-                    feed = open(&mut s, &mut monitor, &what);
-                }
-                Kind::AeronDir => {}
-            }
+            picked(&mut s, &mut monitor, &mut feed, e);
         }
-        if let Some(f) = &feed {
-            let mut stopped = false;
-            // One take per frame drawn: the list is rebuilt once, not per batch.
-            let mut all = crate::tap::Batch::default();
-            for got in f.drain() {
-                match got {
-                    Ok(b) => {
-                        all.messages.extend(b.messages);
-                        all.skipped += b.skipped;
-                        all.broken += b.broken;
-                        all.dropped += b.dropped;
-                        all.left.extend(b.left);
-                    }
-                    Err(e) => {
-                        monitor.tap_failed(e.to_string());
-                        stopped = true;
-                    }
-                }
-            }
+        if let Some((all, stopped)) = feed.as_ref().map(drain) {
             if !all.is_empty() {
                 monitor.take(all, now_ms());
             }
-            if stopped {
+            if let Some(why) = stopped {
+                monitor.tap_failed(why);
                 feed = None;
             }
         }
+        writes.pump(&mut monitor);
         terminal.draw(|f| {
-            regions = draw(f, &monitor.screen());
+            regions = draw_with(f, &monitor.screen(), &s.look);
         })?;
         monitor.set_page(usize::from(regions.body.1));
-        // A tapped stream is drawn ten times a second, the rest four.
-        let tick = if feed.is_some() { 100 } else { 250 };
+        // Arriving messages are drawn ten times a second, the rest four.
+        let tick = if feed.is_some() || replay.is_some() {
+            100
+        } else {
+            250
+        };
         let wait = next_read
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(tick));

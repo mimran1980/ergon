@@ -7,9 +7,10 @@ mod common;
 use std::sync::Arc;
 
 use common::{BUILT, TestResult, healthy, position};
+use ergo_aeron_tools::interpret::{Interpreter, builtin::enum_name};
 use ergo_aeron_tools::messages::RING;
 use ergo_aeron_tools::tap::{Batch, Captured};
-use ergo_aeron_tools::{Action, KEYS, Key, Monitor, TABS, Tab};
+use ergo_aeron_tools::{Action, KEYS, Key, Monitor, TABS, Tab, messages};
 use ergo_sbe_inspect::Catalogue;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
@@ -374,5 +375,176 @@ fn with_no_schema_messages_are_shown_as_bytes() -> TestResult {
     m.apply(Action::Open);
     let p = m.screen().preview.ok_or("open")?;
     assert_eq!(p.lines.last().map(String::as_str), Some("de ad be ef"));
+    Ok(())
+}
+
+/// The catalogue of the trade schema: a timestamp, a price and a side.
+fn trade_catalogue() -> Result<Catalogue, Box<dyn std::error::Error>> {
+    Ok(Catalogue::builder()
+        .path(format!("{ROOT}/tests/fixtures/interpret.xml"))?
+        .build()?)
+}
+
+/// A monitor on the Messages tab, with the trade schema.
+fn trade_monitor() -> Result<Monitor, Box<dyn std::error::Error>> {
+    let mut m = Monitor::new(BUILT).with_schemas(Arc::new(trade_catalogue()?));
+    m.tapped("stream 1001 session 7 aeron:ipc (publication)".into());
+    on_messages(&mut m);
+    Ok(m)
+}
+
+/// One trade: a timestamp in nanoseconds, a price and a side.
+fn trade() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&17u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&42u16.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&1_764_547_200_000_000_000i64.to_le_bytes());
+    bytes.extend_from_slice(&123_450_000_000i64.to_le_bytes());
+    bytes.push(1);
+    bytes
+}
+
+const fn captured(bytes: Vec<u8>) -> Captured {
+    Captured {
+        position: 0,
+        session_id: 7,
+        stream_id: 1001,
+        bytes,
+    }
+}
+
+#[test]
+fn a_decoded_message_shows_what_its_values_mean() -> TestResult {
+    let catalogue = trade_catalogue()?;
+    let interpreter = Interpreter::builder()
+        .convert_type("Side", enum_name())
+        .build();
+    let d = messages::decode_with(
+        Some(&catalogue),
+        Some(&interpreter),
+        captured(trade()),
+        1_000,
+    );
+
+    // The table's decoded column: the raw value, then what it means.
+    let row = messages::row(&d);
+    assert!(
+        row[5].contains("ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)"),
+        "{}",
+        row[5]
+    );
+    assert!(
+        row[5].contains("value: 123450000000 -> 1234.5 (1e-8, schema)"),
+        "{}",
+        row[5]
+    );
+    assert!(row[5].contains("side: 1 -> BUY (converter)"), "{}", row[5]);
+
+    // The JSON: the raw value and what it means.
+    let json = messages::json(Some(&catalogue), &d);
+    let meanings = &json["interpreted"];
+    assert_eq!(meanings["ts"]["raw"], 1_764_547_200_000_000_000i64);
+    assert_eq!(
+        meanings["ts"]["interpreted"]["value"],
+        "2025-12-01 00:00:00.000000000 UTC"
+    );
+    assert_eq!(meanings["ts"]["interpreted"]["kind"], "timestamp");
+    assert_eq!(meanings["ts"]["interpreted"]["how"], "name");
+    assert_eq!(meanings["ts"]["interpreted"]["unit"], "ns");
+    assert_eq!(meanings["price.value"]["raw"], 123_450_000_000i64);
+    assert_eq!(meanings["price.value"]["interpreted"]["value"], "1234.5");
+    assert_eq!(meanings["price.value"]["interpreted"]["how"], "schema");
+    assert_eq!(meanings["side"]["raw"], 1);
+    assert_eq!(meanings["side"]["interpreted"]["value"], "BUY");
+    Ok(())
+}
+
+#[test]
+fn the_interpret_key_shows_what_the_values_mean() -> TestResult {
+    let mut m = trade_monitor()?;
+    m.take(batch(&[trade()], 0), 1_000);
+    let before = m.screen().table.rows[0][5].clone();
+    assert!(
+        !before.contains("->"),
+        "the values are as they are on the wire: {before}"
+    );
+
+    // The key turns the meanings on: the raw value first, what it means next
+    // to it, and a guess marked with a question mark.
+    m.key(Key::Char('i'));
+    let after = m.screen().table.rows[0][5].clone();
+    assert!(
+        after.contains("ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)"),
+        "{after}"
+    );
+    assert!(
+        after.contains("value: 123450000000 -> 1234.5 (1e-8, schema)"),
+        "{after}"
+    );
+
+    // The preview says how each value was derived.
+    m.apply(Action::Open);
+    let p = m.screen().preview.ok_or("open")?;
+    assert!(
+        p.lines.iter().any(|l| l
+            .contains("ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)")),
+        "{:?}",
+        p.lines
+    );
+    assert!(
+        p.lines
+            .iter()
+            .any(|l| l.contains("value: 123450000000 -> 1234.5 (1e-8, schema)")),
+        "{:?}",
+        p.lines
+    );
+
+    // And off again: the reading is the one it was.
+    m.key(Key::Char('i'));
+    assert_eq!(m.screen().table.rows[0][5], before);
+    Ok(())
+}
+
+#[test]
+fn the_interpreter_the_run_was_given_shows_the_meanings_from_the_start() -> TestResult {
+    let mut m = Monitor::new(BUILT).with_schemas(Arc::new(trade_catalogue()?));
+    m = m.with_interpreter(Arc::new(Interpreter::standard()));
+    m.tapped("stream 1001 session 7 aeron:ipc (publication)".into());
+    on_messages(&mut m);
+    m.take(batch(&[trade()], 0), 1_000);
+    let row = m.screen().table.rows[0][5].clone();
+    assert!(
+        row.contains("ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)"),
+        "{row}"
+    );
+    // The status line says the meanings are shown.
+    assert!(
+        m.screen().messages.contains("interpret"),
+        "{}",
+        m.screen().messages
+    );
+    Ok(())
+}
+
+#[test]
+fn with_no_interpreter_the_reading_is_the_one_it_was() -> TestResult {
+    let catalogue = trade_catalogue()?;
+    let plain = messages::decode(Some(&catalogue), captured(trade()), 1_000);
+    assert!(
+        plain.line.contains("ts: 1764547200000000000,"),
+        "{}",
+        plain.line
+    );
+    assert!(
+        plain.line.contains("value: 123450000000 }"),
+        "{}",
+        plain.line
+    );
+    assert!(plain.interpreted.is_empty());
+    // The JSON carries no interpretation either.
+    let json = messages::json(Some(&catalogue), &plain);
+    assert_eq!(json["interpreted"], serde_json::json!({}));
     Ok(())
 }

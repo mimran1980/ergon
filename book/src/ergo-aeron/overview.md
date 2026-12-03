@@ -5,36 +5,51 @@ rate, one row per stream with every position and which subscriber holds the
 publisher back, the error log, the loss report, the driver's own metadata,
 and one stream's messages decoded with your SBE schemas. It reads the
 driver's `cnc.dat` and `loss-report.dat` and, for messages, the stream's log
-file. It starts no
+file. For these tabs it starts no
 Aeron client and adds no subscription, so the driver and its publishers
-cannot tell it is there. That is attached mode, the default; with
+cannot tell it is there (the archive tabs' `--control` session is a client:
+[Archive tabs](archive.md)). That is attached mode, the default; with
 `--embedded` it runs a driver of its own and can join a stream named by its
 channel as a guarded receiver instead ([Attached or embedded](modes.md)).
 
-It is the crate `ergo-aeron-tools` (in the repository, not on crates.io yet).
-Run it through Cargo from the repository root:
+## Install
+
+It is the crate `ergo-aeron-tools`. Aeron's C is built from source: the build
+needs CMake, a C compiler and libclang (on Linux also the `uuid` and `libbsd`
+development packages), and, for the archive client's codecs, a JDK 17 or newer
+with network access the first time (Aeron's Gradle).
 
 ```sh
-cargo run -p ergo-aeron-tools --bin ergo-aeron -- --aeron-dir /dev/shm/aeron
+cargo install ergo-aeron-tools
+# No JDK: no `recordings`, `recording`, `replay` or `--control`.
+cargo install ergo-aeron-tools --no-default-features --features cli,tui,static
+# From a checkout of the repository:
+cargo install --path aeron-tools
 ```
 
-The binary has Aeron linked in (feature `static`, on by default, as in every
-crate of the repository: Aeron's C sources are built into a static library, so
-CMake and a C compiler are needed; Java is not), so it runs from wherever it is
-copied. Build it with `--no-default-features --features cli,tui` to find
-`libaeron` by rpath to the build tree instead:
+Without `archive` (`--no-default-features --features cli,tui,static`),
+`recordings`, `recording`, `replay` and `--control` are not there
+([Archive tabs](archive.md)).
+
+Then, where the driver's directory is visible:
 
 ```sh
-cargo build --release -p ergo-aeron-tools
-target/release/ergo-aeron --aeron-dir /dev/shm/aeron
+ergo-aeron --aeron-dir /dev/shm/aeron
 ```
+
+| Feature | Default | Adds |
+|---|---|---|
+| `cli`, `tui` | yes | the subcommands and the terminal UI |
+| `static` | yes | Aeron linked into the binary, so it runs from wherever it is copied. Without it the program needs `libaeron` on the loader path, so keep it for an installed binary |
+| `archive` | yes | the archive control reader ([Archive tabs](archive.md)); the one part that needs a JDK |
+| `http` | no | `--schema https://...` |
 
 With no subcommand on a terminal it opens the screen below. With a
 subcommand it prints and exits, so every tab also works in a pipe
 ([In scripts and pipes](cli.md)). `--aeron-dir` defaults to `AERON_DIR`, then
 to Aeron's own default directory.
 
-To try it without a driver of your own, start the example driver: one IPC
+In a checkout of the repository, to try it without a driver of your own, start the example driver: one IPC
 stream (1001) whose only subscriber never polls, so its publisher sits at its
 limit, one (1002) carrying a car-schema message every 20 ms, and one refused
 endpoint in the error log. Ctrl-C stops it and removes its directory.
@@ -45,7 +60,11 @@ cargo run -p ergo-aeron-tools --bin ergo-aeron -- --aeron-dir target/fixture-aer
     --schema sbe/tests/fixtures/schemas/car.xml
 ```
 
-The Messages tab is [Live messages](messages.md).
+The Messages tab is [Live messages](messages.md). With `--control URI` or
+`--archive-dir DIR` the screen gains an Aeron Archive's tabs, Recordings,
+Payload and Archive dir ([Archive tabs](archive.md)); `--archive-dir` alone
+opens with no driver, and an archive seen in the driver's counters adds the
+Recordings tab by itself.
 
 ## The screen
 
@@ -53,8 +72,9 @@ The Messages tab is [Live messages](messages.md).
 {{#include ../../../aeron-tools/tests/book/screen-streams.txt}}
 ```
 
-The top line says the tool is read-only (and, in embedded mode, `[LIVE
-RECEIVER]`), then the directory, the driver's
+The top line says the tool is read-only, or `[WRITE]` when started with
+`--write` ([the one write action](driver.md#in-the-terminal-ui)) (and, in
+embedded mode, `[LIVE RECEIVER]`), then the directory, the driver's
 pid and the age of its heartbeat. The second line is the health verdict
 (`OK`, `WARN` or `ALARM`) with its first reason; [Driver tabs and Aeron's own
 tools](driver.md#health) lists what it watches. Then the tabs, then the
@@ -83,5 +103,6 @@ older than the mark, which is how to watch a test run from a clean start.
 `Enter` opens the selected row's detail; on the Streams tab it starts with
 the main fields of the stream's log ([log inspector](driver.md#log-inspector)). On the Counters tab a sparkline
 under the list shows the selected counter's change per read. On the Streams
-tab `w` shows the selected stream's messages, and `o` (or `F7`) opens the
+tab `w` shows the selected stream's messages (on the Recordings tab it replays
+the selected recording), and `o` (or `F7`) opens the
 history of streams, channels and schemas used before ([history](modes.md#history)).

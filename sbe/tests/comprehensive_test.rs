@@ -661,6 +661,111 @@ fn float_composite_skips_eq_ord_hash() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// The whole printed form of a message with groups: entries, their order and
+/// their var data.
+#[test]
+fn display_prints_group_entries_as_nested_structures() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+        package="shown" id="1" version="1" byteOrder="littleEndian">
+      <types>
+        <composite name="messageHeader">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="templateId" primitiveType="uint16"/>
+          <type name="schemaId" primitiveType="uint16"/>
+          <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <composite name="varStringEncoding">
+          <type name="length" primitiveType="uint16"/>
+          <type name="varData" primitiveType="uint8" length="0"/>
+        </composite>
+        <enum name="Side" encodingType="uint8">
+          <validValue name="Buy">1</validValue>
+        </enum>
+      </types>
+      <sbe:message name="M" id="1">
+        <field name="id" id="1" type="uint32"/>
+        <group name="rows" id="2" dimensionType="groupSizeEncoding">
+          <field name="qty" id="3" type="uint16"/>
+          <field name="aggr" id="9" type="Side"/>
+          <field name="side" id="8" type="Side" sinceVersion="1"/>
+          <group name="legs" id="4" dimensionType="groupSizeEncoding">
+            <field name="px" id="5" type="uint32"/>
+          </group>
+          <data name="note" id="6" type="varStringEncoding"/>
+        </group>
+        <data name="memo" id="7" type="varStringEncoding"/>
+      </sbe:message>
+    </sbe:messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(xml))?);
+    // `null_as_option` makes the unversioned accessor an `Option` too.
+    let config =
+        GenerationConfig::new("shown").with_null_as_option(ConversionSelector::named_type("Side"));
+    let (modules, _) = Generator::new(config).generate(&schema)?.into_parts();
+    compile_and_run(
+        "shown_entries",
+        &modules[0].source,
+        r##"
+        let mut buf = [0u8; 256];
+        let len = MEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&MFixedFields { id: 7 })
+            .rows(2, |g| {
+                g.add(|mut e| {
+                    e.qty(3).aggr(Side::Buy).side(Side::Buy);
+                    e.legs(1, |l| {
+                        l.add(|mut leg| {
+                            leg.px(5);
+                            Ok(())
+                        })?;
+                        Ok(())
+                    })?
+                    .note(b"hi")
+                })?;
+                g.add(|mut e| {
+                    e.qty(4).aggr(Side::Buy).side(Side::Buy);
+                    e.legs(0, |_| Ok(()))?.note(&[0xFF, 0x00])
+                })?;
+                Ok(())
+            })
+            .unwrap()
+            .memo(b"m")
+            .unwrap()
+            .encoded_length_with_header();
+        let dec = MDecoder::try_from(&buf[..len]).unwrap();
+        assert_eq!(
+            format!("{dec}"),
+            // Entries are structures in wire order: fields, groups, var data.
+            r#"MDecoder { id: 7, rows: [RowsEntryDecoder { qty: 3, aggr: Some(Buy), side: Some(Buy), legs: [RowsLegsEntryDecoder { px: 5 }], note: "hi" }, RowsEntryDecoder { qty: 4, aggr: Some(Buy), side: Some(Buy), legs: [], note: "<2 bytes>" }], memo: "m" }"#
+        );
+        assert_eq!(format!("{dec:?}"), format!("{dec}"));
+        // Pretty printing indents inside entries too.
+        let pretty = format!("{dec:#?}");
+        assert!(pretty.contains("\n            qty: 3,\n"), "{pretty}");
+        assert!(pretty.contains("\n                    px: 5,\n"), "{pretty}");
+
+        let entry = dec.rows().unwrap().next().unwrap().unwrap();
+        let shown = r#"RowsEntryDecoder { qty: 3, aggr: Some(Buy), side: Some(Buy), legs: [RowsLegsEntryDecoder { px: 5 }], note: "hi" }"#;
+        assert_eq!(format!("{entry}"), shown);
+        assert_eq!(format!("{entry:?}"), shown);
+
+        // A frame cut inside the second entry shows why, not a shorter list.
+        // The tail is memo (2 + 1 bytes), then the second note's last byte.
+        let cut = MDecoder::try_from(&buf[..len - 4]).unwrap();
+        let error = cut.rows().unwrap().nth(1).unwrap().unwrap_err();
+        assert_eq!(
+            format!("{cut}"),
+            format!("MDecoder {{ id: 7, rows: [{shown}, {error:?}] }}")
+        );
+        "##,
+    );
+    Ok(())
+}
+
 // ── Display / Debug on invalid / truncated SBE (must not panic) ───────
 // Logging `{}` / `{:?}` on codecs is an ops path. Truncated buffers, trusted
 // wrap with short body, and mid-encode encoders must never panic.

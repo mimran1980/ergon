@@ -1,4 +1,4 @@
-//! `Display` / `Debug` impl codegen for message decoders.
+//! `Display` / `Debug` impl codegen for message and group entry decoders.
 
 use super::conversion_helpers::{
     DECODER_RESERVED, domain_accessor_ident, field_has_conversion_free, find_domain_type,
@@ -6,7 +6,80 @@ use super::conversion_helpers::{
 };
 use super::runtime::{to_pascal_case, to_snake_case};
 use crate::ir::Presence;
-use crate::structured_ir::{FieldType, MessageStructure};
+use crate::structured_ir::{FieldType, MessageGroup, MessageStructure, MessageVarData};
+
+/// `Debug` from `debug_body` (statements adding fields to the `DebugStruct`
+/// `d`), and `Display` delegating to it: `{}` and `{:?}` print the same text,
+/// `{:#?}` indents it.
+pub(crate) fn display_via_debug_impls(
+    decoder_ident: &syn::Ident,
+    debug_body: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let type_name_lit =
+        syn::LitStr::new(&decoder_ident.to_string(), proc_macro2::Span::call_site());
+    quote::quote! {
+        impl<'a> core::fmt::Display for #decoder_ident<'a> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Debug::fmt(self, f)
+            }
+        }
+
+        impl<'a> core::fmt::Debug for #decoder_ident<'a> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                let mut d = f.debug_struct(#type_name_lit);
+                #debug_body
+                d.finish()
+            }
+        }
+    }
+}
+
+/// The groups and then the var data of a message or group entry (wire order):
+/// a group is a list of its entry structures, var data a quoted string.
+///
+/// An entry that fails to decode shows as its error.
+pub(crate) fn tail_debug_stmts(
+    groups: &[MessageGroup],
+    var_data: &[MessageVarData],
+) -> proc_macro2::TokenStream {
+    let mut stmts = proc_macro2::TokenStream::new();
+    for g in groups {
+        let g_ident = syn::Ident::new(&to_snake_case(&g.name), proc_macro2::Span::call_site());
+        let name_lit = syn::LitStr::new(&g.name, proc_macro2::Span::call_site());
+        if g.has_fixed_stride() {
+            stmts.extend(quote::quote! {
+                if let Ok(group) = self.#g_ident() {
+                    d.field(#name_lit, &group.collect::<Vec<_>>());
+                }
+            });
+        } else {
+            // Entries with tails are `Result`s.
+            stmts.extend(quote::quote! {
+                if let Ok(group) = self.#g_ident() {
+                    let entries: Vec<_> = group.collect();
+                    let shown: Vec<_> = entries
+                        .iter()
+                        .map(|e| e.as_ref().map_or_else(|e| e as &dyn core::fmt::Debug, |e| e))
+                        .collect();
+                    d.field(#name_lit, &shown);
+                }
+            });
+        }
+    }
+    for vd in var_data {
+        let vd_ident = syn::Ident::new(&to_snake_case(&vd.name), proc_macro2::Span::call_site());
+        let name_lit = syn::LitStr::new(&vd.name, proc_macro2::Span::call_site());
+        stmts.extend(quote::quote! {
+            if let Ok(data) = self.#vd_ident() {
+                match std::str::from_utf8(data) {
+                    Ok(s) => d.field(#name_lit, &s),
+                    Err(_) => d.field(#name_lit, &format!("<{} bytes>", data.len())),
+                };
+            }
+        });
+    }
+    stmts
+}
 
 /// Generate `Display` (via `Debug`) impls for a message decoder.
 pub(crate) fn generate_decoder_display(
@@ -17,15 +90,7 @@ pub(crate) fn generate_decoder_display(
     let name = to_pascal_case(&msg.name);
     let decoder_ident =
         syn::Ident::new(&format!("{}Decoder", name), proc_macro2::Span::call_site());
-    let type_name_lit =
-        syn::LitStr::new(&format!("{}Decoder", name), proc_macro2::Span::call_site());
-    let mut body = proc_macro2::TokenStream::new();
     let mut debug_body = proc_macro2::TokenStream::new();
-    let display_header = format!("{} {{{{ ", name);
-    body.extend(quote::quote! {
-        write!(f, #display_header)?;
-    });
-    let mut out_idx = 0usize;
     for f in &msg.fields {
         let snake = to_snake_case(&f.name);
         // Domain-converted fields use the fallible domain getter for Display.
@@ -37,7 +102,6 @@ pub(crate) fn generate_decoder_display(
         let f_ident = resolve_field_ident(&snake, &wire_name, DECODER_RESERVED);
         let domain_try = find_domain_type(f, domain_types)
             .map(|_| domain_accessor_ident(&snake, DECODER_RESERVED));
-        let sep = if out_idx == 0 { "" } else { ", " };
         let end_off = f.offset + f.field_type.size();
         let end_off_lit = syn::LitInt::new(&end_off.to_string(), proc_macro2::Span::call_site());
         // Only touch wire when the field's full range is in-buffer: Display must
@@ -51,16 +115,8 @@ pub(crate) fn generate_decoder_display(
                 if f.presence == Presence::Constant || length.is_some() {
                     continue;
                 }
-                let fmt_str = format!("{sep}{snake}: {{:?}}");
                 let name_lit = syn::LitStr::new(&f.name, proc_macro2::Span::call_site());
                 if let Some(try_ident) = &domain_try {
-                    body.extend(quote::quote! {
-                        if #in_bounds {
-                            if let Ok(v) = self.#try_ident() {
-                                write!(f, #fmt_str, v)?;
-                            }
-                        }
-                    });
                     debug_body.extend(quote::quote! {
                         if #in_bounds {
                             if let Ok(v) = self.#try_ident() {
@@ -69,12 +125,6 @@ pub(crate) fn generate_decoder_display(
                         }
                     });
                 } else {
-                    body.extend(quote::quote! {
-                        if #in_bounds {
-                            let v = self.#f_ident();
-                            write!(f, #fmt_str, v)?;
-                        }
-                    });
                     debug_body.extend(quote::quote! {
                         if #in_bounds {
                             let v = self.#f_ident();
@@ -82,26 +132,14 @@ pub(crate) fn generate_decoder_display(
                         }
                     });
                 }
-                out_idx += 1;
             }
-            FieldType::Enum {
-                name: enum_name, ..
-            } => {
+            FieldType::Enum { .. } => {
                 if f.presence == Presence::Constant {
                     continue;
                 }
-                let fmt_str = format!("{sep}{snake}: {enum_name}::{{e:?}}");
                 let name_lit = syn::LitStr::new(&f.name, proc_macro2::Span::call_site());
                 if let Some(try_ident) = &domain_try {
                     // Domain enum (e.g. bool): fallible domain getter; show value only on Ok.
-                    let fmt_dom = format!("{sep}{snake}: {{:?}}");
-                    body.extend(quote::quote! {
-                        if #in_bounds {
-                            if let Ok(v) = self.#try_ident() {
-                                write!(f, #fmt_dom, v)?;
-                            }
-                        }
-                    });
                     debug_body.extend(quote::quote! {
                         if #in_bounds {
                             if let Ok(v) = self.#try_ident() {
@@ -109,27 +147,7 @@ pub(crate) fn generate_decoder_display(
                             }
                         }
                     });
-                } else if f.since_version > 0 {
-                    body.extend(quote::quote! {
-                        if #in_bounds {
-                            if let Some(e) = self.#f_ident() {
-                                write!(f, #fmt_str)?;
-                            }
-                        }
-                    });
-                    debug_body.extend(quote::quote! {
-                        if #in_bounds {
-                            let v = self.#f_ident();
-                            d.field(#name_lit, &v);
-                        }
-                    });
                 } else {
-                    body.extend(quote::quote! {
-                        if #in_bounds {
-                            let e = self.#f_ident();
-                            write!(f, #fmt_str)?;
-                        }
-                    });
                     debug_body.extend(quote::quote! {
                         if #in_bounds {
                             let v = self.#f_ident();
@@ -137,7 +155,6 @@ pub(crate) fn generate_decoder_display(
                         }
                     });
                 }
-                out_idx += 1;
             }
             FieldType::Set { .. } => {
                 // Bitset's own Display is pipe-separated flag names (A|B|C).
@@ -207,102 +224,6 @@ pub(crate) fn generate_decoder_display(
             }
         }
     }
-    for g in &msg.groups {
-        let g_snake = to_snake_case(&g.name);
-        let g_ident = syn::Ident::new(&g_snake, proc_macro2::Span::call_site());
-        let sep = if out_idx == 0 { "" } else { ", " };
-        if g.has_fixed_stride() {
-            let fmt_open = format!("{sep}{g_snake}: [");
-            body.extend(quote::quote! {
-                if let Ok(g) = self.#g_ident() {
-                    write!(f, #fmt_open)?;
-                    for (i, entry) in g.enumerate() {
-                        if i > 0 { write!(f, ", ")?; }
-                        write!(f, "{}", entry)?;
-                    }
-                    write!(f, "]")?;
-                }
-            });
-        } else {
-            let fmt_open = format!("{sep}{g_snake}: [");
-            body.extend(quote::quote! {
-                if let Ok(g) = self.#g_ident() {
-                    write!(f, #fmt_open)?;
-                    for (i, result) in g.enumerate() {
-                        if i > 0 { write!(f, ", ")?; }
-                        match result {
-                            Ok(entry) => write!(f, "{}", entry)?,
-                            Err(_) => write!(f, "{{err}}")?,
-                        }
-                    }
-                    write!(f, "]")?;
-                }
-            });
-        }
-        out_idx += 1;
-        // Debug: format group entries as a Vec<String> via Display.
-        let g_name_lit = syn::LitStr::new(&g.name, proc_macro2::Span::call_site());
-        if g.has_fixed_stride() {
-            debug_body.extend(quote::quote! {
-                if let Ok(_g) = self.#g_ident() {
-                    let entries: Vec<String> = _g.map(|e| format!("{e}")).collect();
-                    d.field(#g_name_lit, &entries);
-                }
-            });
-        } else {
-            debug_body.extend(quote::quote! {
-                if let Ok(_g) = self.#g_ident() {
-                    let entries: Vec<String> = _g.filter_map(|r| r.ok()).map(|e| format!("{e}")).collect();
-                    d.field(#g_name_lit, &entries);
-                }
-            });
-        }
-    }
-    for vd in &msg.var_data {
-        let vd_snake = to_snake_case(&vd.name);
-        let vd_ident = syn::Ident::new(&vd_snake, proc_macro2::Span::call_site());
-        let sep = if out_idx == 0 { "" } else { ", " };
-        let fmt_str = format!("{sep}{vd_snake}: {{}}");
-        let err_fmt = format!("{sep}{vd_snake}: <{{}} bytes>");
-        body.extend(quote::quote! {
-            if let Ok(d) = self.#vd_ident() {
-                match std::str::from_utf8(d) {
-                    Ok(s) => write!(f, #fmt_str, s)?,
-                    Err(_) => write!(f, #err_fmt, d.len())?,
-                }
-            }
-        });
-        let vd_name_lit = syn::LitStr::new(&vd.name, proc_macro2::Span::call_site());
-        debug_body.extend(quote::quote! {
-            if let Ok(_data) = self.#vd_ident() {
-                match std::str::from_utf8(_data) {
-                    Ok(_s) => d.field(#vd_name_lit, &_s),
-                    Err(_) => d.field(#vd_name_lit, &format!("<{} bytes>", _data.len())),
-                };
-            }
-        });
-        out_idx += 1;
-    }
-    body.extend(quote::quote! {
-        write!(f, " }}")
-    });
-    // Structural Debug never reads wire bytes, so it is safe on truncated or invalid buffers.
-    let ts = quote::quote! {
-        impl<'a> core::fmt::Display for #decoder_ident<'a> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                // Display delegates to Debug: one impl, both {} and {:?} work.
-                // {:?} gives debug_struct (compact), {:#?} gives pretty multi-line.
-                core::fmt::Debug::fmt(self, f)
-            }
-        }
-
-        impl<'a> core::fmt::Debug for #decoder_ident<'a> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                let mut d = f.debug_struct(#type_name_lit);
-                #debug_body
-                d.finish()
-            }
-        }
-    };
-    ts
+    debug_body.extend(tail_debug_stmts(&msg.groups, &msg.var_data));
+    display_via_debug_impls(&decoder_ident, &debug_body)
 }

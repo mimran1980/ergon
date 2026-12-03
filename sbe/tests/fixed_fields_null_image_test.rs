@@ -169,6 +169,153 @@ fn nested_optional_composite_null_uses_parent_member_offset()
     Ok(())
 }
 
+/// sbe-tool 1.42: a composite member is optional when its enum, or the enum's
+/// `encodingType` typedef, is `presence="optional"`, and is nulled with the
+/// enum's null.
+#[test]
+fn optional_composite_nulls_members_of_optional_enum_types()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+        package="enumnull" id="42" version="0" byteOrder="bigEndian">
+      <types>
+        <composite name="messageHeader">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="templateId" primitiveType="uint16"/>
+          <type name="schemaId" primitiveType="uint16"/>
+          <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <type name="OptU16" primitiveType="uint16" presence="optional" nullValue="4660"/>
+        <enum name="ByType" encodingType="uint8" presence="optional" nullValue="9">
+          <validValue name="A">0</validValue>
+        </enum>
+        <enum name="ByEncoding" encodingType="OptU16">
+          <validValue name="B">0</validValue>
+        </enum>
+        <enum name="ByDefault" encodingType="uint8" presence="optional">
+          <validValue name="C">0</validValue>
+        </enum>
+        <enum name="Plain" encodingType="uint8">
+          <validValue name="D">0</validValue>
+        </enum>
+        <composite name="Inner">
+          <ref name="kind" type="ByType"/>
+        </composite>
+        <composite name="Holder">
+          <ref name="byType" type="ByType"/>
+          <ref name="byEncoding" type="ByEncoding"/>
+          <ref name="byDefault" type="ByDefault"/>
+          <ref name="plain" type="Plain"/>
+          <ref name="inner" type="Inner"/>
+          <enum name="Inline" encodingType="uint8" presence="optional" nullValue="7">
+            <validValue name="E">0</validValue>
+          </enum>
+        </composite>
+      </types>
+      <sbe:message name="Msg" id="1">
+        <field name="held" id="1" type="Holder" presence="optional"/>
+        <group name="rows" id="2" dimensionType="groupSizeEncoding">
+          <field name="held" id="3" type="Holder" presence="optional"/>
+        </group>
+      </sbe:message>
+    </sbe:messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(schema_xml))?);
+    let modules = Generator::new(GenerationConfig::new("enumnull")).generate(&schema)?;
+    let src = &modules
+        .modules()
+        .next()
+        .ok_or("expected generated module")?
+        .source;
+    compile_and_run(
+        "optional_enum_type_members",
+        src,
+        r#"
+        // byType, byEncoding (BE), byDefault, plain (zeroed only), inner.kind, inline.
+        const NULLS: [u8; 7] = [9, 0x12, 0x34, 255, 0, 9, 7];
+
+        let mut buf = [0xABu8; 64];
+        let _ = MsgEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&MsgFixedFields { held: None });
+        assert_eq!(&buf[8..15], &NULLS, "fixed(None)");
+
+        let mut buf = [0xABu8; 64];
+        MsgEncoder::wrap_and_apply_header(&mut buf, 0).apply_nulls();
+        assert_eq!(&buf[8..15], &NULLS, "apply_nulls");
+
+        // Header 8, root 7, group dimension 4: the entry starts at 19.
+        let mut buf = [0xABu8; 64];
+        let len = MsgEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&MsgFixedFields { held: None })
+            .rows(1, |g| {
+                g.add(|_| Ok(()))?;
+                Ok(())
+            })
+            .unwrap()
+            .encoded_length_with_header();
+        assert_eq!(&buf[19..26], &NULLS, "group entry add()");
+
+        let held = MsgDecoder::try_from(&buf[..len]).unwrap().held_value();
+        assert_eq!(held.by_type(), ByType::NullVal);
+        assert_eq!(held.by_encoding(), ByEncoding::NullVal);
+        assert_eq!(held.by_default(), ByDefault::NullVal);
+        assert_eq!(held.plain(), Plain::D);
+        assert_eq!(held.inner().kind(), ByType::NullVal);
+        assert_eq!(held.inline(), Inline::NullVal);
+        "#,
+    );
+    Ok(())
+}
+
+/// A nested composite may reuse a member name of its parent: each keeps its own
+/// `nullValue`.
+#[test]
+fn optional_composite_member_keeps_its_null_beside_a_nested_namesake()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+        package="namesake" id="42" version="0" byteOrder="littleEndian">
+      <types>
+        <composite name="messageHeader">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="templateId" primitiveType="uint16"/>
+          <type name="schemaId" primitiveType="uint16"/>
+          <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="Outer">
+          <composite name="inner">
+            <type name="x" primitiveType="uint8" presence="optional" nullValue="5"/>
+          </composite>
+          <type name="x" primitiveType="uint8" presence="optional" nullValue="9"/>
+        </composite>
+      </types>
+      <sbe:message name="Msg" id="1">
+        <field name="body" id="1" type="Outer" presence="optional"/>
+      </sbe:message>
+    </sbe:messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(schema_xml))?);
+    let modules = Generator::new(GenerationConfig::new("namesake")).generate(&schema)?;
+    let src = &modules
+        .modules()
+        .next()
+        .ok_or("expected generated module")?
+        .source;
+    compile_and_run(
+        "namesake_null",
+        src,
+        r#"
+        let mut buf = [0xABu8; 64];
+        let _ = MsgEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&MsgFixedFields { body: None });
+        assert_eq!(&buf[8..10], &[5, 9]);
+        "#,
+    );
+    Ok(())
+}
+
 #[test]
 fn tails_require_fields_fixed_phase() -> Result<(), Box<dyn std::error::Error>> {
     let (_, src) = generate(&Paths::example_schema(), "fields_phase_car");

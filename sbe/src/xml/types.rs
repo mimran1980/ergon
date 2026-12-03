@@ -638,6 +638,15 @@ pub(crate) fn parse_enum(
         .get(&encoding_type_name)
         .and_then(|e| e.null_value);
 
+    // sbe-tool 1.42 (`IrGenerator`): an enum is optional when it, or its
+    // encodingType typedef, is. Only composite members read this; a message or
+    // group field takes its presence from the field.
+    let optional = node.grammar_attr("presence") == Some("optional")
+        || registry
+            .encodings
+            .get(&encoding_type_name)
+            .is_some_and(|e| e.presence == Presence::Optional);
+
     let mut enum_tokens = Vec::new();
     let semantic_type = node.grammar_attr("semanticType").map(str::to_string);
     enum_tokens.push(Token {
@@ -646,6 +655,11 @@ pub(crate) fn parse_enum(
         signal: Signal::BeginEnum,
         encoding: Encoding {
             primitive_type: Some(encoding_type),
+            presence: if optional {
+                Presence::Optional
+            } else {
+                Presence::Required
+            },
             since_version,
             deprecated: parse_deprecated_attr(node)?,
             description: collect_description(node),

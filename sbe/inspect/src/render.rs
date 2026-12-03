@@ -7,8 +7,8 @@
 //! first, fields `Display` skips (constants, fixed arrays), and raw values
 //! where `Display` is lossy (an invalid enum, undefined set bits, binary var
 //! data). Its leaf values have the generated text; its containers differ on
-//! purpose: a group entry is `{ .. }` rather than a quoted string, var data is
-//! always a quoted string or `0x` hex, a composite has no type name.
+//! purpose: a composite or group entry has no type name, and var data is a
+//! quoted string or `0x` hex.
 
 use std::fmt::{self, Write};
 
@@ -20,9 +20,30 @@ use crate::reading::{
 #[derive(Clone, Copy, Debug)]
 pub struct Compact<'r, 'a>(&'r Reading<'a>);
 
+/// A function that turns a field into the text shown beside its raw value.
+///
+/// It is given the field's path in the message and the field itself, and
+/// returns the text to show instead of the field's value, or `None` to leave
+/// the value as the `compact` output prints it.
+pub type Interpret<'a> = dyn Fn(&str, &Field<'_>) -> Option<String> + 'a;
+
+/// The `compact` output, with each field's own text beside its raw value.
+#[derive(Clone, Copy)]
+pub struct CompactWith<'r, 'a> {
+    reading: &'r Reading<'a>,
+    interpret: &'r Interpret<'r>,
+}
+
 /// Indented, one field per line, for people.
 #[derive(Clone, Copy, Debug)]
 pub struct Pretty<'r, 'a>(&'r Reading<'a>);
+
+/// The `pretty` output, with each field's own text beside its raw value.
+#[derive(Clone, Copy)]
+pub struct PrettyWith<'r, 'a> {
+    reading: &'r Reading<'a>,
+    interpret: &'r Interpret<'r>,
+}
 
 /// One JSON object per record per line, for other programs.
 #[derive(Clone, Copy, Debug)]
@@ -35,10 +56,34 @@ impl<'a> Reading<'a> {
         Compact(self)
     }
 
+    /// The `compact` output, with each field's own text beside its raw value.
+    #[must_use]
+    pub fn compact_with<'r, 'b>(&'r self, interpret: &'b Interpret<'b>) -> CompactWith<'r, 'a>
+    where
+        'b: 'r,
+    {
+        CompactWith {
+            reading: self,
+            interpret,
+        }
+    }
+
     /// The `pretty` output.
     #[must_use]
     pub const fn pretty(&self) -> Pretty<'_, 'a> {
         Pretty(self)
+    }
+
+    /// The `pretty` output, with each field's own text beside its raw value.
+    #[must_use]
+    pub fn pretty_with<'r, 'b>(&'r self, interpret: &'b Interpret<'b>) -> PrettyWith<'r, 'a>
+    where
+        'b: 'r,
+    {
+        PrettyWith {
+            reading: self,
+            interpret,
+        }
     }
 
     /// The `json` output.
@@ -139,7 +184,37 @@ fn evidence_line<W: Write>(w: &mut W, evidence: &[Evidence]) -> fmt::Result {
 
 impl fmt::Display for Compact<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        compact(f, self.0, "\n")
+        compact(f, self.0, "\n", &Ctx::none())
+    }
+}
+
+impl fmt::Display for CompactWith<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        compact(f, self.reading, "\n", &Ctx::new(self.interpret))
+    }
+}
+
+/// What the compact output needs besides the reading: how to interpret a
+/// field, if the caller has an interpreter.
+#[derive(Clone, Copy, Default)]
+struct Ctx<'a> {
+    interpret: Option<&'a Interpret<'a>>,
+}
+
+impl<'a> Ctx<'a> {
+    const fn none() -> Self {
+        Self { interpret: None }
+    }
+
+    const fn new(interpret: &'a Interpret<'a>) -> Self {
+        Self {
+            interpret: Some(interpret),
+        }
+    }
+
+    /// The text to show instead of the field's value, if the caller has one.
+    fn text(&self, path: &str, field: &Field<'_>) -> Option<String> {
+        self.interpret.and_then(|f| f(path, field))
     }
 }
 
@@ -148,14 +223,14 @@ impl fmt::Display for Compact<'_, '_> {
 pub fn one_line(r: &Reading<'_>) -> String {
     let mut line = String::new();
     // Writing into a `String` cannot fail.
-    let _ = compact(&mut line, r, " | ");
+    let _ = compact(&mut line, r, " | ", &Ctx::none());
     line
 }
 
 /// `sep` separates messages: a newline at top level, ` | ` inside var data.
-fn compact<W: Write>(w: &mut W, r: &Reading<'_>, sep: &str) -> fmt::Result {
+fn compact<W: Write>(w: &mut W, r: &Reading<'_>, sep: &str, ctx: &Ctx<'_>) -> fmt::Result {
     match r {
-        Reading::Message(m) => compact_message(w, m, sep),
+        Reading::Message(m) => compact_message(w, m, sep, ctx),
         Reading::Text(t) => write!(w, "Text {t:?}"),
         Reading::Padding(n) => write!(w, "Padding({n})"),
         Reading::Unknown(u) => {
@@ -164,7 +239,7 @@ fn compact<W: Write>(w: &mut W, r: &Reading<'_>, sep: &str) -> fmt::Result {
             u.limit
                 .map_or(Ok(()), |limit| write!(w, " [{} limit]", limit.as_str()))
         }
-        Reading::Framed(framed) => compact_framed(w, framed, sep),
+        Reading::Framed(framed) => compact_framed(w, framed, sep, ctx),
         Reading::Ambiguous(a) => {
             write!(w, "Ambiguous({}", a.candidates.len())?;
             if a.more > 0 {
@@ -174,19 +249,24 @@ fn compact<W: Write>(w: &mut W, r: &Reading<'_>, sep: &str) -> fmt::Result {
             for c in &a.candidates {
                 w.write_str(sep)?;
                 w.write_str("? ")?;
-                compact(w, c, " | ")?;
+                compact(w, c, " | ", ctx)?;
             }
             Ok(())
         }
     }
 }
 
-fn compact_framed<W: Write>(w: &mut W, framed: &Framed<'_>, sep: &str) -> fmt::Result {
+fn compact_framed<W: Write>(
+    w: &mut W,
+    framed: &Framed<'_>,
+    sep: &str,
+    ctx: &Ctx<'_>,
+) -> fmt::Result {
     for (i, record) in framed.records.iter().enumerate() {
         if i > 0 {
             w.write_str(sep)?;
         }
-        compact(w, &record.reading, sep)?;
+        compact(w, &record.reading, sep, ctx)?;
     }
     if !framed.pending.is_empty() {
         write!(w, "{sep}Pending({}) ", framed.pending.len())?;
@@ -195,22 +275,27 @@ fn compact_framed<W: Write>(w: &mut W, framed: &Framed<'_>, sep: &str) -> fmt::R
     Ok(())
 }
 
-fn compact_message<W: Write>(w: &mut W, m: &Message<'_>, sep: &str) -> fmt::Result {
+fn compact_message<W: Write>(w: &mut W, m: &Message<'_>, sep: &str, ctx: &Ctx<'_>) -> fmt::Result {
     write!(w, "{} ", m.class.as_str())?;
     esc(w, &m.name)?;
     w.write_str(" ")?;
-    compact_fields(w, &m.fields)?;
+    compact_fields(w, &m.fields, "", ctx)?;
     if let Some(t) = m.truncated {
         write!(w, " truncated at {} ({})", t.offset, t.cause.id())?;
     }
     if let Some(trailing) = &m.trailing {
         w.write_str(sep)?;
-        compact(w, trailing, sep)?;
+        compact(w, trailing, sep, ctx)?;
     }
     Ok(())
 }
 
-fn compact_fields<W: Write>(w: &mut W, fields: &[Field<'_>]) -> fmt::Result {
+fn compact_fields<W: Write>(
+    w: &mut W,
+    fields: &[Field<'_>],
+    path: &str,
+    ctx: &Ctx<'_>,
+) -> fmt::Result {
     w.write_str("{ ")?;
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
@@ -218,7 +303,11 @@ fn compact_fields<W: Write>(w: &mut W, fields: &[Field<'_>]) -> fmt::Result {
         }
         esc(w, &field.name)?;
         w.write_str(": ")?;
-        compact_value(w, &field.value)?;
+        let at = format!("{path}{}", field.name);
+        match ctx.text(&at, field) {
+            Some(text) => esc(w, &text)?,
+            None => compact_value(w, &field.value, &at, ctx)?,
+        }
     }
     w.write_str(if fields.is_empty() { "}" } else { " }" })
 }
@@ -254,7 +343,7 @@ fn f64_text(x: f64) -> String {
     )
 }
 
-fn compact_value<W: Write>(w: &mut W, v: &Value<'_>) -> fmt::Result {
+fn compact_value<W: Write>(w: &mut W, v: &Value<'_>, path: &str, ctx: &Ctx<'_>) -> fmt::Result {
     match v {
         Value::Int(x) => write!(w, "{x}"),
         Value::UInt(x) => write!(w, "{x}"),
@@ -272,7 +361,7 @@ fn compact_value<W: Write>(w: &mut W, v: &Value<'_>) -> fmt::Result {
                 if i > 0 {
                     w.write_str(", ")?;
                 }
-                compact_value(w, item)?;
+                compact_value(w, item, path, ctx)?;
             }
             w.write_str("]")
         }
@@ -305,19 +394,19 @@ fn compact_value<W: Write>(w: &mut W, v: &Value<'_>) -> fmt::Result {
             }
             Ok(())
         }
-        Value::Composite(fields) => compact_fields(w, fields),
-        Value::Group(g) => compact_group(w, g),
+        Value::Composite(fields) => compact_fields(w, fields, &format!("{path}."), ctx),
+        Value::Group(g) => compact_group(w, g, path, ctx),
         Value::Data(d) => compact_data(w, d),
     }
 }
 
-fn compact_group<W: Write>(w: &mut W, g: &Group<'_>) -> fmt::Result {
+fn compact_group<W: Write>(w: &mut W, g: &Group<'_>, path: &str, ctx: &Ctx<'_>) -> fmt::Result {
     w.write_str("[")?;
     for (i, entry) in g.entries.iter().enumerate() {
         if i > 0 {
             w.write_str(", ")?;
         }
-        compact_fields(w, entry)?;
+        compact_fields(w, entry, &format!("{path}[{i}]."), ctx)?;
     }
     if g.repeated {
         write!(w, " × {}", g.count)?;
@@ -340,7 +429,9 @@ fn compact_data<W: Write>(w: &mut W, d: &Data<'_>) -> fmt::Result {
         Some(Reading::Text(t)) => write!(w, "{t:?}"),
         Some(r @ (Reading::Message(_) | Reading::Framed(_) | Reading::Ambiguous(_))) => {
             w.write_str("<")?;
-            compact(w, r, " | ")?;
+            // A message inside var data is a reading of its own: it is not
+            // interpreted, so its fields keep the plain compact output.
+            compact(w, r, " | ", &Ctx::none())?;
             w.write_str(">")
         }
         _ => hex(w, &d.bytes),
@@ -351,7 +442,13 @@ fn compact_data<W: Write>(w: &mut W, d: &Data<'_>) -> fmt::Result {
 
 impl fmt::Display for Pretty<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        pretty(f, self.0, 0)
+        pretty(f, self.0, 0, "", &Ctx::none())
+    }
+}
+
+impl fmt::Display for PrettyWith<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        pretty(f, self.reading, 0, "", &Ctx::new(self.interpret))
     }
 }
 
@@ -359,10 +456,16 @@ fn pad<W: Write>(w: &mut W, indent: usize) -> fmt::Result {
     write!(w, "{:indent$}", "")
 }
 
-fn pretty<W: Write>(w: &mut W, r: &Reading<'_>, indent: usize) -> fmt::Result {
+fn pretty<W: Write>(
+    w: &mut W,
+    r: &Reading<'_>,
+    indent: usize,
+    path: &str,
+    ctx: &Ctx<'_>,
+) -> fmt::Result {
     pad(w, indent)?;
     match r {
-        Reading::Message(m) => pretty_message(w, m, indent),
+        Reading::Message(m) => pretty_message(w, m, indent, path, ctx),
         Reading::Text(t) => writeln!(w, "Text, {} bytes: {t:?}", t.len()),
         Reading::Padding(n) => writeln!(w, "Padding, {n} bytes"),
         Reading::Unknown(u) => {
@@ -386,7 +489,7 @@ fn pretty<W: Write>(w: &mut W, r: &Reading<'_>, indent: usize) -> fmt::Result {
                     write!(w, ", {} fragments", rec.fragments)?;
                 }
                 writeln!(w, ":")?;
-                pretty(w, &rec.reading, indent + 2)?;
+                pretty(w, &rec.reading, indent + 2, "", ctx)?;
             }
             if !f.pending.is_empty() {
                 pad(w, indent)?;
@@ -404,14 +507,20 @@ fn pretty<W: Write>(w: &mut W, r: &Reading<'_>, indent: usize) -> fmt::Result {
             for (i, c) in a.candidates.iter().enumerate() {
                 pad(w, indent)?;
                 writeln!(w, "candidate {i}:")?;
-                pretty(w, c, indent + 2)?;
+                pretty(w, c, indent + 2, "", ctx)?;
             }
             Ok(())
         }
     }
 }
 
-fn pretty_message<W: Write>(w: &mut W, m: &Message<'_>, indent: usize) -> fmt::Result {
+fn pretty_message<W: Write>(
+    w: &mut W,
+    m: &Message<'_>,
+    indent: usize,
+    path: &str,
+    ctx: &Ctx<'_>,
+) -> fmt::Result {
     esc(w, &m.name)?;
     write!(
         w,
@@ -432,24 +541,31 @@ fn pretty_message<W: Write>(w: &mut W, m: &Message<'_>, indent: usize) -> fmt::R
     }
     evidence_line(w, &m.evidence)?;
     writeln!(w)?;
-    pretty_fields(w, &m.fields, indent + 2)?;
+    pretty_fields(w, &m.fields, indent + 2, path, ctx)?;
     if let Some(trailing) = &m.trailing {
         pad(w, indent)?;
         writeln!(w, "then:")?;
-        pretty(w, trailing, indent + 2)?;
+        pretty(w, trailing, indent + 2, "", ctx)?;
     }
     Ok(())
 }
 
-fn pretty_fields<W: Write>(w: &mut W, fields: &[Field<'_>], indent: usize) -> fmt::Result {
+fn pretty_fields<W: Write>(
+    w: &mut W,
+    fields: &[Field<'_>],
+    indent: usize,
+    path: &str,
+    ctx: &Ctx<'_>,
+) -> fmt::Result {
     for field in fields {
         pad(w, indent)?;
         esc(w, &field.name)?;
         w.write_str(":")?;
+        let at = format!("{path}{}", field.name);
         match &field.value {
             Value::Composite(members) => {
                 writeln!(w)?;
-                pretty_fields(w, members, indent + 2)?;
+                pretty_fields(w, members, indent + 2, &format!("{at}."), ctx)?;
             }
             Value::Group(g) => {
                 write!(w, " {} entries", g.count)?;
@@ -462,7 +578,7 @@ fn pretty_fields<W: Write>(w: &mut W, fields: &[Field<'_>], indent: usize) -> fm
                 for (i, entry) in g.entries.iter().enumerate() {
                     pad(w, indent + 2)?;
                     writeln!(w, "[{i}]")?;
-                    pretty_fields(w, entry, indent + 4)?;
+                    pretty_fields(w, entry, indent + 4, &format!("{at}[{i}]."), ctx)?;
                 }
             }
             Value::Data(d) => {
@@ -471,7 +587,7 @@ fn pretty_fields<W: Write>(w: &mut W, fields: &[Field<'_>], indent: usize) -> fm
                 ) = d.nested.as_deref()
                 {
                     writeln!(w, " {} bytes", d.bytes.len())?;
-                    pretty(w, r, indent + 2)?;
+                    pretty(w, r, indent + 2, "", &Ctx::none())?;
                 } else {
                     w.write_str(" ")?;
                     compact_data(w, d)?;
@@ -483,7 +599,10 @@ fn pretty_fields<W: Write>(w: &mut W, fields: &[Field<'_>], indent: usize) -> fm
             }
             other => {
                 w.write_str(" ")?;
-                compact_value(w, other)?;
+                match ctx.text(&at, field) {
+                    Some(text) => esc(w, &text)?,
+                    None => compact_value(w, other, &at, ctx)?,
+                }
                 writeln!(w)?;
             }
         }

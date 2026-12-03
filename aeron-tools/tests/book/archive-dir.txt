@@ -1,0 +1,20 @@
+field               value
+catalogue           fixture/archive.catalog
+catalogue version   3.1.0
+catalogue capacity  65536
+next recording id   3
+mark file           fixture/archive-mark.dat
+archive version     3.1.0
+pid                 82185
+archive id          42
+started (UTC)       2026-11-30 23:55:04.908
+activity (UTC)      -
+control              stream 10
+local control       aeron:ipc?term-length=64k stream 10
+events               stream 30
+aeron dir           aeron
+
+           recording  state            stream      session             start pos              stop pos                 bytes  started (UTC)            stopped (UTC)            source                    channel
+                   0  VALID              1001   1411926094                     0                   352                   352  2026-11-30 23:55:05.466  2026-11-30 23:55:05.490  aeron:ipc                 aeron:ipc
+                   1  INVALID            1002   1411926095                     0                  3104                  3104  2026-11-30 23:55:05.507  2026-11-30 23:55:05.538  aeron:ipc                 aeron:ipc
+                   2  VALID              1003   1411926096                     0                     0                     0  2026-11-30 23:55:05.568  2026-11-30 23:55:05.588  aeron:ipc                 aeron:ipc

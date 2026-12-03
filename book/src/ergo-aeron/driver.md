@@ -14,8 +14,9 @@ writes, both from tables in the code:
 All of them read `cnc.dat` in the driver's directory (and `loss-report.dat`
 for Loss), mapped read-only; Messages and `log` also read the stream's log
 file. No client is started (in embedded mode only the tool's own driver gets
-one, [Attached or embedded](modes.md)), and nothing is written unless `driver
-terminate` is given `--write` ([below](#terminate)).
+one, [Attached or embedded](modes.md)), and nothing is written to a driver
+unless the tool is given `--write` and `driver terminate` is confirmed
+([below](#terminate)).
 
 Aeron's C reader trusts the lengths a file carries, and a wrong one crashes
 it, so `ergo-aeron` checks them first. A counter label that does not fit its
@@ -32,7 +33,9 @@ the bad bytes replaced by `U+FFFD`, and warns the same way.
 
 One row per allocated counter: id, type id, value, change per second since the
 previous read, change since the mark, and label. Counters are running totals,
-so the rate and the mark are what show a test's effect.
+so the rate and the mark are what show a test's effect. `Enter` on a row
+explains the counter and links it to its owner, stream, recording and
+siblings ([What each counter means](counters.md)).
 
 ## Streams
 
@@ -111,12 +114,16 @@ columns.
 
 ## Terminate
 
+What each write action changes, from the code's action table:
+
+{{#include ../../../aeron-tools/tests/book/writes.md}}
+
 `ergo-aeron driver terminate` asks the driver to stop, as `DriverTool
 terminate` does: it writes a terminate command into the driver's to-driver
 buffer, so it needs `cnc.dat` writable. It is refused, with exit status 2 and
 nothing sent, unless it is given both `--write` and `--confirm PID@START_MS`,
 the driver's pid and its start time in milliseconds from the `CnC` file, both
-as `ergo-aeron driver --format json` shows them. The start time is there
+as `ergo-aeron driver --format json` shows them (or `--dry-run`, below). The start time is there
 because the pid alone names nothing in a container, where a driver started as
 the entry point is pid 1 in every pod. A bare pid, or `1`, is refused with a
 message that prints the exact token to use. Without `--write` it is refused
@@ -126,6 +133,50 @@ are read again just before the request is written, and a driver that
 restarted in between is not asked. A driver whose heartbeat is already older
 than its liveness timeout is not running: that is refused too, with nothing
 sent.
+
+`--dry-run` prints what would be done, the token that confirms it and the
+command line that does it, then exits 0. It needs no `--write`, and with it
+nothing is ever sent or logged, whatever else is on the command line.
+`--write` without `--confirm` prints the same on standard error and exits 2.
+It is the tool's own prediction from its read: the driver decides.
+
+With `--embedded`, nothing is written to the tool's own driver: `driver
+terminate` is refused, and the terminal UI offers no action, unless
+`--aeron-dir` names another driver's directory.
+
+### The action log
+
+Every write that passes the gate is logged: an intent line before anything is
+sent, a result line after (`done`, `unconfirmed` or `refused`), one JSON
+object per line with the time, the action, its target token and the
+directory. The file is `ergo-aeron/actions.log` under `XDG_STATE_HOME`, else
+`~/.local/state/`, readable by its owner only; `--action-log PATH` moves it,
+and `--no-history` does not turn it off. If the intent line cannot be written
+and synced, the action is refused and nothing is sent. So is a path that is
+not a regular file, is a symbolic link, belongs to another user, gives its
+group or others any access, or already holds something that is not an action
+log: the tool never appends to other data. A new log's directory is synced
+too. A refusal at the
+gate (no `--write`, no or wrong token) is not logged, nor is a dry run. An
+intent line with no result line means the tool was stopped in between: check
+the driver. In a container with a read-only home, point `--action-log` at a
+writable volume.
+
+### In the terminal UI
+
+Start it with `--write` (the top line says `[WRITE]`), open the Driver tab and
+press `a` (or `F2`): the menu lists the tab's write actions. `Enter` shows the
+preview and a box; type the whole token and press `Enter`. Any other text
+keeps the box open and sends nothing; `Esc` cancels. The request runs off the
+screen's thread, and a line at the foot says `waiting`, then `done`, `unknown`
+or `refused` with the log's path (`Esc` clears it). The write is the command
+line's own: the same gate, checks and log. One confirmation sends at most
+once, and one write runs at a time. While it waits, `Esc` and `q` do not quit;
+`Ctrl-C` does. Quitting (or, with `--embedded`, a signal) before the request is
+sent sends nothing and logs `cancelled before sending; nothing was sent`; after
+it, it stops the wait, logs it as unconfirmed and prints the line. Without
+`--embedded` a signal ends the process at once, so a log can be left with an
+intent line and no result line.
 
 One narrow race stays. After that last check, Aeron's own
 `request_driver_termination` opens `cnc.dat` again by path to write the

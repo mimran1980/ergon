@@ -1,0 +1,3 @@
+(recordingId=0) OK
+(recordingId=1) OK (INVALID in the catalogue: Java's verify would mark it VALID)
+(recordingId=2) OK

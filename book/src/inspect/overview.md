@@ -10,8 +10,17 @@ Use it to look at a recording, a capture or a log line without knowing in
 advance which schema, message or framing it uses. For a codec you compile in,
 the generated decoder's `Display` is faster ([Display and Debug](../sbe/recipes/display-debug.md)).
 
-The crate is not on crates.io yet. It lives in the repository at
-[`sbe/inspect`](https://github.com/mimran1980/ergon/tree/main/sbe/inspect).
+It is the crate `ergo-sbe-inspect`
+([`sbe/inspect`](https://github.com/mimran1980/ergon/tree/main/sbe/inspect)):
+
+```toml
+ergo-sbe-inspect = { version = "0.1", default-features = false }  # the library
+```
+
+| Feature | Default | Adds |
+|---|---|---|
+| `cli` | yes | the [`sbe-inspect` filter](filter.md) |
+| `http` | no | schemas from HTTPS URLs |
 
 > AI assistance: like the rest of ergon, this crate was written with heavy AI
 > assistance ([disclosure](../project/ai-assistance.md)). It is not
@@ -123,15 +132,13 @@ name and value text, and more: the fields `Display` skips (constants such as
 
 | Value | Generated `Display` | `compact` |
 |---|---|---|
-| Group entry | a quoted string | `{ field: value, .. }`, fields in wire order |
-| Var data | quoted, or raw inside a group entry | always quoted, or `0x..` hex for bytes |
+| A composite or group entry | `Engine { .. }`, `FuelFiguresEntryDecoder { .. }` | `{ .. }` |
 | Binary var data that is not UTF-8 | `"<3 bytes>"` | `0xff007f` |
 | An enum value the schema does not define | `NullVal` | `invalid(7)` |
 | Set bits the schema does not define | dropped | `bit9` |
 | An optional field holding null | `None` | `null` |
 | A field newer than the writer's version | `None` | `absent` |
 | A NaN other than the canonical quiet one (a payload, or the sign set) | `NaN` | `NaN(0x7fc00001)`: its bits |
-| A composite | `Engine { .. }` | `{ .. }` |
 | A group the walk stopped inside | (not printed) | `[(0 of 2 read)]`: entries read, of the count on the wire |
 | A group or var data whose prefix does not fit | (not printed) | `cut` |
 

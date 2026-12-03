@@ -54,6 +54,35 @@ const SPY_PREFIX: &str = "aeron-spy:";
 /// IPC channels start with this; every other stream is a network one.
 pub(crate) const IPC_PREFIX: &str = "aeron:ipc";
 
+/// The stream a channel names: its transport and the endpoint it reaches,
+/// without the parameters that do not change which stream it is.
+///
+/// One stream can be written differently (`aeron:ipc` and
+/// `aeron:ipc?term-length=65536`), so the parameters are dropped, except
+/// the endpoint: two publications that share a session id and a stream id on
+/// different endpoints are two streams.
+pub(crate) fn channel_identity(channel: &str) -> String {
+    let bare = channel.strip_prefix(SPY_PREFIX).unwrap_or(channel);
+    let (transport, params) = match bare.split_once('?') {
+        Some((t, p)) => (t, p),
+        None => (bare, ""),
+    };
+    let endpoint = params.split('|').find_map(|p| {
+        let (key, value) = p.split_once('=')?;
+        (key == "endpoint").then_some(value)
+    });
+    endpoint.map_or_else(
+        || transport.to_owned(),
+        |e| format!("{transport}?endpoint={e}"),
+    )
+}
+
+/// Whether two channel texts name the same stream: the same text, or the
+/// same stream written differently.
+pub(crate) fn same_stream(a: &str, b: &str) -> bool {
+    a == b || channel_identity(a) == channel_identity(b)
+}
+
 /// One stream: session, stream id and channel, as `BacklogStat` keys it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Stream {
@@ -89,24 +118,23 @@ pub struct Stream {
 
 /// Group the position counters into streams, sorted by stream id and session id.
 ///
-/// One stream per session, stream id and medium (IPC or network). Each counter
-/// carries the URI of the publication or subscription that made it, which
-/// can be written differently for one stream (`aeron:ipc` and
+/// One stream per session, stream id and channel. Each counter carries the
+/// URI of the publication or subscription that made it, which can be written
+/// differently for one stream (`aeron:ipc` and
 /// `aeron:ipc?term-length=65536`), so the URI text is not part of the key;
-/// the row shows the publication's URI when there is one.
+/// the transport and the endpoint are, because two publications can share a
+/// session id and a stream id on different channels. The row shows the
+/// publication's URI when there is one.
 #[must_use]
 pub fn streams(s: &Snapshot) -> Vec<Stream> {
-    let mut by_key: BTreeMap<(i32, i32, bool), Stream> = BTreeMap::new();
+    let mut by_key: BTreeMap<(i32, i32, bool, String), Stream> = BTreeMap::new();
     for c in &s.counters {
         let Some(k) = &c.stream else { continue };
         let spy = k.channel.starts_with(SPY_PREFIX);
         let channel = k.channel.strip_prefix(SPY_PREFIX).unwrap_or(&k.channel);
         let ipc = channel.starts_with(IPC_PREFIX);
-        // shortcut: two network publications given the same `session-id` and
-        // stream id on different endpoints share a row; key on the
-        // publication's registration id too if that case is ever needed.
         let stream = by_key
-            .entry((k.stream_id, k.session_id, ipc))
+            .entry((k.stream_id, k.session_id, ipc, channel_identity(channel)))
             .or_insert_with(|| Stream {
                 session_id: k.session_id,
                 stream_id: k.stream_id,

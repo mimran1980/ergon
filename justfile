@@ -19,8 +19,8 @@ default:
 
 # ── build ─────────────────────────────────────────────────────────────────
 
-# Compile product workspace + sample harnesses, then check that rusteron, the
-# aeron submodule and any jars built in it are one Aeron release (no tests, no Java jars).
+# Compile product workspace + sample harnesses, then check that rusteron,
+# .upstream-pins and any fetched jars are one Aeron release (no tests, no Java jars).
 build:
     cargo build --workspace --all-features --exclude ergo-aeron-cluster-test-harness
     cargo build -p ergo-aeron-cluster
@@ -46,6 +46,7 @@ policy:
         'bash scripts/tests/test-bench-ab.sh' \
         'bash scripts/tests/test-bench-claim.sh' \
         'bash scripts/tests/test-stale-deny-ignores.sh' \
+        'bash scripts/tests/test-ignored-locks.sh' \
         'bash scripts/tests/test-no-grep-q-pipefail.sh' \
         'bash scripts/tests/test-cluster-ergo-sbe-features.sh' \
         'bash scripts/tests/test-aeron-tools-core.sh' \
@@ -55,6 +56,7 @@ policy:
         'python3 -I scripts/tests/test-performance-page.py' \
         'bash scripts/tests/test-rerun-if-changed.sh' \
         'bash scripts/tests/test-aeron-version.sh' \
+        'bash scripts/tests/test-fetch-aeron-jars.sh' \
         'bash scripts/tests/test-rusteron-static.sh' \
         'bash scripts/tests/test-publish-set.sh' \
         'bash scripts/tests/test-workflow-paths.sh' \
@@ -68,6 +70,7 @@ policy:
         './scripts/check-test-policy.sh' \
         './scripts/check-mutation-config.sh' \
         './scripts/check-stale-deny-ignores.sh' \
+        './scripts/check-ignored-locks.sh' \
         './scripts/check-cluster-ergo-sbe-features.sh' \
         './scripts/check-aeron-tools-core.sh' \
         './scripts/check-rerun-if-changed.sh' \
@@ -91,6 +94,9 @@ policy:
 # entry either passes or tells you exactly what drifted.
 # Every cheap release gate in one pass: run before `just release`
 preflight:
+    # First, before any build: a stale gitignored sample/fuzz/miri lock fails
+    # only locally (CI resolves them fresh) and costs a long rerun.
+    ./scripts/check-ignored-locks.sh
     # Cheapest gate, and one that actually bit: the 0.1.17 release aborted at
     # step 2/8 on sample-crate fmt drift that had been sitting on the branch.
     # `cargo fmt --all` does NOT reach samples/exchange-example — it is a
@@ -121,6 +127,7 @@ preflight:
         'bash scripts/tests/test-bench-historic.sh' \
         'bash scripts/tests/test-bench-ab.sh' \
         'bash scripts/tests/test-stale-deny-ignores.sh' \
+        'bash scripts/tests/test-ignored-locks.sh' \
         'bash scripts/tests/test-no-grep-q-pipefail.sh' \
         'bash scripts/tests/test-cluster-ergo-sbe-features.sh' \
         'bash scripts/tests/test-book-content.sh' \
@@ -129,6 +136,7 @@ preflight:
         'python3 -I scripts/tests/test-performance-page.py' \
         'bash scripts/tests/test-rerun-if-changed.sh' \
         'bash scripts/tests/test-aeron-version.sh' \
+        'bash scripts/tests/test-fetch-aeron-jars.sh' \
         'bash scripts/tests/test-rusteron-static.sh' \
         'bash scripts/tests/test-publish-set.sh' \
         'bash scripts/tests/test-workflow-paths.sh' \
@@ -159,19 +167,39 @@ preflight:
     @echo "audit: all cheap gates pass"
 
 # ergo-aeron-tools with default features: Aeron linked in (`static`, like every crate).
-# Needs CMake and a C compiler (rusteron builds Aeron's C sources), no Java jars.
+# Needs CMake, a C compiler and a JDK 17 or newer (rusteron builds Aeron's C
+# sources; its archive client's codecs come from Aeron's own build, behind the
+# default `archive` feature), no Java archive: the archive tests that need one
+# are `just test-aeron-tools-archive`.
 check-aeron-tools:
     cargo clippy -p ergo-aeron-tools --all-targets -- -D warnings
     cargo test -p ergo-aeron-tools -- --test-threads=1
 
 # ergo-aeron-tools without `static` (`default-features = false`): Aeron found by
-# rpath to libaeron. A workspace-wide `--all-features` run cannot test this form.
+# the loader path cargo sets (no rpath). A workspace-wide `--all-features` run cannot test this form.
 # Not in check-local, which checks the default build; `just test` runs it.
 check-aeron-tools-dynamic:
-    cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui -- -D warnings
-    cargo test -p ergo-aeron-tools --no-default-features --features cli,tui -- --test-threads=1
+    cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,archive -- -D warnings
+    cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,archive -- --test-threads=1
 
-# Full local check: hygiene, format, clippy, tests (no Java / Aeron jars).
+# ergo-aeron-tools without the archive control reader (`--no-default-features
+# --features cli,tui,static`): the only form that builds with no JDK, because
+# rusteron-archive, whose build runs Aeron's Gradle, is not in it. The
+# commands that need the reader must say so instead.
+check-aeron-tools-no-archive:
+    cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,static -- -D warnings
+    cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,static -- --test-threads=1
+
+# ergo-aeron-tools against a real Java Aeron Archive (`java-tests/`): the
+# online reader sends read requests only and changes no file, and the stored
+# `ArchiveTool` outputs the offline reader is held to are still Java's.
+# Fetches the Aeron release jars (AERON_ALL_JAR overrides the one run); needs a
+# JDK 17 or newer and unzip. Each test starts and stops its own archive.
+test-aeron-tools-archive: fetch-aeron-jars
+    cargo test -p ergo-aeron-tools --features java-tests --test archive_java -- --test-threads=1
+
+# Full local check: hygiene, format, clippy, tests (no Aeron jars; building
+# ergo-aeron-tools needs a JDK 17 or newer for rusteron's archive client).
 # ergo-aeron-tools runs in its default form only: its dynamic form is
 # `just check-aeron-tools-dynamic`, part of `just test`.
 check-local: policy
@@ -249,7 +277,9 @@ _release-check-extras: check-coverage check-generated-rustdoc
     # A diagram whose sources changed since it was verified blocks the
     # release: re-verify it, update it, then restamp (verification.md).
     ./scripts/check-book-diagrams.sh
-    cargo publish -p ergo-sbe --dry-run --allow-dirty
+    RUSTDOCFLAGS='-D warnings' cargo doc -p ergo-sbe-inspect -p ergo-aeron-tools --features ergo-sbe-inspect/http,ergo-aeron-tools/http --no-deps
+    # One invocation: neither dependency is on crates.io at the new version yet.
+    cargo publish -p ergo-sbe -p ergo-sbe-inspect -p ergo-aeron-tools --dry-run --allow-dirty
     RUSTDOCFLAGS='-D warnings' cargo doc -p ergon-tune --all-features --no-deps
     cargo publish -p ergon-tune --dry-run --allow-dirty
     bash scripts/check-packaged-cluster-features.sh --list
@@ -363,6 +393,10 @@ _release-post:
     cargo publish -p ergo-aeron-cluster
     @echo "=== publish ergon-tune ==="
     cargo publish -p ergon-tune
+    # ergo-aeron-tools depends on ergo-sbe-inspect; its verify build needs CMake and a JDK.
+    @echo "=== publish ergo-sbe-inspect, ergo-aeron-tools ==="
+    cargo publish -p ergo-sbe-inspect
+    cargo publish -p ergo-aeron-tools
     @echo "=== tag ==="
     just _tag
     @echo "=== GitHub release (with bench archives) ==="
@@ -404,9 +438,11 @@ test: policy
     cargo test -p ergo-sbe -p ergo-sbe-benchmarks --all-features
     cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- --test-threads=1
     cargo test -p ergo-aeron-cluster -- --test-threads=1
-    # ergo-aeron-tools in both forms (clippy + tests each): default (static), then dynamic
+    # ergo-aeron-tools in its three forms (clippy + tests each): default (static),
+    # dynamic, then without the archive control reader
     just check-aeron-tools
     just check-aeron-tools-dynamic
+    just check-aeron-tools-no-archive
     @echo "=== 4/7 product rustdoc (-D warnings) ==="
     # ergo-sbe's doctests and docs_validation_test already ran in 3/7 via
     # `cargo test -p ergo-sbe --all-features`
@@ -419,9 +455,10 @@ test: policy
     cd samples/sbe-codegen-examples && cargo run --example flyweight >/dev/null && cargo run --example domain_objects >/dev/null
     cd samples/exchange-example && cargo test -- --test-threads=1
     cd samples/cluster-rfq && cargo build --examples
-    @echo "=== 6/7 Aeron Cluster Java lifecycle + HA sample ==="
-    just build-aeron-jars
+    @echo "=== 6/7 Aeron Cluster Java lifecycle + HA sample, ergo-aeron archive tabs ==="
+    just fetch-aeron-jars
     cargo test -p ergo-aeron-cluster-test-harness -- --test-threads=1
+    just test-aeron-tools-archive
     cd samples/cluster-ha-orderbook && cargo test --features test-harness -- --test-threads=1
     cd samples/cluster-tutorial && cargo fmt --check
     cd samples/cluster-tutorial && cargo clippy --all-targets -- -D warnings
@@ -441,7 +478,8 @@ test-unit: policy
     cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- --test-threads=1
     cargo test -p ergo-aeron-cluster -- --test-threads=1
     cargo test -p ergo-aeron-tools -- --test-threads=1
-    cargo test -p ergo-aeron-tools --no-default-features --features cli,tui -- --test-threads=1
+    cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,archive -- --test-threads=1
+    cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,static -- --test-threads=1
 
 # Every test gate: standard suite + Miri UB detection + fuzz corpus replay.
 # A green `just test-all` means every test ran and every test passed.

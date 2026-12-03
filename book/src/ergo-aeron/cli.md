@@ -8,8 +8,8 @@ and `snapshot`:
 {{#include ../../../aeron-tools/tests/book/help.txt}}
 ```
 
-The global flags go before or after the subcommand. Here `ergo-aeron` stands
-for `cargo run -p ergo-aeron-tools --bin ergo-aeron --` ([why](overview.md)).
+The global flags go before or after the subcommand. `ergo-aeron` is the
+installed binary ([Install](overview.md#install)).
 
 ## Formats
 
@@ -29,6 +29,90 @@ becomes `?` (a tab a space), and in JSON they are escaped.
 
 `counters` takes `--type ID` (0: the driver's system counters), `--stream N`
 and `--channel TEXT`; the last two keep stream position counters only.
+`--explain` adds to each counter what it means, what is normal and worrying,
+what to check next, its ids and its links, as text under the table or as JSON
+fields ([What each counter means](counters.md)).
+
+## Colour and icons
+
+The screen and the command line use one palette, from the 16 base ANSI colours
+(no RGB, no background fills but the selected row), so it reads on a dark or a
+light background:
+
+| Style | Means | Where |
+|---|---|---|
+| green | healthy, running | an `OK` verdict, a healthy stream, a live or valid recording, `[READ ONLY]` |
+| yellow | warning, lagging, stale | a `WARN` verdict, a lagging stream or recording, a loss row, `[PAUSED]`, `[LIVE RECEIVER]` |
+| red | error, dead, invalid | an `ALARM` verdict (bold), a dead stream, an error row, an `INVALID` entry, a watched counter that rose |
+| cyan | ids and names | stream, session, counter and recording ids, field names |
+| dim | secondary text | counter types, times, channels, sources, the help line |
+| bold | headers | every column header |
+
+A row is **lagging** when its publisher has under half of its window left (or
+an active recording is over 1 MiB behind its stream), and **dead** when its
+publisher is at its limit or an IPC publication has no subscriber. Each tab
+that shows a status has an icon column before its table: Counters, Streams,
+Errors, Loss, Driver, Recordings and Archive dir (Messages and Payload have
+none).
+
+Four icon sets, from the best the terminal can show to plain text:
+
+| Meaning | `nerd` | `emoji` | `unicode` | `ascii` |
+|---|---|---|---|---|
+| healthy | U+F00C | ✅ | ✓ | `OK` |
+| warning | U+F071 | 🟡 | ▲ | `WARN` |
+| error | U+F057 | ❌ | ✗ | `ERR` |
+| lagging | U+F017 | 🐌 | ↓ | `LAG` |
+| stopped, dead | U+F04D | ⛔ | ■ | `STOP` |
+| paused | U+F04C | 💤 | ‖ | `HOLD` |
+| live | U+F111 | 🔴 | ● | `LIVE` |
+| connected | U+F1E6 | 🟢 | ◆ | `CONN` |
+| stream | U+F0EC | 🌊 | ≈ | `STRM` |
+| publication | U+F093 | 📤 | ▸ | `PUB` |
+| subscription | U+F019 | 📥 | ◂ | `SUB` |
+| recording | U+F130 | 📼 | ◉ | `REC` |
+| archive | U+F187 | 📦 | ▤ | `ARCH` |
+| driver | U+F013 | 🔧 | ⌂ | `DRV` |
+| counter | U+F292 | 🔢 | # | `CTR` |
+
+Each set has one fixed width (1 cell, 2 for emoji, 4 for the ASCII tags), and
+the icon sits in a column of its own, never inside an aligned number.
+
+`--icons nerd|emoji|unicode|ascii|auto` chooses the set; so does the
+environment variable `ERGO_AERON_ICONS`, and the flag wins over it. With
+`auto`, which a program cannot do perfectly, it goes by:
+
+1. no UTF-8 locale (`LC_ALL`, `LC_CTYPE`, then `LANG`), or `TERM=dumb`:
+   `ascii`;
+2. `nerd` when a Nerd Font is **installed** (on macOS a Nerd Font file name in
+   `~/Library/Fonts`, `/Library/Fonts` or `/System/Library/Fonts`, one folder
+   level deep; elsewhere `fc-list` naming `Nerd Font`, `NFM` or `NFP`, given
+   half a second), or `NERD_FONT=1`. The answer is kept 24 hours in
+   `icons-probe` beside the history file (`--no-history` keeps none);
+3. `emoji` on a terminal known to draw it (`TERM_PROGRAM` of `iTerm.app`,
+   `Apple_Terminal`, `WezTerm`, `vscode` or `ghostty`; kitty);
+4. otherwise `unicode`.
+
+Installed is not selected: a program cannot read which font the terminal uses.
+If the terminal is set to another font, the Nerd icons draw as empty boxes:
+give `--icons emoji` (or set `ERGO_AERON_ICONS`) and it stays that way.
+
+Colour on the command line follows `--color auto|always|never`:
+
+- `auto` colours when standard output is a terminal, unless `NO_COLOR` is set
+  to anything non-empty. `CLICOLOR_FORCE` (set, not `0`) colours a pipe too;
+  `NO_COLOR` wins over it, `CLICOLOR=0` and `TERM=dumb` turn it off.
+- `always` colours whatever the environment says; `never` prints plain text
+  with no icons.
+
+Colour and the icon column go on tables, `health`, `history` and the archive
+commands, only on a terminal or when forced; the icons come from `--icons` or
+the detection above. `--format json`, a pipe, and `--color never` print the
+plain text the book shows, byte for byte. In the terminal UI `NO_COLOR` keeps
+bold, dim and reversed text and drops every colour. Secondary text is dimmed
+(SGR 2) in the terminal's own foreground colour, so it reads on any theme. The
+`messages` and `log` output print plain; the `archive-dir` segment, frame and
+disk tables and `recording-lag` only get a bold header.
 
 `--watch SECONDS` prints again every so many seconds until interrupted; from
 the second read on, `per s` is the change per second (a single run, as above,
@@ -96,6 +180,12 @@ on standard error, `fell behind: skipped N bytes ...`, at most once a second;
 a stalled pipe never holds the publisher. `compact`, `pretty` and `raw` are
 for `messages` only.
 
+`--interpret` shows what each value means beside its raw value, and
+`--converters FILE` (or the environment variable `ERGO_AERON_CONVERTERS`)
+gives the rules that say so in a TOML file ([what the values
+mean](messages.md#what-the-values-mean)). Without `--interpret`, and with no
+converters file named, the output is what it was.
+
 ## `log`
 
 `log --stream N` prints a stream's log file as it lies, `--file PATH` a log
@@ -121,29 +211,49 @@ PID@START_MS` with the driver's pid and start time
 ([how it works](driver.md#terminate)).
 
 ```sh
+ergo-aeron driver terminate --dry-run   # the preview and the token; sends nothing
 token=$(ergo-aeron driver --format json | jq -r '"\(.driver.pid)@\(.driver.start_ms)"')
 ergo-aeron driver terminate --write --confirm "$token" --wait 5000
 ```
 
 It prints `termination requested ...` on standard output, then `... has
 stopped` once the driver is gone; what it prints never changes the exit
-status, so a reader that closes the pipe early cannot make it exit 0.
-The terminal UI has no write actions yet and refuses `--write`.
+status, so a reader that closes the pipe early cannot make it exit 0. The
+path of the [action log](driver.md#the-action-log) is named on standard
+error. In the terminal UI the same action is behind `--write` and the typed
+token ([In the terminal UI](driver.md#in-the-terminal-ui)).
+
+## The archive commands
+
+`recordings` and `recording ID` read an Aeron Archive over its control
+session (`--control URI`), `recording-lag` the archive's driver's counters,
+and `archive-dir ...` an archive directory's files (`--archive-dir DIR`),
+`ArchiveTool`'s read commands among them ([Archive tabs](archive.md)). Each
+prints `--format table` or `json` once (no `--watch`). `replay ID` (also
+`--control`) prints a recording's messages in the formats of `messages`, and
+with `--follow` goes on while it records
+([payload](archive.md#payload-replaying-a-recording)).
+
+```sh
+ergo-aeron --archive-dir /data/archive archive-dir describe --format json | jq -r 'select(.stream_id == 1001) | .recording_id'
+ergo-aeron --archive-dir /data/archive archive-dir verify || echo "Java's verify would mark an entry INVALID"
+```
 
 ## `history`
 
-`history` lists the aeron directories, streams, channels and schema sources
-used before, newest first, as a table or JSON lines; `history clear`
-forgets them; `--no-history` (any command) reads and writes none
-([history](modes.md#history)).
+`history` lists the aeron directories, streams, channels, schema sources,
+archive directories and archive control channels used before, newest first,
+as a table or JSON lines; `history clear` forgets them; `--no-history` (any
+command) reads and writes none ([history](modes.md#history)).
 
 ## Exit status
 
 | Status | When |
 |---|---|
-| 0 | printed; or the reader closed the pipe (not for `driver terminate`); or a followed stream closed; for `driver terminate`, only that the driver stopped: its `cnc.dat` gone, its heartbeat cleared or another driver started there |
-| 1 | `health` judged `ALARM`; or `driver terminate` was sent and, after `--wait`, the driver still runs, does not answer (heartbeat stale, files still there: it may be paused) or cannot be read; or an interrupt (`--embedded` only) ended the `--wait`: it prints that the termination was requested and is not confirmed |
-| 2 | in embedded mode, the driver did not start, its directory exists, or the channel is refused (`fc=min`, IPC, a spy, a parameter given twice), or `AERON_CONGESTIONCONTROL_SUPPLIER` names a supplier other than `default` or `static`; a `--channel` without `--embedded`; `history` with history off; an interrupt (`--embedded` only) between the two reads of `health --between`, which prints no verdict; no driver could be read at the directory (`health` then prints no verdict, only the reason), or bad arguments (including `health --watch`), or no subcommand with stdout not a terminal (the screen is never written into a pipe); for `messages` and `log`, also a stream that is not there or cannot be chosen; for `messages`, a schema that does not load, or `--format raw` to a terminal; for `log`, a log file that is not a regular file, cannot be read or fails its checks; for `driver terminate`, a refusal (no `--write`, no `--confirm`, a token that does not match, or a driver whose heartbeat is already stale: nothing was sent) or a request that could not be written |
+| 0 | printed; or the reader closed the pipe (not for `driver terminate`); or a followed stream closed; for `driver terminate`, only that the driver stopped: its `cnc.dat` gone, its heartbeat cleared or another driver started there; or its `--dry-run` printed |
+| 1 | `health` judged `ALARM`; or `driver terminate` was sent and, after `--wait`, the driver still runs, does not answer (heartbeat stale, files still there: it may be paused) or cannot be read; or an interrupt (`--embedded` only) ended the `--wait`: it prints that the termination was requested and is not confirmed; or `archive-dir verify` found an entry Java's `verify` would mark INVALID |
+| 2 | for `archive-dir`, no `--archive-dir`, or a catalogue, mark file or segment that cannot be read or holds a length Aeron never writes (what was printed before it stands); for `recordings`, `recording` and `replay`, no `--control`, a control channel that is not an `aeron:` URI, no archive answering in 10 s, no such recording, an `aeron:ipc` control channel with `--embedded`, or a build without the archive control reader; for `replay`, also a position outside the recording or inside a frame, `--format raw` to a terminal, a schema that does not load, or a replay that the archive fails, never connects or ends short of what was asked (what was printed before it stands) |
+| 2 | in embedded mode, the driver did not start, its directory exists, or the channel is refused (`fc=min`, IPC, a spy, a parameter given twice), or `AERON_CONGESTIONCONTROL_SUPPLIER` names a supplier other than `default` or `static`; a `--channel` without `--embedded`; `history` with history off; an interrupt (`--embedded` only) between the two reads of `health --between`, which prints no verdict; no driver could be read at the directory (`health` then prints no verdict, only the reason), or bad arguments (including `health --watch`), or no subcommand with stdout not a terminal (the screen is never written into a pipe); for `messages` and `log`, also a stream that is not there or cannot be chosen; for `messages`, a schema that does not load, or `--format raw` to a terminal; for `log`, a log file that is not a regular file, cannot be read or fails its checks; for `driver terminate`, a refusal (no `--write`, no `--confirm`, a token that does not match, a driver that is no longer the one read or whose heartbeat is already stale, or an action log that cannot be written, or an interrupt before the request was sent, or `--embedded` with no other driver's directory in `--aeron-dir`: nothing was sent) or a request that could not be written |
 
 Diagnostics go to standard error, one line each, starting `ergo-aeron:`; a
 control character in them (a directory name, Aeron's text) shows as `?`.

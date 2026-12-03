@@ -22,13 +22,17 @@ behaviour.
 | Command | What it runs |
 |---|---|
 | `just policy` | test-lane ownership and the suppression rules below, plus their self-tests |
-| `just preflight` | fmt, clippy, policy self-tests, book fences, golden and reference `--check` |
+| `just preflight` | stale-lock check, fmt, clippy, policy self-tests, book fences, golden and reference `--check` |
 | `just check-products` | `ergo-sbe` and `ergo-aeron-cluster` only |
 | `just check-local` | repository hygiene, fmt, clippy, the tests that need no Java, and the `exchange-example`, `cluster-ha-orderbook` and `cluster-rfq` samples |
-| `just test` | the full suite: builds the Aeron Java jars and runs the Java cluster lifecycle, recovery and HA lanes. A missing dependency fails |
+| `just test` | the full suite: fetches the pinned Aeron release jars and runs the Java cluster lifecycle, recovery and HA lanes. A missing dependency fails |
 | `just test-all` | `just test` plus Miri and fuzz replay |
 | `just check-coverage` | coverage against the checked-in baseline |
 | `just check-mutation` | mutation testing over parser, resolver, sizing and dynamic-tail code |
+
+`just policy` (so also `just test`), `just preflight` and CI first fail on a stale gitignored `Cargo.lock` (`samples/*`, `sbe/fuzz`, `sbe/miri-fixtures`): one that locks a crate older than the root `Cargo.lock` does, or resolves a crate's dependency to a semver line the root lock does not have. CI resolves those locks fresh, so it never sees them. The message names the lock and the fix, `cargo update --manifest-path <dir>/Cargo.toml`.
+
+`scripts/check-ignored-locks.sh` is a root-lock parity heuristic, not full Cargo freshness. It does not check crates that exist only in a nested lock, git or path sources, or whether a manifest and its lock agree. A nested lock that resolves fewer dependency lines than the root lock is not stale.
 
 ```sh
 RUSTDOCFLAGS="-D warnings" cargo doc -p ergo-sbe --all-features --no-deps
@@ -69,7 +73,7 @@ failure.
 | Workflow | What it runs |
 |---|---|
 | `ci.yml` | policy; lint and test jobs on `ubuntu-24.04` (x86_64) and `ubuntu-24.04-arm` (arm64); Rust 1.99.0; Java 25 for the Aeron jobs; the coverage ratchet; the fixture crate as ordinary tests; benches compiled with `--no-run`, none run |
-| `cluster-compatibility.yml` | the cluster harness against Aeron 1.46.8 on Java 21, when the cluster crate, the harness, `sbe/src/`, a manifest, `Cargo.lock`, the toolchain pin, the Aeron submodule or the recipes it runs change (`scripts/check-workflow-paths.sh` fails if the filter drops one) |
+| `cluster-compatibility.yml` | the cluster harness against Aeron 1.46.8 on Java 21, when the cluster crate, the harness, `sbe/src/`, a manifest, `Cargo.lock`, the toolchain pin, the Aeron jar pins or fetch script, or the recipes it runs change (`scripts/check-workflow-paths.sh` fails if the filter drops one) |
 | `nightly.yml` | weekly (Sunday): every fuzz target for 600 s, the fixture crate under Miri, and the FIX SBE conformance suite with the Java RLValidator (`just test-fix-sbe-conformance`, suite pinned in `scripts/fix-sbe-conformance-pin.txt`) |
 | `release.yml` | `just release-check`, then `just bench` and `just bench-cluster` on `ubuntu-latest`, blocking |
 
@@ -146,15 +150,17 @@ reviewed, not forbidden. After a reviewed change:
 
 ## Package boundaries
 
-The publication candidates are `ergo-sbe`, `ergo-aeron-cluster` and
-`ergon-tune` (`api/public-api-baseline.toml`).
+The publication candidates are `ergo-sbe`, `ergo-aeron-cluster`,
+`ergon-tune`, `ergo-sbe-inspect` and `ergo-aeron-tools`
+(`api/public-api-baseline.toml`). Publish `ergo-sbe` first, then
+`ergo-sbe-inspect`, then `ergo-aeron-tools`.
 `scripts/check-publish-set.sh` (in `just policy`) fails when a published crate
 depends on an unpublished one, on a path without a version, or on an older
 version than a published sibling's, or when the release recipe, workflow, dry
 runs or API manifest leave a crate out or publish it before its
 dependencies. A version bump therefore updates every `version` beside a
-workspace `path` with `[workspace.package]`: `ergo-sbe` in
-`[workspace.dependencies]`.
+workspace `path` with `[workspace.package]`: `ergo-sbe` and
+`ergo-sbe-inspect` in `[workspace.dependencies]`.
 
 Inspect the payloads before a release:
 
@@ -162,11 +168,16 @@ Inspect the payloads before a release:
 cargo package -p ergo-sbe --list --allow-dirty
 cargo package -p ergo-aeron-cluster --list --allow-dirty
 cargo package -p ergon-tune --list --allow-dirty
+cargo package -p ergo-sbe-inspect --list --allow-dirty
+cargo package -p ergo-aeron-tools --list --allow-dirty
 ```
 
 Packages exclude integration tests, fixtures not needed at build time,
 benchmarks, Java harness code, application protocols, samples and internal
 plans. `ergon-tune` ships its library, the `ergon-tune` command and its README.
+`ergo-sbe-inspect` and `ergo-aeron-tools` ship `src/`, their README and the
+licence. Building `ergo-aeron-tools` with its default features (the publish
+verify build does) needs CMake, a C compiler, libclang and a JDK 17 or newer.
 
 Publishing, tagging and announcing a release need explicit maintainer
 authorisation. Before an authorised release, a maintainer runs `just release-check`

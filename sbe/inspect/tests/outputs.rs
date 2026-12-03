@@ -70,6 +70,25 @@ fn pretty_puts_one_field_per_line_under_a_header_line() -> TestResult {
 }
 
 #[test]
+fn pretty_with_shows_a_fields_own_text_beside_its_value() -> TestResult {
+    let catalogue = catalogue()?;
+    let car = car_sample()?;
+    let reading = Inspector::new(&catalogue).inspect(&car.bytes);
+    let text = reading
+        .pretty_with(&|path: &str, _field: &ergo_sbe_inspect::Field<'_>| {
+            (path == "serialNumber").then(|| "1234 -> a number".to_string())
+        })
+        .to_string();
+    assert!(
+        text.contains("\n  serialNumber: 1234 -> a number\n"),
+        "{text}"
+    );
+    // The fields with no text of their own keep their plain value.
+    assert!(text.contains("\n  vehicleCode: \"ABCDEF\"\n"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn json_is_one_valid_object_per_record_line() -> TestResult {
     let catalogue = catalogue()?;
     let mut bytes = car_sample()?.bytes;

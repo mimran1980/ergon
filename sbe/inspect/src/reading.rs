@@ -187,6 +187,23 @@ pub struct Field<'a> {
     pub name: String,
     /// The value read.
     pub value: Value<'a>,
+    /// What the schema says about the field, for a reader that has to guess
+    /// what the value means (a timestamp, a price, a quantity).
+    pub schema: FieldSchema,
+}
+
+/// What the schema says about a field: its `semanticType`, the name of its
+/// type and its description.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldSchema {
+    /// The SBE `semanticType`, if the field (or the `<type>` it names)
+    /// declares one.
+    pub semantic_type: Option<String>,
+    /// The name of the field's type: a composite, enum or set name, or the
+    /// `<type>` alias of a primitive field.
+    pub type_name: Option<String>,
+    /// The field's description, if it has one.
+    pub description: Option<String>,
 }
 
 /// A value read from the wire, never lossy: an invalid enum keeps its raw
@@ -601,6 +618,7 @@ fn owned_fields(fields: Vec<Field<'_>>) -> Vec<Field<'static>> {
         .map(|f| Field {
             name: f.name,
             value: owned_value(f.value),
+            schema: f.schema,
         })
         .collect()
 }

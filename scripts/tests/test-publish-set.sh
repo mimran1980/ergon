@@ -160,6 +160,10 @@ reset; write_workflow 'cargo publish -p app'
 expect_failure 'util is not published by .github/workflows/release.yml'
 reset; write_workflow $'cargo publish -p app\ncargo publish -p util'
 expect_failure 'app is published before its dependency util'
+# A second `cargo release` bumps the shared version past what core was
+# published at.
+reset; write_workflow $'cargo release patch -p util --execute\ncargo publish -p app'
+expect_failure 'runs cargo release 2 times'
 
 # Dry runs: each crate's published dependencies in the same invocation (the
 # release publishes them all at one new version, so none is on crates.io).

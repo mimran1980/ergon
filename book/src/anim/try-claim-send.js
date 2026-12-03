@@ -19,7 +19,7 @@
 //   cluster/src/client.rs:1364        try_claim is one frame (MTU less header); offer fragments
 //   samples/cluster-ha-orderbook/src/publish.rs:144  sized nested encode into the claim
 //   samples/cluster-ha-orderbook/src/publish.rs:112  fill payload_mut, commit, or abort (:118) on encode error
-// Aeron's side (rusteron wraps the Aeron C client, in the aeron submodule):
+// Aeron's side (rusteron wraps the Aeron C client, at the pinned Aeron release):
 //   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:323  claim: tail += align(len + 32, 32)
 //   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:40   header written with -frame_length
 //   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:100  offer: memcpy after the header

@@ -92,7 +92,11 @@ fn the_messages_tab_draws_the_preview_with_its_matches_marked() -> TestResult {
     use ratatui::style::Modifier;
     let mut m = Monitor::new(BUILT);
     m.tapped("stream 9 session 1 aeron:ipc (publication)".into());
-    m.apply(Action::SelectTab(TABS.len() - 1));
+    let at = TABS
+        .iter()
+        .position(|t| t.tab == Tab::Messages)
+        .ok_or("no Messages tab")?;
+    m.apply(Action::SelectTab(at));
     assert_eq!(m.tab(), Tab::Messages);
     let messages = (0..3_u8)
         .map(|i| Captured {
@@ -186,12 +190,48 @@ fn every_header_and_tab_click_lands_on_what_is_drawn() -> TestResult {
                 "width {width}, column {name:?} drawn at {x}: {header:?}"
             );
         }
-        for (i, title) in TABS.iter().map(|t| t.title).enumerate() {
-            let at = lines[2].find(title).ok_or("tab not drawn")?;
+        for (i, info) in TABS.iter().enumerate() {
+            // Without --control or --archive-dir the archive tabs are not drawn.
+            let Some(at) = lines[2].find(info.title) else {
+                assert!(info.tab.is_archive(), "{} not drawn", info.title);
+                continue;
+            };
+            assert!(!info.tab.is_archive(), "{} drawn", info.title);
             let action = regions.mouse(click(u16::try_from(at)?, regions.tabs.0));
             assert_eq!(action, Some(Action::SelectTab(i)));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn the_archive_tabs_are_drawn_with_their_source_and_clicks_land_on_them() -> TestResult {
+    let mut m = Monitor::new(BUILT).with_archive_tabs(&[Tab::ArchiveDir]);
+    m.update(healthy(10_000));
+    let (lines, regions) = render(&mut m, 120, 12)?;
+    assert!(!lines[2].contains("Recordings"), "{}", lines[2]);
+    let at = lines[2]
+        .find("Archive dir")
+        .ok_or("Archive dir not drawn")?;
+    let want = TABS
+        .iter()
+        .position(|t| t.tab == Tab::ArchiveDir)
+        .ok_or("no tab")?;
+    let action = regions
+        .mouse(click(u16::try_from(at)?, regions.tabs.0))
+        .ok_or("no action")?;
+    assert_eq!(action, Action::SelectTab(want));
+    m.apply(action);
+    m.take_archive(
+        Tab::ArchiveDir,
+        ergo_aeron_tools::Table::default(),
+        "archive dir x  pid 7  0 entries".into(),
+    );
+    let (lines, _) = render(&mut m, 120, 12)?;
+    assert!(
+        lines.iter().any(|l| l.contains("archive dir x  pid 7")),
+        "the status line is drawn: {lines:?}"
+    );
     Ok(())
 }
 

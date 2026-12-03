@@ -185,6 +185,14 @@ release = publishes("_release-post", recipe("_release-post"), dry=False)
 check_order("_release-post", release)
 check_order(".github/workflows/release.yml",
             publishes("release.yml", workflow_commands(), dry=False))
+# The published crates share one workspace version, which every executing
+# `cargo release` bumps: a second one publishes a crate that requires a sibling
+# version nobody published.
+bumps = publishes("release.yml", [line for line in workflow_commands()
+                                  if line.startswith("cargo release ")], dry=False)
+if len(bumps) > 1:
+    errors.append(f".github/workflows/release.yml runs cargo release {len(bumps)} times: "
+                  "each bumps the shared version again (use cargo publish after the first)")
 
 # Both release paths reach the dry runs: `release-check` through its
 # dependency, `_release-post` by running the recipe itself.

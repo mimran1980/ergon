@@ -1,0 +1,17 @@
+# Upstream releases ergon builds and tests against.
+# aeron= is the release; scripts/check-aeron-version.sh requires rusteron's
+# bundled Aeron C to be the same one. Each "<jar>=<sha256>" line pins one
+# Maven Central file that scripts/fetch-aeron-jars.sh may install. To bump:
+# change aeron=, replace its jar lines with the new files' sha256 (check them
+# against Central's .sha1 sidecars), and move rusteron with it.
+aeron=1.54.3
+aeron-all-1.54.3.jar=b801d0ef08aebddbeabd4363a05b83a1754fb6bacba186beb90403b295efacab
+aeron-all-1.54.3-sources.jar=92e04b626aa8003c887893ed3260c9376747f8abf2f47d970f6e9d4d4f6848fd
+aeron-cluster-1.54.3.jar=794f1eb274e5359efb59780d042d854b293bc0174481ff29e70462a2d9e73cb0
+aeron-archive-1.54.3.jar=129fb66cbdd495cd1d2d15b64af9f8fce656287fad70a32005f92b049ee46598
+aeron-samples-1.54.3.jar=0e5be37128dd2fc5a72f84a39f238364fcedf27288c33a8f7d2b51af717929a0
+# cluster-compatibility.yml (ERGON_AERON_VERSION=1.46.8)
+aeron-all-1.46.8.jar=f98ea4cfeaef9f3c3843f2b4d18d6eb375d00241e9512a1ed67012f724ba5382
+aeron-cluster-1.46.8.jar=548805c914e4acbb7e071aba898453644834911f24c24a5c76bc4cf9b601325b
+aeron-archive-1.46.8.jar=f7cd1907a8e1228575c7b3bc9efdb940d7eff00ebafb70021526cdf16824548e
+aeron-samples-1.46.8.jar=ee44fe51e83d471ae32a62d27ee50ca6a6e15241b01aad0fddfa70d89d6bbb28

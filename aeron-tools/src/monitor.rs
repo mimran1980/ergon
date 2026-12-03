@@ -4,21 +4,27 @@
 //! mark and the rate history. Front ends feed it reads and keys, and draw
 //! [`Monitor::screen`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
 use ergo_sbe_inspect::Catalogue;
 use serde::Serialize;
 
+use crate::actions::Report;
+use crate::archive::{Control, DEFAULT_CONTROL_STREAM};
 use crate::fuzzy;
 use crate::health::{Built, Health, judge};
 use crate::history::{Entry, Kind};
+use crate::interpret::Interpreter;
 use crate::keys::{Key, KeyMap};
+use crate::links::Target;
 use crate::messages::{Decoded, Messages};
 use crate::snapshot::{Snapshot, now_ms, read};
+use crate::streams::IPC_PREFIX;
 use crate::tables::{Source, TABS, Tab, Table, row_key, table};
 use crate::tap::Batch;
+use crate::writer::{Request, View, Writer, Writes};
 
 /// Reads of history kept per counter for the sparkline (C2).
 pub const HISTORY: usize = 60;
@@ -76,9 +82,25 @@ pub enum Action {
     InputDone,
     /// Streams tab: show the selected stream's messages (the Messages tab).
     Watch,
+    /// Messages tab: show what the values mean, or not.
+    Interpret,
     /// Open the history picker: streams, channels and schemas used before
     /// (spec 8.8).
     History,
+    /// Counters tab: mark the next link of the selected counter's detail
+    /// (its owner, stream, recording, sibling counters).
+    Related,
+    /// Counters tab: jump to the marked link, on the tab and row it names.
+    Follow,
+    /// Counters tab: scroll the open detail up a line.
+    DetailUp,
+    /// Counters tab: scroll the open detail down a line.
+    DetailDown,
+    /// Ask for the control session of the archive seen in the counters
+    /// (again: ask which channel).
+    Connect,
+    /// List the write actions the shown tab can take (only with `--write`).
+    Writes,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +114,9 @@ struct TabView {
     query: String,
     scroll: usize,
     current: usize,
+    /// Counters tab: which of the selected counter's links the jump key
+    /// follows (an index among those that lead somewhere, taken modulo their number).
+    link: usize,
 }
 
 /// The Messages tab's preview pane: the selected message in full, with the
@@ -139,6 +164,7 @@ pub fn search(query: &str, lines: &[String]) -> Result<Vec<(usize, usize, usize)
 }
 
 /// What a front end draws.
+#[allow(clippy::struct_excessive_bools)] // independent marks a front end draws
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Screen {
     /// The tab shown.
@@ -169,17 +195,29 @@ pub struct Screen {
     pub status: String,
     /// Counters tab: the selected counter's change per read, oldest first (C2).
     pub history: Vec<u64>,
-    /// Messages tab: the selected message in full, when its preview is open.
+    /// Messages and Payload tabs: the selected message in full, when its
+    /// preview is open.
     pub preview: Option<Preview>,
-    /// Messages tab: counts per message type (C6).
+    /// Messages and Payload tabs: counts per message type (C6).
     pub types: Table,
-    /// Messages tab: what is tapped and what was lost.
+    /// Counters tab: lines the open detail is scrolled down.
+    pub detail_scroll: usize,
+    /// The tab's status line: on Messages what is tapped and what was lost;
+    /// on the archive tabs their source, disk use and any read failure.
     pub messages: String,
+    /// The tabs shown, in screen order (the archive tabs only with their source).
+    pub tabs: Vec<Tab>,
     /// The history picker, while it is open.
     pub picker: Option<Picker>,
     /// How the tool reaches the driver; embedded mode is drawn with a
     /// standing `LIVE RECEIVER` mark.
     pub mode: Mode,
+    /// The control channel being typed, while the prompt is open.
+    pub prompt: Option<String>,
+    /// Started with `--write`: drawn `WRITE`, else `READ ONLY`.
+    pub write: bool,
+    /// The writer flow: its menu, preview and confirm box, or result line.
+    pub writer: Option<View>,
 }
 
 /// How the tool reaches a driver (spec 8.7).
@@ -235,7 +273,14 @@ pub struct Monitor {
     page: usize,
     failure: Option<String>,
     messages: Messages,
+    /// The rules that say what the values mean (the `Interpret` action turns
+    /// them on and off).
+    interpreter: Option<Arc<Interpreter>>,
     frozen_messages: Option<VecDeque<Decoded>>,
+    /// The Payload tab's replayed messages, and the paused copy of them.
+    payload: Messages,
+    frozen_payload: Option<VecDeque<Decoded>>,
+    replay_request: Option<i64>,
     tap_request: Option<(i32, i32)>,
     /// Streams detail: the open stream (stream, session) and its log's
     /// metadata ([`crate::log::stream_fields`]).
@@ -246,6 +291,31 @@ pub struct Monitor {
     picking: Option<(String, usize)>,
     picked: Option<Entry>,
     mode: Mode,
+    /// The archive tabs shown: only those whose source (`--control`,
+    /// `--archive-dir`) was given (spec 9).
+    archive_tabs: Vec<Tab>,
+    /// Each archive tab's rows and status line, as the front end last read them.
+    archive: HashMap<Tab, (Table, String)>,
+    /// Why the last jump to a linked entity went nowhere, or a control
+    /// channel was refused; shown in the status line until the next action.
+    jump_note: Option<String>,
+    /// Set when the Recordings tab was added because the counters show an
+    /// archive (no `--control`).
+    detected: Option<Detected>,
+    /// The control stream and response channel a detected archive is asked on.
+    connect: Control,
+    /// The control session the user asked for, until the front end takes it.
+    connect_request: Option<Control>,
+    /// The control channel being typed.
+    prompt: Option<String>,
+    writer: Writer,
+}
+
+/// An archive found in the counters, and what the user asked of it.
+#[derive(Clone, Debug, Default)]
+struct Detected {
+    /// The control session the user asked for.
+    asked: Option<Control>,
 }
 
 /// The open Streams detail's (stream, session) and its log's fields.
@@ -257,13 +327,19 @@ impl Monitor {
     pub fn new(built: Built) -> Self {
         Self {
             messages: Messages::default(),
+            interpreter: None,
             frozen_messages: None,
+            payload: Messages::default(),
+            frozen_payload: None,
+            replay_request: None,
             tap_request: None,
             stream_log: None,
             remembered: Vec::new(),
             picking: None,
             picked: None,
             mode: Mode::Attached,
+            archive_tabs: Vec::new(),
+            archive: HashMap::new(),
             built,
             now: None,
             previous: None,
@@ -278,13 +354,194 @@ impl Monitor {
             quit: false,
             page: 10,
             failure: None,
+            jump_note: None,
+            detected: None,
+            connect: Control {
+                channel: "aeron:ipc".into(),
+                stream_id: DEFAULT_CONTROL_STREAM,
+                response: None,
+            },
+            connect_request: None,
+            prompt: None,
+            writer: Writer::default(),
         }
     }
 
-    /// Decode the Messages tab's messages with `catalogue`.
+    /// Allow the write actions (`--write`). Without this the tool only reads.
+    #[must_use]
+    pub fn with_writes(mut self, writes: Writes) -> Self {
+        self.writer.enable(writes);
+        self
+    }
+
+    /// [`Self::with_writes`] for a front end that runs a driver of its own
+    /// in `own` (`--embedded`): when the writes would act on that driver
+    /// (the same directory, or one that cannot be compared with it), none
+    /// is offered.
+    #[must_use]
+    pub fn with_writes_beside(mut self, writes: Writes, own: &std::path::Path) -> Self {
+        self.writer.enable_beside(writes, own);
+        self
+    }
+
+    /// The write the user has just confirmed, once: the front end runs it
+    /// off its draw thread ([`crate::writer::InFlight`]).
+    pub const fn take_write(&mut self) -> Option<Request> {
+        self.writer.take()
+    }
+
+    /// The running write's request has been sent.
+    pub fn write_sent(&mut self) {
+        self.writer.sent();
+    }
+
+    /// The running write has ended.
+    pub fn write_done(&mut self, report: &Report) {
+        self.writer.done(report);
+    }
+
+    /// The control stream and response channel a detected archive is asked on.
+    #[must_use]
+    pub fn with_connect_defaults(mut self, stream_id: i32, response: Option<String>) -> Self {
+        self.connect.stream_id = stream_id;
+        self.connect.response = response;
+        self
+    }
+
+    /// The control session the user asked for, once: the front end opens it.
+    pub const fn take_connect_request(&mut self) -> Option<Control> {
+        self.connect_request.take()
+    }
+
+    /// The archives in the shown read's counters ([`crate::archive::seen`]).
+    fn seen(&self) -> Option<BTreeSet<i64>> {
+        self.shown().and_then(|(now, _)| crate::archive::seen(now))
+    }
+
+    /// The Recordings tab shows the counters: the archive was detected and no
+    /// session has read anything (none asked for, still connecting, or failed).
+    fn counters_view(&self) -> bool {
+        self.detected.is_some()
+            && self
+                .archive
+                .get(&Tab::Recordings)
+                .is_none_or(|(_, s)| crate::archive::status_archive_id(s).is_none())
+    }
+
+    /// The [`Action::Connect`] key: nothing unless the counters show an
+    /// archive; the first time ask for the local control channel, after that
+    /// (or when IPC cannot reach it) ask which channel.
+    fn connect_key(&mut self) {
+        if self.detected.is_none() || self.seen().is_none() {
+            return;
+        }
+        self.tab = Self::index(Tab::Recordings);
+        self.help = false;
+        let asked = self.asked().map(|c| c.channel.clone());
+        if asked.is_none() && !self.mode.receiver() {
+            self.ask(self.connect.channel.clone());
+        } else {
+            self.prompt = Some(asked.unwrap_or_else(|| "aeron:".into()));
+            self.editing = true;
+        }
+    }
+
+    /// The detected archive's control session the user asked for.
+    fn asked(&self) -> Option<&Control> {
+        self.detected.as_ref().and_then(|d| d.asked.as_ref())
+    }
+
+    /// Ask for a control session on `channel`, unless it is refused.
+    fn ask(&mut self, channel: String) {
+        let control = Control {
+            channel,
+            ..self.connect.clone()
+        };
+        let checked = control.check().and_then(|()| {
+            if self.mode.receiver() {
+                control.check_embedded()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = checked {
+            self.jump_note = Some(e.to_string());
+            return;
+        }
+        self.archive.remove(&Tab::Recordings);
+        self.show_payload();
+        self.connect_request = Some(control.clone());
+        self.detected = Some(Detected {
+            asked: Some(control),
+        });
+    }
+
+    /// An action while the control channel prompt is open: typing, Enter or
+    /// Esc; every other action is ignored.
+    fn prompt_action(&mut self, action: Action) {
+        let Some(typed) = self.prompt.as_mut() else {
+            return;
+        };
+        match action {
+            Action::Input(c) => typed.push(c),
+            Action::InputBack => {
+                typed.pop();
+            }
+            Action::InputDone | Action::Back => {
+                let channel = self.prompt.take().unwrap_or_default();
+                self.editing = false;
+                if action == Action::InputDone {
+                    self.ask(channel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The Recordings tab's status line while it shows the counters.
+    fn counters_status(&self) -> String {
+        let ids = self.seen();
+        if let Some((_, failed)) = self.archive.get(&Tab::Recordings) {
+            return format!("{failed}  (c: another channel; the rows are the driver's counters)");
+        }
+        if let Some(c) = self.asked() {
+            let (shown, _) = c.shown();
+            return crate::tables::clean(&format!(
+                "connecting to {shown} stream {}; the rows are the driver's counters",
+                c.stream_id
+            ));
+        }
+        let Some(ids) = ids else {
+            return "no archive counters on the driver now".into();
+        };
+        let how = if self.mode.receiver() {
+            "c asks for a control channel".into()
+        } else {
+            format!(
+                "c connects on {} stream {}",
+                self.connect.channel, self.connect.stream_id
+            )
+        };
+        format!(
+            "{} seen in the driver's counters: counters only, no client added; {how}",
+            archives(&ids)
+        )
+    }
+
+    /// Decode the Messages and Payload tabs' messages with `catalogue`.
     #[must_use]
     pub fn with_schemas(mut self, catalogue: Arc<Catalogue>) -> Self {
+        self.payload = Messages::new(Some(Arc::clone(&catalogue)));
         self.messages = Messages::new(Some(catalogue));
+        self
+    }
+
+    /// Say what the Messages tab's values mean with `interpreter`: the
+    /// meanings are shown from the start, and the `Interpret` action turns
+    /// them on and off.
+    #[must_use]
+    pub fn with_interpreter(mut self, interpreter: Arc<Interpreter>) -> Self {
+        self.set_interpreter(Some(interpreter));
         self
     }
 
@@ -303,9 +560,86 @@ impl Monitor {
         self
     }
 
+    /// Show the archive tabs in `tabs` (Recordings with `--control`, Archive
+    /// dir with `--archive-dir`); the others stay hidden.
+    #[must_use]
+    pub fn with_archive_tabs(mut self, tabs: &[Tab]) -> Self {
+        self.archive_tabs = tabs.iter().copied().filter(|t| t.is_archive()).collect();
+        // A control session replays too.
+        if self.archive_tabs.contains(&Tab::Recordings) {
+            self.show_payload();
+        }
+        self
+    }
+
+    fn show_payload(&mut self) {
+        if !self.archive_tabs.contains(&Tab::Payload) {
+            self.archive_tabs.push(Tab::Payload);
+        }
+    }
+
+    /// The tabs shown, in screen order.
+    #[must_use]
+    pub fn shown_tabs(&self) -> Vec<Tab> {
+        TABS.iter()
+            .map(|t| t.tab)
+            .filter(|t| !t.is_archive() || self.archive_tabs.contains(t))
+            .collect()
+    }
+
+    fn is_shown(&self, i: usize) -> bool {
+        TABS.get(i)
+            .is_some_and(|t| !t.tab.is_archive() || self.archive_tabs.contains(&t.tab))
+    }
+
+    /// The next shown tab after (or, `back`, before) the current one.
+    fn step_tab(&self, back: bool) -> usize {
+        let n = TABS.len();
+        let mut i = self.tab % n;
+        for _ in 0..n {
+            i = if back { (i + n - 1) % n } else { (i + 1) % n };
+            if self.is_shown(i) {
+                return i;
+            }
+        }
+        self.tab % n
+    }
+
+    /// Take what the front end read for archive tab `tab`: its rows (for
+    /// Recordings without the lag column, which comes from the driver's
+    /// counters here) and its status line. The selection stays on the same
+    /// recording; while paused nothing changes.
+    pub fn take_archive(&mut self, tab: Tab, table: Table, status: String) {
+        if !tab.is_archive() || self.frozen.is_some() {
+            return;
+        }
+        let i = Self::index(tab);
+        let key = self.selected_key(i);
+        self.archive.insert(tab, (table, status));
+        if let Some(key) = key
+            && let Some(at) = self
+                .filtered_tab(i)
+                .0
+                .rows
+                .iter()
+                .position(|r| row_key(tab, r) == key)
+        {
+            self.views[i].selected = at;
+        }
+        self.clamp();
+    }
+
     /// Decode new messages with `catalogue` (schemas loaded while running).
     pub fn set_schemas(&mut self, catalogue: Arc<Catalogue>) {
+        self.payload.set_catalogue(Arc::clone(&catalogue));
         self.messages.set_catalogue(catalogue);
+    }
+
+    /// Say what the Messages tab's values mean with `interpreter` (none:
+    /// they stay raw). The messages already read are read again.
+    pub fn set_interpreter(&mut self, interpreter: Option<Arc<Interpreter>>) {
+        self.interpreter.clone_from(&interpreter);
+        self.read_with(interpreter);
     }
 
     /// A line for the user on the Messages tab (schemas loaded or refused).
@@ -347,27 +681,66 @@ impl Monitor {
     /// Take what the tap read, at `seen_ms`. The selection stays on the same
     /// message, or on the newest when it was there.
     pub fn take(&mut self, batch: Batch, seen_ms: i64) {
-        let i = Self::index(Tab::Messages);
+        self.take_into(Tab::Messages, batch, seen_ms);
+    }
+
+    /// The recording the user asked to replay ([`Action::Watch`] on the
+    /// Recordings tab), once: the front end opens the replay.
+    pub const fn take_replay_request(&mut self) -> Option<i64> {
+        self.replay_request.take()
+    }
+
+    /// A replay opened on `label`: the Payload tab starts again.
+    pub fn replaying(&mut self, label: String) {
+        self.payload.open(label);
+        self.frozen_payload = None;
+        let i = Self::index(Tab::Payload);
+        self.views[i] = TabView::default();
+    }
+
+    /// The replay is over, or could not be opened.
+    pub fn replay_failed(&mut self, why: String) {
+        self.payload.failure = Some(why);
+    }
+
+    /// Take what the replay read, at `seen_ms`.
+    pub fn take_replay(&mut self, batch: Batch, seen_ms: i64) {
+        self.take_into(Tab::Payload, batch, seen_ms);
+    }
+
+    /// The messages of `tab` (Payload's, else the tap's).
+    const fn log_of(&self, tab: Tab) -> &Messages {
+        match tab {
+            Tab::Payload => &self.payload,
+            _ => &self.messages,
+        }
+    }
+
+    fn take_into(&mut self, tab: Tab, batch: Batch, seen_ms: i64) {
+        let i = Self::index(tab);
         let rows = self.filtered_tab(i).0.rows.len();
         // An open preview pins its message: it never follows the newest.
         let at_end = !self.views[i].open && self.views[i].selected + 1 >= rows;
         let key = self.selected_key(i);
-        self.messages.take(batch, seen_ms);
+        match tab {
+            Tab::Payload => self.payload.take(batch, seen_ms),
+            _ => self.messages.take(batch, seen_ms),
+        }
         if at_end {
             let rows = self.filtered_tab(i).0.rows.len();
             self.views[i].selected = rows.saturating_sub(1);
         } else {
-            self.refind_message(key.as_deref());
+            self.refind_message(tab, key.as_deref());
         }
         self.clamp();
     }
 
-    /// Put the Messages tab's selection back on the message `key` names
-    /// after its list changed; a preview whose message has gone closes.
-    fn refind_message(&mut self, key: Option<&str>) {
-        let i = Self::index(Tab::Messages);
+    /// Put `tab`'s selection back on the message `key` names after its list
+    /// changed; a preview whose message has gone closes.
+    fn refind_message(&mut self, tab: Tab, key: Option<&str>) {
+        let i = Self::index(tab);
         let rows = self.filtered_tab(i).0.rows;
-        let at = key.and_then(|k| rows.iter().position(|r| row_key(Tab::Messages, r) == k));
+        let at = key.and_then(|k| rows.iter().position(|r| row_key(tab, r) == k));
         let v = &mut self.views[i];
         match at {
             Some(at) => v.selected = at,
@@ -394,6 +767,16 @@ impl Monitor {
             h.push_back(c.value);
         }
         self.messages.rate(s.taken_ms);
+        self.payload.rate(s.taken_ms);
+        // An archive in the counters adds its tab, which then stays. Nothing
+        // is connected here.
+        if self.frozen.is_none()
+            && !self.archive_tabs.contains(&Tab::Recordings)
+            && crate::archive::seen(&s).is_some()
+        {
+            self.archive_tabs.push(Tab::Recordings);
+            self.detected = Some(Detected::default());
+        }
         let keys: Vec<Option<String>> = (0..TABS.len()).map(|i| self.selected_key(i)).collect();
         self.failure = None;
         self.previous = self.now.replace(s);
@@ -480,7 +863,7 @@ impl Monitor {
     /// Feed a key: text while the filter box or the history picker is open
     /// (the picker also takes the arrow keys), else the key table.
     pub fn key(&mut self, key: Key) {
-        if self.editing {
+        if self.editing || self.writer.typing() {
             match key {
                 Key::Char(c) => self.apply(Action::Input(c)),
                 Key::Backspace => self.apply(Action::InputBack),
@@ -502,10 +885,10 @@ impl Monitor {
         &mut self.views[i]
     }
 
-    /// The Messages tab's preview is open: movement scrolls it, and search
-    /// and `n`/`N` work in it.
-    fn previewing(&self) -> bool {
-        self.tab() == Tab::Messages && self.views[self.tab % TABS.len()].open
+    /// A message's preview is open: movement scrolls it, and search and
+    /// `n`/`N` work in it.
+    const fn previewing(&self) -> bool {
+        self.tab().is_messages() && self.views[self.tab % TABS.len()].open
     }
 
     /// Movement and match keys while the preview is open; false for any
@@ -549,7 +932,8 @@ impl Monitor {
                 Kind::Stream => Some(e.value.as_str()) == dir,
                 Kind::Channel => self.mode.receiver(),
                 Kind::Schema => true,
-                Kind::AeronDir => false,
+                // Shown by `history`; a run's directories and archive come from its flags.
+                Kind::AeronDir | Kind::ArchiveDir | Kind::Control => false,
             })
             .collect()
     }
@@ -619,6 +1003,18 @@ impl Monitor {
 
     /// Apply one action.
     pub fn apply(&mut self, action: Action) {
+        self.jump_note = None;
+        // The writer's menu and confirm box take every action: nothing under
+        // them moves, and no key means anything else.
+        if self.writer.is_open() {
+            self.jump_note = self.writer.apply(action).err();
+            return;
+        }
+        if self.prompt.is_some() {
+            self.prompt_action(action);
+            self.clamp();
+            return;
+        }
         if self.picking.is_some() {
             self.picker_action(action);
             return;
@@ -629,30 +1025,17 @@ impl Monitor {
         let len = self.visible().rows.len();
         let half = (self.page / 2).max(1);
         match action {
-            Action::Watch => {
-                if self.tab() == Tab::Streams
-                    && let Some(row) = self
-                        .visible()
-                        .rows
-                        .get(self.views[self.tab % TABS.len()].selected)
-                    && let (Some(Ok(stream)), Some(Ok(session))) = (
-                        row.first().map(|s| s.parse::<i32>()),
-                        row.get(1).map(|s| s.parse::<i32>()),
-                    )
-                {
-                    self.tap_request = Some((stream, session));
-                    self.tab = Self::index(Tab::Messages);
-                }
-            }
+            Action::Watch => self.watch(),
+            Action::Interpret => self.toggle_interpret(),
             Action::Up | Action::PrevMatch => self.move_by(-1),
             Action::Down | Action::NextMatch => self.move_by(1),
             Action::PageUp => self.move_by(-isize::try_from(half).unwrap_or(1)),
             Action::PageDown => self.move_by(isize::try_from(half).unwrap_or(1)),
             Action::Top => self.view().selected = 0,
             Action::Bottom => self.view().selected = len.saturating_sub(1),
-            Action::NextTab => self.tab = (self.tab + 1) % TABS.len(),
-            Action::PrevTab => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
-            Action::SelectTab(n) if n < TABS.len() => self.tab = n,
+            Action::NextTab => self.tab = self.step_tab(false),
+            Action::PrevTab => self.tab = self.step_tab(true),
+            Action::SelectTab(n) if self.is_shown(n) => self.tab = n,
             Action::SelectTab(_) => {}
             Action::Open => {
                 if len > 0 {
@@ -660,6 +1043,7 @@ impl Monitor {
                     v.open = true;
                     v.scroll = 0;
                     v.current = 0;
+                    v.link = 0;
                 }
             }
             Action::Back => self.back(),
@@ -669,18 +1053,7 @@ impl Monitor {
                 f.pop();
             }),
             Action::InputDone => self.editing = false,
-            Action::Pause => {
-                let pausing = self.frozen.is_none() && self.frozen_messages.is_none();
-                let key = self.selected_key(Self::index(Tab::Messages));
-                self.frozen = if pausing {
-                    self.now.clone().map(|n| (n, self.previous.clone()))
-                } else {
-                    None
-                };
-                self.frozen_messages = pausing.then(|| self.messages.ring.clone());
-                // The live list may differ from the paused one.
-                self.refind_message(key.as_deref());
-            }
+            Action::Pause => self.toggle_pause(),
             Action::Mark => {
                 self.mark = self
                     .now
@@ -714,9 +1087,127 @@ impl Monitor {
             }
             Action::Help => self.help = !self.help,
             Action::History => self.open_picker(),
+            Action::Writes => {
+                self.help = false;
+                self.jump_note = self.writer.open(self.tab()).err();
+            }
+            Action::Related | Action::Follow | Action::DetailUp | Action::DetailDown => {
+                self.counter_detail(action);
+            }
+            Action::Connect => self.connect_key(),
         }
         self.clamp();
         self.refresh_stream_log();
+    }
+
+    /// Pause or resume the live view.
+    fn toggle_pause(&mut self) {
+        let pausing = self.frozen.is_none() && self.frozen_messages.is_none();
+        let keys = [Tab::Messages, Tab::Payload].map(|t| (t, self.selected_key(Self::index(t))));
+        self.frozen = if pausing {
+            self.now.clone().map(|n| (n, self.previous.clone()))
+        } else {
+            None
+        };
+        self.frozen_messages = pausing.then(|| self.messages.ring.clone());
+        self.frozen_payload = pausing.then(|| self.payload.ring.clone());
+        // The live lists may differ from the paused ones.
+        for (tab, key) in keys {
+            self.refind_message(tab, key.as_deref());
+        }
+    }
+
+    /// Recordings tab: replay the selected recording (the Payload tab).
+    fn watch_recording(&mut self) {
+        if self.counters_view() {
+            self.jump_note =
+                Some("connect first (c): the counters hold no recorded messages".into());
+            return;
+        }
+        let rows = self.visible().rows;
+        if let Some(Ok(id)) = rows
+            .get(self.views[self.tab % TABS.len()].selected)
+            .and_then(|row| row.first())
+            .map(|id| id.parse())
+        {
+            self.replay_request = Some(id);
+            self.tab = Self::index(Tab::Payload);
+        }
+    }
+
+    /// Streams tab: show the selected stream's messages (the Messages tab).
+    /// Recordings tab: replay the selected recording.
+    fn watch(&mut self) {
+        if self.tab() == Tab::Recordings {
+            self.watch_recording();
+        } else if self.tab() == Tab::Streams
+            && let Some(row) = self
+                .visible()
+                .rows
+                .get(self.views[self.tab % TABS.len()].selected)
+            && let (Some(Ok(stream)), Some(Ok(session))) = (
+                row.first().map(|s| s.parse::<i32>()),
+                row.get(1).map(|s| s.parse::<i32>()),
+            )
+        {
+            self.tap_request = Some((stream, session));
+            self.tab = Self::index(Tab::Messages);
+        }
+    }
+
+    /// The Counters detail's keys: mark the next link, follow it, scroll.
+    /// They do nothing on any other tab.
+    fn counter_detail(&mut self, action: Action) {
+        if self.tab() != Tab::Counters {
+            return;
+        }
+        match action {
+            Action::Related => {
+                let v = self.view();
+                v.link = v.link.wrapping_add(1);
+            }
+            Action::Follow => self.follow(),
+            Action::DetailUp => {
+                let v = self.view();
+                v.scroll = v.scroll.saturating_sub(1);
+            }
+            Action::DetailDown => {
+                // A row wraps to a few lines at most; no scrolling past them.
+                let most = self
+                    .screen()
+                    .detail
+                    .map_or(0, |d| d.len().saturating_mul(4));
+                let v = self.view();
+                v.scroll = v.scroll.saturating_add(1).min(most);
+            }
+            _ => {}
+        }
+    }
+
+    /// Messages and Payload tabs: show what the values mean, or not.
+    ///
+    /// The rules are the ones the run was given, or the standard ones.
+    fn toggle_interpret(&mut self) {
+        if !self.tab().is_messages() {
+            return;
+        }
+        let on = self.messages.interpreter().is_some();
+        let interpreter = if on {
+            None
+        } else {
+            Some(
+                self.interpreter
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(Interpreter::standard())),
+            )
+        };
+        self.read_with(interpreter);
+    }
+
+    /// Read both message lists again with `interpreter`.
+    fn read_with(&mut self, interpreter: Option<Arc<Interpreter>>) {
+        self.payload.set_interpreter(interpreter.clone());
+        self.messages.set_interpreter(interpreter);
     }
 
     fn back(&mut self) {
@@ -730,12 +1221,18 @@ impl Monitor {
             } else {
                 self.view().filter.clear();
             }
+        } else if self.writer.dismiss() {
+            // The write's result line is on top, so it goes first.
         } else if self.view().open {
             let v = self.view();
             v.open = false;
             v.query.clear();
         } else if !self.view().filter.is_empty() {
             self.view().filter.clear();
+        } else if self.writer.running() {
+            // Quitting would end the wait for a write nobody has seen end.
+            self.jump_note =
+                Some("a write is in flight: wait for its result (Ctrl-C quits)".into());
         } else {
             self.quit = true;
         }
@@ -766,6 +1263,114 @@ impl Monitor {
             .selected
             .saturating_add_signed(by)
             .min(len.saturating_sub(1));
+        v.link = 0;
+        v.scroll = 0;
+    }
+
+    /// The id of the counter selected on the Counters tab, if any.
+    fn selected_counter(&self) -> Option<i32> {
+        let rows = self.visible().rows;
+        rows.get(self.views[self.tab % TABS.len()].selected)?
+            .first()?
+            .parse()
+            .ok()
+    }
+
+    /// Jump to the link the Counters tab's detail has marked.
+    fn follow(&mut self) {
+        let Some(id) = self.selected_counter() else {
+            return;
+        };
+        let link = self.view().link;
+        let jumps = self
+            .shown()
+            .map(|(now, _)| crate::explain::jumps(now, id))
+            .unwrap_or_default();
+        if let Some(target) = jumps.get(link % jumps.len().max(1)) {
+            self.go(target);
+        }
+    }
+
+    /// Show `target` on the tab and row it names, if that tab is shown and
+    /// has the row; otherwise say why not in the status line.
+    fn go(&mut self, target: &Target) {
+        let found = match target {
+            Target::Counter(id) => {
+                let want = id.to_string();
+                let found = self.select_row(Tab::Counters, |r| r.first() == Some(&want));
+                if found {
+                    // The target's own detail follows the jump.
+                    let v = self.view();
+                    v.open = true;
+                    v.link = 0;
+                }
+                found
+            }
+            Target::Stream {
+                stream_id,
+                session_id,
+                ipc,
+                channel,
+            } => {
+                let (stream, session) = (stream_id.to_string(), session_id.to_string());
+                self.select_row(Tab::Streams, |r| {
+                    r.first() == Some(&stream)
+                        && r.get(1) == Some(&session)
+                        && r.last().is_some_and(|c| c.starts_with(IPC_PREFIX)) == *ipc
+                        // Two streams can share a session id and a stream id:
+                        // the channel tells them apart.
+                        && channel.as_deref().is_none_or(|ch| {
+                            r.last().is_some_and(|c| crate::streams::same_stream(ch, c))
+                        })
+                })
+            }
+            Target::Recording(id) => {
+                let want = id.to_string();
+                let shown: Vec<Tab> = [Tab::Recordings, Tab::ArchiveDir]
+                    .into_iter()
+                    .filter(|t| self.archive_tabs.contains(t))
+                    .collect();
+                let found = shown
+                    .iter()
+                    .any(|t| self.select_row(*t, |r| r.first() == Some(&want)));
+                if !found {
+                    self.jump_note = Some(if shown.is_empty() {
+                        format!(
+                            "recording {id}: no Recordings tab (start with --control or --archive-dir)"
+                        )
+                    } else {
+                        format!("recording {id} is not in the archive tabs' lists")
+                    });
+                }
+                return;
+            }
+        };
+        if !found {
+            self.jump_note = Some(format!(
+                "{} is not on screen",
+                crate::explain::target_text(target)
+            ));
+        }
+    }
+
+    /// Select, on `tab`, the first row `is` accepts, clearing that tab's
+    /// filter once if it hides every such row; false (and nothing changed)
+    /// when the tab is not shown or has none.
+    fn select_row(&mut self, tab: Tab, is: impl Fn(&[String]) -> bool) -> bool {
+        let i = Self::index(tab);
+        if !self.is_shown(i) {
+            return false;
+        }
+        let find = |m: &Self| m.filtered_tab(i).0.rows.iter().position(|r| is(r));
+        let mut at = find(self);
+        if at.is_none() && !self.views[i].filter.is_empty() {
+            self.views[i].filter.clear();
+            at = find(self);
+        }
+        let Some(at) = at else { return false };
+        self.tab = i;
+        self.views[i].selected = at;
+        true
     }
 
     fn clamp(&mut self) {
@@ -797,15 +1402,20 @@ impl Monitor {
         self.raw_tab(self.tab % TABS.len())
     }
 
-    fn shown_messages(&self) -> &VecDeque<Decoded> {
-        self.frozen_messages.as_ref().unwrap_or(&self.messages.ring)
+    /// The messages `tab` shows: its list, or the copy taken at a pause.
+    fn shown_messages(&self, tab: Tab) -> &VecDeque<Decoded> {
+        let frozen = match tab {
+            Tab::Payload => &self.frozen_payload,
+            _ => &self.frozen_messages,
+        };
+        frozen.as_ref().unwrap_or_else(|| &self.log_of(tab).ring)
     }
 
-    /// The message selected on the Messages tab.
+    /// The message selected on the shown tab.
     fn selected_message(&self) -> Option<&Decoded> {
-        let i = Self::index(Tab::Messages);
-        let key = self.selected_key(i)?;
-        self.shown_messages()
+        let tab = self.tab();
+        let key = self.selected_key(Self::index(tab))?;
+        self.shown_messages(tab)
             .iter()
             .find(|d| d.position.to_string() == key)
     }
@@ -815,12 +1425,15 @@ impl Monitor {
         self.previewing()
             .then(|| self.selected_message())
             .flatten()
-            .map(|d| crate::messages::preview(self.messages.catalogue(), d))
+            .map(|d| crate::messages::preview(self.log_of(self.tab()).catalogue(), d))
     }
 
     fn raw_tab(&self, i: usize) -> Table {
-        if TABS[i].tab == Tab::Messages {
-            return crate::messages::table(self.shown_messages().iter());
+        if TABS[i].tab.is_messages() {
+            return crate::messages::table(self.shown_messages(TABS[i].tab).iter());
+        }
+        if TABS[i].tab.is_archive() {
+            return self.archive_table(TABS[i].tab);
         }
         self.shown().map_or_else(Table::default, |(now, previous)| {
             table(
@@ -832,6 +1445,50 @@ impl Monitor {
                 },
             )
         })
+    }
+
+    /// An archive tab's rows as last read; Recordings gains each active
+    /// recording's lag (C4) from the shown read of the driver's counters.
+    fn archive_table(&self, tab: Tab) -> Table {
+        if tab == Tab::Recordings && self.counters_view() {
+            let empty = Snapshot::default();
+            return crate::archive::counters_table(self.shown().map_or(&empty, |(now, _)| now));
+        }
+        let archive_id = self
+            .archive
+            .get(&tab)
+            .and_then(|(_, status)| crate::archive::status_archive_id(status));
+        let mut t = self.archive.get(&tab).map_or_else(
+            || {
+                table(
+                    tab,
+                    Source {
+                        now: &Snapshot::default(),
+                        previous: None,
+                        mark: None,
+                    },
+                )
+            },
+            |(t, _)| t.clone(),
+        );
+        if tab == Tab::Recordings {
+            let lags = self
+                .shown()
+                .map(|(now, _)| crate::archive::lags(now))
+                .unwrap_or_default();
+            t.columns.extend(["rec pos", "lag"]);
+            t.numeric.extend([true, true]);
+            for row in &mut t.rows {
+                let id = row.first().and_then(|c| c.parse::<i64>().ok());
+                let lag = id.and_then(|id| crate::archive::find_lag(&lags, archive_id, id));
+                row.push(lag.map_or_else(|| "-".into(), |l| l.recorded.to_string()));
+                row.push(
+                    lag.and_then(|l| l.lag)
+                        .map_or_else(|| "-".into(), |v| v.to_string()),
+                );
+            }
+        }
+        t
     }
 
     fn visible(&self) -> Table {
@@ -908,7 +1565,7 @@ impl Monitor {
             Mode::Embedded => "own driver ",
             Mode::Attached | Mode::Both => "",
         };
-        match (&self.failure, &self.now) {
+        let line = match (&self.failure, &self.now) {
             (Some(why), _) => format!("{own}read failed: {why}"),
             (None, Some(n)) => format!(
                 "{own}dir={}  driver pid {}  heartbeat {} ms",
@@ -917,6 +1574,17 @@ impl Monitor {
                 n.heartbeat_age_ms()
             ),
             (None, None) => format!("{own}no read yet"),
+        };
+        let line = match self.seen() {
+            Some(ids) if self.detected.as_ref().is_some_and(|d| d.asked.is_none()) => format!(
+                "{line}  {} detected (Recordings tab; c connects)",
+                archives(&ids)
+            ),
+            _ => line,
+        };
+        match &self.jump_note {
+            Some(note) => format!("{line}  {note}"),
+            None => line,
         }
     }
 
@@ -933,13 +1601,30 @@ impl Monitor {
         })
     }
 
+    /// The shown tab's own status line ([`Screen::messages`]).
+    fn tab_status(&self) -> String {
+        match self.tab() {
+            Tab::Messages => self.messages.status(),
+            Tab::Payload if self.payload.label.is_none() => {
+                "no recording replayed: pick one on the Recordings tab (w or F4)".into()
+            }
+            Tab::Payload => self.payload.status(),
+            Tab::Recordings if self.counters_view() => self.counters_status(),
+            tab => self
+                .archive
+                .get(&tab)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default(),
+        }
+    }
+
     /// What to draw.
     #[must_use]
     pub fn screen(&self) -> Screen {
         let v = &self.views[self.tab % TABS.len()];
         let (table, hits) = self.filtered();
         let selected = (!table.rows.is_empty()).then_some(v.selected);
-        let messages_tab = self.tab() == Tab::Messages;
+        let messages_tab = self.tab().is_messages();
         let preview = self.preview_lines().map(|lines| {
             let (matches, error) = match search(&v.query, &lines) {
                 Ok(m) => (m, None),
@@ -972,6 +1657,15 @@ impl Monitor {
                         .zip(row)
                         .map(|(c, v)| ((*c).to_owned(), v.clone())),
                 );
+                // The Counters detail explains the counter and its links.
+                if self.tab() == Tab::Counters
+                    && let Some((now, _)) = self.shown()
+                    && let Some(id) = row.first().and_then(|s| s.parse::<i32>().ok())
+                {
+                    let n = crate::explain::jumps(now, id).len();
+                    let cursor = (n > 0).then(|| v.link % n);
+                    pairs.extend(crate::explain::rows(now, id, cursor));
+                }
                 pairs
             });
         let history = match (self.tab(), selected.and_then(|i| table.rows.get(i))) {
@@ -997,6 +1691,11 @@ impl Monitor {
             sort: v.sort,
             filter: v.filter.clone(),
             editing: self.editing,
+            detail_scroll: if self.tab() == Tab::Counters && detail.is_some() {
+                v.scroll
+            } else {
+                0
+            },
             detail,
             help: self.help,
             paused: self.frozen.is_some() || self.frozen_messages.is_some(),
@@ -1007,18 +1706,32 @@ impl Monitor {
             hits,
             preview,
             types: if messages_tab {
-                self.messages.types()
+                self.log_of(self.tab()).types()
             } else {
                 Table::default()
             },
-            messages: if messages_tab {
-                self.messages.status()
-            } else {
-                String::new()
-            },
+            messages: self.tab_status(),
             picker,
             mode: self.mode,
+            tabs: self.shown_tabs(),
+            prompt: self.prompt.as_deref().map(crate::tables::clean),
+            write: self.writer.enabled(),
+            writer: self.writer.view(),
         }
+    }
+}
+
+/// `an archive`, `archive 42` or `archives 42, 43`.
+fn archives(ids: &BTreeSet<i64>) -> String {
+    let list = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match ids.len() {
+        0 => "an archive".into(),
+        1 => format!("archive {list}"),
+        _ => format!("archives {list}"),
     }
 }
 
