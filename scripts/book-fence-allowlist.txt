@@ -9,8 +9,8 @@ book/src/cluster/session-builder.md:5 — deliberate; see page context
 book/src/cluster/session-builder.md:67 — deliberate; see page context
 book/src/samples/build-patterns.md:33 — deliberate; see page context
 book/src/samples/exchange-example.md:20 — deliberate; see page context
-book/src/samples/exchange-example.md:53 — deliberate; sample test snippet naming generated types that exist only in the sample crate
-book/src/samples/exchange-example.md:69 — deliberate; {{#include}} of the sample build.rs extension wiring, which names the sample's own ext_recipes module and json_hook; compile-checked by the sample build
+book/src/samples/exchange-example.md:58 — deliberate; sample test snippet naming generated types that exist only in the sample crate
+book/src/samples/exchange-example.md:74 — deliberate; {{#include}} of the sample build.rs extension wiring, which names the sample's own ext_recipes module and json_hook; compile-checked by the sample build
 book/src/samples/l3-book.md:18 — deliberate; see page context
 book/src/samples/l3-book.md:40 — deliberate; {{#include}} of the l3-book sample's own source, which names generated L3Book* types absent from the book harness. Compile-checked where it lives: samples/l3-book's tests build every included function.
 book/src/samples/l3-book.md:51 — deliberate; {{#include}} of the l3-book sample's own source, which names generated L3Book* types absent from the book harness. Compile-checked where it lives: samples/l3-book's tests build every included function.
@@ -23,7 +23,6 @@ book/src/samples/l3-book.md:132 — deliberate; {{#include}} of the l3-book samp
 book/src/samples/l3-book.md:144 — deliberate; {{#include}} of the l3-book sample's own source, which names generated L3Book* types absent from the book harness. Compile-checked where it lives: samples/l3-book's tests build every included function.
 book/src/samples/l3-book.md:188 — deliberate; {{#include}} of the l3-book sample's own source, which names generated L3Book* types absent from the book harness. Compile-checked where it lives: samples/l3-book's tests build every included function.
 book/src/sbe/configuration/conversion-vs-domain.md:89 — deliberate; see page context
-book/src/sbe/configuration/conversion-vs-domain.md:101 — deliberate; see page context
 book/src/sbe/configuration/conversion-vs-domain.md:107 — deliberate; see page context
 book/src/sbe/configuration/conversion-vs-domain.md:122 — deliberate; snippet references test-only helpers (generate_domain_with, path) not part of the public API
 book/src/sbe/configuration/conversion-vs-domain.md:126 — deliberate; snippet references generated codec types (OrderEncoder etc.) that don't exist in the book harness

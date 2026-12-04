@@ -22,8 +22,9 @@ use super::decoder_display::generate_decoder_display;
 use super::domain_cluster::generate_domain_objects;
 use super::group_decoder::generate_group_decoder;
 use super::runtime::{
-    apply_set_choice_version_mask, constant_value_expr, deprecated_attr_tokens, doc_attr_tokens,
-    emit_field_consts, float_null_check, schema_marker_ident, to_pascal_case, to_snake_case,
+    absent_composite_image, apply_set_choice_version_mask, block_length_guard, constant_value_expr,
+    deprecated_attr_tokens, doc_attr_tokens, emit_field_consts, float_null_check,
+    schema_marker_ident, to_pascal_case, to_snake_case,
 };
 use super::tail_stages::generate_decoder_consuming_stages;
 
@@ -879,6 +880,19 @@ pub(crate) fn generate_message_decoder(
                     &format!("{}Decoder", target_name),
                     proc_macro2::Span::call_site(),
                 );
+                // Past the block, the flyweight reads the encoder's null image.
+                let null_image =
+                    absent_composite_image(f, comp_name, *comp_size, byte_order, elements);
+                let flyweight_guard = block_length_guard(
+                    f,
+                    offset + comp_size,
+                    &quote::quote! { #target_decoder_name { buf: &#null_image, offset: 0 } },
+                );
+                let value_guard = block_length_guard(
+                    f,
+                    offset + comp_size,
+                    &quote::quote! { #target_ident(#null_image) },
+                );
 
                 // Default: flyweight (zero-copy, reads directly from buffer)
                 if since > 0 {
@@ -902,6 +916,7 @@ pub(crate) fn generate_message_decoder(
                         #mu
                         #[inline]
                         pub const fn #fname_ident(&self) -> #target_decoder_name<'_> {
+                            #flyweight_guard
                             #target_decoder_name { buf: self.buf, offset: self.offset + #offset_lit }
                         }
                     });
@@ -932,6 +947,7 @@ pub(crate) fn generate_message_decoder(
                         #mu
                         #[inline]
                         pub fn #as_struct_ident(&self) -> #target_ident {
+                            #value_guard
                             #target_ident(unsafe { read_bytes_unchecked::<#comp_size_lit>(self.buf, self.offset + #offset_lit) })
                         }
                     });
@@ -1047,32 +1063,41 @@ pub(crate) fn generate_message_decoder(
                     }
                 } else {
                     let raw_ident = quote::format_ident!("raw_{}", fname_snake);
+                    let end = offset + prim_size;
+                    let raw_guard =
+                        block_length_guard(f, end, &quote::quote! { #target_ident::NullVal.raw() });
                     let raw_body = quote::quote! {
                         /// Raw wire discriminant — bypasses enum mapping.
                         /// Use to inspect unknown/forward enum values without losing the original byte.
                         #mu
                         #[inline]
                         pub fn #raw_ident(&self) -> #r_type_ty {
+                            #raw_guard
                             #r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, self.offset + #offset_lit) })
                         }
                     };
                     if enum_uses_null_as_option(enum_name, null_as_option, all_enums_as_option) {
+                        let guard = block_length_guard(f, end, &quote::quote! { None });
                         impl_body.extend(quote::quote! {
                             /// Returns [`None`] when the wire discriminant equals
                             /// [`#target_ident::NullVal`]; [`Some`] otherwise.
                             #mu
                             #[inline]
                             pub fn #fname_ident(&self) -> Option<#target_ident> {
+                                #guard
                                 let raw = #r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, self.offset + #offset_lit) });
                                 #target_ident::from_raw(raw).as_option()
                             }
                         });
                         impl_body.extend(raw_body);
                     } else {
+                        let guard =
+                            block_length_guard(f, end, &quote::quote! { #target_ident::NullVal });
                         impl_body.extend(quote::quote! {
                             #mu
                             #[inline]
                             pub fn #fname_ident(&self) -> #target_ident {
+                                #guard
                                 #target_ident::from_raw(#r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, self.offset + #offset_lit) }))
                             }
                         });
@@ -1166,10 +1191,16 @@ pub(crate) fn generate_message_decoder(
                             }
                         });
                     } else {
+                        let guard = block_length_guard(
+                            f,
+                            offset + prim_size,
+                            &quote::quote! { #target_ident(0) },
+                        );
                         impl_body.extend(quote::quote! {
                             #mu
                             #[inline]
                             pub fn #fname_ident(&self) -> #target_ident {
+                                #guard
                                 #target_ident(#word)
                             }
                         });

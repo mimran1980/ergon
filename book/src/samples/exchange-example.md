@@ -39,7 +39,12 @@ get a concrete `price() -> rust_decimal::Decimal`; that requires
 
 ```sh
 cargo test --manifest-path samples/exchange-example/Cargo.toml
+just run-sample           # its messages, live, in ergo-aeron
+just run-sample archive   # the same, recorded by a Java Aeron Archive
 ```
+
+What `run-sample` starts, its keys and what each mode needs:
+[`samples/README.md`](https://github.com/mimran1980/ergon/blob/main/samples/README.md#watch-it-live-just-run-sample).
 
 ## JSON labels from schema marks
 

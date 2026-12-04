@@ -38,7 +38,7 @@ Schema:
 ```
 
 In the generated API, `created_at()` returns `DateTime<Utc>` and `updated_at()`
-returns `NaiveDateTime`:
+returns `NaiveDateTime` (not built in: you write its `TryFromSbe<u64>` and `TryToSbe<u64>` impls):
 
 ```rust,ignore
 // Decode
@@ -128,9 +128,9 @@ every field declared `type="Timestamp"` gets the domain accessors, and the raw
 
 ## Mixed precisions, one app type: `DomainImpl::Manual`
 
-The built-in converters map nanos to `DateTime<Utc>` and micros to
-`NaiveDateTime`, two different app types, because that is what the
-built-in impls happen to produce. Real schemas often need the opposite: three
+The only built-in timestamp conversion makes `DateTime<Utc>` for a `uint64`
+`UTCTimestamp` field; any other type, `NaiveDateTime` included, needs your own
+impls. The example above ends in two app types. The opposite is common: three
 fields at three different wire precisions, all normalised to the same
 `DateTime<Utc>` so downstream app code never branches on precision. None of
 the three is the bare `uint64` + `semanticType="UTCTimestamp"` shape the
@@ -175,13 +175,13 @@ let config = GenerationConfig::new("msgs")
 
 Each composite is a genuinely new named type, so there is no built-in
 template to offer, so write the three impls yourself, one per precision
-(the traits live in the generated module as `sbe_rt::TryFromSbe` /
-`sbe_rt::TryToSbe`; import from there, not from `ergo_sbe::codegen`, which
+(the traits live at the root of the generated module as `TryFromSbe` /
+`TryToSbe`; import from there, not from `ergo_sbe::codegen`, which
 is crate-private):
 
 ```rust,ignore
 // my_msgs is the module name passed to GenerationConfig::new("my_msgs")
-use my_msgs::sbe_rt::{TryFromSbe, TryToSbe};
+use my_msgs::{TryFromSbe, TryToSbe};
 use my_msgs::{TimestampMillis, TimestampMicros, TimestampNanos};
 
 impl TryFromSbe<TimestampNanos> for chrono::DateTime<chrono::Utc> {

@@ -197,6 +197,26 @@ fn dto_enum_or_null(
     quote::quote! { #owner.#field.unwrap_or(#type_ident::NullVal) }
 }
 
+/// `read` for a group or var-data field added in `since`, `absent` before it.
+///
+/// A frame from an older version carries no such tail, so its DTO field is
+/// empty, as sbe-tool's DTOs gate the same reads on `actingVersion`; the
+/// random-access accessor would return `FieldNotInVersion` instead.
+fn present_since(
+    since: u16,
+    read: proc_macro2::TokenStream,
+    absent: &proc_macro2::TokenStream,
+    span: proc_macro2::Span,
+) -> proc_macro2::TokenStream {
+    if since == 0 {
+        return read;
+    }
+    let since = syn::LitInt::new(&since.to_string(), span);
+    quote::quote! {
+        if dec.acting_version >= #since { #read } else { #absent }
+    }
+}
+
 /// The `map_err` closure for a domain setter on the DTO and `encode_from`
 /// paths: the refusal keeps where it happened (`path`, the field's schema
 /// path from the message; each enclosing group adds its entry index) and
@@ -746,9 +766,9 @@ pub(crate) fn generate_domain_recursive(
         // Fixed-entry groups (no tail) yield entries directly;
         // tailed-entry groups yield Result<EntryDecoder, _>.
         let has_tail = g.has_dynamic_entries();
-        if has_tail {
-            from_exprs.push(quote::quote! {
-                #g_field_ident: dec.#g_field_ident()
+        let read = if has_tail {
+            quote::quote! {
+                dec.#g_field_ident()
                     .map(|g| {
                         g.map(|r| {
                             r.and_then(|entry| #entry_domain_ident::try_from_decoder(entry))
@@ -756,17 +776,19 @@ pub(crate) fn generate_domain_recursive(
                         .collect::<Result<Vec<_>, _>>()
                     })
                     .unwrap_or_else(|e| Err(e))?
-            });
+            }
         } else {
-            from_exprs.push(quote::quote! {
-                #g_field_ident: dec.#g_field_ident()
+            quote::quote! {
+                dec.#g_field_ident()
                     .map(|g| {
                         g.map(#entry_domain_ident::try_from_decoder)
                             .collect::<Result<Vec<_>, _>>()
                     })
                     .unwrap_or_else(|e| Err(e))?
-            });
-        }
+            }
+        };
+        let read = present_since(g.since_version, read, &quote::quote! { Vec::new() }, span);
+        from_exprs.push(quote::quote! { #g_field_ident: #read });
 
         let (_, _, count_prim) = get_dim_num_layout(elements, &g.dimension_type);
         let count_ty: syn::Type = syn::parse_str(rust_type(count_prim)).unwrap();
@@ -888,13 +910,21 @@ pub(crate) fn generate_domain_recursive(
     for vd in var_data {
         let vd_snake = to_snake_case(&vd.name);
         let vd_ident = syn::Ident::new(&vd_snake, span);
+        // An absent versioned var-data field reads as empty bytes, so every
+        // shape below builds its empty value.
+        let vd_read = present_since(
+            vd.since_version,
+            quote::quote! { dec.#vd_ident() },
+            &quote::quote! { Ok(&[][..]) },
+            span,
+        );
         match domain_var_data {
             crate::config::DomainVarData::Strings => {
                 // never manufacture empty/default for invalid UTF-8.
                 let field_name_lit = syn::LitStr::new(&vd_snake, span);
                 struct_fields.push(quote::quote! { pub #vd_ident: String });
                 from_exprs.push(quote::quote! {
-                    #vd_ident: match dec.#vd_ident() {
+                    #vd_ident: match #vd_read {
                         Ok(data) => match core::str::from_utf8(data) {
                             Ok(s) => s.to_owned(),
                             Err(error) => {
@@ -915,7 +945,7 @@ pub(crate) fn generate_domain_recursive(
             crate::config::DomainVarData::Bytes => {
                 struct_fields.push(quote::quote! { pub #vd_ident: Vec<u8> });
                 from_exprs.push(quote::quote! {
-                    #vd_ident: match dec.#vd_ident() {
+                    #vd_ident: match #vd_read {
                         Ok(data) => data.to_vec(),
                         Err(e) => return Err(e),
                     }
@@ -930,7 +960,7 @@ pub(crate) fn generate_domain_recursive(
                 struct_fields
                     .push(quote::quote! { pub #vd_ident: ergo_sbe::compact_str::CompactString });
                 from_exprs.push(quote::quote! {
-                    #vd_ident: match dec.#vd_ident() {
+                    #vd_ident: match #vd_read {
                         Ok(data) => match core::str::from_utf8(data) {
                             Ok(s) => ergo_sbe::compact_str::CompactString::new(s),
                             Err(error) => {
@@ -953,7 +983,7 @@ pub(crate) fn generate_domain_recursive(
                 let field_name_lit = syn::LitStr::new(&vd_snake, span);
                 struct_fields.push(quote::quote! { pub #vd_ident: ergo_sbe::smol_str::SmolStr });
                 from_exprs.push(quote::quote! {
-                    #vd_ident: match dec.#vd_ident() {
+                    #vd_ident: match #vd_read {
                         Ok(data) => match core::str::from_utf8(data) {
                             Ok(s) => ergo_sbe::smol_str::SmolStr::new(s),
                             Err(error) => {
@@ -975,7 +1005,7 @@ pub(crate) fn generate_domain_recursive(
             crate::config::DomainVarData::BytesCrate => {
                 struct_fields.push(quote::quote! { pub #vd_ident: ergo_sbe::bytes::Bytes });
                 from_exprs.push(quote::quote! {
-                    #vd_ident: match dec.#vd_ident() {
+                    #vd_ident: match #vd_read {
                         Ok(data) => ergo_sbe::bytes::Bytes::copy_from_slice(data),
                         Err(e) => return Err(e),
                     }

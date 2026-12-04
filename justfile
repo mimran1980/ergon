@@ -51,6 +51,7 @@ policy:
         'bash scripts/tests/test-cluster-ergo-sbe-features.sh' \
         'bash scripts/tests/test-aeron-tools-core.sh' \
         'bash scripts/tests/test-book-content.sh' \
+        'bash scripts/tests/test-k8s-ergo-aeron.sh' \
         'bash scripts/tests/test-book-anim.sh' \
         'bash scripts/tests/test-book-diagrams.sh' \
         'python3 -I scripts/tests/test-performance-page.py' \
@@ -131,6 +132,7 @@ preflight:
         'bash scripts/tests/test-no-grep-q-pipefail.sh' \
         'bash scripts/tests/test-cluster-ergo-sbe-features.sh' \
         'bash scripts/tests/test-book-content.sh' \
+        'bash scripts/tests/test-k8s-ergo-aeron.sh' \
         'bash scripts/tests/test-book-anim.sh' \
         'bash scripts/tests/test-book-diagrams.sh' \
         'python3 -I scripts/tests/test-performance-page.py' \
@@ -454,11 +456,13 @@ test: policy
     cd samples/sbe-feature-tour && cargo test -- --test-threads=1
     cd samples/sbe-codegen-examples && cargo run --example flyweight >/dev/null && cargo run --example domain_objects >/dev/null
     cd samples/exchange-example && cargo test -- --test-threads=1
+    just run-sample </dev/null
     cd samples/cluster-rfq && cargo build --examples
     @echo "=== 6/7 Aeron Cluster Java lifecycle + HA sample, ergo-aeron archive tabs ==="
     just fetch-aeron-jars
     cargo test -p ergo-aeron-cluster-test-harness -- --test-threads=1
     just test-aeron-tools-archive
+    just run-sample archive </dev/null
     cd samples/cluster-ha-orderbook && cargo test --features test-harness -- --test-threads=1
     cd samples/cluster-tutorial && cargo fmt --check
     cd samples/cluster-tutorial && cargo clippy --all-targets -- -D warnings

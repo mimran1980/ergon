@@ -74,7 +74,12 @@ const SHAPES: &[(&str, &str, &str)] = &[
     // can return `None` for the schema null value, not only for absence.
     ("e_bool_opt", "bool", "Option<bool>"),
     ("e_norm", "Model", "Option<Model>"),
+    // Field-level optional enum and set: past a short block they read as
+    // `NullVal` / the empty set (`optional_tail_extent_test`), so the DTO
+    // cell keeps the wire type.
+    ("e_norm_opt", "Model", "Option<Model>"),
     ("set_opt", "Opts", "Option<Opts>"),
+    ("set_pres_opt", "Opts", "Option<Opts>"),
     ("s_dep", "u32", "Option<u32>"),
     // Non-NaN float nulls: the decoder compares against the schema null.
     ("f_opt_inf", "Option<f32>", "Option<f32>"),

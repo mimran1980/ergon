@@ -24,6 +24,10 @@ mod setters {
     include!(concat!(env!("OUT_DIR"), "/setters.rs"));
 }
 
+mod optional_tail {
+    include!(concat!(env!("OUT_DIR"), "/optional_tail.rs"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::{big_endian, little_endian, nested, setters, zero_length_header};
@@ -213,6 +217,179 @@ mod tests {
         // header 8 + outer dim 4 + entry 1 (4 + dim 4 + 2 * 13) + entry 2 (4 + dim 4 + 14)
         assert_eq!(len, 68);
         nested::TreeDecoder::verify(&buffer[..len])?;
+        Ok(())
+    }
+}
+
+/// Optional enum, set and composite fields that a short block leaves out:
+/// version-0 message frames, and fixed-stride and nested group entries at
+/// versions 0 and 1, every block length from the required extent up. Each
+/// frame sits in an allocation of exactly its own length, so a read past the
+/// block of the last entry is a read out of the allocation. Every getter, the
+/// Debug impls, `validate()` and the domain DTO run on each frame. One test per
+/// level, because Miri stops at the first undefined behaviour.
+#[cfg(test)]
+mod optional_tail_tests {
+    use crate::optional_tail::{
+        BooleanType, FlatDecoder, FlatDomain, GrpDecoder, GrpDomain, NestDecoder, NestDomain, Side,
+        Wide,
+    };
+
+    const IMAGE: [u8; 18] = [
+        0x0D, 0x0C, 0x0B, 0x0A, 2, 0x01, 0x02, 1, 3, 7, 0, 0, 0, 0xFB, 0xFF, 0xFF, 0xFF, 1,
+    ];
+    const PAIR_NULL: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x80];
+
+    fn hdr(f: &mut Vec<u8>, block: usize, template: u16, version: u16) {
+        for v in [block as u16, template, 77, version] {
+            f.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn dim(f: &mut Vec<u8>, block: usize, count: u16) {
+        f.extend_from_slice(&(block as u16).to_le_bytes());
+        f.extend_from_slice(&count.to_le_bytes());
+    }
+
+    macro_rules! check {
+        ($d:expr, $bl:expr) => {{
+            let d = &$d;
+            let bl: usize = $bl;
+            assert_eq!(d.a(), 0x0A0B_0C0D);
+            if bl < 5 {
+                assert_eq!(
+                    (d.side(), d.raw_side()),
+                    (Side::NullVal, Side::NullVal.raw())
+                );
+            }
+            if bl < 7 {
+                assert_eq!((d.wide(), d.raw_wide()), (None, Wide::NullVal.raw()));
+            }
+            if bl < 8 {
+                assert_eq!(d.flag(), BooleanType::NullVal);
+                assert!(d.flag_bool().is_err());
+            }
+            if bl < 9 {
+                assert_eq!(d.flags().0, 0);
+            }
+            if bl < 17 {
+                assert_eq!((d.pair().lo(), d.pair().hi()), (0, None));
+                assert_eq!(d.pair_value().0, PAIR_NULL);
+            }
+            assert_eq!(d.later(), None);
+            let _ = format!("{d:?} {:?}", d.validate());
+        }};
+    }
+
+    /// Every getter, the Debug impl and `validate()`, with no assertion. It
+    /// runs on every entry before any `check!`, so the last entry's read past
+    /// the allocation is reached even when an earlier entry's read lands in its
+    /// neighbour and would fail an assertion first.
+    macro_rules! touch {
+        ($d:expr) => {{
+            let d = &$d;
+            std::hint::black_box((
+                d.side(),
+                d.raw_side(),
+                d.wide(),
+                d.raw_wide(),
+                d.flag(),
+                d.flag_bool().is_ok(),
+                d.flags().0,
+                d.pair().lo(),
+                d.pair().hi(),
+                d.pair_value().0,
+                d.later(),
+            ));
+            std::hint::black_box(format!("{d:?} {:?}", d.validate()));
+        }};
+    }
+
+    #[test]
+    fn message_optional_tail_stays_in_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        for bl in 4..=17 {
+            let mut frame = Vec::new();
+            hdr(&mut frame, bl, 1, 0);
+            frame.extend_from_slice(&IMAGE[..bl]);
+            let frame = frame.into_boxed_slice();
+            let dec = FlatDecoder::try_decode(&frame, 0)?;
+            check!(dec, bl);
+            let _ = FlatDomain::try_from_decoder(dec);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn group_entry_optional_tail_stays_in_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        for (bl, ver) in (4..=17).flat_map(|bl| [(bl, 0), (bl, 1)]) {
+            let mut frame = Vec::new();
+            hdr(&mut frame, 4, 2, ver);
+            frame.extend_from_slice(&IMAGE[..4]);
+            dim(&mut frame, bl, 2);
+            frame.extend_from_slice(&IMAGE[..bl]);
+            frame.extend_from_slice(&IMAGE[..bl]);
+            let frame = frame.into_boxed_slice();
+            let dec = GrpDecoder::try_decode(&frame, 0)?;
+            for entry in dec.g()? {
+                touch!(entry);
+                std::hint::black_box((entry.raw_flags(), entry.raw_pair()));
+            }
+            for entry in dec.g()? {
+                check!(entry, bl);
+            }
+            let _ = GrpDomain::try_from_decoder(dec);
+        }
+        Ok(())
+    }
+
+    /// Outer entries of block `bl`, each with two nested entries of block
+    /// `21 - bl`.
+    fn nested_frame(bl: usize, ver: u16) -> Box<[u8]> {
+        let nbl = 21 - bl;
+        let mut frame = Vec::new();
+        hdr(&mut frame, 4, 3, ver);
+        frame.extend_from_slice(&IMAGE[..4]);
+        dim(&mut frame, bl, 2);
+        for _ in 0..2 {
+            frame.extend_from_slice(&IMAGE[..bl]);
+            dim(&mut frame, nbl, 2);
+            frame.extend_from_slice(&IMAGE[..nbl]);
+            frame.extend_from_slice(&IMAGE[..nbl]);
+        }
+        frame.into_boxed_slice()
+    }
+
+    #[test]
+    fn nested_entry_optional_tail_stays_in_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        let sweep = || (4..=17).flat_map(|bl| [(bl, 0), (bl, 1)]);
+        // Every frame is read before any is checked: at the first block length
+        // only the outer entries read short (into the nested dimensions), and
+        // their check would fail before a later frame reads past the allocation.
+        for (bl, ver) in sweep() {
+            let frame = nested_frame(bl, ver);
+            let dec = NestDecoder::try_decode(&frame, 0)?;
+            for entry in dec.h()? {
+                let entry = entry?;
+                touch!(entry);
+                std::hint::black_box((entry.raw_flags(), entry.raw_pair()));
+                for nested in entry.n()? {
+                    touch!(nested);
+                    std::hint::black_box((nested.raw_flags(), nested.raw_pair()));
+                }
+            }
+            let _ = NestDomain::try_from_decoder(dec);
+        }
+        for (bl, ver) in sweep() {
+            let frame = nested_frame(bl, ver);
+            let dec = NestDecoder::try_decode(&frame, 0)?;
+            for entry in dec.h()? {
+                let entry = entry?;
+                check!(entry, bl);
+                for nested in entry.n()? {
+                    check!(nested, 21 - bl);
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -1648,12 +1648,69 @@ pub(crate) fn emit_field_consts(f: &MessageField) -> proc_macro2::TokenStream {
     tokens
 }
 
+/// Whether `f` lies outside the extent [`emit_readable_extent_body`] proves.
+///
+/// Such a field may end past a valid frame's block, so every getter that reads
+/// it must compare its end with `acting_block_length` first and return the
+/// absent value instead: `None`, `NullVal`, the empty set or the null image.
+/// The extent filter and the `sinceVersion == 0` getter emitters both key on
+/// this one predicate; `sinceVersion > 0` getters always carry that guard.
+pub(crate) fn outside_readable_extent(f: &MessageField) -> bool {
+    f.presence == Presence::Optional
+}
+
+/// `if END > self.acting_block_length { return ABSENT; }` for a
+/// `sinceVersion == 0` getter of a field [`outside_readable_extent`], where
+/// `END` is `end` (the field's offset plus its size); empty for every other
+/// field, so required getters stay unchanged.
+pub(crate) fn block_length_guard(
+    f: &MessageField,
+    end: usize,
+    absent: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    if !outside_readable_extent(f) {
+        return proc_macro2::TokenStream::new();
+    }
+    let end = syn::LitInt::new(&end.to_string(), proc_macro2::Span::call_site());
+    quote::quote! {
+        if #end > self.acting_block_length {
+            return #absent;
+        }
+    }
+}
+
+/// The `[u8; size]` null image a `sinceVersion == 0` getter of composite field
+/// `f` returns past the block; empty when `f` is in the readable extent, where
+/// [`block_length_guard`] emits nothing to use it.
+pub(crate) fn absent_composite_image(
+    f: &MessageField,
+    comp_name: &str,
+    size: usize,
+    byte_order: ByteOrder,
+    elements: &SchemaElements,
+) -> proc_macro2::TokenStream {
+    if !outside_readable_extent(f) {
+        return proc_macro2::TokenStream::new();
+    }
+    super::nullification::composite_null_image(comp_name, size, byte_order, elements)
+        .unwrap_or_else(|reason| {
+            let msg = syn::LitStr::new(
+                &format!(
+                    "cannot derive null image for optional field '{}': {reason}",
+                    f.name
+                ),
+                proc_macro2::Span::call_site(),
+            );
+            quote::quote! { compile_error!(#msg) }
+        })
+}
+
 /// Emit the version-aware `min_readable_fixed_extent` body:
 /// `let mut m = N; if acting_version >= V { m = M; } … m`.
 ///
 /// Required, non-constant fields that are active at `max_version` must fit.
-/// Optional and Constant fields are excluded: constants occupy no wire bytes,
-/// and optional getters carry their own block-length guard.
+/// Constant fields occupy no wire bytes, and fields
+/// [`outside_readable_extent`] are read only behind a block-length guard.
 ///
 /// This is NOT purely a safety bound — it doubles as a frame validity check.
 /// Including a since-versioned required field in the extent rejects a
@@ -1662,7 +1719,7 @@ pub(crate) fn emit_field_consts(f: &MessageField) -> proc_macro2::TokenStream {
 pub(crate) fn emit_readable_extent_body(fields: &[MessageField]) -> proc_macro2::TokenStream {
     let span = proc_macro2::Span::call_site();
     let in_extent =
-        |f: &&MessageField| f.presence != Presence::Optional && f.presence != Presence::Constant;
+        |f: &&MessageField| f.presence != Presence::Constant && !outside_readable_extent(f);
     let extent_at = |max_version: u16| -> usize {
         fields
             .iter()

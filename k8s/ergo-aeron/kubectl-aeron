@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# `kubectl aeron`: run ergo-aeron in the DaemonSet pod of a node. Copy onto PATH.
+set -uo pipefail
+
+ns=${ERGO_AERON_NAMESPACE:-ergo-aeron}
+
+usage() {
+    cat >&2 <<'USAGE'
+usage: kubectl aeron nodes                       the ergo-aeron pod of each node
+       kubectl aeron health [NODE] [ARGS...]     driver health, of every node by default:
+                                                 exit 0 OK or WARN, 1 ALARM, 2 unreadable
+       kubectl aeron tui NODE [ARGS...]          the terminal UI
+       kubectl aeron COMMAND NODE [ARGS...]      any ergo-aeron subcommand:
+                                                 streams, counters, messages, ...
+ERGO_AERON_NAMESPACE (default ergo-aeron) names the DaemonSet's namespace.
+ERGO_AERON_TIMEOUT (default 600) bounds, in seconds, a run with no terminal.
+USAGE
+    exit 2
+}
+
+limit=${ERGO_AERON_TIMEOUT:-600}
+# 0 would switch `timeout` off.
+[[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "kubectl aeron: ERGO_AERON_TIMEOUT must be whole seconds above 0, not '$limit'" >&2; exit 2; }
+
+# One line per pod: name,node,phase,deletionTimestamp.
+pods() {
+    kubectl -n "$ns" get pods -l app=ergo-aeron \
+        -o 'jsonpath={range .items[*]}{.metadata.name},{.spec.nodeName},{.status.phase},{.metadata.deletionTimestamp}{"\n"}{end}'
+}
+
+# The node's Running pod that is not terminating.
+pod_on() {
+    local all pod
+    all=$(pods) || return 2
+    pod=$(awk -F, -v node="$1" '$2 == node && $3 == "Running" && $4 == "" && !n++ { print $1 }' <<<"$all")
+    [ -n "$pod" ] || { echo "kubectl aeron: no running ergo-aeron pod on node $1" >&2; return 2; }
+    printf '%s\n' "$pod"
+}
+
+# on NODE ARGS...: ergo-aeron ARGS in that node's pod. With a terminal, Ctrl-C
+# stops it in the pod. Without one Kubernetes leaves it running there, holding
+# the stream's log file, so `timeout` bounds it.
+on() {
+    local node=$1 pod how
+    shift
+    pod=$(pod_on "$node") || return 2
+    if [ -t 0 ] && [ -t 1 ]; then
+        how=(-it "$pod" -- env "TERM=${TERM:-xterm}")
+    else
+        how=("$pod" -- timeout "$limit")
+    fi
+    kubectl -n "$ns" exec -c ergo-aeron "${how[@]}" ergo-aeron --no-history "$@"
+}
+
+# `health` exits 0 or 1; anything else (a time limit's 124, a kill) is 2.
+health_on() {
+    local node=$1 status
+    shift
+    on "$node" health "$@"
+    status=$?
+    [ "$status" -le 1 ] || status=2
+    return "$status"
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] && shift
+case $cmd in
+nodes) kubectl -n "$ns" get pods -l app=ergo-aeron -o wide ;;
+health)
+    case ${1:-} in
+    '' | -*) ;;
+    *)
+        health_on "$@"
+        exit
+        ;;
+    esac
+    # Every node with a pod, in any state: one without a running viewer is
+    # unreadable, not skipped. Worst status wins.
+    all=$(pods) || exit 2
+    [ -n "$all" ] || { echo "kubectl aeron: no ergo-aeron pods in namespace $ns" >&2; exit 2; }
+    worst=0
+    unscheduled=$(awk -F, '$2 == "" && $4 == "" { print $1 }' <<<"$all")
+    if [ -n "$unscheduled" ]; then
+        echo "kubectl aeron: not scheduled: $unscheduled" >&2
+        worst=2
+    fi
+    for node in $(awk -F, '$2 != "" && !seen[$2]++ { print $2 }' <<<"$all"); do
+        echo "== $node"
+        health_on "$node" "$@" </dev/null
+        status=$?
+        [ "$status" -gt "$worst" ] && worst=$status
+    done
+    exit "$worst"
+    ;;
+'' | -h | --help | help) usage ;;
+*)
+    [ $# -ge 1 ] || usage
+    node=$1
+    shift
+    if [ "$cmd" = tui ]; then on "$node" "$@"; else on "$node" "$cmd" "$@"; fi
+    ;;
+esac

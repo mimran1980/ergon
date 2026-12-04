@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [0.1.44] — 2026-12-04
+
+This release fixes an out-of-bounds read in generated decoders. Regenerate your codecs
+with `ergo-sbe` 0.1.44.
+
+### Added
+
+- Add `k8s/ergo-aeron`: an `ergo-aeron` image, a DaemonSet that reads each node's media
+  driver through a read-only mount, and the `kubectl aeron` plugin.
+
+### Changed
+
+- `just run-sample` now runs live SBE publishers and consumers with `ergo-aeron` open on
+  them; `just run-sample archive` also records them in a Java Aeron Archive.
+
+### Fixed
+
+- Security: a generated decoder no longer reads past the fixed block, or past the end of
+  the buffer, for an optional enum, set or composite field (`sinceVersion` 0) that an
+  older frame's or a group's shorter block leaves out. `try_decode` accepted such frames,
+  and the safe getters (enum, `raw_*`, set, composite flyweight and `*_value`) then read
+  unchecked past the block, at message, group-entry and nested-entry level; the domain
+  DTO reached the same reads. Those getters now read the field as absent: `NullVal`
+  (`None` with `null_as_option`), the empty set, or the composite's null image.
+  An optional boolean's `*_bool` getter returns `Err(InvalidBoolean)` for such a field,
+  so a domain DTO holding one rejects the frame.
+- A domain DTO decodes a valid older-version frame that lacks a `sinceVersion` group or
+  var-data field, at any depth, with that field empty, as sbe-tool's DTOs do. It used to
+  fail with `FieldNotInVersion`.
+
 ## [0.1.43] — 2026-12-03
 
 This release publishes `ergo-sbe-inspect` and `ergo-aeron-tools` for the first time,

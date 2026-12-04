@@ -169,7 +169,7 @@ let mut buf = [0u8; HeartbeatEncoder::compute_length_with_header()];
 
 // Variable-length: staged builder (zero allocation).
 let len = CarEncoder::compute_length()
-    .fuel_figures_ragged(2, |ff| {
+    .fuel_figures_ragged(1, |ff| {
         ff.add()?.usage_description(5)?;
         Ok(())
     })?

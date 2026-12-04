@@ -59,11 +59,17 @@ AL2023; a helper's wake-up wait on the shared CPU is measured there.
 | [`aeron-tools/`](aeron-tools/) | `ergo-aeron-tools` | `ergo-aeron`: an Aeron media driver's counters, streams, errors, loss and messages, and an Aeron Archive's recordings, in a terminal or a pipe |
 | [`k8s/nri-shared-cpus`](k8s/nri-shared-cpus/README.md) | Helm chart | Gives a pod its exclusive CPUs plus the node's shared CPUs |
 | [`k8s/nri-latency-pods`](k8s/nri-latency-pods/) | node and admission setup | Node tuning, an admission policy and pod annotations for latency pods (EKS AL2023) |
+| [`k8s/ergo-aeron`](k8s/ergo-aeron/) | image, DaemonSet, `kubectl` plugin | `ergo-aeron` on a Kubernetes node's media driver, read-only ([book](https://mimran1980.github.io/ergon/ergo-aeron/kubernetes.html)) |
 
-Unpublished support: `sbe/benchmarks`, `cluster-test-harness` and the sample
-crates in [`samples/`](samples/README.md). Not released yet:
+Unpublished support: `sbe/benchmarks`, `sbe/inspect/oracle`,
+`cluster-test-harness` and the sample crates in
+[`samples/`](samples/README.md). Not released yet:
 [`cpus/`](cpus/) (`ergo-cpus`), which reads a shared-CPUs pod's CPU lists and
 pins threads by index.
+
+To watch `ergo-aeron` on live SBE traffic from a checkout:
+[`just run-sample`](samples/README.md#watch-it-live-just-run-sample), or
+`just run-sample archive`.
 
 Start with `ergo-sbe`. Add another crate only for a need you have. Which one
 does what, and how to call it: the

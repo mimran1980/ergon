@@ -18,8 +18,8 @@ use super::conversion_helpers::{
 use super::field_type::field_type_ident;
 use super::generate_entry_consuming_stages;
 use super::runtime::{
-    apply_set_choice_version_mask, constant_value_expr, doc_attr_tokens, emit_field_consts,
-    float_null_check, to_pascal_case, to_snake_case,
+    absent_composite_image, apply_set_choice_version_mask, block_length_guard, constant_value_expr,
+    doc_attr_tokens, emit_field_consts, float_null_check, to_pascal_case, to_snake_case,
 };
 
 /// Pure flyweight observers — discarding the return is almost always a mistake.
@@ -1121,6 +1121,19 @@ pub(crate) fn generate_group_decoder(
                 );
                 let since_lit =
                     syn::LitInt::new(&f.since_version.to_string(), proc_macro2::Span::call_site());
+                // Past the block, the flyweight reads the encoder's null image.
+                let null_image =
+                    absent_composite_image(f, comp_name, *comp_size, byte_order, elements);
+                let flyweight_guard = block_length_guard(
+                    f,
+                    f.offset + comp_size,
+                    &quote::quote! { #target_decoder_name { buf: &#null_image, offset: 0 } },
+                );
+                let value_guard = block_length_guard(
+                    f,
+                    f.offset + comp_size,
+                    &quote::quote! { #target_ident(#null_image) },
+                );
 
                 // Default: flyweight (zero-copy).
                 if f.since_version > 0 {
@@ -1142,6 +1155,7 @@ pub(crate) fn generate_group_decoder(
                         #mu
                         #[inline]
                         pub const fn #f_name_ident(&self) -> #target_decoder_name<'_> {
+                            #flyweight_guard
                             let offset = self.offset + #offset_lit;
                             #target_decoder_name { buf: self.buf, offset: offset }
                         }
@@ -1185,6 +1199,7 @@ pub(crate) fn generate_group_decoder(
                         #mu
                         #[inline]
                         pub fn #as_struct_ident(&self) -> #target_ident {
+                            #value_guard
                             let offset = self.offset + #offset_lit;
                             #target_ident(unsafe { read_bytes_unchecked::<#comp_size_lit>(self.buf, offset) })
                         }
@@ -1192,6 +1207,7 @@ pub(crate) fn generate_group_decoder(
                         #mu
                         #[inline]
                         pub const fn #raw_ident(&self) -> #target_ident {
+                            #value_guard
                             let offset = self.offset + #offset_lit;
                             let mut bytes = [0u8; #comp_size_lit];
                             bytes.copy_from_slice(unsafe { core::slice::from_raw_parts(self.buf.as_ptr().add(offset), #comp_size_lit) });
@@ -1268,10 +1284,14 @@ pub(crate) fn generate_group_decoder(
                         }
                     });
                 } else {
+                    let end = f.offset + prim_size;
+                    let raw_guard =
+                        block_length_guard(f, end, &quote::quote! { #target_ident::NullVal.raw() });
                     let raw_getter = quote::quote! {
                         #mu
                         #[inline]
                         pub const fn #raw_ident(&self) -> #r_type_ty {
+                            #raw_guard
                             let offset = self.offset + #offset_lit;
                             let mut bytes = [0u8; #prim_size_lit];
                             bytes.copy_from_slice(unsafe { core::slice::from_raw_parts(self.buf.as_ptr().add(offset), #prim_size_lit) });
@@ -1279,12 +1299,14 @@ pub(crate) fn generate_group_decoder(
                         }
                     };
                     if enum_uses_null_as_option(enum_name, null_as_option, all_enums_as_option) {
+                        let guard = block_length_guard(f, end, &quote::quote! { None });
                         entry_body.extend(quote::quote! {
                             /// Returns [`None`] when the wire discriminant equals
                             /// [`#target_ident::NullVal`]; [`Some`] otherwise.
                             #mu
                             #[inline]
                             pub fn #f_name_ident(&self) -> Option<#target_ident> {
+                                #guard
                                 let offset = self.offset + #offset_lit;
                                 let raw = #r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, offset) });
                                 #target_ident::from_raw(raw).as_option()
@@ -1292,10 +1314,13 @@ pub(crate) fn generate_group_decoder(
                         });
                         entry_body.extend(raw_getter);
                     } else {
+                        let guard =
+                            block_length_guard(f, end, &quote::quote! { #target_ident::NullVal });
                         entry_body.extend(quote::quote! {
                             #mu
                             #[inline]
                             pub fn #f_name_ident(&self) -> #target_ident {
+                                #guard
                                 let offset = self.offset + #offset_lit;
                                 #target_ident::from_raw(#r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, offset) }))
                             }
@@ -1423,10 +1448,14 @@ pub(crate) fn generate_group_decoder(
                         }
                     });
                 } else {
+                    let end = f.offset + prim_size;
+                    let guard = block_length_guard(f, end, &quote::quote! { #target_ident(0) });
+                    let raw_guard = block_length_guard(f, end, &quote::quote! { 0 });
                     entry_body.extend(quote::quote! {
                         #mu
                         #[inline]
                         pub fn #f_name_ident(&self) -> #target_ident {
+                            #guard
                             let offset = self.offset + #offset_lit;
                             #target_ident(#word)
                         }
@@ -1434,6 +1463,7 @@ pub(crate) fn generate_group_decoder(
                         #mu
                         #[inline]
                         pub const fn #raw_ident(&self) -> #r_type_ty {
+                            #raw_guard
                             let offset = self.offset + #offset_lit;
                             let mut bytes = [0u8; #prim_size_lit];
                             bytes.copy_from_slice(unsafe { core::slice::from_raw_parts(self.buf.as_ptr().add(offset), #prim_size_lit) });

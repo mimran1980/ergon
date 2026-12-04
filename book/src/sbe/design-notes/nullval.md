@@ -64,9 +64,9 @@ The bytes do not change between the two. `NullVal` is the default because
 the schema's null is a value of the enum, and because a caller who does
 not care about null should not have to match.
 
-For an `Optional` field (schema `presence="optional"`), the generated accessor
-returns `Option<EventCode>`, but the null check compares against the `NullVal`
-discriminant on the wire, never allocates, and is transparent to the caller.
+For an optional enum field (schema `presence="optional"`) the accessor returns
+`EventCode`, with `NullVal` for null; it returns `Option<EventCode>` for a
+`sinceVersion` field or with `with_null_as_option`. Neither form allocates.
 
 On encode, `fixed(&FixedFields)` always writes every fixed field: `Some(v)`
 writes the value and `None` writes the exact schema null wire image (including

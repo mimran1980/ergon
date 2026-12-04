@@ -76,6 +76,10 @@ id  type     value  per s  since mark  label
 With no subcommand on a terminal, `ergo-aeron` opens the terminal UI. Press `?`
 for the keys.
 
+In a checkout of the repository, `just run-sample` (or `just run-sample
+archive`) opens it on live publishers and consumers
+([how](https://github.com/mimran1980/ergon/blob/main/samples/README.md#watch-it-live-just-run-sample)).
+
 ## What else it does
 
 | Want | Command | Book |
@@ -133,6 +137,11 @@ ergo-aeron driver terminate --write --confirm "$token" --wait 5000
 ```
 
 ## In a Kubernetes pod
+
+For a node's driver, [`k8s/ergo-aeron`](https://github.com/mimran1980/ergon/tree/main/k8s/ergo-aeron)
+has an image, a read-only DaemonSet and the `kubectl aeron` plugin
+([In Kubernetes](https://mimran1980.github.io/ergon/ergo-aeron/kubernetes.html)).
+Anywhere else:
 
 Aeron's directory is shared memory, so `ergo-aeron` must see the same one the
 driver uses:

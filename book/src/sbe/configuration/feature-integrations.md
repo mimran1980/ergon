@@ -82,7 +82,7 @@ let (payload, next) = stage.into_payload_as_bytes()?;
 ## Chrono
 
 Schema fields are typically `uint64` with a timestamp `semanticType`. The
-converters take `i64`. Map them with `with_domain_type`:
+converters take `i64`. Map them with `with_domain_type` (only `DateTime<Utc>` is built in; for `NaiveDateTime` you write `TryFromSbe<u64>` and `TryToSbe<u64>`):
 
 ```rust,ignore
 use ergo_sbe::{GenerationConfig, ConversionSelector};

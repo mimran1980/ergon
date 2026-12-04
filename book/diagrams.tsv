@@ -29,8 +29,8 @@ book/src/diagrams/conversion-selectors.html	sbe/src/codegen/conversion_helpers.r
 book/src/diagrams/conversion-selectors.html	sbe/src/codegen/converter_impls.rs	2ac1bbfb3218374a7c6737d0781ed2102f7d270f
 book/src/diagrams/conversion-selectors.html	sbe/src/codegen/mod.rs	555dfbf382ac622d13632f9170de0cceacc8036e
 book/src/diagrams/conversion-selectors.html	book/examples/conversion-config.rs	ad41aadf229bb2acb10dfee4ba535894aedfb839
-book/src/diagrams/ergon-release.html	justfile	b8888b5ff0845bcf407ee8980423f56749ffc0ab
-book/src/diagrams/ergon-release.html	Cargo.toml	edf2eb405a88ef08018e3d80dda09795a8a487b5
+book/src/diagrams/ergon-release.html	justfile	a20dece433b0a1d9859191a1980a895755a4aad5
+book/src/diagrams/ergon-release.html	Cargo.toml	1cff1fb30ffd770c71879c615278487a949a79a1
 book/src/diagrams/ergon-release.html	cluster/Cargo.toml	b15b9cacbe1b1599374f95b253ad56e4185e45bf
 book/src/diagrams/ergon-release.html	tune/Cargo.toml	62a3a44cbfade1be65a9e59550621fd94d2fe7ad
 book/src/diagrams/ergon-release.html	cpus/Cargo.toml	c4562240422ca27e26eb224ed6010ed8947a8cb9
@@ -41,7 +41,7 @@ book/src/diagrams/ergon-release.html	scripts/run-fuzz-replay.sh	140c56ed2f25b71f
 book/src/diagrams/ergon-release.html	scripts/package-bench-artifacts.sh	780efb1610dbe1404b18a82b1f59c62ed068a671
 book/src/diagrams/bench-ab.html	sbe/BENCHMARKS.md	85cbd053508ef3fb48370d06549fa65e11f337cd
 book/src/diagrams/bench-ab.html	scripts/bench-ab.sh	7e362b93df93558b579532f63d33c19f55e013a1
-book/src/diagrams/ergon-release.html	book/src/project/verification.md	a70cae1652ff9f754867726c74cc616360ec09b0
+book/src/diagrams/ergon-release.html	book/src/project/verification.md	3a37ef5469667b3074369cf4b88800379c79c493
 book/src/diagrams/ergon-release.html	sbe/inspect/Cargo.toml	159b03cb1aa10abda727dfdcc3c4f05392419f70
 book/src/diagrams/ergon-release.html	sbe/inspect/oracle/Cargo.toml	91e12586cdaf9258e118d21fbb24d082d777f394
 book/src/diagrams/ergon-release.html	aeron-tools/Cargo.toml	541ea6edf5e99bba9731ddd20b4c47e36f64494b

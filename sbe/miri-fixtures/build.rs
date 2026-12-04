@@ -16,5 +16,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .write_to(&output)?;
         println!("cargo::rerun-if-changed={}", schema.display());
     }
+    // Optional fields past a short block, with every surface that reads them.
+    let schema = manifest_dir.join("../tests/fixtures/schemas/optional-tail-extent.xml");
+    ergo_sbe::generate(
+        ergo_sbe::SchemaSource::file(&schema),
+        ergo_sbe::GenerationConfig::new("optional_tail")
+            .with_null_as_option(ergo_sbe::ConversionSelector::named_type("Wide"))
+            .with_domain_objects(ergo_sbe::DomainVarData::Bytes)
+            .with_validate(true),
+    )?
+    .write_to(&output)?;
+    println!("cargo::rerun-if-changed={}", schema.display());
     Ok(())
 }

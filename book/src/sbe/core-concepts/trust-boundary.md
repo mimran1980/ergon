@@ -60,7 +60,11 @@ newer one (extensions only append), so
 schema-declared padding stays part of the frame — and the body to hold
 `acting_block_length` bytes. `verify()` applies the same floor, so the two
 agree on which frames are acceptable. An older frame can therefore have a
-shorter fixed block than the local schema. A compatible newer frame can have an unknown fixed suffix, which the
+shorter fixed block than the local schema. The floor counts required fields
+only: an optional field the block does not reach reads as absent (`None`,
+`NullVal`, the empty set, the composite's null image or a zero-filled array),
+never past the block. An optional boolean's `*_bool` getter returns `Err(InvalidBoolean)` instead, so a domain DTO rejects such a frame.
+A compatible newer frame can have an unknown fixed suffix, which the
 decoder skips before reaching the existing tails. This does not make arbitrary
 schema edits compatible: keep the official SBE evolution rules and the
 [published compatibility profile](https://github.com/mimran1980/ergon/blob/main/docs/SBE_COMPATIBILITY.md).

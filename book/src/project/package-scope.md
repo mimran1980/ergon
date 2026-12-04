@@ -13,8 +13,9 @@ and upstream reference trees. Those live on GitHub.
 | `ergo-sbe-inspect` | [run-time decoding](../inspect/overview.md) and the `sbe-inspect` filter |
 | `ergo-aeron-tools` | [`ergo-aeron`](../ergo-aeron/overview.md) |
 
-Samples, `ergo-sbe-benchmarks` and the test-support crate
-`ergo-sbe-inspect-oracle` are `publish = false`. Cluster codecs are
+Samples, `ergo-sbe-benchmarks`, `ergo-aeron-cluster-test-harness`, `ergo-cpus`,
+`ergo-sbe-inspect-oracle` (test support), `ergo-sbe-fuzz` and
+`ergo-sbe-miri-fixtures` are `publish = false`. Cluster codecs are
 `#[doc(hidden)] pub` in `cluster_codec_types`, re-exported for integration
 tests and benches only, not a stable consumer API. Use `AeronCluster` for
 normal usage.

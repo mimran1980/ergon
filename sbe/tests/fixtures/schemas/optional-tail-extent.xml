@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Optional enum, set and composite fields as the end of the fixed block, at
+     message, group-entry and nested-group-entry level. `checked decode` proves
+     only the required fields' extent, so a frame whose block ends before one of
+     these fields must read it as absent, never past the block.
+     Layout everywhere: a 0..4, side 4..5, wide 5..7, flag 7..8, flags 8..9,
+     pair 9..17, later 17..18 (sinceVersion 1). -->
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="optional_tail"
+                   id="77"
+                   version="1"
+                   semanticVersion="1.0"
+                   description="optional tail fields outside the proven extent"
+                   byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <enum name="Side" encodingType="uint8">
+            <validValue name="Buy">1</validValue>
+            <validValue name="Sell">2</validValue>
+        </enum>
+        <enum name="Wide" encodingType="uint16">
+            <validValue name="Lo">1</validValue>
+            <validValue name="Mid">257</validValue>
+            <validValue name="Hi">513</validValue>
+        </enum>
+        <enum name="BooleanType" encodingType="uint8">
+            <validValue name="F">0</validValue>
+            <validValue name="T">1</validValue>
+        </enum>
+        <set name="Flags" encodingType="uint8">
+            <choice name="a">0</choice>
+            <choice name="b">1</choice>
+        </set>
+        <composite name="Pair">
+            <type name="lo" primitiveType="uint32"/>
+            <type name="hi" primitiveType="int32" presence="optional"/>
+        </composite>
+    </types>
+    <sbe:message name="Flat" id="1">
+        <field name="a" id="1" type="uint32"/>
+        <field name="side" id="2" type="Side" presence="optional"/>
+        <field name="wide" id="3" type="Wide" presence="optional"/>
+        <field name="flag" id="4" type="BooleanType" presence="optional"/>
+        <field name="flags" id="5" type="Flags" presence="optional"/>
+        <field name="pair" id="6" type="Pair" presence="optional"/>
+        <field name="later" id="7" type="Side" presence="optional" sinceVersion="1"/>
+    </sbe:message>
+    <sbe:message name="Grp" id="2">
+        <field name="seq" id="1" type="uint32"/>
+        <group name="g" id="2" dimensionType="groupSizeEncoding">
+            <field name="a" id="3" type="uint32"/>
+            <field name="side" id="4" type="Side" presence="optional"/>
+            <field name="wide" id="5" type="Wide" presence="optional"/>
+            <field name="flag" id="6" type="BooleanType" presence="optional"/>
+            <field name="flags" id="7" type="Flags" presence="optional"/>
+            <field name="pair" id="8" type="Pair" presence="optional"/>
+            <field name="later" id="9" type="Side" presence="optional" sinceVersion="1"/>
+        </group>
+    </sbe:message>
+    <sbe:message name="Nest" id="3">
+        <field name="seq" id="1" type="uint32"/>
+        <group name="h" id="2" dimensionType="groupSizeEncoding">
+            <field name="a" id="3" type="uint32"/>
+            <field name="side" id="4" type="Side" presence="optional"/>
+            <field name="wide" id="5" type="Wide" presence="optional"/>
+            <field name="flag" id="6" type="BooleanType" presence="optional"/>
+            <field name="flags" id="7" type="Flags" presence="optional"/>
+            <field name="pair" id="8" type="Pair" presence="optional"/>
+            <field name="later" id="9" type="Side" presence="optional" sinceVersion="1"/>
+            <group name="n" id="10" dimensionType="groupSizeEncoding">
+                <field name="a" id="11" type="uint32"/>
+                <field name="side" id="12" type="Side" presence="optional"/>
+                <field name="wide" id="13" type="Wide" presence="optional"/>
+                <field name="flag" id="14" type="BooleanType" presence="optional"/>
+                <field name="flags" id="15" type="Flags" presence="optional"/>
+                <field name="pair" id="16" type="Pair" presence="optional"/>
+                <field name="later" id="17" type="Side" presence="optional" sinceVersion="1"/>
+            </group>
+        </group>
+    </sbe:message>
+</sbe:messageSchema>

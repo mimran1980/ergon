@@ -24,7 +24,7 @@ behaviour.
 | `just policy` | test-lane ownership and the suppression rules below, plus their self-tests |
 | `just preflight` | stale-lock check, fmt, clippy, policy self-tests, book fences, golden and reference `--check` |
 | `just check-products` | `ergo-sbe` and `ergo-aeron-cluster` only |
-| `just check-local` | repository hygiene, fmt, clippy, the tests that need no Java, and the `exchange-example`, `cluster-ha-orderbook` and `cluster-rfq` samples |
+| `just check-local` | repository hygiene, fmt, clippy, the tests that need no Aeron jars (building `ergo-aeron-tools` still needs a JDK 17 or newer), and the `exchange-example`, `cluster-ha-orderbook` and `cluster-rfq` samples |
 | `just test` | the full suite: fetches the pinned Aeron release jars and runs the Java cluster lifecycle, recovery and HA lanes. A missing dependency fails |
 | `just test-all` | `just test` plus Miri and fuzz replay |
 | `just check-coverage` | coverage against the checked-in baseline |
@@ -74,7 +74,7 @@ failure.
 |---|---|
 | `ci.yml` | policy; lint and test jobs on `ubuntu-24.04` (x86_64) and `ubuntu-24.04-arm` (arm64); Rust 1.99.0; Java 25 for the Aeron jobs; the coverage ratchet; the fixture crate as ordinary tests; benches compiled with `--no-run`, none run |
 | `cluster-compatibility.yml` | the cluster harness against Aeron 1.46.8 on Java 21, when the cluster crate, the harness, `sbe/src/`, a manifest, `Cargo.lock`, the toolchain pin, the Aeron jar pins or fetch script, or the recipes it runs change (`scripts/check-workflow-paths.sh` fails if the filter drops one) |
-| `nightly.yml` | weekly (Sunday): every fuzz target for 600 s, the fixture crate under Miri, and the FIX SBE conformance suite with the Java RLValidator (`just test-fix-sbe-conformance`, suite pinned in `scripts/fix-sbe-conformance-pin.txt`) |
+| `nightly.yml` | weekly (Sunday): the six `ergo-sbe` fuzz targets for 600 s (not `inspect_bytes` or `inspect_filter`), the fixture crate under Miri, and the FIX SBE conformance suite with the Java RLValidator (`just test-fix-sbe-conformance`, suite pinned in `scripts/fix-sbe-conformance-pin.txt`) |
 | `release.yml` | `just release-check`, then `just bench` and `just bench-cluster` on `ubuntu-latest`, blocking |
 
 Mutation testing is manual; CI checks only its configuration, and the ratchet
@@ -186,7 +186,7 @@ the release workflow runs the same command before `cargo release`.
 
 ## Git hygiene
 
-- Preserve unrelated working-tree changes and dirty submodules.
+- Preserve unrelated working-tree changes and a dirty submodule.
 - Stage paths explicitly; do not use `git add -A`.
 - Do not rename the `sbe`, `cluster` or `samples` directories.
 - Use a short one-line conventional commit subject.

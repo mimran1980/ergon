@@ -80,6 +80,7 @@
 - [Why the viewer is passive](./ergo-aeron/passive-tap.md)
 - [Attached or embedded](./ergo-aeron/modes.md)
 - [Archive tabs](./ergo-aeron/archive.md)
+- [In Kubernetes](./ergo-aeron/kubernetes.md)
 - [One core, two front ends](./ergo-aeron/architecture.md)
 
 # ergo-aeron-cluster: start here

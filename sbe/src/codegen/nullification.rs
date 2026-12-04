@@ -279,6 +279,99 @@ fn composite_optional_null_stmts(
     Ok(stmts)
 }
 
+/// The bytes an encoder writes for an absent optional composite of type
+/// `type_name` and `size` bytes, as a `[u8; size]` literal: zeros, then each
+/// optional member's null, by the same walk as
+/// [`composite_optional_null_stmts`]. A decoder returns these for an optional
+/// composite field that lies past the block, so decode-absent and encode-null
+/// agree.
+///
+/// # Errors
+///
+/// When the composite or a member's width cannot be resolved, as
+/// [`composite_optional_null_stmts`].
+pub(crate) fn composite_null_image(
+    type_name: &str,
+    size: usize,
+    byte_order: ByteOrder,
+    elements: &SchemaElements,
+) -> Result<proc_macro2::TokenStream, String> {
+    let mut image = vec![0u8; size];
+    fill_composite_nulls(type_name, 0, &mut image, byte_order, elements)?;
+    let lits = image
+        .iter()
+        .map(|b| syn::LitInt::new(&format!("{b}u8"), proc_macro2::Span::call_site()));
+    Ok(quote! { [#(#lits),*] })
+}
+
+/// Write the optional-member nulls of composite `type_name`, starting at
+/// `base`, into `image`. Mirrors [`composite_optional_null_stmts`].
+fn fill_composite_nulls(
+    type_name: &str,
+    base: usize,
+    image: &mut [u8],
+    byte_order: ByteOrder,
+    elements: &SchemaElements,
+) -> Result<(), String> {
+    let Some(comp_tokens) = elements.composites.iter().find(|c| c[0].name == type_name) else {
+        return Err(format!(
+            "optional composite type '{type_name}' not found in schema"
+        ));
+    };
+    for m in &parse_composite_members(comp_tokens) {
+        let at = base + m.offset;
+        let (null_val, width, count) = match &m.member_type {
+            MemberType::Primitive {
+                prim,
+                length,
+                presence,
+                null_value,
+                ..
+            } => {
+                if *presence != Presence::Optional {
+                    continue;
+                }
+                (null_value.unwrap_or(0), prim.size(), length.unwrap_or(1))
+            }
+            MemberType::Composite { name, .. } => {
+                fill_composite_nulls(name, at, image, byte_order, elements)?;
+                continue;
+            }
+            MemberType::Enum {
+                name,
+                encoding_type,
+            } => match elements
+                .enums
+                .iter()
+                .find(|e| e[0].name == *name && e[0].encoding.presence == Presence::Optional)
+                .and_then(|e| e[0].encoding.null_value)
+            {
+                Some(null_val) => (null_val, encoding_type.size(), 1),
+                None => continue,
+            },
+            MemberType::Set { .. } => continue,
+        };
+        if !(1..=8).contains(&width) {
+            return Err(format!(
+                "optional composite member '{}': unsupported width {width}",
+                m.name
+            ));
+        }
+        let bytes = null_sentinel_bytes(null_val, width, byte_order);
+        for i in 0..count {
+            let start = at + i * width;
+            let Some(slot) = image.get_mut(start..start + width) else {
+                return Err(format!(
+                    "optional composite member '{}' lies outside '{type_name}'",
+                    m.name
+                ));
+            };
+            slot.copy_from_slice(&bytes[..width]);
+        }
+    }
+    Ok(())
+}
+
 /// Generate null-sentinel write statements for optional fields.
 pub(crate) fn generate_nullification(
     src: &mut String,

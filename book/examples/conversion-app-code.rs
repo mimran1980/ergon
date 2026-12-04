@@ -27,10 +27,10 @@ impl TryToSbe<Decimal> for FixedPrice {
 // Encode using the generic conversion API:
 let mut buf = [0u8; QuoteEncoder::compute_length_with_header()];
 let price = Rd::new(12345, 2); // 123.45
-let len = QuoteEncoder::try_wrap_and_apply_header(&mut buf, 0)?
-    .price_from(&price)?
-    .size_from(&Rd::new(10, 0))?
-    .encoded_length_with_header();
+let mut enc = QuoteEncoder::try_wrap_and_apply_header(&mut buf, 0)?;
+enc.price_from(&price)?;
+enc.size_from(&Rd::new(10, 0))?;
+let len = QuoteEncoder::compute_length_with_header();
 // Decode — generic `_as::<T>()` picks your adapter:
 let dec = QuoteDecoder::try_from(&buf[..len])?;
 let p: Rd = dec.price_as()?;

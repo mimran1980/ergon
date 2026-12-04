@@ -49,7 +49,14 @@ subcommand it prints and exits, so every tab also works in a pipe
 ([In scripts and pipes](cli.md)). `--aeron-dir` defaults to `AERON_DIR`, then
 to Aeron's own default directory.
 
-In a checkout of the repository, to try it without a driver of your own, start the example driver: one IPC
+In a checkout of the repository, `just run-sample` starts a driver with live
+SBE publishers and consumers and opens `ergo-aeron` on them (CMake and a C
+compiler); `just run-sample archive` adds a Java Aeron Archive recording the
+streams (also JDK 17 or newer). Streams and keys:
+[`samples/README.md`](https://github.com/mimran1980/ergon/blob/main/samples/README.md#watch-it-live-just-run-sample).
+For a driver in a cluster, see [In Kubernetes](kubernetes.md).
+
+To see a driver with trouble in it, start the example driver: one IPC
 stream (1001) whose only subscriber never polls, so its publisher sits at its
 limit, one (1002) carrying a car-schema message every 20 ms, and one refused
 endpoint in the error log. Ctrl-C stops it and removes its directory.

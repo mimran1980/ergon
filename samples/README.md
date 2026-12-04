@@ -30,6 +30,72 @@ cargo test --manifest-path samples/exchange-example/Cargo.toml
 See the book's
 [with_conversion vs with_domain_type](https://mimran1980.github.io/ergon/sbe/configuration/conversion-vs-domain.html).
 
+## Watch it live: `just run-sample`
+
+Needs only CMake and a C compiler. It starts
+[`exchange-example/examples/live.rs`](exchange-example/examples/live.rs): an
+embedded media driver in `exchange-example/target/aeron-live`, publishing SBE
+messages, 10 per second per publisher.
+
+| Stream | Channel | Publishers (sessions) | Consumers | Message |
+|---|---|---|---|---|
+| 1001 | IPC | 2 | 2 | `AppMessage` holding a `Trade` |
+| 1002 | IPC | 1 | 1 | `AppMessage` holding an `L2Book` |
+| 1003 | UDP loopback, first free port from 40456 | 1 | 1 | `AppMessage` holding an `L2Book` |
+
+`ergo-aeron` then opens on stream 1002's messages with
+`exchange-example/schemas/normalized-app.xml` loaded. Quitting it stops the
+publishers, consumers and driver.
+
+| Key | Does |
+|---|---|
+| `Enter` | preview the selected message, every field of the nested payload decoded |
+| `Tab`, `Shift-Tab` | next, previous tab (Streams shows sessions and subscriber positions) |
+| `j`, `k` or `Down`, `Up` | move |
+| `w` | on Streams, show the selected session's messages |
+| `/` | filter the list; in a preview, search it |
+| `Space` | pause, resume |
+| `i` | Messages: show or hide what the values mean |
+| `?` | help: every key |
+| `q`, `Esc` | close the preview or help; quit at the top |
+| `Ctrl-C` | quit |
+
+Without a terminal (CI, a pipe: `just run-sample </dev/null`) it instead prints
+`ergo-aeron streams` and one decoded message of each session, then stops and
+exits non-zero unless every consumer decoded every message.
+
+### With an Aeron Archive: `just run-sample archive`
+
+The same publishers, consumers and streams, plus a Java Aeron Archive
+(`io.aeron.archive.Archive`, on the sample's driver) recording them: one
+recording per publisher, four in all. Needs CMake, a C compiler and JDK 17 or
+newer (`$JAVA_HOME/bin/java`, else `java`); the recipe fetches the pinned
+Aeron jars. `ergo-aeron` opens as above, with `--control aeron:ipc` and
+`--archive-dir exchange-example/target/aeron-archive`.
+
+| Key | Does |
+|---|---|
+| `Tab` | from Messages: Recordings, then Payload, then Archive dir |
+| `Enter` | on Recordings, the selected recording's detail |
+| `w` or `F4` | on Recordings, replay the selected recording, decoded, on the Payload tab (what it holds, then live) |
+| `Enter` | on Payload, preview the selected message |
+
+The other keys are as above, and quitting also stops the archive. While it
+runs, another terminal at the repository root can replay a recording as text:
+
+```sh
+target/debug/ergo-aeron --aeron-dir samples/exchange-example/target/aeron-live \
+  --control aeron:ipc --schema samples/exchange-example/schemas/normalized-app.xml \
+  replay 2
+```
+
+The recordings stay on disk until the next `archive` run replaces them
+(`target/debug/ergo-aeron --archive-dir samples/exchange-example/target/aeron-archive archive-dir`
+reads them with nothing running).
+
+Without a terminal (`just run-sample archive </dev/null`) it also lists the
+recordings, replays and decodes each one, and exits non-zero if any fails.
+
 ## `ergo-sbe`: build dependency vs application dependency
 
 Generated codecs ship their own embedded `sbe_rt` module. Linking the app

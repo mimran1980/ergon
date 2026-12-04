@@ -1812,3 +1812,100 @@ fn dto_length_keeps_declared_group_block_length() -> Result<(), Box<dyn std::err
     );
     Ok(())
 }
+
+/// A version-0 frame of a version-1 schema carries none of the version-1
+/// groups and var-data, at message, group-entry or nested-entry level. Its DTO
+/// decodes with them empty, as sbe-tool's DTOs gate them on `actingVersion`;
+/// a version-1 frame still fills them. Every var-data shape.
+#[test]
+fn dto_decodes_older_frame_without_versioned_tails() -> Result<(), Box<dyn std::error::Error>> {
+    let body = r#"
+        fn hdr(f: &mut Vec<u8>, version: u16) {
+            for v in [4u16, 1, 78, version] {
+                f.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn word(f: &mut Vec<u8>, v: u32) {
+            f.extend_from_slice(&v.to_le_bytes());
+        }
+        fn dim(f: &mut Vec<u8>) {
+            f.extend_from_slice(&4u16.to_le_bytes());
+            f.extend_from_slice(&1u16.to_le_bytes());
+        }
+        fn data(f: &mut Vec<u8>, s: &str) {
+            word(f, s.len() as u32);
+            f.extend_from_slice(s.as_bytes());
+        }
+
+        let mut f = Vec::new();
+        hdr(&mut f, 0);
+        word(&mut f, 1);
+        dim(&mut f);
+        word(&mut f, 2);
+        dim(&mut f);
+        word(&mut f, 3);
+        let dto = MDomain::try_from_decoder(MDecoder::try_decode(&f, 0)?)?;
+        assert_eq!((dto.a, dto.rows[0].q, dto.rows[0].cells[0].c), (1, 2, 3));
+        assert!(dto.tags.is_empty() && dto.extra.is_empty());
+        assert!(dto.rows[0].extras.is_empty() && dto.rows[0].row_note.is_empty());
+        assert!(dto.rows[0].cells[0].later.is_empty() && dto.rows[0].cells[0].cell_note.is_empty());
+
+        let mut f = Vec::new();
+        hdr(&mut f, 1);
+        word(&mut f, 1);
+        dim(&mut f);
+        word(&mut f, 2);
+        dim(&mut f);
+        word(&mut f, 3);
+        dim(&mut f);
+        word(&mut f, 4);
+        data(&mut f, "cn");
+        dim(&mut f);
+        word(&mut f, 5);
+        data(&mut f, "rn");
+        dim(&mut f);
+        word(&mut f, 6);
+        data(&mut f, "ex");
+        let dto = MDomain::try_from_decoder(MDecoder::try_decode(&f, 0)?)?;
+        let cell = &dto.rows[0].cells[0];
+        assert_eq!((cell.later[0].z, dto.rows[0].extras[0].x, dto.tags[0].t), (4, 5, 6));
+        assert_eq!(
+            (&cell.cell_note, &dto.rows[0].row_note, &dto.extra),
+            (&txt("cn"), &txt("rn"), &txt("ex"))
+        );
+    "#;
+    for (name, var_data, txt) in [
+        (
+            "dto_old_tails_bytes",
+            DomainVarData::Bytes,
+            "fn txt(s: &str) -> Vec<u8> { s.as_bytes().to_vec() }",
+        ),
+        (
+            "dto_old_tails_strings",
+            DomainVarData::Strings,
+            "fn txt(s: &str) -> String { s.to_owned() }",
+        ),
+        (
+            "dto_old_tails_compact",
+            DomainVarData::CompactStrings,
+            "fn txt(s: &str) -> ergo_sbe::compact_str::CompactString { s.into() }",
+        ),
+        (
+            "dto_old_tails_smol",
+            DomainVarData::SmolStrings,
+            "fn txt(s: &str) -> ergo_sbe::smol_str::SmolStr { s.into() }",
+        ),
+        (
+            "dto_old_tails_bytes_crate",
+            DomainVarData::BytesCrate,
+            "fn txt(s: &str) -> ergo_sbe::bytes::Bytes { s.as_bytes().to_vec().into() }",
+        ),
+    ] {
+        let (_schema, src) =
+            generate_domain_with(&fixture_schema("versioned-domain-tails.xml"), name, |c| {
+                c.with_domain_objects(var_data)
+            });
+        compile_and_run(name, &src, &format!("{txt}\n{body}"));
+    }
+    Ok(())
+}

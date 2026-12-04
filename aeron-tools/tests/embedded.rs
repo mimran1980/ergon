@@ -884,6 +884,34 @@ fn burst(f: &Feed, seq: &mut u64, n: u32, len: usize) -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// Poll both receivers until the publisher may send `bytes` more. Under
+/// `fc=min` its sender limit (counter type 9) is the slower receiver's last
+/// status message plus its window, so the viewer's receiver accepts at least
+/// that far. `fc=min` alone is not enough: the sender counts only the header
+/// of a term-end padding frame against the limit, the receiver all of it.
+fn wait_for_send_window(f: &Feed, viewer: &mut Viewer, stream: i32, bytes: i64) -> TestResult {
+    let end = f.publication.position() + bytes;
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        f.fast.poll_fn(|_, _| {}, 100)?;
+        let b = viewer.poll(1 << 20)?;
+        assert!(b.left.is_empty(), "left between bursts: {:?}", b.left);
+        let s = read(&f.fx.dir, now_ms())?;
+        let limit = s
+            .counters
+            .iter()
+            .find(|c| c.type_id == 9 && c.stream.as_ref().is_some_and(|k| k.stream_id == stream));
+        if limit.is_some_and(|c| c.value >= end) {
+            return Ok(());
+        }
+        let seen = limit.map(|c| c.value);
+        if Instant::now() >= until {
+            return Err(format!("sender limit {seen:?}, not {end}, after 10 s").into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// On 64 KiB terms the bound is 16 KiB. A viewer that a busy machine kept
 /// off the CPU for a moment finds itself past it, catches up on its next
 /// reads, and stays: only a lag that is still there on three checks in a row
@@ -891,7 +919,10 @@ fn burst(f: &Feed, seq: &mut u64, n: u32, len: usize) -> Result<(), Box<dyn std:
 /// check, then a quiet check; it never leaves in any of them.
 #[test]
 fn a_short_lag_on_a_small_term_is_caught_up_not_left() -> TestResult {
-    let f = feed("emb-short-lag", 3307)?;
+    // `fc=min`: the viewer paces the publisher too. Paced by the fast receiver
+    // alone, a burst sent before the viewer's status message for its last
+    // read goes out overruns its receive window, and it leaves for that drop.
+    let f = feed_on("emb-short-lag", 3307, 64 * 1024, "|fc=min", "")?;
     let e = Embedded::start(&scratch("short-lag"))?;
     let typed = format!(
         "aeron:udp?endpoint=localhost:{}|control=localhost:{}",
@@ -901,6 +932,8 @@ fn a_short_lag_on_a_small_term_is_caught_up_not_left() -> TestResult {
     let mut viewer = Viewer::open(e.dir(), &typed, 3307, None)?;
     let mut seq = join(&f, &mut viewer)?;
     for round in 1..=5 {
+        // Room for the burst and the padding a term end may add to it.
+        wait_for_send_window(&f, &mut viewer, 3307, 21 * FRAME_1K)?;
         // Past the bound by the time of the first check of the round.
         burst(&f, &mut seq, 20, 1024)?;
         // The burst has reached the viewer's driver (a busy host can take

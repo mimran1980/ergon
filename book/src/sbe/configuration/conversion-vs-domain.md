@@ -98,9 +98,9 @@ stores `[u8; N]` / `Option<i64>`.
 ```
 *(Same source file, `book/examples/conversion-config.rs`.)*
 
-```rust,ignore
-{{#include ../../../examples/conversion-app-code.rs:conversion_encode_decode}}
-```
+Under `with_domain_type` the accessors are concrete: `price(value)?` writes and
+`price()?` reads, with no `price_from` or `price_as` for that field.
+
 
 Both styles on different fields:
 

@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# One ergo-aeron pod per node, reading that node's media driver. Edit the
+# image, the hostPath and AERON_DIR, then `kubectl apply -f` this file.
+# See book/src/ergo-aeron/kubernetes.md.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ergo-aeron
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ergo-aeron
+  namespace: ergo-aeron
+spec:
+  selector:
+    matchLabels: {app: ergo-aeron}
+  template:
+    metadata:
+      labels: {app: ergo-aeron}
+    spec:
+      # Only nodes that run a driver have the directory below; select them.
+      # nodeSelector: {example.com/aeron-driver: "true"}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      securityContext:
+        runAsNonRoot: true
+        # Must be able to read the driver's files: use the driver's own uid if
+        # its umask hides them from others.
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: ergo-aeron
+          image: ergo-aeron:local
+          imagePullPolicy: IfNotPresent
+          env:
+            # The driver's aeron.dir as seen through the mount below.
+            - {name: AERON_DIR, value: /aeron/driver}
+          # Burstable, never Guaranteed: it runs on the shared CPUs and takes
+          # no exclusive CPU from a latency pod.
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: aeron, mountPath: /aeron, readOnly: true, recursiveReadOnly: IfPossible}
+            - {name: schemas, mountPath: /schemas, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        # The PARENT of the driver's directory, so a driver that deletes and
+        # recreates its directory is still seen. `Directory`: never create it
+        # here, which would leave it owned by root. A directory of its own,
+        # never /dev/shm itself: everything under it is readable from the pod.
+        - name: aeron
+          hostPath: {path: /dev/shm/aeron, type: Directory}
+        - name: schemas
+          configMap: {name: ergo-aeron-schemas, optional: true}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}

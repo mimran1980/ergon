@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Groups and var-data added in version 1, at message, group-entry and
+     nested-group-entry level. A version-0 producer writes none of them, so a
+     domain DTO decoded from its frame has them empty. -->
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="versioned_tails"
+                   id="78"
+                   version="1"
+                   semanticVersion="1.0"
+                   description="sinceVersion groups and var-data in domain DTOs"
+                   byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <composite name="varStringEncoding">
+            <type name="length" primitiveType="uint32" maxValue="1073741824"/>
+            <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
+        </composite>
+    </types>
+    <sbe:message name="M" id="1">
+        <field name="a" id="1" type="uint32"/>
+        <group name="rows" id="2" dimensionType="groupSizeEncoding">
+            <field name="q" id="3" type="uint32"/>
+            <group name="cells" id="4" dimensionType="groupSizeEncoding">
+                <field name="c" id="5" type="uint32"/>
+                <group name="later" id="6" dimensionType="groupSizeEncoding" sinceVersion="1">
+                    <field name="z" id="7" type="uint32"/>
+                </group>
+                <data name="cellNote" id="8" type="varStringEncoding" sinceVersion="1"/>
+            </group>
+            <group name="extras" id="9" dimensionType="groupSizeEncoding" sinceVersion="1">
+                <field name="x" id="10" type="uint32"/>
+            </group>
+            <data name="rowNote" id="11" type="varStringEncoding" sinceVersion="1"/>
+        </group>
+        <group name="tags" id="12" dimensionType="groupSizeEncoding" sinceVersion="1">
+            <field name="t" id="13" type="uint32"/>
+        </group>
+        <data name="extra" id="14" type="varStringEncoding" sinceVersion="1"/>
+    </sbe:message>
+</sbe:messageSchema>

@@ -102,6 +102,9 @@ it leaves the stream when:
   last status message plus half the term; past that it drops every frame,
   heartbeats too, and the stream stays silent until the image times out
   (10 s) while the viewer's lag reads 0, so the counter is the only sign.
+  The status message trails the viewer's reads, so a burst arriving just
+  after the viewer catches up can be dropped: it then leaves and rejoins 1 s
+  later, even if it was inside its lag bound.
 
 It leaves without reading the backlog, says why (on standard error, and on
 the Messages tab's status line), and rejoins at the live position a second
