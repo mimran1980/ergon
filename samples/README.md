@@ -37,25 +37,42 @@ Needs only CMake and a C compiler. It starts
 embedded media driver in `exchange-example/target/aeron-live`, publishing SBE
 messages, 10 per second per publisher.
 
+Each step prints a `run-sample:` line, and a wait repeats one every 5 seconds
+with the last log line. A first build compiles Aeron and takes minutes.
+
+Before the sample starts, the recipe runs `ergon-tune` and writes its report to
+`exchange-example/target/ergon-tune.log`; a `run-sample:` line names the path
+and the warning count. It is advisory only and never stops the sample; on a
+host that is not Linux the log says the checks do not apply.
+
 | Stream | Channel | Publishers (sessions) | Consumers | Message |
 |---|---|---|---|---|
 | 1001 | IPC | 2 | 2 | `AppMessage` holding a `Trade` |
 | 1002 | IPC | 1 | 1 | `AppMessage` holding an `L2Book` |
 | 1003 | UDP loopback, first free port from 40456 | 1 | 1 | `AppMessage` holding an `L2Book` |
 
+Each publisher and consumer is its own named Aeron client
+(`trade-publisher-a`, `book-consumer`, …); the names are in the
+`client-heartbeat` counters on the Counters tab.
+
 `ergo-aeron` then opens on stream 1002's messages with
-`exchange-example/schemas/normalized-app.xml` loaded. Quitting it stops the
-publishers, consumers and driver.
+`exchange-example/schemas/normalized-app.xml` loaded, in colour, with what
+the values mean beside them: the timestamps of the `AppMessage` and of the
+`Trade` or `L2Book` inside it as UTC times, and each `Decimal` price and size
+as one decimal. Quitting it stops the publishers, consumers and driver.
 
 | Key | Does |
 |---|---|
 | `Enter` | preview the selected message, every field of the nested payload decoded |
+| `z` | the preview full screen, long lines wrapped |
+| `y` | copy the preview to the clipboard |
+| `M` | mouse capture off, to select text with the terminal (again: on) |
 | `Tab`, `Shift-Tab` | next, previous tab (Streams shows sessions and subscriber positions) |
 | `j`, `k` or `Down`, `Up` | move |
 | `w` | on Streams, show the selected session's messages |
-| `/` | filter the list; in a preview, search it |
+| `/` | filter the list (a regular expression); in a preview, search it |
 | `Space` | pause, resume |
-| `i` | Messages: show or hide what the values mean |
+| `i` | Messages: hide or show what the values mean |
 | `?` | help: every key |
 | `q`, `Esc` | close the preview or help; quit at the top |
 | `Ctrl-C` | quit |

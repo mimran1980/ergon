@@ -74,32 +74,40 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         ctx.set_dir_delete_on_start(false)?;
         ctx.set_ipc_mtu_length(mtu).map(drop)
     })?;
-    let ctx = rusteron_client::AeronContext::new()?;
-    ctx.set_dir(&driver_dir)?;
-    let aeron = rusteron_client::Aeron::new(&ctx)?;
-    aeron.start()?;
+    // One client per publisher and consumer, each named, as separate processes
+    // would be. Declared after the driver, so they close before it.
+    let mut clients = Vec::new();
+    let mut client = |name: &CStr| -> Result<rusteron_client::Aeron, rusteron_client::AeronCError> {
+        let ctx = rusteron_client::AeronContext::new()?;
+        ctx.set_dir(&driver_dir)?;
+        ctx.set_client_name(name)?;
+        let aeron = rusteron_client::Aeron::new(&ctx)?;
+        aeron.start()?;
+        clients.push((aeron.clone(), ctx));
+        Ok(aeron)
+    };
     // A free port, so a second sample (another checkout) does not collide.
     let port =
         rusteron_media_driver::testing::find_unused_udp_port(40456).ok_or("no free UDP port")?;
     let udp = cformat!("aeron:udp?endpoint=127.0.0.1:{port}");
-    // One entry per publisher: channel, stream, whether it sends books.
-    let publisher_specs: [(&CStr, i32, bool); 4] = [
-        (CHANNEL, 1001, false),
-        (CHANNEL, 1001, false),
-        (CHANNEL, 1002, true),
-        (&udp, 1003, true),
+    // One entry per publisher: client name, channel, stream, whether it sends books.
+    let publisher_specs: [(&CStr, &CStr, i32, bool); 4] = [
+        (c"trade-publisher-a", CHANNEL, 1001, false),
+        (c"trade-publisher-b", CHANNEL, 1001, false),
+        (c"book-publisher", CHANNEL, 1002, true),
+        (c"udp-book-publisher", &udp, 1003, true),
     ];
-    // One entry per consumer.
-    let consumer_specs: [(&CStr, i32); 4] = [
-        (CHANNEL, 1001),
-        (CHANNEL, 1001),
-        (CHANNEL, 1002),
-        (&udp, 1003),
+    // One entry per consumer: client name, channel, stream.
+    let consumer_specs: [(&CStr, &CStr, i32); 4] = [
+        (c"trade-consumer-a", CHANNEL, 1001),
+        (c"trade-consumer-b", CHANNEL, 1001),
+        (c"book-consumer", CHANNEL, 1002),
+        (c"udp-book-consumer", &udp, 1003),
     ];
     // Consumers first, so every publication has them from its first message.
     let mut consumers = Vec::new();
-    for (channel, stream) in consumer_specs {
-        let subscription = aeron
+    for (name, channel, stream) in consumer_specs {
+        let subscription = client(name)?
             .async_add_subscription::<
                 rusteron_client::AeronAvailableImageLogger,
                 rusteron_client::AeronUnavailableImageLogger,
@@ -111,8 +119,8 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut publishers = Vec::new();
     #[cfg(feature = "archive")]
     let mut sessions = Vec::new();
-    for (channel, stream, books) in publisher_specs {
-        let publication = aeron
+    for (name, channel, stream, books) in publisher_specs {
+        let publication = client(name)?
             .async_add_exclusive_publication(channel, stream)?
             .poll_blocking(Duration::from_secs(5))?;
         #[cfg(feature = "archive")]
@@ -214,6 +222,7 @@ fn record(
 
     let context = AeronContext::new()?;
     context.set_dir(dir)?;
+    context.set_client_name(c"recorder")?;
     let aeron = Aeron::new(&context)?;
     aeron.start()?;
     let archive_context = AeronArchiveContext::new()?;

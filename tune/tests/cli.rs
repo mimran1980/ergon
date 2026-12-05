@@ -74,6 +74,70 @@ fn the_hot_cpus_default_to_the_isolated_ones() -> R {
     Ok(())
 }
 
+/// With no `--hot` and nothing isolated (or the isolated list unreadable),
+/// no per-CPU check has anything to check: `--require` refuses rather than
+/// passing a node it never looked at.
+#[test]
+fn require_refuses_when_there_are_no_hot_cpus() -> R {
+    let f = c9g_tuned("cli-no-hot")?;
+    f.file("/sys/devices/system/cpu/isolated", "\n")?;
+    let o = run(f.root(), &["--require"])?;
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("hot CPUs: none (isolated)"), "{out}");
+    assert!(out.contains("refused:") && out.contains("--hot"), "{out}");
+    // Without --require it still reports and exits 0.
+    let o = run(f.root(), &[])?;
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    // An unreadable isolated list is said, not read as "none isolated".
+    f.remove("/sys/devices/system/cpu/isolated")?;
+    let o = run(f.root(), &["--require"])?;
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("cannot read"), "{out}");
+    Ok(())
+}
+
+/// Under `--root`, T9 would read ergon-tune's own cgroup (`/proc/self`),
+/// not an app's: it is reported as not checked, never as ok.
+#[test]
+fn t9_is_not_checked_under_root() -> R {
+    let f = c9g_tuned("cli-t9-root")?;
+    f.cgroup_v2("/")?;
+    let o = run(f.root(), &["--all"])?;
+    let out = text(&o);
+    let t9: Vec<&str> = out
+        .lines()
+        .filter(|l| l.split_whitespace().nth(1) == Some("T9"))
+        .collect();
+    assert_eq!(t9.len(), 1, "{out}");
+    assert!(
+        t9[0].starts_with("info T9 ") && t9[0].contains("not checked"),
+        "{out}"
+    );
+    Ok(())
+}
+
+/// `/proc/sys/net` under a mounted root answers for ergon-tune's own network
+/// namespace, not the node's: T21 is unknown there, never a warning or ok.
+#[test]
+fn t21_is_not_read_under_root() -> R {
+    let f = c9g_tuned("cli-t21-root")?;
+    f.file("/proc/sys/net/ipv4/tcp_autocorking", "1\n")?;
+    let o = run(f.root(), &["--tcp", "--all"])?;
+    let out = text(&o);
+    let t21: Vec<&str> = out
+        .lines()
+        .filter(|l| l.split_whitespace().nth(1) == Some("T21"))
+        .collect();
+    assert_eq!(t21.len(), 1, "{out}");
+    assert!(
+        t21[0].starts_with("UNKNOWN T21 ") && t21[0].contains("--root"),
+        "{out}"
+    );
+    Ok(())
+}
+
 /// A named NIC adds its interrupt checks (T2, T6, T20).
 #[test]
 fn a_nic_adds_its_interrupt_checks() -> R {

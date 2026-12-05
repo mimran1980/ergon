@@ -104,7 +104,7 @@ In brackets: the check (T1–N4). Times are in µs.
 | T18 | steal on hot CPUs | `/proc/stat`'s steal since boot: the hypervisor ran something else while the vCPU had work. 0 also when the hypervisor does not report steal. Info. |
 | T19 | page faults on a hot thread | `FaultWatch` reads the thread's `minflt` and `majflt` again while it runs. Any fault since the last check warns. |
 | T20 | idle depth of the CPUs that take the NIC interrupts | cpuidle states each IRQ CPU may enter (enabled, within `pm_qos_resume_latency_us`). One with exit latency above 1 µs (C1E, C6) warns: each interrupt waits for the wake. Info for `acpi_idle` stopping at C1 and for a hot CPU that sleeps (the conductor); ok without a cpuidle driver (Graviton). |
-| T21 | TCP autocorking | `net.ipv4.tcp_autocorking` in the process's network namespace. On: a small send waits for the previous one's transmit to complete, `TCP_NODELAY` or not. A warning for latency-sensitive TCP, info otherwise. |
+| T21 | TCP autocorking | `net.ipv4.tcp_autocorking` in the process's network namespace. On: a small send waits for the previous one's transmit to complete, `TCP_NODELAY` or not. A warning for latency-sensitive TCP, info otherwise. Unknown under `ergon-tune --root`: the tree's `/proc/sys/net` need not be the application's namespace. |
 | T22 | Aeron affinity names | Aeron's affinity settings named as before 1.54 (`AERON_DRIVER_CPUSET_AFFINITY`, `AERON_DRIVER_CPUSET_WARNINGS_AS_ERRORS`) in the environment. Aeron 1.54 ignores them: rename to `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` and `AERON_THREAD_AFFINITY_FAIL_ON_VALIDATION_ERRORS`. |
 | T23 | Aeron on 2 MiB pages | `AERON_DIR` on hugetlbfs without `AERON_FILE_PAGE_SIZE=2097152` and `AERON_TERM_BUFFER_SPARSE_FILE=false`. The shared-CPU plugin sets both from `hugepages.ergon.io/<container>: "2M"`. The process still sets `AERON_DIR`. Address, gateway and PCI stay unset. |
 | T24 | a DPDK NIC pair | For a caller on DPDK, which needs a NIC device plugin, not shipped here, to inject the pair: `RUSTERON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}` missing, empty or unparsable, warn with the exact keys. All three set: the finding prints the copy lines built from them (copied, never guessed). Not on DPDK, or no pair granted: ok: no device plugin granted a pair, not a guessed address. Reads only: it exports nothing, binds no NIC, sets no `AERON_DIR`, and is never unknown. |
@@ -258,9 +258,9 @@ ergon-tune --root /host --hot 2-7 --require     # a pod with the node's / at /ho
 | `--tcp` | the app sends latency-sensitive TCP: T21 warns |
 | `--busy-poll` | sockets busy-poll: K5 asks for `CAP_NET_ADMIN` |
 | `--component io\|md\|rt` | who spins, for T3's severity (default `md`) |
-| `--root DIR` | check a mounted tree instead of `/` |
+| `--root DIR` | check a mounted tree instead of `/`; T9 (CPU quota) is not checked there, since `/proc/self` is ergon-tune itself: the app checks its own quota at start |
 | `--all` | print the checks that passed too |
-| `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start |
+| `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start, or when there are no hot CPUs to check |
 
 Each line is a finding (`WARN`, `info`, `UNKNOWN`, `ok`) with its evidence and
 its fix; a summary line ends the output. Exit status: 0 reported, 1 refused

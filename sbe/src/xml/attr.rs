@@ -252,6 +252,20 @@ pub(crate) fn opt_u16_attr(
         .transpose()
 }
 
+/// A non-negative `offset`, `length` or `blockLength` no larger than
+/// [`crate::resolve::MAX_SCHEMA_INT`] (sbe-tool reads them as a Java `int`),
+/// else why not.
+pub(crate) fn parse_schema_usize(s: &str) -> Result<usize, String> {
+    const MAX: usize = crate::resolve::MAX_SCHEMA_INT;
+    let digits = s.strip_prefix('+').unwrap_or(s);
+    let integer = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    match s.parse::<usize>() {
+        Ok(v) if v <= MAX => Ok(v),
+        _ if integer => Err(format!("'{s}' is above the largest allowed value {MAX}")),
+        _ => Err(format!("'{s}' is not a valid non-negative integer")),
+    }
+}
+
 pub(crate) fn opt_usize_attr(
     node: Node<'_, '_>,
     name: &str,
@@ -259,8 +273,10 @@ pub(crate) fn opt_usize_attr(
 ) -> Result<Option<usize>, Fault> {
     node.grammar_attr(name)
         .map(|s| {
-            s.parse::<usize>()
-                .map_err(|_| Fault::invalid(node, what, s))
+            parse_schema_usize(s).map_err(|why| {
+                let on = node.grammar_attr("name").unwrap_or_default();
+                Fault::invalid(node, what, format!("{why} on '{on}'"))
+            })
         })
         .transpose()
 }

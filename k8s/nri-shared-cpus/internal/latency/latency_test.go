@@ -222,16 +222,23 @@ func TestSeccompIOUringAllow(t *testing.T) {
 	}
 }
 
-func TestSeccompNilInput(t *testing.T) {
+// No request policy is an Unconfined container (or a runtime that sends none
+// to NRI). Widening "nothing" would build a deny-all policy and the container
+// would die at start with an obscure error: refuse it and name the cause.
+func TestSeccompNilInputRefused(t *testing.T) {
 	out, err := WithIOUring(nil, ModeIOUring)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("want a refusal, got policy %+v", out)
 	}
-	if out == nil {
-		t.Fatal("a nil request policy must still produce a policy with io_uring allowed")
+	var ge *GrantError
+	if !errors.As(err, &ge) || ge.Kind != "seccomp" {
+		t.Fatalf("want a seccomp GrantError, got %T: %v", err, err)
 	}
-	if out.DefaultAction == "" {
-		t.Error("default action must be set")
+	// containerd before 2.3 sends no policy for any container.
+	for _, want := range []string{"Unconfined", "RuntimeDefault", "containerd before 2.3"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q must name %q", err, want)
+		}
 	}
 }
 

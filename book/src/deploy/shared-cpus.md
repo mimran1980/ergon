@@ -122,7 +122,7 @@ A pod labelled `ergon.io/latency: hot` is refused when it has an exec
 probe, a container with `restartPolicy: Always`, no
 `ergon.io/shared-millicpus` request, no
 `required-plugins.noderesource.dev` annotation naming `ergon-shared-cpus`,
-or no `priorityClassName`.
+or no `priorityClassName` with a value above 100.
 
 4. Run a Guaranteed pod in an allowlisted namespace. Whole-number `cpu`,
    requests equal limits, `ergon.io/shared-millicpus`. The pod spec is
@@ -279,7 +279,10 @@ above. Restart kubelet and check it took.
 The validator is what makes an unmet `required-plugins` annotation fail the
 create instead of starting the pod half-granted. Leave
 `required_plugins` empty: a node-wide list would also block kube-system
-pods and the plugin's own pod while it is down.
+pods and the plugin's own pod while it is down. Leave
+`tolerate_missing_plugins_annotation` unset: a pod that carries the
+annotation it names skips the check, and the admission policy does not
+know that name.
 
 ### Quiet isolated CPUs
 
@@ -415,10 +418,13 @@ seccomp:
   ioUring: "allow"       # default "off". Without it, a pod asking for
                          # seccomp.ergon.io/<ctr>: "io-uring" is refused.
                          # For apps that use io_uring. Aeron's C media
-                         # driver does not use it
+                         # driver does not use it. Needs containerd 2.3
+                         # or later (earlier ones are refused)
 ptp: "auto"              # default "off". Without it, a pod asking for
-                         # ptp.ergon.io/<ctr>: "auto" is refused. "auto" is
-                         # the NIC's PHC, or give a /dev/ptp* path the node has
+                         # ptp.ergon.io/<ctr> is refused. "auto" allows any
+                         # PHC the node has; a /dev/ptp* path allows only that
+                         # one. The grant is read-only, root included,
+                         # and needs containerd 2.2 or later
 ```
 
 Rules:
@@ -774,6 +780,8 @@ kubectl exec aeron-driver -- sh -c 'ps -L -o pid,tid,psr,comm | head'
 | plugin down at create | NRI makes no change | `required-plugins.noderesource.dev` makes the create fail; the wrapper refuses without `ERGON_SHARED_CPUS`; the resource does not allocate |
 | kubelet restart, plugin up | the re-write keeps the union | the plugin re-widens in `UpdateContainer` |
 | kubelet restart, plugin down | cpuset shrinks to the exclusive CPUs; helpers fall onto them until the plugin is back | nothing prevents it. The pod detects it and leaves Ready (below); `Synchronize` re-widens on reconnect |
+| `sharedCpus` outside `reservedSystemCPUs` | every shared-CPU opt-in is refused, hot or not | the kubelet config, when mounted. `hotContract.mode: warn` lets it go on |
+| a node check overruns the NRI request timeout | the create is refused (warned in `warn` mode) | the plugin cuts the check off in time |
 | host drift | a new hot create is refused | the plugin stays connected. `/healthz` stays up. This is not a liveness restart |
 | hook binary missing | the create fails | the DaemonSet installs the binary before it connects |
 

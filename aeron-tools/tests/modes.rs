@@ -1,5 +1,5 @@
 //! The terminal's parts of phase 3d on the core alone (T21) and on ratatui's
-//! test backend (T13): the history picker (spec 8.8) with its fuzzy filter,
+//! test backend (T13): the history picker (spec 8.8) with its filter,
 //! and embedded mode's standing `LIVE RECEIVER` banner (spec 8.7, D17).
 
 #![cfg(feature = "tui")]

@@ -12,6 +12,11 @@ venue schema.”
   schemas under test.
 - Header composite members (`blockLength`, `templateId`, `schemaId`, `version`)
   match the schema-declared types and order.
+- A composite that a `<data>` uses is variable length for that message and every
+  later one (messages in document order), as in sbe-tool: a `<field>` of it there
+  takes no block space. An earlier message keeps the field. sbe-tool still
+  generates an accessor for the dropped field, which overlaps the var data; ergon
+  generates none.
 - Version-aware presence (`sinceVersion`) and optional null sentinels follow the
   schema. A set choice with `sinceVersion` greater than 0 reads false from a
   message or group field when the acting version is lower. The buffer keeps
@@ -111,6 +116,39 @@ output in `type_mapping_test`, `source_trait_test` and `claim_send_test`.
   region starts zeroed, and `sbe_rt::OfferClaim` zeroes its buffer, so frames
   sent through either carry zero padding; a frame encoded into a buffer you
   reuse yourself carries that buffer's old bytes there.
+
+## Schemas sbe-tool accepts and ergon rejects
+
+sbe-tool takes these, some with a warning; ergon returns an error:
+
+- A document nested more than 64 elements deep (a stack-overflow guard).
+- A nested `<enum>`, `<set>` or `<composite>` that reuses an earlier type's name
+  with a different definition, or a `<set>` that reuses a type name (generated
+  Rust has one type per name).
+- A name that is not `[A-Za-z_][A-Za-z0-9_]*`, including group members, sets and
+  choices.
+- Two enum `validValue`s with the same number.
+- An integer constant outside its primitive type that Java parses with a wider
+  one (`300` or `-1` for a `uint8`).
+- A `char` constant or `validValue` that is not ASCII (sbe-tool keeps one byte of
+  it, `?` in US-ASCII).
+- A `char` constant `<type>` whose `valueRef` names an enum of a later `<types>`
+  block or include: top-level, or a composite member unless its composite also
+  refers to a type declared later. Declare the enum earlier, or in the same
+  block.
+- A repeating group whose block length (its `blockLength` attribute or the
+  entry's fixed size, whichever is larger) does not fit the `blockLength` field
+  of its dimension composite (the group header writes that block length there).
+- A fixed layout that ends past 2147483647 although every `offset`, `length` and
+  `blockLength` is in range (sbe-tool adds layout offsets as a Java `int`, which
+  wraps).
+- In one message or group, a non-constant field of another type after a field
+  that takes no block space because a `<data>` uses its composite (sbe-tool gives
+  it offset -1, and its Java and Rust codecs write different bytes).
+- A non-zero `offset` on such a field (sbe-tool counts it as padding in a group).
+
+The other way round, ergon takes a `0x` or `0X` hex integer constant or
+`validValue`, which sbe-tool rejects.
 
 ## What is not claimed
 

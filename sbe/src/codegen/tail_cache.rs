@@ -27,6 +27,7 @@
 
 use crate::structured_ir::{
     MessageGroup, MessageVarData, SchemaElements, get_dimension_info, get_vardata_info,
+    vardata_header_expr,
 };
 
 pub(crate) fn cache_type_tokens(n: usize) -> proc_macro2::TokenStream {
@@ -167,6 +168,7 @@ pub(crate) fn emit_tail_offsets(
         let prefix_size_lit =
             syn::LitInt::new(&prefix_size.to_string(), proc_macro2::Span::call_site());
         let vd_type_ident = syn::Ident::new(&type_pascal, proc_macro2::Span::call_site());
+        let header_expr = vardata_header_expr(elements, &vd.type_name, &vd_type_ident);
         let vd_len_field_ident = syn::Ident::new(&len_field, proc_macro2::Span::call_site());
         let vd_name_lit = syn::LitStr::new(&vd.name, proc_macro2::Span::call_site());
         let max_lit = super::runtime::var_data_max_lit(vd.max_length);
@@ -202,7 +204,7 @@ pub(crate) fn emit_tail_offsets(
                 let bytes: [u8; #prefix_size_lit] = unsafe {
                     read_bytes_unchecked::<#prefix_size_lit>(self.buf, start)
                 };
-                let header = #vd_type_ident(bytes);
+                let header = #header_expr;
                 let wire_length = header.#vd_len_field_ident() as u64;
                 let (_, data_end) = sbe_rt::checked_var_data_bounds::<CHECK_MAX, #max_lit>(
                     #vd_name_lit,

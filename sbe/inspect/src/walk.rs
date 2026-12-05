@@ -601,9 +601,14 @@ impl Walk<'_> {
     ) -> Value<'b> {
         let at = || format!("{path}{name}");
         match kind {
-            FieldKind::Constant { value, chars } => Value::Constant {
+            FieldKind::Constant {
+                value,
+                chars,
+                typed,
+            } => Value::Constant {
                 value: value.clone(),
                 chars: *chars,
+                typed: typed.clone(),
             },
             FieldKind::Primitive {
                 prim,

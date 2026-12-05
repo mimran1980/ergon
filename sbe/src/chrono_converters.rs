@@ -1,10 +1,27 @@
 //! Chrono timestamp converters (feature `chrono`).
 //!
-//! SBE timestamp fields are `i64` on the wire (nanoseconds since the epoch
-//! for `UTCTimestamp`, microseconds for `UTCTimestampMicros`, and so on).
-//! These converters map them to [`chrono::DateTime`] and
-//! [`chrono::NaiveDateTime`], so `with_domain_type` produces `DateTime<Utc>`
-//! or `NaiveDateTime` fields.
+//! SBE timestamp fields are integers on the wire (nanoseconds since the
+//! epoch for `UTCTimestamp`, microseconds for `UTCTimestampMicros`, and so
+//! on). This module exposes four standalone helpers:
+//! [`i64_nanos_to_datetime`](crate::chrono_converters::i64_nanos_to_datetime) /
+//! [`datetime_to_i64_nanos`](crate::chrono_converters::datetime_to_i64_nanos)
+//! for i64 nanoseconds and [`chrono::DateTime`],
+//! [`i64_micros_to_naive`](crate::chrono_converters::i64_micros_to_naive) /
+//! [`naive_to_i64_micros`](crate::chrono_converters::naive_to_i64_micros)
+//! for i64 microseconds and
+//! [`chrono::NaiveDateTime`]. Generated accessors do not call them: use them
+//! yourself, for example inside the `TryFromSbe` / `TryToSbe` impls you write
+//! for a domain type.
+//!
+//! # What the generator converts on its own
+//!
+//! The only built-in chrono mapping is
+//! `with_domain_type(ConversionSelector::semantic_type("UTCTimestamp"),
+//! "chrono::DateTime<chrono::Utc>")`: it generates fallible domain getters
+//! and setters over the field's `u64` wire value, rescaling a `timeUnit`
+//! coarser than nanoseconds. `"chrono::NaiveDateTime"` has no built-in impl —
+//! configure it the same way and write `TryFromSbe<u64>` / `TryToSbe<u64>`
+//! yourself, converting with the helpers here.
 //!
 //! # Usage (build.rs)
 //!
@@ -13,10 +30,13 @@
 //! use ergo_sbe::{GenerationConfig, ConversionSelector};
 //!
 //! let config = GenerationConfig::new("msgs")
+//!     // Built in: accessors over the field's u64 nanosecond wire value.
 //!     .with_domain_type(
 //!         ConversionSelector::semantic_type("UTCTimestamp"),
 //!         "chrono::DateTime<chrono::Utc>",
 //!     )
+//!     // Not built in: these accessors also need your TryFromSbe<u64> /
+//!     // TryToSbe<u64> impls for chrono::NaiveDateTime.
 //!     .with_domain_type(
 //!         ConversionSelector::semantic_type("UTCTimestampMicros"),
 //!         "chrono::NaiveDateTime",

@@ -1,0 +1,45 @@
+{
+    "source": "Bitget",
+    "exchangeTimestamp": 1700000000000000000,
+    "receiveTimestamp": 1700000000000000500,
+    "sequence": 42,
+    "bids": [
+    {
+        "price": 
+        {
+            "mantissa": 10025,
+            "exponent": -2
+        },
+        "size": 
+        {
+            "mantissa": 3,
+            "exponent": 0
+        }
+    },
+    {
+        "price": 
+        {
+            "mantissa": 10024,
+            "exponent": -2
+        },
+        "size": 
+        {
+            "mantissa": 7,
+            "exponent": 1
+        }
+    }],
+    "asks": [
+    {
+        "price": 
+        {
+            "mantissa": 10026,
+            "exponent": -2
+        },
+        "size": 
+        {
+            "mantissa": 1,
+            "exponent": 0
+        }
+    }],
+    "symbol": "XYZ-USD"
+}

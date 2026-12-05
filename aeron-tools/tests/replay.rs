@@ -180,7 +180,7 @@ fn counters_alone_replay_nothing_and_say_how_to_connect() {
 }
 
 #[test]
-fn the_replayed_messages_have_the_fuzzy_filter_and_the_preview() {
+fn the_replayed_messages_have_the_list_filter_and_the_preview() {
     let mut m = listed();
     m.key(Key::Char('w'));
     let status = m.screen().messages;
@@ -197,9 +197,9 @@ fn the_replayed_messages_have_the_fuzzy_filter_and_the_preview() {
     assert_eq!(s.types.rows.len(), 1, "counts per message type");
     // The Messages tab holds none of them.
     assert_eq!(m.messages().ring.len(), 0);
-    // Fuzzy: the hex of "bravo" has 62 72 in order.
+    // A regular expression: the hex of "bravo" starts 62 72.
     m.key(Key::Char('/'));
-    type_text(&mut m, "6272");
+    type_text(&mut m, "62 7\\d");
     m.key(Key::Enter);
     let s = m.screen();
     assert_eq!(s.table.rows.len(), 1, "{:?}", s.table.rows);

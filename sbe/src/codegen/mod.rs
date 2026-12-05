@@ -124,7 +124,8 @@ pub struct GeneratedModuleSet {
 #[non_exhaustive]
 pub enum GenerateError {
     /// A schema value cannot be represented by its declared message-header
-    /// field without using a reserved/null value.
+    /// field without using a reserved/null value, or a group's blockLength
+    /// does not fit its dimension's `blockLength` field.
     HeaderValueOutOfRange {
         /// Header field name.
         field: String,
@@ -417,6 +418,25 @@ impl Generator {
             check("templateId", u64::from(message.id), context.clone())?;
             let block_length = u64::try_from(message.block_length).unwrap_or(u64::MAX);
             check("blockLength", block_length, context)?;
+
+            // The group encoder writes each entry's blockLength into its
+            // dimension field: a value wider than that field is an error
+            // here, not a panic in codegen.
+            let mut groups: Vec<&MessageGroup> = message.groups.iter().collect();
+            while let Some(group) = groups.pop() {
+                let (_, _, prim) = get_dim_block_layout(&elements, &group.dimension_type);
+                let maximum = prim.unsigned_max().unwrap_or(u64::MAX);
+                let value = u64::try_from(group.effective_block_length()).unwrap_or(u64::MAX);
+                if value > maximum {
+                    return Err(GenerateError::HeaderValueOutOfRange {
+                        field: format!("{}.blockLength", group.dimension_type),
+                        value,
+                        maximum,
+                        context: format!("group '{}' in message '{}'", group.name, message.name),
+                    });
+                }
+                groups.extend(&group.groups);
+            }
         }
 
         Ok(())
@@ -1865,6 +1885,23 @@ fn selector_fields(elements: &[&SchemaElements]) -> Vec<MessageField> {
     out
 }
 
+const NO_FIELD: &str = "matches no field in the schema";
+
+/// `reason`, plus up to three of `candidates` that `name` is a likely
+/// misspelling of.
+fn with_suggestions<'a>(
+    reason: &str,
+    name: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> String {
+    let near = crate::schema_attrs::near_names(name, candidates);
+    if near.is_empty() {
+        return reason.to_owned();
+    }
+    let list: Vec<String> = near.iter().map(|n| format!("`{n}`")).collect();
+    format!("{reason} (did you mean {}?)", list.join(", "))
+}
+
 /// Fail closed on every selector that cannot apply, so a typo never
 /// generates a codec silently without its mapping:
 ///
@@ -1908,12 +1945,7 @@ fn validate_selectors(
                 .chain(others)
                 .map(String::as_str)
         });
-        let near = crate::schema_attrs::near_names(name, names.chain(aliases.iter().copied()));
-        if near.is_empty() {
-            return reason.to_owned();
-        }
-        let list: Vec<String> = near.iter().map(|n| format!("`{n}`")).collect();
-        format!("{reason} (did you mean {}?)", list.join(", "))
+        with_suggestions(reason, name, names.chain(aliases.iter().copied()))
     };
     for sel in &config.null_as_option {
         let reason = match sel {
@@ -1956,7 +1988,25 @@ fn validate_selectors(
                 )
             }
             _ if matches_field => continue,
-            _ => "matches no field in the schema".into(),
+            crate::ConversionSelector::FieldPath(path) => {
+                with_suggestions(NO_FIELD, path, fields.iter().map(|f| f.path.as_str()))
+            }
+            crate::ConversionSelector::SemanticType(semantic_type) => with_suggestions(
+                NO_FIELD,
+                semantic_type,
+                fields.iter().filter_map(|f| f.semantic_type.as_deref()),
+            ),
+            crate::ConversionSelector::ExtensionAttr { local_name, .. } => {
+                let marks = || {
+                    fields
+                        .iter()
+                        .flat_map(|f| &f.extensions.attributes)
+                        .map(|a| a.local_name.as_str())
+                };
+                // A mark some field carries missed on its value: no name to suggest.
+                let known = marks().any(|mark| mark == local_name);
+                with_suggestions(NO_FIELD, local_name, marks().filter(|_| !known))
+            }
         };
         return Err(GenerateError::InvalidConversion {
             selector: format!("{sel:?}"),
@@ -2408,6 +2458,7 @@ mod tests {
             deprecated: None,
             semantic_type: Some("UTCTimestamp".into()),
             constant_value: None,
+            char_length_dropped: false,
             epoch: None,
             time_unit: None,
             character_encoding: None,

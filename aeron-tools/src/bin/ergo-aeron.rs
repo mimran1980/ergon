@@ -10,11 +10,16 @@ use ergo_aeron_tools::style;
 
 fn main() -> ExitCode {
     let mut args = Args::parse();
-    // An embedded driver must be closed (and its directory removed), and a
-    // followed replay's subscription closed, on SIGINT, SIGTERM and SIGHUP
-    // too: the handler only asks the loops to stop.
-    if (args.embedded || matches!(args.command, Some(Command::Replay { follow: true, .. })))
-        && let Err(e) = ctrlc::set_handler(ergo_aeron_tools::embedded::interrupt)
+    // An embedded driver must be closed (and its directory removed), a
+    // followed replay's subscription closed, and what a followed stream lost
+    // said, on SIGINT, SIGTERM and SIGHUP too: the handler asks the loops to
+    // stop.
+    if (args.embedded
+        || matches!(
+            args.command,
+            Some(Command::Replay { follow: true, .. } | Command::Messages { follow: true, .. })
+        ))
+        && let Err(e) = ctrlc::set_handler(interrupt)
     {
         report(format_args!("cannot handle interrupts: {e}"));
         return ExitCode::from(2);
@@ -53,6 +58,20 @@ fn main() -> ExitCode {
         report(notice);
     }
     ExitCode::from(u8::try_from(status).unwrap_or(2))
+}
+
+/// How long an interrupted run has to stop by itself.
+const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The signal handler, run on a thread of its own: ask the loops to stop, and
+/// end the process if they have not. A write to a pipe or terminal nobody
+/// reads never returns to see the request.
+fn interrupt() {
+    ergo_aeron_tools::embedded::interrupt();
+    std::thread::sleep(STOP_WITHIN);
+    // shortcut: a stuck run says nothing more and leaves an embedded driver's
+    // directory; make the output writes interruptible if that ever matters.
+    std::process::exit(130);
 }
 
 /// The terminal UI, only on a terminal: never screen codes into a pipe.
@@ -140,6 +159,7 @@ fn tui(args: &Args, history: &mut History) -> i32 {
         return 2;
     };
     let mut monitor = Monitor::new(Built::linked())
+        .with_mouse(!args.no_mouse)
         .with_history(history.entries().to_vec())
         .with_archive_tabs(&archive_tabs)
         .with_connect_defaults(args.control_stream, args.control_response.clone());

@@ -18,6 +18,15 @@ func TestRequiredPluginListed(t *testing.T) {
 		`["ergon-shared-cpus-extra"]`,
 		`["ergon-shared-cpus-extra","other"]`,
 		`not-ergon-shared-cpus`,
+		// NRI parses the value as YAML: a comment hides the token.
+		`[] # ,"ergon-shared-cpus"`,
+		`["ergon-shared-cpus"] # x`,
+		// Anything but a flat list of plain quoted names.
+		`["a\", "ergon-shared-cpus"]`,
+		`["ergon-shared-cpus"], []`,
+		`{"ergon-shared-cpus": 1}`,
+		`- ergon-shared-cpus`,
+		`[ergon-shared-cpus]`,
 	}
 	for _, s := range yes {
 		if !RequiredPluginListed(s) {

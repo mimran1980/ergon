@@ -10,8 +10,8 @@ use crate::ir::{Encoding, Presence, PrimitiveType, Signal, Token};
 
 use super::attr::{
     collect_description, earliest_deprecated, element_children, opt_u16_attr,
-    parse_deprecated_attr, parse_presence, reject_unknown_attrs, string_attr, structural, u16_attr,
-    validate_sbe_name,
+    parse_deprecated_attr, parse_presence, parse_schema_usize, reject_unknown_attrs, string_attr,
+    structural, u16_attr, validate_sbe_name,
 };
 use super::error::Fault;
 use super::ext::extension_content;
@@ -26,6 +26,7 @@ pub(crate) fn parse_message(
     registry: &TypeRegistry,
     tokens: &mut Vec<Token>,
     warn_state: &WarnState,
+    data_types: &mut HashSet<String>,
 ) -> Result<(), Fault> {
     reject_unknown_attrs(node, "message", schema_attrs::MESSAGE)?;
     let name = string_attr(node, "name", "message @name")?;
@@ -73,50 +74,30 @@ pub(crate) fn parse_message(
     } else {
         HashSet::new()
     };
-    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut seen_names = HashSet::new();
     let mut prev_offset: Option<usize> = None;
+    // sbe-tool lays out a message after reading all of it, so its own `<data>`
+    // composites count as well as those of earlier messages.
+    collect_data_types(node, data_types);
+    let mut after_data_composite = false;
 
     for child in element_children(node) {
-        parse_message_child(child, registry, tokens, warn_state)?;
+        parse_message_child(
+            child,
+            registry,
+            tokens,
+            warn_state,
+            data_types,
+            &mut after_data_composite,
+        )?;
+        check_member(child, &mut seen_names, &mut seen_ids, "message")?;
         if child.tag_name().name() == "field"
             || child.tag_name().name() == "group"
             || child.tag_name().name() == "data"
         {
-            if let Some(name_attr) = child.grammar_attr("name") {
-                let child_name = name_attr.to_string();
-                validate_sbe_name(child, &child_name, "field/group/data @name")?;
-                if !seen_names.insert(child_name.clone()) {
-                    return Err(Fault::invalid(
-                        child,
-                        "duplicate field/group/data name in message",
-                        child_name,
-                    ));
-                }
-            }
-            if let Some(id_str) = child.grammar_attr("id") {
-                let child_id: u16 = id_str.parse().map_err(|_| {
-                    Fault::invalid(
-                        child,
-                        "field/group/data @id",
-                        format!("'{id_str}' is not a valid u16"),
-                    )
-                })?;
-                if !seen_ids.insert(child_id) {
-                    return Err(Fault::invalid(
-                        child,
-                        "duplicate field/group/data id in message",
-                        id_str.to_string(),
-                    ));
-                }
-            }
             if let Some(offset_str) = child.grammar_attr("offset") {
-                let offset: usize = offset_str.parse().map_err(|_| {
-                    Fault::invalid(
-                        child,
-                        "field @offset",
-                        format!("'{offset_str}' is not a valid non-negative integer"),
-                    )
-                })?;
+                let offset = parse_schema_usize(offset_str)
+                    .map_err(|why| Fault::invalid(child, "field @offset", why))?;
                 if let Some(prev) = prev_offset {
                     if offset < prev {
                         return Err(Fault::invalid(
@@ -135,14 +116,57 @@ pub(crate) fn parse_message(
     Ok(())
 }
 
-/// Resolve a `valueRef="EnumName.ValidValue"` to its enum's encoding type,
-/// rejecting a malformed reference, an unknown or non-enum type, and an unknown
-/// valid value, as sbe-tool's `Field.validateValueRef` does.
-fn value_ref_enum(
+/// One entry of a member list (the message's, or one group's): a valid name,
+/// and a name and id unique within that list. sbe-tool's
+/// `Message.parseMembers` keeps one set per list, so sibling groups may reuse
+/// an id or a name.
+fn check_member<'a>(
+    child: Node<'a, '_>,
+    seen_names: &mut HashSet<&'a str>,
+    seen_ids: &mut HashSet<u16>,
+    scope: &str,
+) -> Result<(), Fault> {
+    if !matches!(child.tag_name().name(), "field" | "group" | "data") {
+        return Ok(());
+    }
+    if let Some(child_name) = child.grammar_attr("name") {
+        validate_sbe_name(child, child_name, "field/group/data @name")?;
+        if !seen_names.insert(child_name) {
+            return Err(Fault::invalid(
+                child,
+                format!("duplicate field/group/data name in {scope}"),
+                child_name,
+            ));
+        }
+    }
+    if let Some(id_str) = child.grammar_attr("id") {
+        let child_id: u16 = id_str.parse().map_err(|_| {
+            Fault::invalid(
+                child,
+                "field/group/data @id",
+                format!("'{id_str}' is not a valid u16"),
+            )
+        })?;
+        if !seen_ids.insert(child_id) {
+            return Err(Fault::invalid(
+                child,
+                format!("duplicate field/group/data id in {scope}"),
+                id_str,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a `valueRef="EnumName.ValidValue"` to its enum's encoding type and
+/// the value's text, rejecting a malformed reference, an unknown or non-enum
+/// type, and an unknown valid value, as sbe-tool's `Field.validateValueRef`
+/// does.
+fn value_ref_enum<'r>(
     node: Node<'_, '_>,
     value_ref: &str,
-    registry: &TypeRegistry,
-) -> Result<Option<PrimitiveType>, Fault> {
+    registry: &'r TypeRegistry,
+) -> Result<(Option<PrimitiveType>, Option<&'r str>), Fault> {
     let Some((enum_name, value_name)) = value_ref
         .split_once('.')
         .filter(|(e, v)| !e.is_empty() && !v.is_empty())
@@ -170,53 +194,80 @@ fn value_ref_enum(
             enum_name,
         ));
     };
-    if !enum_tokens
+    let Some(value) = enum_tokens
         .iter()
-        .any(|t| t.signal == Signal::Encoding && t.name == value_name)
-    {
+        .find(|t| t.signal == Signal::Encoding && t.name == value_name)
+    else {
         return Err(Fault::invalid(
             node,
             "valueRef validValue name not found",
             value_ref,
         ));
+    };
+    Ok((
+        begin.encoding.primitive_type,
+        value.encoding.constant_value.as_deref(),
+    ))
+}
+
+fn value_ref_mismatch(node: Node<'_, '_>, type_name: &str, value_ref: &str) -> Fault {
+    Fault::invalid(
+        node,
+        format!("valueRef does not match field type '{type_name}'"),
+        value_ref,
+    )
+}
+
+/// The char a `valueRef` on a `char` names: codegen takes it as a literal, as
+/// sbe-tool's `lookupValueRef` gives it.
+pub(super) fn char_value_ref(
+    node: Node<'_, '_>,
+    value_ref: &str,
+    type_name: &str,
+    registry: &TypeRegistry,
+) -> Result<String, Fault> {
+    match value_ref_enum(node, value_ref, registry)? {
+        (Some(PrimitiveType::Char), Some(value)) => Ok(value.to_string()),
+        _ => Err(value_ref_mismatch(node, type_name, value_ref)),
     }
-    Ok(begin.encoding.primitive_type)
 }
 
 /// A constant field's `valueRef` must name the field's own enum, or, for a
 /// primitive field, an enum with the same encoding type (sbe-tool
-/// `Field.validate`).
+/// `Field.validate`). Returns the char it names on a `char` primitive field.
 fn validate_constant_value_ref(
     node: Node<'_, '_>,
     value_ref: &str,
     type_name: &str,
     registry: &TypeRegistry,
-) -> Result<(), Fault> {
-    let enum_encoding = value_ref_enum(node, value_ref, registry)?;
+) -> Result<Option<String>, Fault> {
+    let (enum_encoding, value) = value_ref_enum(node, value_ref, registry)?;
     let enum_name = value_ref.split_once('.').map_or(value_ref, |(e, _)| e);
-    let matches = match registry.registry.get(type_name) {
+    match registry.registry.get(type_name) {
         Some(field_tokens)
             if field_tokens
                 .first()
                 .is_some_and(|t| t.signal == Signal::BeginEnum) =>
         {
-            enum_name == type_name
+            if enum_name == type_name {
+                return Ok(None);
+            }
         }
-        Some(_) => false,
-        None => registry
-            .encodings
-            .get(type_name)
-            .is_some_and(|e| e.primitive_type.is_some() && e.primitive_type == enum_encoding),
-    };
-    if matches {
-        Ok(())
-    } else {
-        Err(Fault::invalid(
-            node,
-            format!("valueRef does not match field type '{type_name}'"),
-            value_ref,
-        ))
+        Some(_) => {}
+        None => {
+            if let Some(primitive) = registry
+                .encodings
+                .get(type_name)
+                .and_then(|e| e.primitive_type)
+                && Some(primitive) == enum_encoding
+            {
+                return Ok(value
+                    .filter(|_| primitive == PrimitiveType::Char)
+                    .map(str::to_string));
+            }
+        }
     }
+    Err(value_ref_mismatch(node, type_name, value_ref))
 }
 
 /// A constant field takes no wire space, so its value must come from the
@@ -271,11 +322,29 @@ pub(crate) fn validate_message_member_order(node: Node<'_, '_>) -> Result<(), Fa
     Ok(())
 }
 
+/// Adds the composite of every `<data>` in a message or group.
+fn collect_data_types(node: Node<'_, '_>, data_types: &mut HashSet<String>) {
+    for child in element_children(node) {
+        match child.tag_name().name() {
+            "data" => {
+                let name = child.grammar_attr("type").unwrap_or("varDataEncoding");
+                data_types.insert(name.to_string());
+            }
+            "group" => collect_data_types(child, data_types),
+            _ => {}
+        }
+    }
+}
+
+/// `after_data_composite` is per member list: set once a `<field>` of a
+/// composite in `data_types` has been seen.
 pub(crate) fn parse_message_child(
     node: Node<'_, '_>,
     registry: &TypeRegistry,
     tokens: &mut Vec<Token>,
     warn_state: &WarnState,
+    data_types: &HashSet<String>,
+    after_data_composite: &mut bool,
 ) -> Result<(), Fault> {
     match node.tag_name().name() {
         "field" => {
@@ -323,6 +392,7 @@ pub(crate) fn parse_message_child(
             if let Some(value_ref) = value_ref {
                 value_ref_enum(node, value_ref, registry)?;
             }
+            let mut named_char = None;
             let constant_value = if presence == Presence::Constant {
                 reject_unrepresentable_constant(node, &type_name, value_ref, registry)?;
                 let from_value_ref = value_ref;
@@ -342,16 +412,22 @@ pub(crate) fn parse_message_child(
                     }
                 }
                 if let Some(value_ref) = from_value_ref {
-                    validate_constant_value_ref(node, value_ref, &type_name, registry)?;
+                    named_char =
+                        validate_constant_value_ref(node, value_ref, &type_name, registry)?;
                 }
-                if let Some(cv) = from_constant_value {
-                    super::registry::check_float_constant(
-                        type_encoding.and_then(|e| e.primitive_type),
-                        cv,
-                    )
-                    .map_err(|e| Fault::invalid(node, "constantValue", e))?;
-                }
-                from_value_ref.or(from_constant_value).map(str::to_string)
+                // Codegen splices the value into Rust source, so it must be a
+                // literal of the field's primitive, never an expression.
+                let from_constant_value = from_constant_value
+                    .map(|cv| {
+                        super::registry::canonical_constant(
+                            type_encoding.and_then(|e| e.primitive_type),
+                            type_encoding.and_then(|e| e.length),
+                            cv,
+                        )
+                        .map_err(|e| Fault::invalid(node, "constantValue", e))
+                    })
+                    .transpose()?;
+                from_value_ref.map(str::to_string).or(from_constant_value)
             } else {
                 None
             };
@@ -369,16 +445,9 @@ pub(crate) fn parse_message_child(
                 let mut inlined = resolved;
                 if let Some(first) = inlined.first_mut() {
                     if let Some(offset_str) = node.grammar_attr("offset") {
-                        match offset_str.parse::<usize>() {
-                            Ok(offset) => first.encoding.offset = Some(offset),
-                            Err(_) => {
-                                return Err(Fault::invalid(
-                                    node,
-                                    "field @offset",
-                                    format!("'{offset_str}' is not a valid non-negative integer"),
-                                ));
-                            }
-                        }
+                        let offset = parse_schema_usize(offset_str)
+                            .map_err(|why| Fault::invalid(node, "field @offset", why))?;
+                        first.encoding.offset = Some(offset);
                     }
                     first.encoding.presence = presence;
                     first.encoding.epoch = epoch;
@@ -387,6 +456,12 @@ pub(crate) fn parse_message_child(
                     if let Some(cv) = constant_value {
                         first.encoding.constant_value = Some(cv);
                     }
+                    // One char, even on a longer `char` type.
+                    if let Some(named) = named_char {
+                        first.encoding.constant_value = Some(named);
+                        first.encoding.char_length_dropped |=
+                            first.encoding.length.take().is_some();
+                    }
                     // Propagate semanticType from the field element if set
                     if first.encoding.semantic_type.is_none() {
                         first.encoding.semantic_type =
@@ -394,6 +469,39 @@ pub(crate) fn parse_message_child(
                     }
                     // Field-level extension marks live on the BeginField wrapper only.
                     first.extensions = extension_content(node);
+                }
+                // sbe-tool makes a composite that a `<data>` uses variable
+                // length, so a field of it takes no block space and gets no
+                // accessor here (sbe-tool's would overlap the var data).
+                if data_types.contains(&type_name) {
+                    // In a group sbe-tool would count the offset as padding.
+                    if inlined
+                        .first()
+                        .is_some_and(|t| t.encoding.offset.is_some_and(|o| o != 0))
+                    {
+                        return Err(Fault::invalid(
+                            node,
+                            "field @offset",
+                            format!(
+                                "'{field_name}' cannot have an offset: a <data> uses its composite \
+                                 '{type_name}', so it takes no block space"
+                            ),
+                        ));
+                    }
+                    *after_data_composite = true;
+                    return Ok(());
+                }
+                // sbe-tool gives such a field offset -1, and its Java and Rust
+                // codecs then write different bytes.
+                if *after_data_composite && presence != Presence::Constant {
+                    return Err(Fault::invalid(
+                        node,
+                        "field order",
+                        format!(
+                            "'{field_name}' follows a field whose composite a <data> uses; \
+                             only constant fields and such composites may follow one"
+                        ),
+                    ));
                 }
                 tokens.extend(inlined);
             } else {
@@ -414,16 +522,10 @@ pub(crate) fn parse_message_child(
                 .grammar_attr("dimensionType")
                 .unwrap_or("groupSizeEncoding");
             let group_block_length = match node.grammar_attr("blockLength") {
-                Some(s) => match s.parse::<usize>() {
-                    Ok(v) => Some(v),
-                    Err(_) => {
-                        return Err(Fault::invalid(
-                            node,
-                            "group @blockLength",
-                            format!("'{s}' is not a valid non-negative integer"),
-                        ));
-                    }
-                },
+                Some(s) => Some(
+                    parse_schema_usize(s)
+                        .map_err(|why| Fault::invalid(node, "group @blockLength", why))?,
+                ),
                 None => None,
             };
 
@@ -449,8 +551,20 @@ pub(crate) fn parse_message_child(
                 return Err(Fault::invalid(node, "group dimensionType", dimension_type));
             }
 
+            let scope = format!("group '{group_name}'");
+            let mut seen_names = HashSet::new();
+            let mut seen_ids = HashSet::new();
+            let mut after_data_composite = false;
             for child in element_children(node) {
-                parse_message_child(child, registry, tokens, warn_state)?;
+                parse_message_child(
+                    child,
+                    registry,
+                    tokens,
+                    warn_state,
+                    data_types,
+                    &mut after_data_composite,
+                )?;
+                check_member(child, &mut seen_names, &mut seen_ids, &scope)?;
             }
 
             tokens.push(structural(
@@ -567,15 +681,8 @@ pub(crate) fn parse_message_child(
                     ));
                 }
 
-                // Clone and mark the varData member as variable-length, as
-                // sbe-tool's makeDataFieldCompositeType does.
-                let mut data_tokens = type_tokens.clone();
-                for token in data_tokens.iter_mut() {
-                    if token.signal == Signal::BeginField && token.name == "varData" {
-                        token.encoding.is_variable_length = true;
-                    }
-                }
-                tokens.extend(data_tokens);
+                // `varData` is marked variable-length once every message is parsed.
+                tokens.extend(type_tokens.clone());
             } else if registry.encodings.contains_key(type_name) {
                 return Err(Fault::invalid(
                     node,

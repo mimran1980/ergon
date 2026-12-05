@@ -69,6 +69,20 @@ pub enum ResolveError {
         #[label("starts too early here")]
         span: Option<miette::SourceSpan>,
     },
+    /// A composite, message or group layout ends past 2147483647 bytes.
+    #[error("`{field}` ends past the largest allowed layout size {MAX_SCHEMA_INT}")]
+    #[diagnostic(code(ergo_sbe::resolve::layout_too_large))]
+    #[diagnostic(help("reduce the `length` or `offset` attributes in this layout"))]
+    LayoutTooLarge {
+        /// Name of the field or composite member that ends too far.
+        field: String,
+        /// Source document for miette span rendering.
+        #[source_code]
+        source_code: Option<miette::NamedSource<String>>,
+        /// Span pointing at that field.
+        #[label("too large from here")]
+        span: Option<miette::SourceSpan>,
+    },
     /// A composite type definition is empty.
     #[error("composite {name} has no fields")]
     #[diagnostic(code(ergo_sbe::resolve::empty_composite))]
@@ -131,6 +145,7 @@ impl ResolveError {
             ResolveError::UnknownType { source_code, .. } => source_code.take(),
             ResolveError::InvalidOffset { source_code, .. } => source_code.take(),
             ResolveError::EmptyComposite { source_code, .. } => source_code.take(),
+            ResolveError::LayoutTooLarge { source_code, .. } => source_code.take(),
             ResolveError::SinceVersionBeyondSchema { source_code, .. } => source_code.take(),
             ResolveError::BlockLengthTooShort { source_code, .. } => source_code.take(),
         }
@@ -150,6 +165,7 @@ impl ResolveError {
             ResolveError::UnknownType { span, .. }
             | ResolveError::InvalidOffset { span, .. }
             | ResolveError::EmptyComposite { span, .. }
+            | ResolveError::LayoutTooLarge { span, .. }
             | ResolveError::SinceVersionBeyondSchema { span, .. }
             | ResolveError::BlockLengthTooShort { span, .. } => (span.take(), None),
         }
@@ -256,6 +272,32 @@ fn find_matching_end(tokens: &[Token], start: usize, begin: Signal, end: Signal)
     tokens.len() - 1
 }
 
+/// Largest `offset`, `length`, `blockLength` or layout end: sbe-tool reads
+/// them as a Java `int`, and the bound keeps layout arithmetic from
+/// overflowing `usize` (on 32-bit targets too).
+pub(crate) const MAX_SCHEMA_INT: usize = 0x7FFF_FFFF;
+
+/// End of the member at `tokens[i]`, placed at `offset` with `size` bytes;
+/// past [`MAX_SCHEMA_INT`] is an error, never a wrapped offset.
+fn member_end(
+    tokens: &[Token],
+    i: usize,
+    offset: usize,
+    size: usize,
+    src: &Option<miette::NamedSource<String>>,
+) -> Result<usize, ResolveError> {
+    offset
+        .checked_add(size)
+        .filter(|end| *end <= MAX_SCHEMA_INT)
+        .ok_or_else(|| ResolveError::LayoutTooLarge {
+            field: tokens[i].name.clone(),
+            source_code: src.clone(),
+            span: tokens[i].span.clone().map(miette::SourceSpan::from),
+        })
+}
+
+/// Fixed size of the token at `start` and the index after it. Sizes
+/// saturate; [`member_end`] rejects a saturated layout.
 fn get_token_block_size(tokens: &[Token], start: usize) -> (usize, usize) {
     match tokens[start].signal {
         Signal::BeginField => {
@@ -275,7 +317,7 @@ fn get_token_block_size(tokens: &[Token], start: usize) -> (usize, usize) {
                 let mut j = start + 1;
                 while j < end_idx {
                     let (s, next_j) = get_token_block_size(tokens, j);
-                    size += s;
+                    size = s.saturating_add(size);
                     j = next_j;
                 }
                 (size, end_idx + 1)
@@ -285,7 +327,7 @@ fn get_token_block_size(tokens: &[Token], start: usize) -> (usize, usize) {
                     .encoding
                     .primitive_type
                     .map_or(0, |p| p.size())
-                    * count;
+                    .saturating_mul(count);
                 (size, end_idx + 1)
             }
         }
@@ -302,7 +344,7 @@ fn get_token_block_size(tokens: &[Token], start: usize) -> (usize, usize) {
                 // report a size that is too small, which cascades into wrong
                 // message block_length and encoded-length constants.
                 let member_offset = tokens[j].encoding.offset.unwrap_or(current);
-                current = member_offset + s;
+                current = member_offset.saturating_add(s);
                 size = size.max(current);
                 j = next_j;
             }
@@ -374,7 +416,7 @@ fn resolve_composite_offsets(
 
         // For nested composite tokens, we need to cascade offsets relative to parent if needed,
         // but inside SBE all member offsets are absolute or sequential.
-        current_offset = resolved_offset + size;
+        current_offset = member_end(tokens, i, resolved_offset, size, src)?;
         i = next_i;
     }
 
@@ -426,7 +468,7 @@ fn resolve_message_offsets(
         }
 
         tokens[i].encoding.offset = Some(resolved_offset);
-        current_offset = resolved_offset + size;
+        current_offset = member_end(tokens, i, resolved_offset, size, src)?;
         i = next_i;
     }
 
@@ -501,7 +543,7 @@ fn resolve_group_offsets(
             });
         }
         tokens[i].encoding.offset = Some(resolved_offset);
-        current_offset = resolved_offset + size;
+        current_offset = member_end(tokens, i, resolved_offset, size, src)?;
         i = next_i;
     }
 
@@ -542,7 +584,7 @@ fn resolve_vardata_offsets(
     Ok(())
 }
 
-const fn default_null(prim: PrimitiveType) -> Option<u64> {
+pub(crate) const fn default_null(prim: PrimitiveType) -> Option<u64> {
     match prim {
         PrimitiveType::Char => Some(0),
         PrimitiveType::Int8 => Some(-128i8 as u64),
@@ -559,7 +601,7 @@ const fn default_null(prim: PrimitiveType) -> Option<u64> {
     }
 }
 
-const fn default_min(prim: PrimitiveType) -> Option<u64> {
+pub(crate) const fn default_min(prim: PrimitiveType) -> Option<u64> {
     match prim {
         PrimitiveType::Char => Some(0x20),
         PrimitiveType::Int8 => Some(-127i8 as u64),
@@ -575,7 +617,7 @@ const fn default_min(prim: PrimitiveType) -> Option<u64> {
     }
 }
 
-const fn default_max(prim: PrimitiveType) -> Option<u64> {
+pub(crate) const fn default_max(prim: PrimitiveType) -> Option<u64> {
     match prim {
         PrimitiveType::Char => Some(0x7E),
         PrimitiveType::Int8 => Some(127),

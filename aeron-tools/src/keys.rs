@@ -152,7 +152,7 @@ pub const KEYS: &[Binding] = &[
     },
     Binding {
         action: Action::Interpret,
-        help: "Messages tab: show what the values mean",
+        help: "Messages tab: hide or show what the values mean (shown at start)",
         vim: &[&[Char('i')]],
         plain: &[Key::Char('i')],
     },
@@ -183,8 +183,14 @@ pub const KEYS: &[Binding] = &[
     Binding {
         action: Action::Back,
         help: "close the detail, the filter or help; quit at the top",
-        vim: &[&[Char('h')], &[Char('q')]],
-        plain: &[Key::Esc, Key::Left],
+        vim: &[&[Char('q')]],
+        plain: &[Key::Esc],
+    },
+    Binding {
+        action: Action::Close,
+        help: "close the detail, the filter or help; never quits",
+        vim: &[&[Char('h')]],
+        plain: &[Key::Left],
     },
     Binding {
         action: Action::Search,
@@ -239,6 +245,24 @@ pub const KEYS: &[Binding] = &[
         help: "--write: this tab's write actions",
         vim: &[&[Char('a')]],
         plain: &[Key::F(2)],
+    },
+    Binding {
+        action: Action::Zoom,
+        help: "Messages: the open preview full screen, lines wrapped (again: back)",
+        vim: &[&[Char('z')]],
+        plain: &[Char('z')],
+    },
+    Binding {
+        action: Action::Copy,
+        help: "Messages: copy the open preview to the clipboard (OSC 52)",
+        vim: &[&[Char('y')]],
+        plain: &[Char('y')],
+    },
+    Binding {
+        action: Action::Mouse,
+        help: "mouse capture off, so the terminal selects text (again: on)",
+        vim: &[&[Char('M')]],
+        plain: &[Char('M')],
     },
     Binding {
         action: Action::Help,

@@ -172,6 +172,8 @@ pub(crate) struct MessageField {
     pub(crate) deprecated: Option<u16>,
     pub(crate) semantic_type: Option<String>,
     pub(crate) constant_value: Option<String>,
+    /// [`crate::Encoding::char_length_dropped`].
+    pub(crate) char_length_dropped: bool,
     /// Epoch for timestamp fields (e.g. `"unix"`); feeds `MetaAttribute::Epoch`.
     pub(crate) epoch: Option<String>,
     /// Time unit (e.g. `"nanosecond"`); feeds `MetaAttribute::TimeUnit`.
@@ -553,6 +555,7 @@ pub(crate) fn parse_field_structure(tokens: &[Token], elements: &SchemaElements)
         deprecated,
         semantic_type,
         constant_value,
+        char_length_dropped: begin.encoding.char_length_dropped,
         epoch,
         time_unit,
         character_encoding,
@@ -725,7 +728,13 @@ pub(crate) fn parse_composite_members(tokens: &[Token]) -> Vec<CompositeMember> 
             let description = tokens[i].encoding.description.clone();
             let presence = tokens[i].encoding.presence;
             let constant_value = tokens[i].encoding.constant_value.clone();
-            let length = tokens[i].encoding.length;
+            // A variable-length member has no bytes in the composite, whether or
+            // not the schema wrote `length="0"`.
+            let length = if tokens[i].encoding.is_variable_length {
+                Some(0)
+            } else {
+                tokens[i].encoding.length
+            };
 
             let member_type = if i + 2 < tokens.len()
                 && tokens[i + 1].signal == Signal::BeginComposite
@@ -950,6 +959,33 @@ pub(crate) fn get_vardata_info(
     (name, size, len_field, prim)
 }
 
+/// The var-data composite `ident` built from the `[u8; prefix]` named `bytes`
+/// in the generated code. A composite that also has fixed uses keeps its
+/// `varData` member, so the prefix is zero-padded to the composite's size.
+pub(crate) fn vardata_header_expr(
+    elements: &SchemaElements,
+    type_name: &str,
+    ident: &syn::Ident,
+) -> proc_macro2::TokenStream {
+    let prefix = get_vardata_info(elements, type_name).1;
+    let size = elements
+        .composites
+        .iter()
+        .find(|c| c[0].name == type_name)
+        .and_then(|c| c[0].encoding.offset)
+        .unwrap_or(prefix);
+    if size <= prefix {
+        return quote::quote!(#ident(bytes));
+    }
+    let size = proc_macro2::Literal::usize_unsuffixed(size);
+    let prefix = proc_macro2::Literal::usize_unsuffixed(prefix);
+    quote::quote!({
+        let mut padded = [0u8; #size];
+        padded[..#prefix].copy_from_slice(&bytes);
+        #ident(padded)
+    })
+}
+
 /// Name of the concrete decoder stage entered after consuming tail component `i`.
 /// `stage_prefix` is the owner decoder's name (e.g. `CarDecoder` or
 /// `BidsEntryDecoder`); the final component yields `{prefix}Complete`, earlier
@@ -1031,6 +1067,7 @@ mod tests {
             deprecated: None,
             semantic_type: None,
             constant_value: None,
+            char_length_dropped: false,
             epoch: None,
             time_unit: None,
             character_encoding: None,

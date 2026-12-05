@@ -28,7 +28,7 @@ use ergo_aeron_tools::embedded::{
     WINDOW_LIMIT_TIMEOUT, retry_later, viewer_channel,
 };
 use ergo_aeron_tools::{Snapshot, read};
-use rusteron_client::{AeronPublication, AeronSubscription, Handlers};
+use rusteron_client::{Aeron, AeronPublication, AeronSubscription, Handlers};
 
 /// A path under the test scratch that does not exist yet.
 fn scratch(name: &str) -> PathBuf {
@@ -1610,6 +1610,209 @@ fn under_loss_the_viewer_sends_no_nak_and_its_subscription_carries_every_option(
     Ok(())
 }
 
+/// The bytes between `skipped ` and ` bytes` in a command-line loss line.
+fn skipped_bytes(line: &str) -> Option<u64> {
+    let (_, rest) = line.split_once("skipped ")?;
+    let (n, _) = rest.split_once(" bytes")?;
+    n.parse().ok()
+}
+
+/// `messages --follow` through an embedded receiver that loses the start of
+/// the stream, with 100 messages of 64 bytes (96-byte frames) published. The
+/// fixture is Aeron's fixed-loss interceptor: at the viewer's driver it drops
+/// the datagrams that start in the first 4096 bytes of term 0.
+fn gapped_follow(
+    aeron: &Aeron,
+    name: &str,
+) -> Result<(AeronPublication, PathBuf, Running), Box<dyn std::error::Error>> {
+    let port = port()?;
+    // The publisher starts at term 0 offset 0, so the dropped region is the
+    // stream's first frames, and one session keeps the loss report rows one.
+    let publication = aeron.add_publication(
+        &CString::new(format!(
+            "aeron:udp?endpoint=localhost:{port}|init-term-id=0|term-id=0|term-offset=0|session-id=77"
+        ))?,
+        3305,
+        Duration::from_secs(5),
+    )?;
+    let dir = scratch(name);
+    let own = dir.display().to_string();
+    let typed = format!("aeron:udp?endpoint=localhost:{port}");
+    let child = Running(
+        common::ergo_aeron()
+            // Data frames of the named term and region are dropped at the
+            // viewer's driver.
+            .env("AERON_UDP_CHANNEL_INCOMING_INTERCEPTORS", "fixed-loss")
+            .env(
+                "AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_FIXED_LOSS_ARGS",
+                "term-id=0|term-offset=0|length=4096",
+            )
+            .args([
+                "--embedded",
+                "--embedded-dir",
+                &own,
+                "messages",
+                "--channel",
+                &typed,
+                "--stream",
+                "3305",
+                "--session",
+                "77",
+                "--follow",
+                "--format",
+                "compact",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    // Joined, then published only once the viewer's driver is known at the
+    // publisher: the first frame the publisher sends is the first dropped.
+    wait_read(&dir, |s| s.counters.iter().any(|c| c.type_id == 4))?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while !publication.is_connected() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        publication.is_connected(),
+        "the viewer never reached the publisher"
+    );
+    for seq in 0..100 {
+        let sent = message(seq, 64);
+        let since = Instant::now();
+        loop {
+            match publication.offer(&sent) {
+                Ok(_) => break,
+                Err(e) if e.is_retryable() && since.elapsed() < Duration::from_secs(1) => {}
+                Err(e) if e.is_retryable() => return Err("back-pressured for 1 s".into()),
+                Err(e) => return Err(format!("offer: {e:?}").into()),
+            }
+        }
+    }
+    Ok((publication, dir, child))
+}
+
+/// Loss the driver gap-fills with padding is counted: the bytes its loss
+/// report records for the tapped stream and session are added to the
+/// viewer's `skipped`, which the command line reports.
+#[test]
+fn the_bytes_the_driver_gap_fills_are_counted_as_skipped() -> TestResult {
+    let fx = Fixture::start("emb-gapcount")?;
+    let (ctx, aeron) = fx.client()?;
+    let (p, dir, mut child) = gapped_follow(&aeron, "gapcount")?;
+    let stdout = child.0.stdout.take().ok_or("no stdout")?;
+    let stderr = child.0.stderr.take().ok_or("no stderr")?;
+    let lines = std::thread::spawn(move || {
+        BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .collect::<Vec<_>>()
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let said = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tx.send(line.clone());
+            all.push(line);
+        }
+        all
+    });
+    // The command line reports the loss-report bytes of stream 3305 session
+    // 77 on standard error, at most a second after it counted them.
+    let mut skipped = 0_u64;
+    let mut loss_lines = Vec::new();
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if let Some(n) = skipped_bytes(&line) {
+                    skipped += n;
+                    loss_lines.push(line);
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    let s = read(&dir, now_ms())?;
+    let lost: i64 = s
+        .losses
+        .iter()
+        .filter(|l| l.stream_id == 3305 && l.session_id == 77)
+        .map(|l| l.bytes)
+        .sum();
+    signal(&child.0, "INT")?;
+    let status = wait_exit(&mut child.0)?;
+    let printed = lines.join().map_err(|_| "stdout thread")?;
+    let said = said.join().map_err(|_| "stderr thread")?;
+    assert!(
+        lost > 0,
+        "the fixture lost nothing: gap fills {:?}, losses {:?}",
+        system(&s, "Loss gap fills"),
+        s.losses
+    );
+    assert_eq!(
+        u64::try_from(lost).unwrap_or(0),
+        skipped,
+        "the command line said {skipped} bytes, its driver's loss report says {lost}: {loss_lines:?}, gap fills {:?}, rows {:?}, first messages {:?}",
+        system(&s, "Loss gap fills"),
+        s.losses,
+        printed.iter().take(3).collect::<Vec<_>>()
+    );
+    assert!(!printed.is_empty(), "printed nothing; stderr: {said:?}");
+    assert!(
+        !said.iter().any(|l| l.contains("left the stream")),
+        "{said:?}"
+    );
+    assert_eq!(status.code(), Some(0));
+    assert!(!dir.exists());
+    // Keep the publisher's client and driver alive to here.
+    drop(p);
+    drop(aeron);
+    drop(ctx);
+    drop(fx);
+    Ok(())
+}
+
+/// A loss counted less than a second before an interrupt is still said: the
+/// command line holds its loss line back for a second between lines.
+#[test]
+fn an_interrupt_does_not_swallow_the_bytes_the_driver_gap_filled() -> TestResult {
+    let fx = Fixture::start("emb-gapstop")?;
+    let (ctx, aeron) = fx.client()?;
+    let (p, _dir, mut child) = gapped_follow(&aeron, "gapstop")?;
+    let mut printed = BufReader::new(child.0.stdout.take().ok_or("no stdout")?).lines();
+    let stderr = child.0.stderr.take().ok_or("no stderr")?;
+    let said = std::thread::spawn(move || {
+        BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+            .collect::<Vec<_>>()
+    });
+    // Interrupted as soon as the first message after the gap is out.
+    let first = printed.next().ok_or("printed nothing")??;
+    signal(&child.0, "INT")?;
+    let status = wait_exit(&mut child.0)?;
+    let said = said.join().map_err(|_| "stderr thread")?;
+    // `64 bytes  38 00 ..`: its sequence number is the count of the frames
+    // lost before it.
+    let seq = first.split_whitespace().nth(2).ok_or("no sequence")?;
+    let lost = u64::from_str_radix(seq, 16)? * 96;
+    assert!(lost > 0, "the fixture lost nothing: {first}");
+    assert_eq!(
+        said.iter().filter_map(|l| skipped_bytes(l)).sum::<u64>(),
+        lost,
+        "{said:?}"
+    );
+    assert_eq!(status.code(), Some(0));
+    drop(p);
+    drop(aeron);
+    drop(ctx);
+    drop(fx);
+    Ok(())
+}
+
 /// A receive channel in error (Aeron's channel status -1) is a dead
 /// subscription: it never gets another frame, and the viewer would return
 /// empty batches for ever. The poll names it and ends the stream, which the
@@ -1801,35 +2004,47 @@ fn a_process_suspended_past_the_driver_timeout_ends_with_the_reason_and_removes_
     Ok(())
 }
 
-/// Run the binary on a throwaway embedded directory with `args`, wait until
-/// that directory exists (the interrupt handler is installed before it is
-/// made), send SIGINT, and return its status and what it said on standard
-/// error, failing if it has not exited 10 s later.
+/// Run the binary on a throwaway embedded directory with `args`, wait until it
+/// has said `cue` (on standard output or error), send SIGINT 300 ms later, and
+/// return its status and what it said on standard error, failing if it has not
+/// exited 10 s later.
+///
+/// The cue is something the run printed, never a time since it started: how
+/// long the embedded driver takes to start varies by over a second, and a
+/// signal that arrives before the command's work rightly cancels it.
 fn interrupted_run(
     name: &str,
+    cue: &str,
     args: &[&str],
 ) -> Result<(std::process::ExitStatus, String, PathBuf), Box<dyn std::error::Error>> {
     let dir = scratch(name);
     let d = dir.display().to_string();
     let said = PathBuf::from(format!("{d}.stderr"));
+    let out = PathBuf::from(format!("{d}.stdout"));
     let mut all = vec!["--embedded", "--embedded-dir", d.as_str()];
     all.extend_from_slice(args);
     let mut child = Running(
         common::ergo_aeron()
             .args(&all)
-            .stdout(Stdio::null())
+            .stdout(std::fs::File::create(&out)?)
             .stderr(std::fs::File::create(&said)?)
             .spawn()?,
     );
-    let until = Instant::now() + Duration::from_secs(5);
-    while !dir.join("cnc.dat").exists() && Instant::now() < until {
+    let has_cue = |file| std::fs::read_to_string(file).is_ok_and(|text| text.contains(cue));
+    let until = Instant::now() + Duration::from_secs(30);
+    while !has_cue(&out) && !has_cue(&said) {
+        if Instant::now() >= until || child.0.try_wait()?.is_some() {
+            let text = std::fs::read_to_string(&said)?;
+            return Err(format!("never said {cue:?}: {text}").into());
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
-    // The command is now in its wait.
+    // Let it go on from what it said into its wait.
     std::thread::sleep(Duration::from_millis(300));
     signal(&child.0, "INT")?;
     let status = wait_exit(&mut child.0)?;
     assert!(!dir.exists(), "{d} left behind");
+    std::fs::remove_file(&out)?;
     Ok((status, std::fs::read_to_string(&said)?, said))
 }
 
@@ -1839,8 +2054,10 @@ fn interrupted_run(
 fn an_interrupt_ends_health_between_its_two_reads() -> TestResult {
     let fx = Fixture::start("emb-health-int")?;
     let aeron_dir = fx.dir.display().to_string();
+    // Its driver is up: the first read follows.
     let (status, said, file) = interrupted_run(
         "health-int",
+        "embedded driver in ",
         &["--aeron-dir", &aeron_dir, "health", "--between", "60000"],
     )?;
     assert_eq!(status.code(), Some(2), "{said}");
@@ -1857,8 +2074,10 @@ fn an_interrupt_ends_the_terminate_wait_and_says_the_request_was_sent() -> TestR
     let fx = Fixture::start("emb-terminate-int")?;
     let aeron_dir = fx.dir.display().to_string();
     let token = ergo_aeron_tools::snapshot::pulse(&fx.dir)?.confirm_token();
+    // Said once the request is written, before the wait.
     let (status, said, file) = interrupted_run(
         "terminate-int",
+        "termination requested of driver pid ",
         &[
             "--aeron-dir",
             &aeron_dir,

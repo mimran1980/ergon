@@ -515,6 +515,203 @@ fn t18_a_follow_into_a_pipe_nobody_reads_never_holds_the_publisher() -> TestResu
     Ok(())
 }
 
+/// Frames in one of the stalled follow's 64 KiB terms: 200 bytes of message
+/// and the header are 256 bytes, so no term ends in padding.
+const FRAMES_PER_TERM: u16 = 256;
+
+/// An attached `messages --follow` that has printed message 0 and is then not
+/// read while 32 terms go by: some 500 KB of lines, far more than a pipe
+/// holds, so it is stuck in a write. Fields drop in order: the child's pipes,
+/// publication and subscription, the client, then the driver.
+struct Stalled {
+    child: std::process::Child,
+    lines: BufReader<std::process::ChildStdout>,
+    p: rusteron_client::AeronPublication,
+    consumer: rusteron_client::AeronSubscription,
+    _aeron: rusteron_client::Aeron,
+    _ctx: rusteron_client::AeronContext,
+    _fx: Fixture,
+}
+
+/// The last message [`stalled_follow`] publishes.
+const LAST: u16 = 32 * FRAMES_PER_TERM;
+
+/// Publish message `seq`, keeping the publisher's one subscriber drained.
+fn offer_seq(
+    p: &rusteron_client::AeronPublication,
+    consumer: &rusteron_client::AeronSubscription,
+    seq: u16,
+) -> TestResult {
+    let mut msg = [0_u8; 200];
+    msg[..2].copy_from_slice(&seq.to_le_bytes());
+    let until = Instant::now() + Duration::from_millis(500);
+    while p.offer(&msg).is_err() {
+        assert!(Instant::now() < until, "the publisher was held");
+        consumer.poll_fn(|_, _| {}, 100)?;
+    }
+    consumer.poll_fn(|_, _| {}, 100)?;
+    Ok(())
+}
+
+fn stalled_follow(name: &str, stream: i32) -> Result<Stalled, Box<dyn std::error::Error>> {
+    let fx = Fixture::start(name)?;
+    let (ctx, aeron) = fx.client()?;
+    let uri = c"aeron:ipc?term-length=65536";
+    let consumer = aeron.add_subscription(
+        uri,
+        stream,
+        Handlers::NONE,
+        Handlers::NONE,
+        Duration::from_secs(5),
+    )?;
+    let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
+    fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
+    offer_seq(&p, &consumer, 0)?;
+    let dir = fx.dir.display().to_string();
+    let stream = stream.to_string();
+    let mut child = common::ergo_aeron()
+        .args([
+            "messages",
+            "--aeron-dir",
+            &dir,
+            "--stream",
+            &stream,
+            "--follow",
+            "--format",
+            "compact",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    // Printed: it is following, its interrupt handler long installed.
+    if lines.read_line(&mut String::new())? == 0 {
+        return Err("printed nothing".into());
+    }
+    for seq in 1..=LAST {
+        offer_seq(&p, &consumer, seq)?;
+        // Paced, so the child writes what it reads until the pipe is full.
+        if seq % 16 == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(Stalled {
+        child,
+        lines,
+        p,
+        consumer,
+        _aeron: aeron,
+        _ctx: ctx,
+        _fx: fx,
+    })
+}
+
+fn signal(child: &std::process::Child, name: &str) -> TestResult {
+    let status = std::process::Command::new("kill")
+        .args([format!("-{name}"), child.id().to_string()])
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+/// The child's exit status, killing it if it is still there after 10 s.
+fn exit_within_10s(
+    child: &mut std::process::Child,
+) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(s);
+        }
+        if Instant::now() >= until {
+            child.kill()?;
+            child.wait()?;
+            return Err("still running 10 s after the signal".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The sequence number a compact line shows in its first two bytes:
+/// `200 bytes  LL HH ..`.
+fn sequence(line: &str) -> Result<u16, Box<dyn std::error::Error>> {
+    let mut hex = line.split_whitespace().skip(2);
+    let mut byte = || -> Result<u8, Box<dyn std::error::Error>> {
+        Ok(u8::from_str_radix(hex.next().ok_or("short line")?, 16)?)
+    };
+    Ok(u16::from_le_bytes([byte()?, byte()?]))
+}
+
+/// An interrupted attached follow ends the run itself, so what it lost and
+/// had not yet said is said, rather than being killed by the signal.
+#[test]
+fn an_interrupted_attached_follow_says_what_it_lost_and_exits_0() -> TestResult {
+    for (n, sig) in (0..).zip(["INT", "TERM", "HUP"]) {
+        let mut f = stalled_follow(&format!("cli-int-{sig}"), 3006 + n)?;
+        // Read again, on a thread so that no wait here is without a limit.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lines = f.lines;
+        std::thread::spawn(move || {
+            lines
+                .lines()
+                .map_while(Result::ok)
+                .try_for_each(|l| tx.send(l))
+        });
+        let mut printed = 1_u64;
+        // Quiet: it has caught up, or skipped to the head.
+        while rx.recv_timeout(Duration::from_millis(500)).is_ok() {
+            printed += 1;
+            assert!(printed <= u64::from(LAST) + 1, "SIG{sig}: never quiet");
+        }
+        // One more, printed after every loss before it was counted. The tap
+        // may skip it (its subscriber is already past it), so until one shows.
+        let mut published = u64::from(LAST) + 1;
+        loop {
+            assert!(published < u64::from(LAST) + 50, "SIG{sig}: gone quiet");
+            offer_seq(&f.p, &f.consumer, LAST + 1)?;
+            published += 1;
+            if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
+                assert_eq!(sequence(&line)?, LAST + 1, "SIG{sig}");
+                printed += 1;
+                break;
+            }
+        }
+        let lost = (published - printed) * 256;
+        assert!(lost > 0, "SIG{sig}: it never fell behind");
+        signal(&f.child, sig)?;
+        let status = exit_within_10s(&mut f.child)?;
+        assert_eq!(status.code(), Some(0), "SIG{sig}: {status:?}");
+        let said = std::io::read_to_string(f.child.stderr.take().ok_or("no stderr")?)?;
+        let skipped: u64 = said
+            .lines()
+            .filter_map(|l| {
+                l.split_once("skipped ")?
+                    .1
+                    .split_once(" bytes")?
+                    .0
+                    .parse::<u64>()
+                    .ok()
+            })
+            .sum();
+        assert_eq!(skipped, lost, "SIG{sig}: {said}");
+    }
+    Ok(())
+}
+
+/// A write to a pipe nobody reads never returns, so the interrupt cannot be
+/// seen by the loop: the run still ends, with status 130.
+#[test]
+fn an_interrupt_ends_a_follow_stuck_on_a_pipe_nobody_reads() -> TestResult {
+    let mut f = stalled_follow("cli-int-stuck", 3009)?;
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(f.child.try_wait()?.is_none(), "still following");
+    signal(&f.child, "INT")?;
+    let status = exit_within_10s(&mut f.child)?;
+    assert_eq!(status.code(), Some(130), "{status:?}");
+    Ok(())
+}
+
 fn run(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
     common::ergo_aeron().args(args).output()
 }

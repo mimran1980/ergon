@@ -30,6 +30,18 @@ func deviceNumbers(path string) (int64, int64) {
 	return int64((rdev >> 8) & 0xfff), int64((rdev & 0xff) | ((rdev >> 12) & 0xfff00))
 }
 
+// addDeviceRule appends a device cgroup rule to the adjustment. NRI has no
+// adjustment helper for it.
+func addDeviceRule(adj *api.ContainerAdjustment, r *api.LinuxDeviceCgroup) {
+	if adj.Linux == nil {
+		adj.Linux = &api.LinuxContainerAdjustment{}
+	}
+	if adj.Linux.Resources == nil {
+		adj.Linux.Resources = &api.LinuxResources{}
+	}
+	adj.Linux.Resources.Devices = append(adj.Linux.Resources.Devices, r)
+}
+
 // requestSeccomp converts the container's NRI seccomp policy to the pure
 // type. Every field is carried across: a policy the runtime built with
 // argument filters or a per-rule errno must come out of the plugin with
@@ -91,10 +103,10 @@ func requestHugepageLimitBytes(c *api.Container) int64 {
 }
 
 // hugepageLimitFromCgroup reads the pod cgroup's hugetlb.2MB.max. Both
-// cgroupfs ("kubepods/pod") and systemd ("kubelet-kubepods-pod….slice") paths
-// are accepted; the latter is what kind and EKS send. podPath is the pod's own
-// cgroups path; when empty it is derived from the container's by dropping the
-// ":cri-containerd:<id>" tail. A missing file or "max" means the pod asked for
+// cgroupfs ("/kubepods/pod") and systemd ("kubelet-kubepods-pod….slice") paths
+// are accepted; the latter is what kind and EKS send. podPath is the pod's
+// cgroup (the sandbox's cgroup parent); when empty it is derived from the
+// container's, see podCgroupFrom. A missing file or "max" means the pod asked for
 // no hugepages: the caller fails closed on 0.
 func hugepageLimitFromCgroup(cgroupRoot, podPath, cgroupsPath string) int64 {
 	path := podPath
@@ -123,8 +135,9 @@ func hugepageLimitFromCgroup(cgroupRoot, podPath, cgroupsPath string) int64 {
 	return n
 }
 
-// podCgroupFrom drops the ":cri-containerd:<id>" tail of an OCI cgroups path,
-// leaving the pod's cgroup. An empty input gives empty.
+// podCgroupFrom is the pod's cgroup of a container's OCI cgroups path: the
+// systemd form without its ":cri-containerd:<id>" tail, the cgroupfs form's
+// parent directory. An empty input gives empty.
 func podCgroupFrom(cgroupsPath string) string {
 	if cgroupsPath == "" {
 		return ""
@@ -132,13 +145,18 @@ func podCgroupFrom(cgroupsPath string) string {
 	if i := strings.IndexByte(cgroupsPath, ':'); i >= 0 {
 		return cgroupsPath[:i]
 	}
+	if strings.Contains(cgroupsPath, "/") {
+		return filepath.Dir(cgroupsPath)
+	}
 	return cgroupsPath
 }
 
 // cgroupFsPath maps an OCI/NRI cgroupsPath to a real cgroup filesystem
 // directory under cgroupRoot. Two shapes are accepted:
 //
-//   - cgroupfs driver: a path ("kubepods/pod/ctr") or an absolute path;
+//   - cgroupfs driver: a path ("kubepods/pod/ctr"), the same with a leading
+//     slash (relative to the cgroup mount, as containerd sends it; its parent
+//     has to exist), or an absolute path already under cgroupRoot;
 //   - systemd driver (kind, EKS): a unit name
 //     "a-b-c.slice[:cri-containerd:<id>]", expanded into nested directories
 //     (a.slice/a-b.slice/a-b-c.slice) and, for the container tail, a
@@ -151,11 +169,19 @@ func cgroupFsPath(cgroupRoot, cgroupsPath string) (string, error) {
 	}
 	root := filepath.Clean(cgroupRoot)
 	if strings.Contains(cgroupsPath, "/") || filepath.IsAbs(cgroupsPath) {
-		dir := cgroupsPath
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(root, dir)
+		dir := filepath.Clean(cgroupsPath)
+		switch {
+		case !filepath.IsAbs(dir):
+			dir = filepath.Join(root, cgroupsPath)
+		case !strings.HasPrefix(dir, root+"/"):
+			// Join the path as sent, so that a ".." still leaves the root. The
+			// parent exists for a container or pod cgroup, not for a path meant
+			// for somewhere else.
+			dir = filepath.Join(root, cgroupsPath)
+			if _, err := os.Stat(filepath.Dir(dir)); err != nil {
+				return "", refuse(0, "bad-cgroup", "cgroup path %q is not under %s", cgroupsPath, root)
+			}
 		}
-		dir = filepath.Clean(dir)
 		if dir == root || !strings.HasPrefix(dir, root+"/") {
 			return "", refuse(0, "bad-cgroup", "cgroup path %q is not under %s", cgroupsPath, root)
 		}

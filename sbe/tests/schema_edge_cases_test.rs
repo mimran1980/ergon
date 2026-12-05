@@ -1150,3 +1150,714 @@ fn set_choice_since_version_reads_false_below_that_version()
     );
     Ok(())
 }
+
+fn generate_inline(xml: &str, module: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let schema = ergo_sbe::Schema::from_ir(ergo_sbe::parse(ergo_sbe::SchemaSource::xml(xml))?);
+    Ok(
+        ergo_sbe::Generator::new(ergo_sbe::GenerationConfig::new(module))
+            .generate(&schema)?
+            .modules()
+            .next()
+            .ok_or("no module")?
+            .source
+            .clone(),
+    )
+}
+
+const EDGE_HEADER: &str = r#"
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>"#;
+
+/// A composite `<ref>` to a type declared in a later `<types>` block keeps
+/// the member at sbe-tool's offsets (`<ref>` is looked up across the whole
+/// document), and a `<ref offset>` moves the member.
+#[test]
+fn composite_ref_to_later_types_block_has_sbe_tool_layout() -> Result<(), Box<dyn std::error::Error>>
+{
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <composite name="Px">
+      <type name="a" primitiveType="uint32"/>
+      <ref name="side" type="Side"/>
+      <type name="b" primitiveType="uint32"/>
+    </composite>
+    <composite name="Gap">
+      <type name="a" primitiveType="uint8"/>
+      <ref name="q" type="Qty" offset="4"/>
+    </composite>
+  </types>
+  <types>
+    <enum name="Side" encodingType="uint8"><validValue name="Buy">1</validValue><validValue name="Sell">2</validValue></enum>
+    <type name="Qty" primitiveType="uint32"/>
+  </types>
+  <message name="Msg" id="1">
+    <field name="px" id="1" type="Px"/>
+    <field name="gap" id="2" type="Gap"/>
+  </message>
+</messageSchema>"#
+    );
+    let src = generate_inline(&xml, "ref_later_block")?;
+    compile_and_run(
+        "ref_later_block",
+        &src,
+        r#"
+        assert_eq!(core::mem::size_of::<Px>(), 9);
+        assert_eq!(core::mem::size_of::<Gap>(), 8);
+        assert_eq!(MsgEncoder::BLOCK_LENGTH, 17);
+        let px = Px([1, 0, 0, 0, 2, 7, 0, 0, 0]);
+        assert_eq!(px.a(), 1);
+        assert_eq!(px.side(), Side::Sell);
+        assert_eq!(px.b(), 7);
+        let gap = Gap([9, 0, 0, 0, 5, 0, 0, 0]);
+        assert_eq!(gap.a(), 9);
+        assert_eq!(gap.q(), 5);
+        "#,
+    );
+    Ok(())
+}
+
+/// A composite member named `varData` is only variable-length in a var-data
+/// composite; elsewhere it takes its fixed size, as in sbe-tool.
+#[test]
+fn composite_member_named_vardata_outside_data_has_fixed_size()
+-> Result<(), Box<dyn std::error::Error>> {
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <composite name="P">
+      <type name="varData" primitiveType="uint32"/>
+      <type name="x" primitiveType="uint8"/>
+    </composite>
+  </types>
+  <message name="Msg" id="1"><field name="p" id="1" type="P"/></message>
+</messageSchema>"#
+    );
+    let src = generate_inline(&xml, "vardata_named_member")?;
+    compile_and_run(
+        "vardata_named_member",
+        &src,
+        r#"
+        assert_eq!(core::mem::size_of::<P>(), 5);
+        assert_eq!(MsgEncoder::BLOCK_LENGTH, 5);
+        let p = P([4, 3, 2, 1, 9]);
+        assert_eq!(p.var_data(), 0x0102_0304);
+        assert_eq!(p.x(), 9);
+        "#,
+    );
+    Ok(())
+}
+
+/// A composite shaped like var data (`length` then `varData`, no `length`
+/// attribute) is a 2-byte composite as a `<field>`, and var data only where a
+/// `<data>` uses it, as in sbe-tool.
+#[test]
+fn length_vardata_composite_is_variable_only_as_data() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <composite name="P">
+      <type name="length" primitiveType="uint8"/>
+      <type name="varData" primitiveType="uint8"/>
+    </composite>
+    <composite name="D">
+      <type name="length" primitiveType="uint8"/>
+      <type name="varData" primitiveType="uint8"/>
+    </composite>
+  </types>
+  <message name="Msg" id="1">
+    <field name="p" id="1" type="P"/>
+    <field name="q" id="2" type="D"/>
+    <data name="d" id="3" type="D"/>
+  </message>
+</messageSchema>"#
+    );
+    let src = generate_inline(&xml, "length_vardata_composite")?;
+    // `D` is also a `<data>`, so the field `q` has no block bytes, as in
+    // sbe-tool (message blockLength 2, frame `07 08 03 x y z`).
+    compile_and_run(
+        "length_vardata_composite",
+        &src,
+        r#"
+        assert_eq!(core::mem::size_of::<P>(), 2);
+        assert_eq!(core::mem::size_of::<D>(), 1);
+        assert_eq!(MsgEncoder::BLOCK_LENGTH, 2);
+        let mut buf = [0u8; 32];
+        let len = MsgEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&MsgFixedFields { p: P([7, 8]) })
+            .d(b"xyz")?
+            .encoded_length_with_header();
+        assert_eq!(&buf[8..len], &[7, 8, 3, b'x', b'y', b'z']);
+        let dec = MsgDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.p_value(), P([7, 8]));
+        "#,
+    );
+    Ok(())
+}
+
+/// A field of a composite that a `<data>` uses takes no block space, so sbe-tool
+/// gives a later field offset -1 (its Java and Rust codecs write different
+/// bytes) and reads an explicit offset on the field as group padding. ergon
+/// rejects both; a constant field has no bytes and may follow.
+#[test]
+fn data_composite_field_rejects_what_cannot_be_laid_out() {
+    let schema = |members: &str| {
+        format!(
+            r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <composite name="D">
+      <type name="length" primitiveType="uint8"/>
+      <type name="varData" primitiveType="uint8"/>
+    </composite>
+    <enum name="E" encodingType="uint8"><validValue name="A">1</validValue></enum>
+  </types>
+  <message name="Msg" id="1">{members}<data name="d" id="9" type="D"/></message>
+</messageSchema>"#
+        )
+    };
+    let error = |members: &str| {
+        generate_inline(&schema(members), "data_composite_reject")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    };
+
+    let after = error(r#"<field name="q" id="1" type="D"/><field name="r" id="2" type="uint16"/>"#);
+    assert!(
+        after.contains("'r' follows a field whose composite a <data> uses"),
+        "{after}"
+    );
+    let offset = error(r#"<field name="q" id="1" type="D" offset="4"/>"#);
+    assert!(offset.contains("'q' cannot have an offset"), "{offset}");
+
+    let ok = generate_inline(
+        &schema(
+            r#"<field name="q" id="1" type="D"/><field name="q2" id="2" type="D" offset="0"/><field name="c" id="3" type="E" presence="constant" valueRef="E.A"/>"#,
+        ),
+        "data_composite_accept",
+    );
+    assert!(ok.is_ok(), "{:?}", ok.err());
+}
+
+/// A `<ref>` inside another composite is its own copy in sbe-tool, so it keeps
+/// both members; a group entry whose only field is dropped has block length 0.
+#[test]
+fn data_composite_ref_keeps_its_size_and_an_entry_may_be_empty()
+-> Result<(), Box<dyn std::error::Error>> {
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint8"/>
+    </composite>
+    <composite name="D">
+      <type name="length" primitiveType="uint8"/>
+      <type name="varData" primitiveType="uint8"/>
+    </composite>
+    <composite name="Outer"><type name="x" primitiveType="uint8"/><ref name="inner" type="D"/></composite>
+  </types>
+  <message name="Msg" id="1">
+    <field name="outer" id="1" type="Outer"/>
+    <group name="legs" id="2">
+      <field name="q" id="3" type="D"/>
+      <data name="note" id="4" type="D"/>
+    </group>
+    <data name="d" id="5" type="D"/>
+  </message>
+</messageSchema>"#
+    );
+    let src = generate_inline(&xml, "data_composite_ref")?;
+    compile_and_run(
+        "data_composite_ref",
+        &src,
+        r#"
+        assert_eq!(core::mem::size_of::<D>(), 2);
+        assert_eq!(MsgEncoder::BLOCK_LENGTH, 3);
+        let mut buf = [0u8; 32];
+        let len = MsgEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&MsgFixedFields { outer: Outer([1, 2, 3]) })
+            .legs(2, |g| {
+                g.add(|leg| leg.note(b"a"))?;
+                g.add(|leg| leg.note(b""))?;
+                Ok(())
+            })?
+            .d(b"z")?
+            .encoded_length_with_header();
+        assert_eq!(&buf[8..len], &[1, 2, 3, 0, 0, 2, 1, b'a', 0, 1, b'z']);
+        MsgDecoder::verify(&buf[..len])?;
+        "#,
+    );
+    Ok(())
+}
+
+/// A composite only `<data>` uses is its `length` prefix. Its `varData` has no
+/// bytes there even without `length="0"`, so no accessor may index past it.
+#[test]
+// The format strings are inside the generated program's source.
+#[allow(clippy::literal_string_with_formatting_args)]
+fn data_only_composite_without_zero_length_never_reads_past_its_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let generate = |zero: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint8"/>
+    </composite>
+    <composite name="V">
+      <type name="length" primitiveType="uint32"/>
+      <type name="varData" primitiveType="uint8"{zero}/>
+    </composite>
+  </types>
+  <message name="Msg" id="1">
+    <group name="legs" id="1">
+      <group name="fills" id="2">
+        <data name="deep" id="3" type="V"/>
+      </group>
+      <data name="note" id="4" type="V"/>
+    </group>
+    <data name="d" id="5" type="V"/>
+  </message>
+</messageSchema>"#
+        );
+        let schema = ergo_sbe::Schema::from_ir(ergo_sbe::parse(ergo_sbe::SchemaSource::xml(&xml))?);
+        let config = ergo_sbe::GenerationConfig::new("data_only_composite")
+            .with_domain_objects(ergo_sbe::DomainVarData::Bytes)
+            .with_composite_mapping(ergo_sbe::CompositeMapping::new("V", "app::Prefix"))
+            .with_source_traits(true)
+            .with_validate(true)
+            .with_extension_consts(true)
+            .with_meta_attributes(true);
+        Ok(ergo_sbe::Generator::new(config)
+            .generate(&schema)?
+            .modules()
+            .next()
+            .ok_or("no module")?
+            .source
+            .clone())
+    };
+    // Both spellings are one codec, as in sbe-tool; only the schema digest differs.
+    let without_digest = |src: &str| -> Vec<String> {
+        src.lines()
+            // The digest's name, hex text and byte array rows.
+            .filter(|line| !line.contains("SCHEMA_SHA256") && !line.trim().starts_with("0x"))
+            .map(str::to_string)
+            .collect()
+    };
+    let src = generate("")?;
+    assert_eq!(
+        without_digest(&src),
+        without_digest(&generate(r#" length="0""#)?)
+    );
+    let src = src
+        + "\npub mod app {\n#[derive(Debug, Clone, Copy, PartialEq)]\n\
+           pub struct Prefix { pub length: u32, pub var_data: [u8; 0] }\n}\n";
+    compile_and_run(
+        "data_only_composite",
+        &src,
+        r#"
+        let header = V::new(3, Default::default());
+        assert_eq!(header.0, [3, 0, 0, 0]);
+        assert_eq!(header.length(), 3);
+        assert_eq!(core::mem::size_of_val(&header.var_data()), 0);
+        assert!(format!("{:?}", header).contains("varData"));
+        let prefix = <app::Prefix as TryFromSbe<V>>::try_from_sbe(header)?;
+        assert_eq!(<app::Prefix as TryToSbe<V>>::try_to_sbe(&prefix)?, header);
+        let flyweight = VDecoder { buf: &header.0, offset: 0 };
+        assert_eq!(core::mem::size_of_val(&flyweight.var_data()), 0);
+
+        let mut buf = [0u8; 64];
+        let len = MsgEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&MsgFixedFields {})
+            .legs(1, |legs| {
+                legs.add(|leg| {
+                    leg.fills(1, |fills| {
+                        fills.add(|fill| fill.deep(b"xy"))?;
+                        Ok(())
+                    })?
+                    .note(b"n")
+                })?;
+                Ok(())
+            })?
+            .d(b"z")?
+            .encoded_length_with_header();
+        assert_eq!(
+            &buf[8..len],
+            &[0, 0, 1, 0, 0, 1, 2, 0, 0, 0, b'x', b'y', 1, 0, 0, 0, b'n', 1, 0, 0, 0, b'z']
+        );
+        MsgDecoder::verify(&buf[..len])?;
+        let decoder = MsgDecoder::try_from(&buf[..len])?;
+        let _ = decoder.to_string();
+        assert_eq!(MsgDecoder::try_from(&buf[..len])?.memoized().d()?, b"z");
+        let dto = MsgDomain::try_from_decoder(decoder)?;
+        assert_eq!(dto.legs[0].fills[0].deep, b"xy");
+        assert_eq!(dto.legs[0].note, b"n");
+        assert_eq!(dto.d, b"z");
+        let mut again = [0u8; 64];
+        let written = dto.encode(&mut again)?;
+        assert_eq!(&again[..written], &buf[..len]);
+        "#,
+    );
+    Ok(())
+}
+
+/// A `valueRef` on a `char` is the char it names, as sbe-tool's
+/// `lookupValueRef` gives it: on a field of a longer `char` type, and on a
+/// constant `<type>` or composite member, even one declared before its enum.
+/// A literal spelt like a reference stays a string.
+#[test]
+fn char_value_ref_constants_are_the_named_char() -> Result<(), Box<dyn std::error::Error>> {
+    let schema = |types: &str| {
+        format!(
+            r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <type name="Early" primitiveType="char" presence="constant" valueRef="S.x"/>
+    <type name="Long" primitiveType="char" length="6" presence="constant" valueRef="S.x"/>
+    <enum name="S" encodingType="char"><validValue name="x">Q</validValue></enum>
+    <enum name="N" encodingType="uint8"><validValue name="one">1</validValue></enum>
+    <type name="Word" primitiveType="char" length="6"/>
+    <type name="Spelt" primitiveType="char" length="3" presence="constant">S.x</type>
+    <composite name="Parts">
+      <type name="inline" primitiveType="char" presence="constant" valueRef="S.x"/>
+      <ref name="early" type="Early"/>
+      <type name="wide" primitiveType="char" length="6" presence="constant" valueRef="S.x"/>
+      <type name="real" primitiveType="uint8"/>
+    </composite>
+    {types}
+  </types>
+  <message name="Msg" id="1">
+    <field name="early" id="1" type="Early"/>
+    <field name="onWord" id="2" type="Word" presence="constant" valueRef="S.x"/>
+    <field name="spelt" id="3" type="Spelt"/>
+    <field name="parts" id="4" type="Parts"/>
+    <field name="long" id="5" type="Long"/>
+  </message>
+</messageSchema>"#
+        )
+    };
+    let src = generate_inline(&schema(""), "char_value_ref")?;
+    compile_and_run(
+        "char_value_ref",
+        &src,
+        r#"
+        let mut buf = [0u8; 16];
+        let len = MsgEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&MsgFixedFields { parts: Parts::new(7) })
+            .encoded_length_with_header();
+        let dec = MsgDecoder::try_from(&buf[..len])?;
+        let early: u8 = dec.early();
+        let on_word: u8 = dec.on_word();
+        let spelt: &str = dec.spelt();
+        assert_eq!((early, on_word, spelt), (b'Q', b'Q', "S.x"));
+        let parts = dec.parts_value();
+        let inline: u8 = parts.inline();
+        let early: u8 = parts.early();
+        let wrapped: u8 = dec.parts().inline();
+        assert_eq!((inline, early, wrapped, parts.real()), (b'Q', b'Q', b'Q', 7));
+        let long: u8 = dec.long();
+        let wide: u8 = parts.wide();
+        assert_eq!((long, wide), (b'Q', b'Q'));
+        "#,
+    );
+
+    let wrong = generate_inline(
+        &schema(r#"<type name="Bad" primitiveType="char" presence="constant" valueRef="N.one"/>"#),
+        "char_value_ref_bad",
+    )
+    .err()
+    .map(|e| e.to_string())
+    .unwrap_or_default();
+    assert!(
+        wrong.contains("valueRef does not match field type"),
+        "{wrong}"
+    );
+    // An enum of a later `<types>` block is not looked up (sbe-tool does),
+    // from a top-level `<type>` or a composite member.
+    for ahead in [
+        r#"<type name="Ahead" primitiveType="char" presence="constant" valueRef="Late.x"/>"#,
+        r#"<composite name="Ahead">
+      <type name="inline" primitiveType="char" presence="constant" valueRef="Late.x"/>
+      <type name="real" primitiveType="uint8"/>
+    </composite>"#,
+    ] {
+        let later = generate_inline(
+            &schema(&format!(
+                r#"{ahead}
+  </types>
+  <types>
+    <enum name="Late" encodingType="char"><validValue name="x">L</validValue></enum>"#
+            )),
+            "char_value_ref_later",
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(later.contains("valueRef enum name not found"), "{later}");
+    }
+    // Nor one of a later include.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("char_value_ref_include");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("late.xml"),
+        r#"<types><enum name="Late" encodingType="char"><validValue name="x">L</validValue></enum></types>"#,
+    )?;
+    std::fs::write(
+        dir.join("schema.xml"),
+        format!(
+            r#"<?xml version="1.0"?>
+<messageSchema xmlns:xi="http://www.w3.org/2001/XInclude" package="t" id="1" version="0">
+  <types>{EDGE_HEADER}
+    <type name="Ahead" primitiveType="char" presence="constant" valueRef="Late.x"/>
+  </types>
+  <xi:include href="late.xml"/>
+  <message name="Msg" id="1"><field name="ahead" id="1" type="Ahead"/></message>
+</messageSchema>"#
+        ),
+    )?;
+    let included = ergo_sbe::parse(ergo_sbe::SchemaSource::file(dir.join("schema.xml")))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        included.contains("valueRef enum name not found"),
+        "{included}"
+    );
+    Ok(())
+}
+
+/// A selector's domain type converts the wire type of its fields. A `char`
+/// type with a declared `length` is `[u8; N]` there, so a constant of it,
+/// read as the one char its `valueRef` names, gets no domain getter. A plain
+/// `char` constant gets one, set by `valueRef` or by a literal.
+#[test]
+fn char_value_ref_domain_getter_follows_the_declared_length()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::ConversionSelector as Select;
+
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema xmlns:ext="urn:test" package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint8"/>
+    </composite>
+    <enum name="S" encodingType="char"><validValue name="x">Q</validValue></enum>
+    <type name="Tag" primitiveType="char" length="4"/>
+    <type name="Other" primitiveType="char" length="4"/>
+    <type name="One" primitiveType="char" length="1"/>
+    <type name="Fixed" primitiveType="char" length="4" presence="constant" valueRef="S.x"/>
+  </types>
+  <message name="Msg" id="1">
+    <field name="live" id="1" type="Tag" semanticType="TagText"/>
+    <field name="liveExt" id="2" type="Other" ext:mark="y"/>
+    <field name="liveOne" id="3" type="One"/>
+    <field name="kSem" id="4" type="Other" semanticType="TagText" presence="constant" valueRef="S.x"/>
+    <field name="kNamed" id="5" type="Tag" presence="constant" valueRef="S.x"/>
+    <field name="kExt" id="6" type="Other" presence="constant" valueRef="S.x" ext:mark="y"/>
+    <field name="kOne" id="7" type="One" presence="constant" valueRef="S.x"/>
+    <field name="kFixed" id="8" type="Fixed" semanticType="TagText"/>
+    <field name="kRef" id="9" type="char" semanticType="Flag" presence="constant" valueRef="S.x"/>
+    <field name="kLit" id="10" type="char" semanticType="Flag" presence="constant" constantValue="Q"/>
+    <group name="rows" id="11" dimensionType="groupSizeEncoding">
+      <field name="live" id="12" type="Tag" semanticType="TagText"/>
+      <field name="kSem" id="13" type="Tag" semanticType="TagText" presence="constant" valueRef="S.x"/>
+      <group name="cells" id="14" dimensionType="groupSizeEncoding">
+        <field name="live" id="15" type="Tag"/>
+        <field name="kNamed" id="16" type="Tag" presence="constant" valueRef="S.x"/>
+      </group>
+    </group>
+  </message>
+</messageSchema>"#
+    );
+    let schema = ergo_sbe::Schema::from_ir(ergo_sbe::parse(ergo_sbe::SchemaSource::xml(&xml))?);
+    let config = ergo_sbe::GenerationConfig::new("char_value_ref_domain")
+        .with_manual_domain_type(Select::semantic_type("TagText"), "u32")
+        .with_manual_domain_type(Select::named_type("Tag"), "u32")
+        .with_manual_domain_type(Select::extension_attr("mark"), "u32")
+        .with_manual_domain_type(Select::named_type("One"), "u16")
+        .with_manual_domain_type(Select::semantic_type("Flag"), "u64");
+    let src = ergo_sbe::Generator::new(config)
+        .generate(&schema)?
+        .modules()
+        .next()
+        .ok_or("no module")?
+        .source
+        .clone();
+    // Only `[u8; N]` (and `u8` for the plain `char`) convert: a domain getter
+    // on a constant of a longer type would not compile.
+    let impls = r#"
+        impl TryFromSbe<[u8; 4]> for u32 {
+            type Error = &'static str;
+            fn try_from_sbe(w: [u8; 4]) -> Result<Self, Self::Error> { Ok(u32::from_le_bytes(w)) }
+        }
+        impl TryToSbe<[u8; 4]> for u32 {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<[u8; 4], Self::Error> { Ok(self.to_le_bytes()) }
+        }
+        impl TryFromSbe<[u8; 1]> for u16 {
+            type Error = &'static str;
+            fn try_from_sbe(w: [u8; 1]) -> Result<Self, Self::Error> { Ok(u16::from(w[0])) }
+        }
+        impl TryToSbe<[u8; 1]> for u16 {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<[u8; 1], Self::Error> { Ok([*self as u8]) }
+        }
+        impl TryFromSbe<u8> for u64 {
+            type Error = &'static str;
+            fn try_from_sbe(w: u8) -> Result<Self, Self::Error> { Ok(u64::from(w)) }
+        }
+    "#;
+    compile_and_run(
+        "char_value_ref_domain",
+        &format!("{src}\n{impls}"),
+        r#"
+        let mut buf = [0u8; 64];
+        buf[..8].copy_from_slice(&[9, 0, 1, 0, 1, 0, 0, 0]);
+        buf[8..17].copy_from_slice(b"abcdefghi");
+        // `rows`: one 4-byte entry, whose `cells` holds one too.
+        buf[17..20].copy_from_slice(&[4, 0, 1]);
+        buf[20..24].copy_from_slice(b"jklm");
+        buf[24..27].copy_from_slice(&[4, 0, 1]);
+        buf[27..31].copy_from_slice(b"nopq");
+        let dec = MsgDecoder::try_from(&buf[..31])?;
+        let live: u32 = dec.live()?;
+        let live_ext: u32 = dec.live_ext()?;
+        let live_one: u16 = dec.live_one()?;
+        assert_eq!(live, u32::from_le_bytes(*b"abcd"));
+        assert_eq!(live_ext, u32::from_le_bytes(*b"efgh"));
+        assert_eq!(live_one, u16::from(b'i'));
+        let constants: [u8; 5] = [
+            dec.k_sem_wire(),
+            dec.k_named_wire(),
+            dec.k_ext_wire(),
+            dec.k_one_wire(),
+            dec.k_fixed_wire(),
+        ];
+        assert_eq!(constants, [b'Q'; 5]);
+        let (by_ref, by_literal): (u64, u64) = (dec.k_ref()?, dec.k_lit()?);
+        assert_eq!((by_ref, by_literal), (u64::from(b'Q'), u64::from(b'Q')));
+        assert_eq!((dec.k_ref_wire(), dec.k_lit_wire()), (b'Q', b'Q'));
+        let memo = dec.memoized();
+        assert_eq!((memo.k_sem_wire(), memo.k_fixed_wire()), (b'Q', b'Q'));
+        assert_eq!((memo.k_ref()?, memo.k_ref_wire()), (u64::from(b'Q'), b'Q'));
+        let mut rows = MsgDecoder::try_from(&buf[..31])?.rows()?;
+        let row = rows.next().ok_or("no row")??;
+        let row_live: u32 = row.live()?;
+        assert_eq!((row_live, row.k_sem_wire()), (u32::from_le_bytes(*b"jklm"), b'Q'));
+        let cell = row.cells()?.next().ok_or("no cell")?;
+        let cell_live: u32 = cell.live()?;
+        assert_eq!((cell_live, cell.k_named_wire()), (u32::from_le_bytes(*b"nopq"), b'Q'));
+        "#,
+    );
+    for name in ["k_sem", "k_named", "k_ext", "k_one", "k_fixed"] {
+        assert!(
+            !src.contains(&format!("fn {name}(")),
+            "domain getter {name}"
+        );
+    }
+    Ok(())
+}
+
+/// sbe-tool takes any one character as a char constant, control characters
+/// included; each must still be a valid Rust byte literal.
+#[test]
+fn char_constants_with_control_bytes_compile() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}</types>
+  <message name="Msg" id="1">
+    <field name="x" id="1" type="uint8"/>
+    <field name="lf" id="2" type="char" presence="constant" constantValue="&#10;"/>
+    <field name="cr" id="3" type="char" presence="constant" constantValue="&#13;"/>
+    <field name="tab" id="4" type="char" presence="constant" constantValue="&#9;"/>
+    <field name="del" id="5" type="char" presence="constant" constantValue="&#127;"/>
+  </message>
+</messageSchema>"#
+    );
+    let src = generate_inline(&xml, "char_control_consts")?;
+    compile_and_run(
+        "char_control_consts",
+        &src,
+        r#"
+        let mut buf = [0u8; 16];
+        let len = MsgEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&MsgFixedFields { x: 1 })
+            .encoded_length_with_header();
+        let dec = MsgDecoder::try_from(&buf[..len])?;
+        assert_eq!([dec.lf(), dec.cr(), dec.tab(), dec.del()], [10, 13, 9, 127]);
+        "#,
+    );
+    Ok(())
+}
+
+/// sbe-tool reads a `char` validValue untrimmed, so a lone space is `0x20`.
+#[test]
+fn char_enum_valid_value_may_be_a_space() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <enum name="E" encodingType="char"><validValue name="Blank"> </validValue><validValue name="A">A</validValue></enum>
+  </types>
+  <message name="Msg" id="1"><field name="e" id="1" type="E"/></message>
+</messageSchema>"#
+    );
+    let src = generate_inline(&xml, "char_enum_space")?;
+    compile_and_run(
+        "char_enum_space",
+        &src,
+        r#"
+        assert_eq!(E::Blank as u8, b' ');
+        assert_eq!(E::A as u8, b'A');
+        "#,
+    );
+    Ok(())
+}
+
+/// Single-char constants that need escaping in a Rust byte literal.
+#[test]
+fn char_constants_quote_and_backslash_compile() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <type name="Quote" primitiveType="char" presence="constant">'</type>
+  </types>
+  <message name="Msg" id="1">
+    <field name="x" id="1" type="uint8"/>
+    <field name="quote" id="2" type="Quote"/>
+    <field name="slash" id="3" type="char" presence="constant" constantValue="\"/>
+  </message>
+</messageSchema>"#
+    );
+    let src = generate_inline(&xml, "char_escape_consts")?;
+    compile_and_run(
+        "char_escape_consts",
+        &src,
+        r#"
+        let mut buf = [0u8; 16];
+        let len = MsgEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&MsgFixedFields { x: 1 })
+            .encoded_length_with_header();
+        let dec = MsgDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.quote(), b'\'');
+        assert_eq!(dec.slash(), b'\\');
+        "#,
+    );
+    Ok(())
+}

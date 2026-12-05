@@ -1,0 +1,10 @@
+{
+    "clusterSessionId": 77,
+    "correlationId": -1,
+    "leadershipTermId": 3,
+    "leaderMemberId": 2,
+    "code": "REDIRECT",
+    "version": 66051,
+    "leaderHeartbeatTimeoutNs": -9223372036854775808,
+    "detail": "moved"
+}

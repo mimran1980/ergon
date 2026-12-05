@@ -39,7 +39,7 @@ fn epoch(unit: Unit) -> Converter {
     Arc::new(move |value| {
         let raw = integer(&value)?;
         Some(Interpreted {
-            value: stamp(raw, unit),
+            value: stamp(raw, unit)?,
             kind: Kind::Timestamp,
             how: How::Converter,
             unit: Some(unit.as_str().to_string()),
@@ -52,13 +52,7 @@ fn epoch(unit: Unit) -> Converter {
 pub fn scaled(exponent: i32) -> Converter {
     let exponent = exponent.clamp(-18, 18);
     Arc::new(move |value| {
-        let text = match &value {
-            Value::Int(x) => scaled_text(i128::from(*x), exponent),
-            Value::UInt(x) => scaled_text(i128::from(*x), exponent),
-            Value::Float(x) => float_text(f64::from(*x), exponent),
-            Value::Double(x) => float_text(*x, exponent),
-            _ => return None,
-        };
+        let text = shift_point(&number(&value)?, exponent);
         Some(Interpreted {
             value: text,
             kind: Kind::Decimal,
@@ -77,9 +71,8 @@ pub fn plain(decimals: u32) -> Converter {
         let text = match &value {
             Value::Int(x) => plain_text(i128::from(*x), decimals),
             Value::UInt(x) => plain_text(i128::from(*x), decimals),
-            Value::Float(x) => float_text(f64::from(*x), -i32::try_from(decimals).unwrap_or(0)),
-            Value::Double(x) => float_text(*x, -i32::try_from(decimals).unwrap_or(0)),
-            _ => return None,
+            // A float has its own places: the point moves, nothing is rounded.
+            _ => shift_point(&number(&value)?, -i32::try_from(decimals).unwrap_or(0)),
         };
         Some(Interpreted {
             value: text,
@@ -191,7 +184,7 @@ fn duration(unit: Unit) -> Converter {
     Arc::new(move |value| {
         let raw = integer(&value)?;
         Some(Interpreted {
-            value: format!("{}{}", scaled_text(raw, -3), unit.as_str()),
+            value: format!("{}{}", shift_point(&raw.to_string(), -3), unit.as_str()),
             kind: Kind::Duration,
             how: How::Converter,
             unit: None,
@@ -304,49 +297,60 @@ fn integer(value: &Value) -> Option<i128> {
     }
 }
 
-/// The UTC time of `raw`, counted in `unit` since the epoch.
-fn stamp(raw: i128, unit: Unit) -> String {
+/// The UTC time of `raw`, counted in `unit` since the epoch; `None` for one
+/// no calendar here holds (past an `i64` of milliseconds).
+fn stamp(raw: i128, unit: Unit) -> Option<String> {
     let per_second = i128::from(unit.per_second());
     let seconds = raw.div_euclid(per_second);
     let fraction = raw.rem_euclid(per_second);
-    let (year, month, day, hour, minute, second, _) =
-        tables::utc_parts(i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX));
-    if unit.digits() == 0 {
+    let millis = i64::try_from(seconds.checked_mul(1000)?).ok()?;
+    let (year, month, day, hour, minute, second, _) = tables::utc_parts(millis);
+    Some(if unit.digits() == 0 {
         format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
     } else {
         format!(
             "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{fraction:0digits$} UTC",
             digits = unit.digits()
         )
+    })
+}
+
+/// A number's own digits; `None` for an enum or a set.
+fn number(value: &Value) -> Option<String> {
+    match value {
+        Value::Int(x) => Some(x.to_string()),
+        Value::UInt(x) => Some(x.to_string()),
+        Value::Float(x) => Some(x.to_string()),
+        Value::Double(x) => Some(x.to_string()),
+        Value::Enum { .. } | Value::Flags { .. } => None,
     }
 }
 
-/// The value scaled by a power of ten, with the zeros it does not need
-/// dropped.
-///
-/// An integer scaled by a power of ten is exact: the digits are the value.
-fn scaled_text(raw: i128, exponent: i32) -> String {
-    if exponent >= 0 {
-        let factor = 10i128.pow(exponent.cast_unsigned());
-        return (raw * factor).to_string();
+/// `text`, a number in plain digits, times ten to the `exponent`: the point
+/// moves, so no digit is rounded, and zeros that say nothing are dropped.
+/// `NaN` and `inf` stay as they are.
+fn shift_point(text: &str, exponent: i32) -> String {
+    let (sign, digits) = text.strip_prefix('-').map_or(("", text), |d| ("-", d));
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        return text.to_string();
     }
-    let digits = usize::try_from(-exponent).unwrap_or(0);
-    let text = raw.unsigned_abs().to_string();
-    let padded = if text.len() <= digits {
-        format!("{}{text}", "0".repeat(digits - text.len()))
-    } else {
-        text
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let point = i64::try_from(whole.len())
+        .unwrap_or(i64::MAX)
+        .saturating_add(i64::from(exponent));
+    let mut all = "0".repeat(usize::try_from(-point).unwrap_or(0));
+    all.push_str(whole);
+    all.push_str(fraction);
+    let point = usize::try_from(point).unwrap_or(0);
+    all.extend(std::iter::repeat_n('0', point.saturating_sub(all.len())));
+    let (whole, fraction) = all.split_at(point);
+    let whole = match whole.trim_start_matches('0') {
+        "" => "0",
+        whole => whole,
     };
-    let split = padded.len() - digits;
-    let whole = &padded[..split];
-    let fraction = padded[split..].trim_end_matches('0');
-    let sign = if raw < 0 { "-" } else { "" };
-    if fraction.is_empty() {
-        format!("{sign}{whole}")
-    } else if whole.trim_start_matches('0').is_empty() {
-        format!("{sign}0.{fraction}")
-    } else {
-        format!("{sign}{whole}.{fraction}")
+    match fraction.trim_end_matches('0') {
+        "" => format!("{sign}{whole}"),
+        fraction => format!("{sign}{whole}.{fraction}"),
     }
 }
 
@@ -363,23 +367,14 @@ fn plain_text(raw: i128, decimals: u32) -> String {
     format!("{sign}{whole}.{fraction:0digits$}")
 }
 
-/// A floating point value scaled by a power of ten and rounded to it.
-fn float_text(value: f64, exponent: i32) -> String {
-    let scaled = value * 10f64.powi(exponent);
-    let decimals = usize::try_from(-exponent).unwrap_or(0);
-    let text = format!("{scaled:.decimals$}");
-    if !text.contains('.') {
-        return text;
-    }
-    let trimmed = text.trim_end_matches('0');
-    trimmed.trim_end_matches('.').to_string()
-}
-
 /// The unit a description names, if it names one.
 fn unit_in(description: &str) -> Option<Unit> {
-    let text = description.to_ascii_lowercase();
-    for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
-        match word {
+    for word in description.split(|c: char| !c.is_ascii_alphanumeric()) {
+        // `US` is a country, not microseconds.
+        if word == "US" {
+            continue;
+        }
+        match word.to_ascii_lowercase().as_str() {
             "nanoseconds" | "nanosecond" | "nanos" | "ns" => return Some(Unit::Nanos),
             "microseconds" | "microsecond" | "micros" | "us" => return Some(Unit::Micros),
             "milliseconds" | "millisecond" | "millis" | "ms" => return Some(Unit::Millis),
@@ -398,27 +393,33 @@ fn is_duration(description: &str) -> bool {
 }
 
 /// The scale a description gives: `1e-8`, `10^-8` or `scale 8` is eight
-/// decimal places.
+/// decimal places. One outside ±18 is none: the value stays raw.
 fn scale_in(description: &str) -> Option<i32> {
     let words: Vec<&str> = description.split_whitespace().collect();
-    for (i, word) in words.iter().enumerate() {
-        if let Some(exponent) = exponent(word) {
-            return Some(exponent);
-        }
-        if matches!(*word, "scale" | "scaled")
-            && let Some(digits) = words.get(i + 1).and_then(|w| w.parse::<i32>().ok())
-        {
-            return Some(-digits);
-        }
-    }
-    None
+    words
+        .iter()
+        .enumerate()
+        .find_map(|(i, word)| {
+            exponent(word).map(Some).or_else(|| {
+                matches!(*word, "scale" | "scaled")
+                    .then(|| words.get(i + 1)?.parse::<i32>().ok())
+                    .flatten()
+                    .map(i32::checked_neg)
+            })
+        })
+        .flatten()
+        .filter(|e| (-18..=18).contains(e))
 }
 
-/// The exponent of a word like `1e-8` or `10^-8`.
+/// The exponent of a word like `1e-8` or `10^-8`; `code-1` or `5e3` is no
+/// scale.
 fn exponent(word: &str) -> Option<i32> {
     let trimmed = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '+');
-    let (_, exponent) = trimmed.split_once(['e', 'E'])?;
-    exponent.parse::<i32>().ok()
+    ["1e", "1E", "10^"]
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
@@ -604,5 +605,61 @@ mod tests {
         );
         assert!(by_description(Some("the model of the car")).is_none());
         assert!(by_description(None).is_none());
+    }
+
+    #[test]
+    fn zero_is_shown_as_zero_at_any_scale() {
+        for exponent in [-18, -2, 0, 2] {
+            assert_eq!(
+                value(&scaled(exponent), Value::Int(0)),
+                Some("0".into()),
+                "{exponent}"
+            );
+        }
+        assert_eq!(value(&duration_ms(), Value::Int(0)), Some("0ms".into()));
+    }
+
+    #[test]
+    fn a_scaled_float_is_never_rounded() {
+        let at = |e, x| value(&scaled(e), Value::Double(x));
+        assert_eq!(at(0, 1.2345), Some("1.2345".into()));
+        assert_eq!(at(2, 1.2345), Some("123.45".into()));
+        assert_eq!(at(-2, 1.2345), Some("0.012345".into()));
+        assert_eq!(at(-2, -150.0), Some("-1.5".into()));
+        assert_eq!(at(3, 2.5), Some("2500".into()));
+        assert_eq!(at(-2, f64::NAN), Some("NaN".into()));
+        // A float is shown with its own digits, not its widening's.
+        assert_eq!(
+            value(&scaled(1), Value::Float(1.2345)),
+            Some("12.345".into())
+        );
+        assert_eq!(value(&plain(2), Value::Double(150.0)), Some("1.5".into()));
+    }
+
+    #[test]
+    fn a_timestamp_out_of_range_is_left_raw() {
+        let seconds = Value::Int(-10_000_000_000_000_000);
+        assert_eq!(value(&epoch_s(), seconds), None);
+        assert_eq!(value(&epoch_ms(), Value::UInt(u64::MAX - 1)), None);
+        assert_eq!(value(&epoch_s(), Value::UInt(u64::MAX - 1)), None);
+    }
+
+    #[test]
+    fn a_description_gives_a_scale_or_a_unit_only_when_it_says_one() {
+        for text in [
+            "see note-1",
+            "error code-2",
+            "size 5e3 or less",
+            "price in 1e-30",
+            "price, scale 30",
+            "price, scale -2147483648",
+            "price in US dollars",
+        ] {
+            assert!(by_description(Some(text)).is_none(), "{text}");
+        }
+        let price = |text| by_description(Some(text)).and_then(|c| value(&c, Value::Int(150)));
+        assert_eq!(price("price in 1e-2 US dollars"), Some("1.5".into()));
+        assert_eq!(price("price in 10^-2"), Some("1.5".into()));
+        assert_eq!(price("price, scale 2"), Some("1.5".into()));
     }
 }

@@ -44,7 +44,8 @@ pub struct Args {
     #[arg(long, global = true, value_name = "FILE|DIR|URL")]
     pub schema: Vec<String>,
     /// Show what the decoded values mean, beside the raw value: a timestamp
-    /// as a date, a price as a decimal. A guess is marked with a `?`.
+    /// as a date, a price as a decimal. A guess is marked with a `?`. The
+    /// terminal UI shows them without it (`i` hides them).
     #[arg(long, global = true)]
     pub interpret: bool,
     /// A converters file: the rules that say what a value means (TOML). It
@@ -55,6 +56,10 @@ pub struct Args {
     /// Terminal UI: milliseconds between reads.
     #[arg(long, default_value_t = 1000, value_name = "MS")]
     pub interval: u64,
+    /// Terminal UI: start without capturing the mouse, so the terminal
+    /// selects text (`M` turns capture on and off while running).
+    #[arg(long)]
+    pub no_mouse: bool,
     /// Terminal UI: open on this stream's messages.
     #[arg(long, value_name = "STREAM_ID")]
     pub stream: Option<i32>,
@@ -1042,11 +1047,15 @@ struct Query<'a> {
 
 /// What `messages` lost, said on standard error at most once a second.
 struct Losses {
-    /// Bytes skipped (cleaned before read) and fragmented messages cut.
+    /// Bytes skipped (see [`crate::tap::Batch::skipped`]) and fragmented
+    /// messages cut.
     lost: (u64, u64),
     /// Messages the reader thread's queue dropped (the output was slow).
     dropped: u64,
     told: Instant,
+    /// Reading through the embedded receiver, which skips for another reason
+    /// than a tap of a driver's log does.
+    receiver: bool,
 }
 
 impl Default for Losses {
@@ -1055,6 +1064,7 @@ impl Default for Losses {
             lost: (0, 0),
             dropped: 0,
             told: Instant::now(),
+            receiver: false,
         }
     }
 }
@@ -1070,7 +1080,16 @@ impl Losses {
             report(why);
         }
         let due = self.told.elapsed() >= Duration::from_secs(1);
-        if self.dropped > 0 && due {
+        if due {
+            self.say_dropped();
+        }
+        if due || !follow {
+            self.say_lost();
+        }
+    }
+
+    fn say_dropped(&mut self) {
+        if self.dropped > 0 {
             report(format_args!(
                 "dropped {} messages: the output did not keep up (the receiver did)",
                 self.dropped
@@ -1078,14 +1097,31 @@ impl Losses {
             self.dropped = 0;
             self.told = Instant::now();
         }
-        if self.lost != (0, 0) && (due || !follow) {
+    }
+
+    fn say_lost(&mut self) {
+        if self.lost != (0, 0) {
+            let (what, why) = if self.receiver {
+                ("lost", "its driver never received and filled with padding")
+            } else {
+                ("fell behind", "the driver had already cleaned")
+            };
             report(format_args!(
-                "fell behind: skipped {} bytes the driver had already cleaned ({} fragmented messages cut)",
+                "{what}: skipped {} bytes {why} ({} fragmented messages cut)",
                 self.lost.0, self.lost.1
             ));
             self.lost = (0, 0);
             self.told = Instant::now();
         }
+    }
+}
+
+/// However the run ends (an interrupt, a closed stream or pipe, an error),
+/// what was counted and not yet said is said.
+impl Drop for Losses {
+    fn drop(&mut self) {
+        self.say_dropped();
+        self.say_lost();
     }
 }
 
@@ -1269,7 +1305,10 @@ fn messages<W: Write>(
     held.set_interpreter(interpreter);
     held.rate(now_ms());
     let mut header = true;
-    let mut losses = Losses::default();
+    let mut losses = Losses {
+        receiver: q.channel.is_some(),
+        ..Losses::default()
+    };
     // Without --follow: what the stream held when the run began, so up to
     // that head, or until the tap makes no progress for a while (a frame
     // still being written there).

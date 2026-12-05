@@ -74,6 +74,7 @@ fn the_table_covers_every_keyboard_action() {
         Action::Watch,
         Action::Interpret,
         Action::Back,
+        Action::Close,
         Action::Search,
         Action::NextMatch,
         Action::PrevMatch,
@@ -88,6 +89,9 @@ fn the_table_covers_every_keyboard_action() {
         Action::DetailUp,
         Action::Connect,
         Action::Writes,
+        Action::Zoom,
+        Action::Copy,
+        Action::Mouse,
     ];
     for a in keyboard {
         assert!(KEYS.iter().any(|b| b.action == a), "{a:?} has no key");

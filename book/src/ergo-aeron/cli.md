@@ -125,6 +125,26 @@ ergo-aeron counters --watch 1 | head -1
 ergo-aeron streams | jq 'select(.headroom_pct != null and .headroom_pct < 10)'
 ```
 
+## Copy and select
+
+The terminal UI captures the mouse (clicks pick tabs, rows and columns), so
+the terminal cannot select text while it does. `M` turns capture off, and the
+top line says `[MOUSE OFF ...]`; select and copy with the terminal as usual,
+then `M` turns it on again. `--no-mouse` starts with it off. The terminal is
+given its mouse back when the tool exits.
+
+`y` copies the open message preview, as plain text with no colour, to the
+clipboard. It sends the terminal the OSC 52 sequence, which the terminal
+decodes itself, so it also works over `ssh` and `kubectl exec`. The terminal
+has to accept OSC 52 (some ask for it to be allowed in their settings). Inside
+tmux it needs `set -g set-clipboard on`: tmux's manual says its default,
+`external`, ignores the sequence from applications.
+
+One copy holds at most 55,000 bytes, which stays within what terminals
+accept: a longer preview is cut after a whole line, and the status line says
+how many lines were copied. For the whole of a large message, use
+`ergo-aeron messages`.
+
 ## `health` and `snapshot`
 
 `health` reads twice, `--between MS` apart (default 1000), and prints one
@@ -177,14 +197,21 @@ sbe-inspect schemas/ < capture.bin
 of the messages (not with `--follow`). A reader that falls behind the
 stream (a slow pipe) skips forward to data the driver still has and says so
 on standard error, `fell behind: skipped N bytes ...`, at most once a second;
-a stalled pipe never holds the publisher. `compact`, `pretty` and `raw` are
-for `messages` only.
+a stalled pipe never holds the publisher. Bytes the embedded receiver never got
+are said the same way, `lost: skipped N bytes ...`. What was not yet said when
+the run ends is said then, also when Ctrl-C, SIGTERM or SIGHUP ends it. The run
+has 5 seconds from such a signal to end: one still running then, whether stuck
+(writing to a pipe or terminal nobody reads) or still writing to a slow reader,
+is ended with status 130 and says nothing more. `compact`, `pretty` and `raw`
+are for `messages` only.
 
 `--interpret` shows what each value means beside its raw value, and
 `--converters FILE` (or the environment variable `ERGO_AERON_CONVERTERS`)
 gives the rules that say so in a TOML file ([what the values
-mean](messages.md#what-the-values-mean)). Without `--interpret`, and with no
-converters file named, the output is what it was.
+mean](messages.md#what-the-values-mean)), messages nested in var data
+included. Without `--interpret`, and with no converters file named, the
+output is what it was. The terminal UI shows the meanings without the flag;
+`i` hides them.
 
 ## `log`
 
@@ -254,6 +281,7 @@ command) reads and writes none ([history](modes.md#history)).
 | 1 | `health` judged `ALARM`; or `driver terminate` was sent and, after `--wait`, the driver still runs, does not answer (heartbeat stale, files still there: it may be paused) or cannot be read; or an interrupt (`--embedded` only) ended the `--wait`: it prints that the termination was requested and is not confirmed; or `archive-dir verify` found an entry Java's `verify` would mark INVALID |
 | 2 | for `archive-dir`, no `--archive-dir`, or a catalogue, mark file or segment that cannot be read or holds a length Aeron never writes (what was printed before it stands); for `recordings`, `recording` and `replay`, no `--control`, a control channel that is not an `aeron:` URI, no archive answering in 10 s, no such recording, an `aeron:ipc` control channel with `--embedded`, or a build without the archive control reader; for `replay`, also a position outside the recording or inside a frame, `--format raw` to a terminal, a schema that does not load, or a replay that the archive fails, never connects or ends short of what was asked (what was printed before it stands) |
 | 2 | in embedded mode, the driver did not start, its directory exists, or the channel is refused (`fc=min`, IPC, a spy, a parameter given twice), or `AERON_CONGESTIONCONTROL_SUPPLIER` names a supplier other than `default` or `static`; a `--channel` without `--embedded`; `history` with history off; an interrupt (`--embedded` only) between the two reads of `health --between`, which prints no verdict; no driver could be read at the directory (`health` then prints no verdict, only the reason), or bad arguments (including `health --watch`), or no subcommand with stdout not a terminal (the screen is never written into a pipe); for `messages` and `log`, also a stream that is not there or cannot be chosen; for `messages`, a schema that does not load, or `--format raw` to a terminal; for `log`, a log file that is not a regular file, cannot be read or fails its checks; for `driver terminate`, a refusal (no `--write`, no `--confirm`, a token that does not match, a driver that is no longer the one read or whose heartbeat is already stale, or an action log that cannot be written, or an interrupt before the request was sent, or `--embedded` with no other driver's directory in `--aeron-dir`: nothing was sent) or a request that could not be written |
+| 130 | with `--embedded`, `messages --follow` or `replay --follow`, the run was still going 5 seconds after SIGINT, SIGTERM or SIGHUP and was ended; an embedded driver's directory may be left behind |
 
 Diagnostics go to standard error, one line each, starting `ergo-aeron:`; a
 control character in them (a directory name, Aeron's text) shows as `?`.

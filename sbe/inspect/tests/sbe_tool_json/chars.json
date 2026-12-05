@@ -1,0 +1,31 @@
+{
+    "printable": "A",
+    "quote": "\"",
+    "backslash": "\\",
+    "lineFeed": "\n",
+    "tab": "\t",
+    "startOfHeading": "\u0001",
+    "backspace": "\b",
+    "formFeed": "\f",
+    "carriageReturn": "\r",
+    "unitSeparator": "\u001F",
+    "delete": "",
+    "x80": "ﾀ",
+    "xE9": "￩",
+    "xFF": "￿",
+    "zero": "\u0000",
+    "optionalNull": "\u0000",
+    "optionalSet": "Z",
+    "parts": 
+    {
+        "inner": "q",
+        "n": 7
+    },
+    "items": [
+    {
+        "c": "B"
+    },
+    {
+        "c": "ￃ"
+    }]
+}

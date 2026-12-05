@@ -392,3 +392,200 @@ fn the_plain_draw_is_text_identical_to_a_look_with_nothing() -> TestResult {
     }
     Ok(())
 }
+
+/// The sample's `AppMessage` holding a `Trade`: price 123.45, symbol
+/// `BTCUSDT`.
+fn app_trade() -> Vec<u8> {
+    let mut trade = Vec::new();
+    for v in [44u16, 3, 92, 0] {
+        trade.extend_from_slice(&v.to_le_bytes());
+    }
+    trade.push(1);
+    trade.extend_from_slice(&1_764_547_200_000_000_000u64.to_le_bytes());
+    trade.extend_from_slice(&1_764_547_200_000_000_500u64.to_le_bytes());
+    trade.extend_from_slice(&7u64.to_le_bytes());
+    trade.extend_from_slice(&12_345i64.to_le_bytes());
+    trade.push((-2i8).cast_unsigned());
+    trade.extend_from_slice(&2i64.to_le_bytes());
+    trade.push(0);
+    trade.push(1);
+    trade.extend_from_slice(&7u32.to_le_bytes());
+    trade.extend_from_slice(b"BTCUSDT");
+    let mut bytes = Vec::new();
+    for v in [8u16, 1, 92, 0] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes.extend_from_slice(&1_764_547_200_000_000_000u64.to_le_bytes());
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(b"app");
+    bytes.extend_from_slice(&u32::try_from(trade.len()).unwrap_or(0).to_le_bytes());
+    bytes.extend_from_slice(&trade);
+    bytes
+}
+
+/// A monitor on the Messages tab with the sample's schema and one message,
+/// its preview open.
+fn previewing() -> Result<Monitor, Box<dyn std::error::Error>> {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let catalogue = ergo_sbe_inspect::Catalogue::builder()
+        .path(format!(
+            "{root}/../samples/exchange-example/schemas/normalized-app.xml"
+        ))?
+        .build()?;
+    let mut m = Monitor::new(BUILT).with_schemas(std::sync::Arc::new(catalogue));
+    m.update(healthy(10_000));
+    m.tapped("stream 1001 session 7 aeron:ipc (publication)".into());
+    let at = TABS
+        .iter()
+        .position(|t| t.tab == Tab::Messages)
+        .ok_or("no Messages tab")?;
+    m.apply(Action::SelectTab(at));
+    m.take(
+        ergo_aeron_tools::tap::Batch {
+            messages: vec![ergo_aeron_tools::tap::Captured {
+                position: 0,
+                session_id: 7,
+                stream_id: 1001,
+                bytes: app_trade(),
+            }],
+            ..Default::default()
+        },
+        1_000,
+    );
+    m.apply(Action::Open);
+    Ok(m)
+}
+
+/// Where `text` first starts on screen, as (x, y).
+fn find_text(b: &Buffer, text: &str) -> Option<(u16, u16)> {
+    (0..HEIGHT).find_map(|y| {
+        let l = line(b, y);
+        let at = l.find(text)?;
+        Some((u16::try_from(l[..at].chars().count()).ok()?, y))
+    })
+}
+
+#[test]
+fn the_preview_colours_names_strings_and_meanings_apart() -> TestResult {
+    let m = previewing()?;
+    let b = drawn(&m, dressed(IconSet::Ascii))?;
+    let (x, y) = find_text(&b, "exchangeTimestamp: 1764547200000000000 ->")
+        .ok_or("the nested timestamp is not on screen")?;
+    assert_eq!(fg(&b, x, y), Color::Cyan, "a field name is an id");
+    let number = x + u16::try_from("exchangeTimestamp: ".len())?;
+    assert_eq!(fg(&b, number, y), Color::Reset, "a number is plain");
+    let arrow = number + u16::try_from("1764547200000000000 ".len())?;
+    assert!(
+        b[(arrow + 3, y)].modifier.contains(Modifier::BOLD),
+        "a meaning is bold"
+    );
+    let (x, y) = find_text(&b, "\"BTCUSDT\"").ok_or("the symbol is not on screen")?;
+    assert_eq!(fg(&b, x + 1, y), Color::Green, "a string");
+    let (x, y) = find_text(&b, "side: Buy").ok_or("the side is not on screen")?;
+    assert_eq!(fg(&b, x + 6, y), Color::Green, "an enum");
+    // No colour (NO_COLOR, `--color never`): only the modifiers stay.
+    let plain = drawn(
+        &m,
+        Look {
+            color: false,
+            icons: None,
+        },
+    )?;
+    let (x, y) = find_text(&plain, "exchangeTimestamp: 1764547200000000000 ->")
+        .ok_or("plain: not on screen")?;
+    assert_eq!(fg(&plain, x, y), Color::Reset);
+    let arrow = x + u16::try_from("exchangeTimestamp: 1764547200000000000 ".len())?;
+    assert!(plain[(arrow + 3, y)].modifier.contains(Modifier::BOLD));
+    Ok(())
+}
+
+#[test]
+fn null_and_absent_are_dim_and_set_choices_are_values() {
+    let roles = ergo_aeron_tools::style::decoded_roles("a: null, b: absent, c: X|Y");
+    assert_eq!(roles[0], Role::Id);
+    assert_eq!(roles[3], Role::Dim);
+    assert_eq!(roles[12], Role::Dim);
+    assert_eq!(roles[23], Role::Ok);
+    assert_eq!(roles[25], Role::Ok);
+}
+
+#[test]
+fn the_list_line_of_a_message_is_coloured_too() -> TestResult {
+    let mut m = previewing()?;
+    m.apply(Action::Back);
+    let b = drawn(&m, dressed(IconSet::Ascii))?;
+    let (x, y) = find_text(&b, "sentTs:").ok_or("no list line")?;
+    assert_eq!(fg(&b, x, y), Color::Cyan);
+    Ok(())
+}
+
+#[test]
+fn z_shows_the_preview_full_screen_and_esc_comes_back() -> TestResult {
+    let mut m = previewing()?;
+    let before = drawn(&m, dressed(IconSet::Ascii))?;
+    assert!(
+        find_text(&before, "seen (UTC)").is_some(),
+        "the list is shown"
+    );
+    m.key(ergo_aeron_tools::Key::Char('z'));
+    assert!(m.screen().zoomed);
+    let b = drawn(&m, dressed(IconSet::Ascii))?;
+    assert!(
+        find_text(&b, "z or Esc: back to the list").is_some(),
+        "no full-screen title"
+    );
+    assert!(find_text(&b, "seen (UTC)").is_none(), "the list is hidden");
+    // A long line wraps: the whole nested message can be read.
+    let all: String = (0..HEIGHT).map(|y| line(&b, y)).collect();
+    assert!(all.contains("BTCUSDT"), "the line's end is on screen");
+    // Colour still works.
+    let (x, y) = find_text(&b, "exchangeTimestamp:").ok_or("no field")?;
+    assert_eq!(fg(&b, x, y), Color::Cyan);
+    // Esc leaves full screen first, then closes the preview.
+    m.key(ergo_aeron_tools::Key::Esc);
+    assert!(!m.screen().zoomed);
+    assert!(m.screen().preview.is_some());
+    m.key(ergo_aeron_tools::Key::Esc);
+    assert!(m.screen().preview.is_none());
+    Ok(())
+}
+
+#[test]
+fn shift_m_turns_mouse_capture_off_and_the_top_line_says_so() -> TestResult {
+    let mut m = previewing()?;
+    assert!(m.screen().mouse);
+    m.key(ergo_aeron_tools::Key::Char('M'));
+    assert!(!m.mouse());
+    let b = drawn(&m, dressed(IconSet::Ascii))?;
+    assert!(line(&b, 0).contains("[MOUSE OFF"), "{}", line(&b, 0));
+    m.key(ergo_aeron_tools::Key::Char('M'));
+    assert!(m.mouse());
+    let started_off = Monitor::new(BUILT).with_mouse(false);
+    assert!(!started_off.screen().mouse);
+    Ok(())
+}
+
+#[test]
+fn y_copies_the_open_preview_as_plain_text() -> TestResult {
+    let mut m = previewing()?;
+    let lines = m.screen().preview.ok_or("no preview")?.lines;
+    m.key(ergo_aeron_tools::Key::Char('y'));
+    let copied = m.take_copy().ok_or("nothing to copy")?;
+    assert_eq!(copied, lines.join("\n"));
+    assert!(!copied.contains('\x1b'), "no colour in the copy");
+    assert!(m.take_copy().is_none(), "taken once");
+    // Nothing open: nothing copied, and the status line says why.
+    m.apply(Action::Back);
+    m.key(ergo_aeron_tools::Key::Char('y'));
+    assert!(m.take_copy().is_none());
+    assert!(
+        m.screen().status.contains("open a message's preview"),
+        "{}",
+        m.screen().status
+    );
+    // The terminal's clipboard sequence: base64 between OSC 52 and BEL.
+    assert_eq!(ergo_aeron_tools::tui::osc52("hi!"), "\x1b]52;c;aGkh\x07");
+    assert_eq!(ergo_aeron_tools::tui::osc52("a"), "\x1b]52;c;YQ==\x07");
+    assert_eq!(ergo_aeron_tools::tui::osc52("ab"), "\x1b]52;c;YWI=\x07");
+    Ok(())
+}

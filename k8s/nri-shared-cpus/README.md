@@ -144,7 +144,7 @@ admission policy, not another image:
    - a shared-millicpu request missing from any application container;
    - a `required-plugins` annotation that is not the exact plugin token;
    - a fractional CPU, or no `resizePolicy: RestartContainer` for `cpu`;
-   - no priority class.
+   - no priority class, or one whose value is not above 100.
 
    Admission does not control a later `kubectl exec`.
 
@@ -435,9 +435,9 @@ rejects unknown keys. `config.*` keys become
 | `config.metricsAddress` | `":9466"` | `/readyz`, `/healthz`, `/metrics` |
 | `config.devRoot` | `/host/dev` | where the plugin sees the host's `/dev` (mounted read-only) to grant the PHC and PM QoS nodes |
 | `config.rlimits.{memlock,nofile,rtPrio,nice}` | empty (block omitted) | ceilings a pod may ask for: `"inf"` or a positive count |
-| `config.seccomp.ioUring` | `"off"` | opt-in grant: `off` or `allow` (`io_uring` seccomp) |
+| `config.seccomp.ioUring` | `"off"` | opt-in grant: `off` or `allow` (`io_uring` seccomp; needs containerd 2.3 or later, earlier versions send NRI no seccomp policy and the ask is refused) |
 | `config.seccompProfilePath` | `/etc/ergon-shared-cpus/ergon-io-uring.json` | the profile for that grant |
-| `config.ptp` | `"off"` | opt-in grant of the NIC PHC: `off`, `auto` or a `/dev/ptp*` path |
+| `config.ptp` | `"off"` | opt-in grant of the NIC PHC, read-only (a device cgroup rule denies write, root included; needs containerd >= 2.2, older runtimes are refused): `off` refuses every `ptp.ergon.io` ask, `auto` allows any PHC the node has, a `/dev/ptp*` path allows only that one |
 | `config.hugepagesAeronDir` | empty | opt-in hugepages: an absolute `AERON_DIR`; empty omits it |
 | `events.enabled` | `true` | post a Warning Event on a pod whose hot create was refused. Passes `--events`, mounts the service-account token and adds a ClusterRole that may only `create` Events. `false`: no `--events`, no RBAC and no token, unless `config.profiles` needs it to read the node ([Event on the pod](#event-on-the-pod)) |
 | `config.hotContract.mode` | `enforce` | `enforce` refuses a hot create when the node contract fails. `warn` logs it, counts it, posts an Event, sets the contract gauge to 0 and lets the create go on ([Warn mode](#warn-mode)). With `config.profiles` it is the default of each profile that sets none. `enforce` renders no `hotContract` block, so an older image reads the file |
@@ -457,7 +457,7 @@ rejects unknown keys. `config.*` keys become
 | `tolerations` | `[{operator: Exists}]` | |
 | `resources` | requests `cpu: 10m`, `memory: 32Mi`; limit `memory: 64Mi` | |
 | `metrics.port`, `metrics.service.enabled` | `9466`, `false` | |
-| `extraHostPaths` | `[]` | extra host mounts |
+| `extraHostPaths` | `[]` | extra host mounts: `name`, `path`, `mountPath`, optional `type`; `readOnly` defaults to `true` |
 
 - Opt-in grants in this image: hugepages, an isolated cpuset partition
   (`cpu-partition`), `io_uring` seccomp and the NIC PHC. All are off by
@@ -514,7 +514,7 @@ ergon-shared-cpus: node contract failed 2 checks, fix in this order: 1) cpu-mana
 | `cpu-manager-policy` | `cpuManagerPolicy: static` |
 | `cpu-cfs-quota` | `cpuCFSQuota` not `false` |
 | `exclusive-cpu-quota-gate` | `DisableCPUQuotaWithExclusiveCPUs` not `false` |
-| `reserved-set` | the shared CPUs are inside `reservedSystemCPUs` |
+| `reserved-set` | the shared CPUs are inside `reservedSystemCPUs` (the running kubelet's `--reserved-cpus` over the file; every kubelet process found has to agree, and a set that cannot be told fails) |
 | `smt-whole-cores` | SMT nodes only: `sharedCpus` and `reservedSystemCPUs` each hold every thread of every core they list. SKIP without SMT |
 | `smt-full-pcpus-only` | SMT nodes only (online CPUs: a `nosmt` node is not SMT): `cpuManagerPolicy: static` and `cpuManagerPolicyOptions: {full-pcpus-only: "true"}` as the running kubelet has them. Sources: the kubelet process's own argv in the host proc (`hostContract.proc`; already expanded, so no systemd or env-file parsing; a process whose first word is named `kubelet*` or whose second word is `kubelet`; every such process is evaluated and the row fails if any has the option off, naming its pid; `--cpu-manager-policy-options` takes one `key=value` per use, a comma is not a separator, and its first use replaces the file's whole option map); the `/configz` copy (`hostContract.kubeletConfigZ`, the merged configuration; a static copy that may be stale, so when it disagrees with the live argv the row fails naming both and says to refresh or unmount it); the kubelet file and its `--config-dir` drop-ins. The file is the kubelet's own only when the argv's `--config` and `--config-dir` name the mounted ones (the chart passes the host paths with `--kubelet-config-host-path` and `--kubelet-config-dir-host-path`): otherwise, and the argv has no option flag, the row fails and says to mount the right files (`hostContract.kubeletConfig.path`, `hostContract.kubeletConfigDir.enabled`). With no kubelet process found and no configz, flag overrides cannot be verified: `explain` says "no kubelet process found in the host proc" and which chart value enables each source; the row passes when the file has the option on and fails when the file has it off. SKIP without SMT |
 | `kubelet-configz`, `kubelet-overrides` | only when mounted: they agree with the kubelet file (policy, reserved CPUs and CFS quota for the overrides; on SMT nodes also `full-pcpus-only` for `/configz`). The overrides row reads plain flag text as before: it does not parse systemd units or environment files. The SMT rows take their flags from the running kubelet instead (see `smt-full-pcpus-only`) |
@@ -625,6 +625,12 @@ while its environment still says `ERGON_SHARED_BURST_CPUS=N`.
 | rolling the plugin back to an image without the burst | delete the burst pods first ([chart and image](#chart-and-image-move-together)) |
 | a pod newly labelled `ergon.io/latency: hot` whose container restarts in the same sandbox | containerd 2.2 hands NRI the sandbox's original labels, so the hot check is skipped for that restart. Pre-existing and not fixed here: recreate the pod |
 | host drift (reserved set, quota, NIC affinity, isolation) | a new hot create is refused with one ranked line naming each failed check and its fix ([Hot-label refusals](#hot-label-refusals)). The plugin stays connected: `/healthz` stays up, and this is not a liveness restart |
+| `sharedCpus` is not inside `reservedSystemCPUs` | every shared-CPU opt-in is refused, hot or not (`reserved-set`): the kubelet could give such a CPU to another pod as an exclusive one. The running kubelet's `--reserved-cpus` (host proc) overrides the file, on any node, each kubelet process that sets it has to hold the shared CPUs, and a mounted `/configz` or overrides copy has to hold them too (one that clears the set holds none). With `hotContract.mode: warn` it goes on. With no kubelet config mounted this is not known and only hot creates are refused |
+| a mounted kubelet file, drop-in, `/configz` or overrides copy cannot be read or parsed | the reserved set is unknown: every shared-CPU opt-in is refused (`reserved-set`; hot ones as `node-contract`), or warned in `warn` mode |
+| the running kubelet's reserved set cannot be told: the host proc cannot be opened or read to the end, a process cmdline cannot be read (one that exits meanwhile is skipped), a kubelet argv cannot be parsed, or it has no `--reserved-cpus` and its `--config` or `--config-dir` is not the mounted one | the same: every shared-CPU opt-in is refused (`reserved-set`). A process whose name only starts with `kubelet`, with neither `--config` nor `--config-dir`, is not taken for the kubelet unless it sets `--reserved-cpus` or its argv cannot be read. With `hostContract.proc` off the plugin reads its own `/proc`, finds no kubelet there and the file decides, so a `--reserved-cpus` flag is not seen |
+| a node check takes longer than half of what is left of the NRI request timeout | counted as a failed check (refused, or warned in `warn` mode), so that NRI does not drop the plugin and create the container with no changes |
+| node checks stuck in a read | a stuck check cannot be cancelled. At most 4 of each kind (hot, reserved-set) are left running; while all 4 are stuck, every further create that needs that kind fails it once its budget is spent. It recovers when a read returns, or on a plugin restart |
+| `ptp.ergon.io` on containerd older than 2.2 | refused: the runtime drops the deny-write rule and the PHC would be writable |
 | host drift with `hotContract.mode: warn` | the hot create goes on; the plugin logs the detail and `ergon_shared_cpus_contract_ok` is 0 until a create passes |
 | the API server is unreachable, or the Event is forbidden | the refusal is the same; the failed post is logged and no Event appears |
 | a NIC lists no interrupt | `nic-irq-affinity` fails, naming the device path, the driver and what each source returned |
@@ -806,7 +812,7 @@ scripts/check.sh          # gofmt, go vet, go test -race, static builds, then th
 scripts/check.sh --local  # the unit lane on the host (CI)
 scripts/check-cgroup.sh   # the cgroup kernel lane on its own
 docker build -t ergon-shared-cpus:dev .
-test/e2e.sh               # the 21-step kind e2e (Docker only, needs >= 6 CPUs)
+test/e2e.sh               # the 21-step kind e2e (Docker only, needs >= 8 CPUs)
 ```
 
 - **cgroup kernel lane:** runs `test/cgroup` against a real cgroup v2
@@ -859,10 +865,18 @@ burst follows the same rule with `ergon.io/shared-burst-cpus` and
 request came from.
 
 The `ERGON_*` env is set by the plugin and is not a marker: a pod can set
-env by hand. A hand-set `ERGON_SHARED_CPUS` is ignored; only the shared
-CPUs the plugin itself recorded are ever re-widened, and only inside
-`sharedCpus`. A container that is no longer exclusive integer-CPU (CPU
-quota or wrong shares) loses its shared CPUs.
+env by hand. On a container the plugin created, its own `ERGON_SHARED_CPUS`
+replaces a hand-set one. A marked container created while the plugin was
+down (a restart or a rollout) keeps the pod's env. It is re-widened at the
+next sync or cpuset update only if that env hand-sets all of what the plugin
+writes: `ERGON_SHARED_CPUS` of the right width, `ERGON_SHARED_MILLICPUS`
+equal to the request, `ERGON_ISOLATED_CPUS` as a CPU list with none of the
+shared CPUs and, with a burst, `ERGON_SHARED_BURST_CPUS` equal to it. The
+plugin cannot tell such a container from its own. Re-widening only ever uses
+CPUs inside `sharedCpus`, and does not run the create-time checks again
+(node contract, reserved set, core layout). List the plugin in `required-plugins` so such a
+create fails instead. A container that is no longer exclusive integer-CPU
+(CPU quota or wrong shares) loses its shared CPUs.
 
 ### Contract
 

@@ -33,6 +33,7 @@ The client handles these documented transitions:
 | `NewLeaderEvent` (the last one in a poll) | Bind to the image that delivered it; add the leader's ingress publication without waiting; `Connected` once it connects, `Disconnected` if it has not within the message timeout |
 | `SessionEvent(CLOSED)` | Session moves to `PendingClose`, then `Closed`, even while a new leader's publication is pending |
 | Redirect during connect | Follow `leader_endpoints` to the new leader |
+| A member's publication cannot be added (`ingress_endpoints`) | Skip the member; Java does too, but adds again after a "temporarily unavailable" error. The add's error once no member is left, or when a REDIRECT names a leader that cannot be added; a connect that times out names the skipped members |
 | Handshake event larger than one MTU | Reassembled before it is parsed, as Java's `EgressPoller` does |
 | New ingress publication (redirect or new leader) | Keep every unicast ingress channel setting but the endpoint, and re-add IPC and multicast channels unchanged, so the message limits do not change |
 | Auth challenge | Pass to `CredentialsSupplier`, send `ChallengeResponse` |
@@ -72,18 +73,19 @@ Aeron jar pins or fetch script, or the recipes it runs change;
 | Null, simple and empty credentials; a challenge answered correctly; wrong credentials and a wrong challenge answer rejected with `ClusterError::AuthRejected` | `auth.rs` |
 | Cluster closes a session that sends no keep-alives; keep-alives hold one open | `client_parity.rs` |
 | One connect request per connect; a connect error fails the connect at once; session limit | `client_parity.rs` |
+| A fan-out connect past a member that cannot be added; every member failing; the timeout naming the skipped member | `client_parity.rs` |
 | A handshake event spanning several fragments, on the async, blocking and fan-out connects | `client_parity.rs` |
 | Dropping an async connect releases its subscription and publications on a shared Aeron client | `client_parity.rs` |
 | Reaching the ingress maximum position closes the session | `client_parity.rs` |
 | `controlled_poll_egress` (`Abort`, `Break`, `Commit`, `Continue`, lifecycle events, listener panic recovery) | `client_parity.rs` |
 | Admin snapshot request answered on `on_admin_response`: `OK` when authorised, `UNAUTHORISEDACCESS` by default, `ERROR` for an unknown request type | `admin_snapshot.rs` |
 
-Not covered by the harness: expiry of the async connect timeout
-(`ClusterError::Timeout`). Unit tests in `cluster/src/` (run by `ci.yml`'s
-`test` job) cover challenge dispatch (`egress.rs`), the challenge response
-(`credentials.rs`, `client.rs`) and the new-leader timeout
-(`client.rs`, `test_new_leader_timeout_disconnects`). No test drives
-`ClusterError::Timeout`.
+The harness lets the async connect timeout expire only after a member was
+skipped, which returns `ClusterError::ConnectFailed` (`client_parity.rs`). Unit
+tests in `cluster/src/` (run by `ci.yml`'s `test` job) cover challenge dispatch
+(`egress.rs`), the challenge response (`credentials.rs`, `client.rs`) and the
+new-leader timeout (`client.rs`, `test_new_leader_timeout_disconnects`). No
+test drives `ClusterError::Timeout`.
 
 ## Limitations
 

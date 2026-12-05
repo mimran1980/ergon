@@ -69,11 +69,14 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed> {
 impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
     pub fn fuel_figures(self, count: u16, f: impl FnOnce(...) -> ...) -> Result<CarAfterFuelFigures> { ... }
 }
-impl<'a> CarAfterFuelFigures<'a> {
+impl<'a, H: sbe_rt::HeaderState> CarAfterFuelFigures<'a, H> {
     pub fn performance_figures(self, ...) -> Result<CarAfterPerformanceFigures> { ... }
 }
-impl<'a> CarComplete<'a> {
+impl<'a, H: sbe_rt::HeaderState> CarComplete<'a, H> {
     pub fn encoded_length_with_header(&self) -> usize { ... }
+}
+// Only when the header is in the buffer:
+impl<'a> CarComplete<'a, sbe_rt::HeaderPresent> {
     pub fn as_bytes_with_header(&self) -> &[u8] { ... }
 }
 ```

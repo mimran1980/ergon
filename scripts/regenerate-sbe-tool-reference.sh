@@ -169,11 +169,13 @@ schemas=(
   "$ROOT/sbe/tests/fixtures/schemas/versioned-l3-v3.xml|versioned_l3"
   "$ROOT/sbe/tests/fixtures/schemas/group-null-init-le-schema.xml|group_null_init_le"
   "$ROOT/sbe/tests/fixtures/schemas/group-null-init-be-schema.xml|group_null_init_be"
+  "$ROOT/sbe/tests/fixtures/schemas/shared-var-data-schema.xml|shared_var_data"
+  "$ROOT/sbe/tests/fixtures/schemas/char-value-ref-schema.xml|char_value_ref"
 )
 
 cd "$SBE_UPSTREAM"
 # One Gradle invocation for every schema and both fixtures: Gradle's start-up
-# and configuration cost about 0.9 s per call, which 47 calls paid each time.
+# and configuration cost about 0.9 s per call, which one call per schema paid each time.
 # Each schema still runs SbeTool in its own JVM into its own directory.
 manifest="$STAGING/schemas.tsv"
 : >"$manifest"

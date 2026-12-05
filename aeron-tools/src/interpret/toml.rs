@@ -24,6 +24,7 @@
 //! answers. The file is read with [`from_file`], which says where a bad rule
 //! is.
 
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use crate::interpret::{
@@ -168,8 +169,8 @@ impl Raw {
         };
         Ok(match name.as_str() {
             "epoch" => epoch_of(self.unit(path, "ns")?),
-            "scaled" => scaled(i32::try_from(self.integer(path, "exponent")?).unwrap_or(0)),
-            "plain" => plain(u32::try_from(self.integer(path, "decimals")?).unwrap_or(0)),
+            "scaled" => scaled(self.power(path, "exponent", -18..=18)?),
+            "plain" => plain(self.power(path, "decimals", 0..=18)?.unsigned_abs()),
             "enum" => enum_name(),
             "flags" => flags(),
             "bps" => bps(),
@@ -227,6 +228,24 @@ impl Raw {
             }),
             None => Err(self.error(path, key, "no value")),
         }
+    }
+
+    /// A power of ten the rule gives, refused (not clamped) outside `range`.
+    fn power(&self, path: &str, key: &str, range: RangeInclusive<i32>) -> Result<i32, Error> {
+        let value = self.integer(path, key)?;
+        i32::try_from(value)
+            .ok()
+            .filter(|v| range.contains(v))
+            .ok_or_else(|| Error::Invalid {
+                path: path.to_string(),
+                line: self
+                    .keys
+                    .iter()
+                    .find(|(name, _, _)| name == key)
+                    .map_or(self.line, |k| k.2),
+                field: key.to_string(),
+                reason: format!("{value} is outside {} to {}", range.start(), range.end()),
+            })
     }
 
     /// An error about this rule.
@@ -425,6 +444,30 @@ converter = "bps"
             "converters.toml:2: converter: unknown converter 'nope'"
         );
         assert!(matches!(error, Error::Invalid { line: 2, .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_scale_out_of_range_is_refused_not_clamped() -> Result<(), Box<dyn StdError>> {
+        for (converter, key, value) in [
+            ("scaled", "exponent", "-30"),
+            ("scaled", "exponent", "4294967296"),
+            ("plain", "decimals", "19"),
+            ("plain", "decimals", "-1"),
+        ] {
+            let text = format!(
+                "[[rule]]\ntype = \"Price\"\nconverter = \"{converter}\"\n{key} = {value}\n"
+            );
+            let Err(error) = from_str("converters.toml", &text) else {
+                return Err(format!("{key} = {value} should not have loaded").into());
+            };
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("converters.toml:4: {key}: ")),
+                "{error}"
+            );
+        }
         Ok(())
     }
 

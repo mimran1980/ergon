@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Composites that both a <field> and a <data> use. sbe-tool turns the shared
+     composite variable length at its first <data>, so the layout depends on
+     message order: Plain keeps its fields, later messages give them no bytes. -->
+<messageSchema package="shared_var_data" id="2002" version="0" byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint8"/>
+        </composite>
+        <composite name="Pair">
+            <type name="length" primitiveType="uint8"/>
+            <type name="varData" primitiveType="uint8"/>
+        </composite>
+        <composite name="Blob">
+            <type name="length" primitiveType="uint8"/>
+            <type name="varData" primitiveType="uint8"/>
+        </composite>
+        <composite name="Text">
+            <type name="length" primitiveType="uint16"/>
+            <type name="varData" primitiveType="uint8" length="0"/>
+        </composite>
+        <composite name="Outer">
+            <type name="x" primitiveType="uint8"/>
+            <ref name="inner" type="Blob"/>
+        </composite>
+    </types>
+    <message name="Plain" id="1">
+        <field name="head" id="1" type="Pair"/>
+        <field name="extra" id="2" type="Blob"/>
+        <field name="note" id="3" type="Text"/>
+        <field name="seq" id="4" type="uint16"/>
+    </message>
+    <message name="Shared" id="2">
+        <field name="head" id="1" type="Pair"/>
+        <field name="extra" id="2" type="Blob"/>
+        <field name="note" id="3" type="Text"/>
+        <data name="blobData" id="4" type="Blob"/>
+        <data name="textData" id="5" type="Text"/>
+    </message>
+    <message name="Grouped" id="3">
+        <field name="head" id="1" type="Pair"/>
+        <group name="legs" id="2">
+            <field name="side" id="3" type="uint8"/>
+            <field name="extra" id="4" type="Blob"/>
+            <data name="legData" id="5" type="Blob"/>
+        </group>
+    </message>
+    <message name="Nested" id="4">
+        <field name="outer" id="1" type="Outer"/>
+        <data name="blobData" id="2" type="Blob"/>
+    </message>
+    <message name="Later" id="5" blockLength="6">
+        <field name="head" id="1" type="Pair"/>
+        <field name="extra" id="2" type="Blob"/>
+    </message>
+</messageSchema>

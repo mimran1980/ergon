@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- A `char` field set by `valueRef`, at message, group and nested-group level. -->
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="char.value.ref"
+                   id="907"
+                   version="0"
+                   byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint8"/>
+        </composite>
+        <!-- Names differ from values, so one cannot be mistaken for the other. -->
+        <enum name="Model" encodingType="char">
+            <validValue name="Alpha">A</validValue>
+            <validValue name="Charlie">C</validValue>
+        </enum>
+    </types>
+    <sbe:message name="Chars" id="1">
+        <field name="seq" id="1" type="uint32"/>
+        <field name="rawChar" id="2" type="char" presence="constant" valueRef="Model.Charlie"/>
+        <group name="rows" id="3" dimensionType="groupSizeEncoding">
+            <field name="qty" id="4" type="uint8"/>
+            <field name="rawChar" id="5" type="char" presence="constant" valueRef="Model.Alpha"/>
+            <group name="cells" id="6" dimensionType="groupSizeEncoding">
+                <field name="qty" id="7" type="uint8"/>
+                <field name="rawChar" id="8" type="char" presence="constant" valueRef="Model.Charlie"/>
+            </group>
+        </group>
+    </sbe:message>
+</sbe:messageSchema>

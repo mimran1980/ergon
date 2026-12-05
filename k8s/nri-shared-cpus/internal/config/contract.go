@@ -118,22 +118,28 @@ func Evaluate(src Sources, shared cpuset.Set) (Report, error) {
 	// (the kubelet file) first, the node's boot line and IRQs last.
 	body, reserved, kubeErr := loadKubelet(src.KubeletConfig, src.KubeletConfigDir)
 	if kubeErr != "" {
-		rep.Checks = append(rep.Checks, failCheck("kubelet-config", kubeErr,
-			"a readable KubeletConfiguration at --kubelet-config",
-			"mount the kubelet config read-only into the plugin pod (chart hostContract.kubeletConfig) and make it parse"))
+		rep.Checks = append(rep.Checks, kubeletFileFailed(kubeErr))
 	} else {
 		rep.Checks = append(rep.Checks, passCheck("kubelet-config", "read "+src.KubeletConfig,
 			"a readable KubeletConfiguration at --kubelet-config"))
 		// On an SMT node the running kubelet's own flags overlay the file for
-		// every row that checks the kubelet's configuration; elsewhere the
-		// file alone, as before.
+		// every row that checks the kubelet's configuration; elsewhere only
+		// its --reserved-cpus does.
 		var eff effectiveKubelet
-		effBody, effReserved := body, reserved
+		effBody := body
+		found := findKubeletProcs(src.ProcRoot)
 		if hasSMT(siblings) {
-			eff = effectiveSettings(src, body, reserved)
-			effBody, effReserved = eff.body, eff.reserved
+			eff = effectiveSettings(src, found, body)
+			effBody = eff.body
 		}
-		rep.Checks = append(rep.Checks, kubeletChecks(effBody, effReserved, shared)...)
+		effReserved, unknown := argvReserved(src, found, reserved, shared)
+		eff.reserved = effReserved
+		rows := kubeletChecks(effBody, effReserved, shared)
+		// The last row is reserved-set.
+		if last := len(rows) - 1; len(unknown) > 0 && rows[last].Status == Pass {
+			rows[last] = reservedSetUnknown(unknown)
+		}
+		rep.Checks = append(rep.Checks, rows...)
 		rep.Checks = append(rep.Checks, smtChecks(eff, shared, siblings)...)
 		rep.AllowedIRQ = irqDestination(effReserved, shared)
 		if src.ConfigZ != "" {
@@ -174,6 +180,77 @@ func RunContract(src Sources, shared, exclusive cpuset.Set) ([]Check, error) {
 		return nil, err
 	}
 	return append(rep.Checks, exclusiveCheck(rep.Isolated, exclusive)), nil
+}
+
+// CheckReservedSet is the one contract check every shared-CPU opt-in needs,
+// hot or not: a shared CPU outside reservedSystemCPUs can also be handed to
+// another pod as an exclusive one. It reads only what names that set (the
+// kubelet file and drop-ins, the running kubelet's --reserved-cpus, and the
+// configz and overrides copies when mounted), and each mounted one has to be
+// readable and hold the shared CPUs. With no kubelet config mounted the
+// answer is unknown, not wrong, and it passes.
+func CheckReservedSet(src Sources, shared cpuset.Set) error {
+	if src.KubeletConfig == "" {
+		return nil
+	}
+	_, reserved, kubeErr := loadKubelet(src.KubeletConfig, src.KubeletConfigDir)
+	if kubeErr != "" {
+		return &ContractError{Checks: []Check{kubeletFileFailed(kubeErr)}}
+	}
+	running, unknown := argvReserved(src, findKubeletProcs(src.ProcRoot), reserved, shared)
+	sets := []cpuset.Set{running}
+	if src.ConfigZ != "" {
+		body, err := readKubeletFile(src.ConfigZ)
+		var live cpuset.Set
+		if err == nil {
+			live, err = parseMaybeCPUList(body.ReservedSystemCPUs)
+		}
+		if err != nil {
+			return reservedUnknown("kubelet-configz", fmt.Sprintf("kubelet configz: %v", err))
+		}
+		sets = append(sets, live)
+	}
+	if src.Overrides != "" {
+		_, text, _, err := scanOverrides(src.Overrides)
+		var flag cpuset.Set
+		if err == nil && text != nil {
+			flag, err = parseMaybeCPUList(*text)
+		}
+		if err != nil {
+			return reservedUnknown("kubelet-overrides", fmt.Sprintf("kubelet overrides: %v", err))
+		}
+		if text != nil {
+			sets = append(sets, flag)
+		}
+	}
+	for _, set := range sets {
+		if c := reservedSetCheck(set, shared); c.Status == Fail {
+			return &ContractError{Checks: []Check{c}}
+		}
+	}
+	if len(unknown) > 0 {
+		return &ContractError{Checks: []Check{reservedSetUnknown(unknown)}}
+	}
+	return nil
+}
+
+// reservedSetUnknown is the reserved-set row when the running kubelet's set
+// cannot be told.
+func reservedSetUnknown(why []string) Check {
+	return failCheck("reserved-set", "reserved set unknown: "+strings.Join(why, "; "),
+		"the running kubelet's reserved CPUs, from its flags or its own config file",
+		mountKubeletConfig+", fix the kubelet flags, or fix the host proc mount (chart hostContract.proc)")
+}
+
+func reservedUnknown(name, detail string) error {
+	return &ContractError{Checks: []Check{failCheck(name, detail, "a readable copy of the kubelet's settings",
+		"fix the mounted file, or turn its chart hostContract entry off")}}
+}
+
+func kubeletFileFailed(detail string) Check {
+	return failCheck("kubelet-config", detail,
+		"a readable KubeletConfiguration at --kubelet-config",
+		"mount the kubelet config read-only into the plugin pod (chart hostContract.kubeletConfig) and make it parse")
 }
 
 // CheckContract is the hot-create check. A failure is a *ContractError that
@@ -444,8 +521,8 @@ func overridesAgree(path string, file kubeletBody, reserved cpuset.Set) string {
 	if policy != "" && policy != file.CPUManagerPolicy {
 		diff = append(diff, "--cpu-manager-policy")
 	}
-	if reservedText != "" {
-		got, err := parseMaybeCPUList(reservedText)
+	if reservedText != nil {
+		got, err := parseMaybeCPUList(*reservedText)
 		if err != nil {
 			return fmt.Sprintf("kubelet overrides: reserved-cpus: %v", err)
 		}
@@ -464,17 +541,18 @@ func overridesAgree(path string, file kubeletBody, reserved cpuset.Set) string {
 
 // scanOverrides reads one argv file or every regular file in a directory.
 // The last occurrence of each checked flag wins. YAML drop-ins that set the
-// same fields count as overrides too.
-func scanOverrides(path string) (policy, reserved string, quota *bool, err error) {
+// same fields count as overrides too. A nil reserved means nothing sets it;
+// an empty one clears it.
+func scanOverrides(path string) (policy string, reserved *string, quota *bool, err error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", "", nil, err
+		return "", nil, nil, err
 	}
 	var files []string
 	if info.IsDir() {
 		entries, err := os.ReadDir(path)
 		if err != nil {
-			return "", "", nil, err
+			return "", nil, nil, err
 		}
 		for _, e := range entries {
 			if e.IsDir() {
@@ -489,14 +567,14 @@ func scanOverrides(path string) (policy, reserved string, quota *bool, err error
 	for _, f := range files {
 		data, err := os.ReadFile(f)
 		if err != nil {
-			return "", "", nil, err
+			return "", nil, nil, err
 		}
 		text := string(data)
 		p, r, q := flagsIn(text)
 		if p != "" {
 			policy = p
 		}
-		if r != "" {
+		if r != nil {
 			reserved = r
 		}
 		if q != nil {
@@ -507,8 +585,11 @@ func scanOverrides(path string) (policy, reserved string, quota *bool, err error
 			if body.CPUManagerPolicy != "" {
 				policy = body.CPUManagerPolicy
 			}
-			if strings.Contains(text, "reservedSystemCPUs") {
-				reserved = body.ReservedSystemCPUs
+			var keys map[string]any
+			if yaml.Unmarshal(data, &keys) == nil {
+				if _, ok := keys["reservedSystemCPUs"]; ok {
+					reserved = &body.ReservedSystemCPUs
+				}
 			}
 			if body.CPUCFSQuota != nil {
 				quota = body.CPUCFSQuota
@@ -518,7 +599,7 @@ func scanOverrides(path string) (policy, reserved string, quota *bool, err error
 	return policy, reserved, quota, nil
 }
 
-func flagsIn(text string) (policy, reserved string, quota *bool) {
+func flagsIn(text string) (policy string, reserved *string, quota *bool) {
 	toks := strings.Fields(text)
 	for i := 0; i < len(toks); i++ {
 		key, val, has := strings.Cut(toks[i], "=")
@@ -539,7 +620,7 @@ func flagsIn(text string) (policy, reserved string, quota *bool) {
 			}
 		case "--reserved-cpus":
 			if v, ok := take(); ok {
-				reserved = v
+				reserved = &v
 			}
 		case "--cpu-cfs-quota":
 			if v, ok := take(); ok {

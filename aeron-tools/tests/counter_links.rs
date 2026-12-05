@@ -126,6 +126,69 @@ fn a_counter_links_to_its_owning_client() {
     assert!(owner[0].text.contains("12 ms"), "{}", owner[0].text);
 }
 
+/// The client appends its name to its heartbeat's label (Aeron's client
+/// conductor: ` name=NAME version=V commit=C`): the owner link, the owned
+/// list and the Counters list show it, so the filter finds a client's
+/// counters by name.
+#[test]
+fn a_named_client_is_shown_by_its_name() {
+    let mut s = healthy(10_000);
+    s.counters
+        .push(position(50, 12, 5, (77, 1001), "aeron:ipc", 4096));
+    owned_by(&mut s, 50, 4711);
+    s.counters.push(counter(
+        60,
+        11,
+        9_988,
+        "client-heartbeat: id=4711 name=md gateway version=1.54.3 commit=abc",
+    ));
+    detail(&mut s, 60, heartbeat_key(4711), 4711, -1);
+    assert_eq!(
+        ergo_aeron_tools::links::client_name(&s.counters[s.counters.len() - 1].label),
+        Some("md gateway")
+    );
+    let owner = related(&s, 50);
+    let owner = find(&owner, "owner");
+    assert!(
+        owner[0]
+            .text
+            .starts_with("client 4711 (md gateway), last heartbeat"),
+        "{}",
+        owner[0].text
+    );
+    let owns = related(&s, 60);
+    let owns = find(&owns, "owns");
+    assert!(owns[0].text.ends_with("(md gateway)"), "{}", owns[0].text);
+    let t = ergo_aeron_tools::table(
+        ergo_aeron_tools::Tab::Counters,
+        ergo_aeron_tools::Source {
+            now: &s,
+            previous: None,
+            mark: None,
+        },
+    );
+    let row = t.rows.iter().find(|r| r[0] == "50").ok_or("no row 50");
+    assert!(
+        row.is_ok_and(|r| r[5].ends_with("  [owner md gateway]")),
+        "{:?}",
+        t.rows
+    );
+    // A client with no name keeps its id only; a label cut before the
+    // version keeps what is there.
+    assert_eq!(
+        ergo_aeron_tools::links::client_name("client-heartbeat: id=1"),
+        None
+    );
+    assert_eq!(
+        ergo_aeron_tools::links::client_name("client-heartbeat: id=1 name= version=1"),
+        None
+    );
+    assert_eq!(
+        ergo_aeron_tools::links::client_name("client-heartbeat: id=1 name=cut"),
+        Some("cut")
+    );
+}
+
 #[test]
 fn an_owner_that_no_longer_exists_is_shown_as_gone_not_as_an_error() {
     let mut s = healthy(10_000);

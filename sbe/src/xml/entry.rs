@@ -9,7 +9,7 @@ use crate::ir::{Ir, Signal};
 
 use super::error::{Fault, ParseError, named_source};
 use super::registry::TypeRegistry;
-use super::schema::{IncludeWalk, parse_schema};
+use super::schema::{IncludeWalk, check_nesting_depth, parse_schema};
 use super::warn::WarnState;
 
 /// Where a schema comes from, plus the two parse options.
@@ -290,6 +290,9 @@ pub(crate) fn parse_with_context(
             Fault::missing(root, "root <messageSchema> element"),
             input,
         ));
+    }
+    if let Err(fault) = check_nesting_depth(root) {
+        return Err(ParseError::from_fault(&warn_state.name, fault, input));
     }
     let mut ir = parse_schema(
         root,

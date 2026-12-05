@@ -1,0 +1,42 @@
+{
+    "oneChar": "G",
+    "word": "Petrol",
+    "dotted": "S.x",
+    "maxI64": 9223372036854775807,
+    "negative": -5,
+    "halfF": 1.5,
+    "bigF": 1.0E10,
+    "tenthD": 0.1,
+    "model": "Charlie",
+    "level": "High",
+    "infName": "Inf",
+    "rawLevel": 7,
+    "rawChar": "C",
+    "unit": 9,
+    "parts": 
+    {
+        "cNum": 9000,
+        "cChar": "G",
+        "cWord": "Petrol",
+        "cLevel": 7,
+        "cModel": "C",
+        "real": 42
+    },
+    "quote": "\"",
+    "backslash": "\\",
+    "quoted": "a\"b\\c",
+    "accented": "café",
+    "minI64": -9223372036854775808,
+    "newer": -5,
+    "legs": [
+    {
+        "fixed": -5,
+        "side": "Alpha",
+        "qty": 5
+    },
+    {
+        "fixed": -5,
+        "side": "Alpha",
+        "qty": 6
+    }]
+}

@@ -68,7 +68,7 @@ pub mod cli;
 pub mod counter_docs;
 pub mod embedded;
 pub mod explain;
-pub mod fuzzy;
+pub mod filter;
 pub(crate) mod guard;
 pub mod health;
 pub mod history;

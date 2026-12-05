@@ -99,22 +99,41 @@ func TestCreateHugepageMountSizeFromPodCgroup(t *testing.T) {
 	// hugetlb.2MB.max on the pod cgroup. CreateContainer must fall back to
 	// that file when NRI has no HugepageLimits, or the sized mount is refused
 	// for a pod that does have a limit.
+	//
+	// The paths are what containerd sends: the pod cgroup is the sandbox's
+	// cgroup parent; the sandbox's own cgroups path is the pause container's,
+	// which has no limit.
+	const slice = "kubelet-kubepods-podhuge.slice"
+	const sliceDir = "kubelet.slice/kubelet-kubepods.slice/" + slice
+	for _, c := range []struct{ driver, parent, sandbox, ctr, podDir, sandboxDir string }{
+		{"systemd", "/" + sliceDir, slice + ":cri-containerd:sandbox1", slice + ":cri-containerd:cid-huge",
+			sliceDir, sliceDir + "/cri-containerd-sandbox1.scope"},
+		{"cgroupfs", "/kubepods/pod-huge", "/kubepods/pod-huge/sandbox1", "/kubepods/pod-huge/cid-huge",
+			"kubepods/pod-huge", "kubepods/pod-huge/sandbox1"},
+	} {
+		t.Run(c.driver, func(t *testing.T) { hugepageMountFromPodCgroup(t, c.parent, c.sandbox, c.ctr, c.podDir, c.sandboxDir) })
+	}
+}
+
+func hugepageMountFromPodCgroup(t *testing.T, parent, sandboxPath, ctrPath, podDir, sandboxDir string) {
+	t.Helper()
 	p := testPlugin(t, "0,4")
 	root := t.TempDir()
 	p.cfg.CgroupRoot = root
-	podPath := "kubepods/pod-huge"
-	if err := os.MkdirAll(filepath.Join(root, podPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, podPath, "hugetlb.2MB.max"), []byte("16777216\n"), 0o644); err != nil {
-		t.Fatal(err)
+	for dir, limit := range map[string]string{podDir: "16777216\n", sandboxDir: "max\n"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, "hugetlb.2MB.max"), []byte(limit), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	pd := pod()
-	pd.Linux = &api.LinuxPodSandbox{CgroupsPath: podPath}
+	pd.Linux = &api.LinuxPodSandbox{CgroupParent: parent, CgroupsPath: sandboxPath}
 	c := ctr("ctr-1", "1,5", nil, map[string]string{
 		names.HugepagesPrefix + "app": "2M",
 	})
-	c.Linux.CgroupsPath = podPath + ":cri-containerd:cid-huge"
+	c.Linux.CgroupsPath = ctrPath
 	adj, _, err := p.CreateContainer(context.Background(), pd, c)
 	if err != nil {
 		t.Fatal(err)
@@ -262,6 +281,132 @@ func TestCreateCpuPartitionSharedOverlapRefused(t *testing.T) {
 
 // --- item 5: device grants ---
 
+// fakeDevRoot is a dev root whose entries are links to /dev/null, so the
+// plugin can stat a character device without root or a real PHC.
+func fakeDevRoot(t *testing.T, entries ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, e := range entries {
+		if err := os.Symlink("/dev/null", filepath.Join(dir, e)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// The PHC is granted read-only. NRI's AddDevice always writes an rw device
+// cgroup rule (LinuxDevice.AccessString starts from "rw"), so the grant must
+// follow it with a rule that denies write on the same numbers: a root
+// process could otherwise open the PHC O_RDWR and step the NIC clock.
+func TestCreatePtpDeniesWrite(t *testing.T) {
+	p := testPlugin(t, "0,4")
+	p.cfg.Ptp = "auto"
+	p.cfg.DevRoot = fakeDevRoot(t, "ptp0")
+	p.cfg.HostPtp = []string{"/dev/ptp0"}
+	c := ctr("ctr-1", "1,5", nil, map[string]string{names.PtpPrefix + "app": "auto"})
+	adj, _, err := p.CreateContainer(context.Background(), pod(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dev *api.LinuxDevice
+	for _, d := range adj.GetLinux().GetDevices() {
+		if d.GetPath() == "/dev/ptp0" {
+			dev = d
+		}
+	}
+	if dev == nil {
+		t.Fatalf("no /dev/ptp0 in the adjustment; devices are %v", adj.GetLinux().GetDevices())
+	}
+	if dev.GetMajor() == 0 && dev.GetMinor() == 0 {
+		t.Fatal("device numbers 0:0: the plugin did not stat the device")
+	}
+	denied := false
+	for _, r := range adj.GetLinux().GetResources().GetDevices() {
+		if !r.GetAllow() && r.GetType() == "c" && r.GetAccess() == "w" &&
+			r.GetMajor().GetValue() == dev.GetMajor() && r.GetMinor().GetValue() == dev.GetMinor() {
+			denied = true
+		}
+	}
+	if !denied {
+		t.Fatalf("no deny-write device cgroup rule for c %d:%d; rules are %v",
+			dev.GetMajor(), dev.GetMinor(), adj.GetLinux().GetResources().GetDevices())
+	}
+	if mode := dev.GetFileMode().GetValue(); mode != 0o444 {
+		t.Errorf("file mode %o, want 444", mode)
+	}
+	// The plugin's only resource rules are denials: a later allow would undo
+	// the deny.
+	for _, r := range adj.GetLinux().GetResources().GetDevices() {
+		if r.GetAllow() {
+			t.Errorf("an allow rule in the adjustment: %v", r)
+		}
+	}
+}
+
+// A device the plugin cannot stat is refused: a grant with device numbers
+// 0:0 would neither give the device nor carry the read-only rule.
+func TestCreatePtpUnreadableDeviceRefused(t *testing.T) {
+	p := testPlugin(t, "0,4")
+	p.cfg.Ptp = "auto"
+	p.cfg.DevRoot = fakeDevRoot(t)
+	p.cfg.HostPtp = []string{"/dev/ptp0"}
+	c := ctr("ctr-1", "1,5", nil, map[string]string{names.PtpPrefix + "app": "auto"})
+	if _, _, err := p.CreateContainer(context.Background(), pod(), c); err == nil {
+		t.Fatal("a PHC the plugin cannot stat must be refused")
+	}
+}
+
+// NRI below v0.10.0 (containerd < 2.2) drops a plugin's device cgroup rules
+// without an error, so the deny-write rule never reaches the container and
+// the PHC would stay writable: refuse the grant there, and when the runtime's
+// version is not known.
+func TestCreatePtpNeedsARuntimeThatAppliesDeviceRules(t *testing.T) {
+	for _, tc := range []struct {
+		nri     string
+		granted bool
+	}{
+		{"v0.8.0", false},
+		{"v0.9.1-0.20250219030224-e597e7849f24", false},
+		{"unknown", false},
+		{"", false},
+		{"v0.10.0", true},
+		{"v0.11.0", true},
+		{"v1.0.0", true},
+	} {
+		t.Run(tc.nri, func(t *testing.T) {
+			p := testPlugin(t, "0,4")
+			p.SetRuntimeNRIVersion(func() string { return tc.nri })
+			p.cfg.Ptp = "auto"
+			p.cfg.DevRoot = fakeDevRoot(t, "ptp0")
+			p.cfg.HostPtp = []string{"/dev/ptp0"}
+			c := ctr("ctr-1", "1,5", nil, map[string]string{names.PtpPrefix + "app": "auto"})
+			_, _, err := p.CreateContainer(context.Background(), pod(), c)
+			if tc.granted {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "containerd 2.2") {
+				t.Fatalf("err = %v, want a refusal naming containerd 2.2", err)
+			}
+			if got := p.m.Counter("refused/ptp-runtime"); got != 1 {
+				t.Errorf("refused/ptp-runtime = %d, want 1", got)
+			}
+		})
+	}
+	// Nothing told the plugin the version: refused, not assumed.
+	p := testPlugin(t, "0,4")
+	p.SetRuntimeNRIVersion(nil)
+	p.cfg.Ptp = "auto"
+	p.cfg.DevRoot = fakeDevRoot(t, "ptp0")
+	p.cfg.HostPtp = []string{"/dev/ptp0"}
+	c := ctr("ctr-1", "1,5", nil, map[string]string{names.PtpPrefix + "app": "auto"})
+	if _, _, err := p.CreateContainer(context.Background(), pod(), c); err == nil {
+		t.Fatal("a PHC was granted with no runtime version")
+	}
+}
+
 func TestCreateCpuqosDeviceGranted(t *testing.T) {
 	p := testPlugin(t, "0,4")
 	p.cfg.GOARCH = "amd64"
@@ -292,6 +437,8 @@ func TestCreateCpuqosDeviceGranted(t *testing.T) {
 
 func TestCreatePtpAddsNodeFactsMount(t *testing.T) {
 	p := testPlugin(t, "0,4")
+	p.cfg.Ptp = "auto"
+	p.cfg.DevRoot = fakeDevRoot(t, "ptp0")
 	p.cfg.HostPtp = []string{"/dev/ptp0"}
 	c := ctr("ctr-1", "1,5", nil, map[string]string{
 		names.PtpPrefix + "app": "auto",
@@ -508,11 +655,14 @@ func TestCreateAdjustmentUniqueKeys(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := testPlugin(t, "0,4")
 			p.cfg = grantConfig(t)
+			p.cfg.DevRoot = fakeDevRoot(t, "ptp0")
 			p.cfg.GOARCH = "amd64"
 			p.cfg.HostCpuDmaLatency = "/dev/cpu_dma_latency"
 			pd := pod()
 			pd.Annotations = tc.pod
 			c := ctr("ctr-1", "1,5", nil, tc.ctr)
+			// The RuntimeDefault policy the runtime sends; io-uring widens it.
+			c.Linux.SeccompPolicy = &api.LinuxSeccomp{DefaultAction: "SCMP_ACT_ERRNO"}
 			if tc.name == "all-grants" {
 				c = withHugepages(c, "2MB", 16*1024*1024)
 			}
@@ -637,5 +787,61 @@ func TestPartitionChildSystemd(t *testing.T) {
 		"cri-containerd-8145bb76deadbeef.scope/" + names.CpuPartitionChild
 	if got != want {
 		t.Errorf("partitionChild = %q, want %q", got, want)
+	}
+}
+
+// A create that a grant refuses never runs, so no Stop or Remove follows: it
+// must leave no shared-CPU reservation and count no grant.
+func TestRefusedGrantLeavesNoReservation(t *testing.T) {
+	p := testPlugin(t, "0,4")
+	p.SetRuntimeNRIVersion(func() string { return "v0.8.0" })
+	p.cfg.Ptp = "auto"
+	p.cfg.HostPtp = []string{"/dev/ptp0"}
+	p.cfg.NodeNumaNodes = []int{0}
+	for _, id := range []string{"ctr-1", "ctr-retry"} {
+		c := ctr(id, "1,5", nil, map[string]string{
+			names.MilliAnnotation:    "500",
+			names.NumaPrefix + "app": "0",
+			names.PtpPrefix + "app":  "auto",
+		})
+		if _, _, err := p.CreateContainer(context.Background(), pod(), c); err == nil {
+			t.Fatal("the PHC grant must be refused on this runtime")
+		}
+		if load, held := p.Table(); held != 0 || load[0] != 0 || load[4] != 0 {
+			t.Fatalf("after the refusal of %s: held %d, load %v, want nothing", id, held, load)
+		}
+	}
+	if got := p.m.Counter("grant/numa=0"); got != 0 {
+		t.Errorf("grant/numa=0 = %d, want 0: nothing was granted", got)
+	}
+	// The same grant on a container that is created is still counted.
+	c := ctr("ctr-2", "1,5", nil, map[string]string{names.NumaPrefix + "app": "0"})
+	if _, _, err := p.CreateContainer(context.Background(), pod(), c); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.m.Counter("grant/numa=0"); got != 1 {
+		t.Errorf("grant/numa=0 = %d, want 1", got)
+	}
+}
+
+// The node facts go with a PHC that is granted. Asking for none ("off" or "")
+// beside another grant adds no host mount, whatever the node's ptp field.
+func TestCreatePtpNotAskedForMountsNoNodeFacts(t *testing.T) {
+	for _, node := range []string{"off", "auto"} {
+		for _, ask := range []string{"off", ""} {
+			p := testPlugin(t, "0,4")
+			p.cfg.Ptp = node
+			p.cfg.HostPtp = []string{"/dev/ptp0"}
+			p.cfg.NodeNumaNodes = []int{0}
+			c := ctr("ctr-1", "1,5", nil, map[string]string{names.PtpPrefix + "app": ask, names.NumaPrefix + "app": "0"})
+			adj, _, err := p.CreateContainer(context.Background(), pod(), c)
+			if err != nil {
+				t.Fatalf("ptp %s, ask %q: %v", node, ask, err)
+			}
+			if len(adj.GetMounts()) != 0 || adjEnv(adj)[names.EnvNodeFacts] != "" {
+				t.Errorf("ptp %s, ask %q: mounts %v, %s=%q, want neither", node, ask,
+					adj.GetMounts(), names.EnvNodeFacts, adjEnv(adj)[names.EnvNodeFacts])
+			}
+		}
 	}
 }

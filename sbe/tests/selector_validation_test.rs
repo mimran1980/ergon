@@ -174,7 +174,10 @@ fn domain_type_field_path_typo_is_rejected() {
         "crate::Px",
     )));
     assert_eq!(selector, r#"FieldPath("NewOrder.prise")"#);
-    assert_eq!(reason, "matches no field in the schema");
+    assert_eq!(
+        reason,
+        "matches no field in the schema (did you mean `NewOrder.price`, `NewOrder.side`?)"
+    );
 }
 
 #[test]
@@ -192,7 +195,10 @@ fn group_field_reached_without_its_group_segment_is_rejected() {
         config().with_conversion(ConversionSelector::field_path("NewOrder.px")),
     ));
     assert_eq!(selector, r#"FieldPath("NewOrder.px")"#);
-    assert_eq!(reason, "matches no field in the schema");
+    assert_eq!(
+        reason,
+        "matches no field in the schema (did you mean `NewOrder.qty`?)"
+    );
 }
 
 #[test]
@@ -223,8 +229,34 @@ fn multi_schema_field_path_resolves_against_every_schema() -> Result<(), Generat
         config().with_conversion(ConversionSelector::field_path("Cancel.reasn")),
     ));
     assert_eq!(selector, r#"FieldPath("Cancel.reasn")"#);
-    assert_eq!(reason, "matches no field in the schema");
+    assert_eq!(
+        reason,
+        "matches no field in the schema (did you mean `Cancel.reason`?)"
+    );
     Ok(())
+}
+
+#[test]
+fn semantic_type_typo_suggests_it() {
+    let (selector, reason) = invalid_conversion(generate(
+        config().with_conversion(ConversionSelector::semantic_type("Qtyy")),
+    ));
+    assert_eq!(selector, r#"SemanticType("Qtyy")"#);
+    assert_eq!(
+        reason,
+        "matches no field in the schema (did you mean `Qty`?)"
+    );
+}
+
+#[test]
+fn extension_attr_typo_suggests_the_mark() {
+    let (_, reason) = invalid_conversion(generate_ext(
+        config().with_domain_type(ConversionSelector::extension_attr("pathmrk"), "crate::T"),
+    ));
+    assert_eq!(
+        reason,
+        "matches no field in the schema (did you mean `pathmark`?)"
+    );
 }
 
 // ── with_null_as_option: only named_type(<enum>) is applied ────────────
@@ -452,6 +484,7 @@ fn extension_attr_value_filters_by_value() -> Result<(), GenerateError> {
         selector,
         r#"ExtensionAttr { local_name: "mark", value: Some("wrong") }"#
     );
+    // The mark exists, so no name is suggested: only its value is wrong.
     assert_eq!(reason, "matches no field in the schema");
     // …and the value the mark carries matches and generates.
     generate_ext(config().with_domain_type(

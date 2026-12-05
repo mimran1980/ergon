@@ -677,6 +677,64 @@ pub const fn has_status(tab: Tab) -> bool {
     !tab.is_messages()
 }
 
+/// The role of each char of a decoded message, as the Messages tab colours it.
+///
+/// Used for its list line and preview lines: a field name is an id, a string or an
+/// enum is [`Role::Ok`], what a value means (`-> 2025-12-01 ... (ns,
+/// schema)`) is a header, `null` and `absent` are dim, and numbers and the
+/// rest are plain.
+#[must_use]
+pub fn decoded_roles(text: &str) -> Vec<Role> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut roles = vec![Role::Plain; n];
+    let at = |i: usize| chars.get(i).copied();
+    // The last char that was not a space: a bare word after `:` or `|` is a
+    // value.
+    let mut after = ' ';
+    let mut i = 0;
+    while i < n {
+        let c = chars[i];
+        let start = i;
+        if c == '"' {
+            i += 1;
+            while i < n && chars[i] != '"' {
+                i += if chars[i] == '\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(n);
+            roles[start..i].fill(Role::Ok);
+        } else if c == '-' && at(i + 1) == Some('>') {
+            // The meaning runs to the end of its `(unit, how)`.
+            i = chars[i..]
+                .iter()
+                .position(|&c| c == ')')
+                .map_or(n, |p| i + p + 1);
+            roles[start..i].fill(Role::Header);
+        } else if c.is_alphabetic() || c == '_' {
+            while i < n && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let role = if at(i) == Some(':') {
+                Role::Id
+            } else if !matches!(after, ':' | '|') {
+                Role::Plain
+            } else if matches!(word.as_str(), "null" | "absent") {
+                Role::Dim
+            } else {
+                Role::Ok
+            };
+            roles[start..i].fill(role);
+        } else {
+            i += 1;
+        }
+        if let Some(&last) = chars[start..i].iter().rev().find(|c| !c.is_whitespace()) {
+            after = last;
+        }
+    }
+    roles
+}
+
 /// What a row looks like: its icon and role, and whether the whole row takes
 /// the role (a warning or an error) or only the icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

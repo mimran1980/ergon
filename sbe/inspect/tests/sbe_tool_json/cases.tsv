@@ -1,0 +1,16 @@
+# T2: ergo-sbe-inspect's `json` fields against sbe-tool's JsonPrinter.
+# name<TAB>schema<TAB>message bytes (paths from the repository root).
+# The two car_example_*.sbe files were written by sbe-tool's own Java sample;
+# constants.sbe and chars.sbe were written by hand; the other inputs are
+# written by tests/sbe_tool_json.rs from ergo-sbe's generated encoders
+# (ERGO_INSPECT_BLESS=1). The .json files beside this one
+# are JsonPrinter's output: scripts/regenerate-sbe-inspect-json-reference.sh.
+example-baseline	sbe/tests/fixtures/schemas/example-schema.xml	sbe/tests/fixtures/car_example_baseline_data.sbe
+example-extension	sbe/tests/fixtures/schemas/example-extension-schema.xml	sbe/tests/fixtures/car_example_extension_data.sbe
+example-baseline-as-extension	sbe/tests/fixtures/schemas/example-extension-schema.xml	sbe/tests/fixtures/car_example_baseline_data.sbe
+car	sbe/tests/fixtures/schemas/car.xml	sbe/inspect/tests/sbe_tool_json/car.sbe
+session-event	cluster/schemas/aeron-cluster-codecs.xml	sbe/inspect/tests/sbe_tool_json/session-event.sbe
+l2-book	samples/exchange-example/schemas/normalized-app.xml	sbe/inspect/tests/sbe_tool_json/l2-book.sbe
+app-message	samples/exchange-example/schemas/normalized-app.xml	sbe/inspect/tests/sbe_tool_json/app-message.sbe
+constants	sbe/inspect/tests/sbe_tool_json/constants.xml	sbe/inspect/tests/sbe_tool_json/constants.sbe
+chars	sbe/inspect/tests/sbe_tool_json/chars.xml	sbe/inspect/tests/sbe_tool_json/chars.sbe

@@ -18,6 +18,24 @@ use crate::tap::{Batch, Captured};
 /// Messages the ring keeps; older ones drop off (counted).
 pub const RING: usize = 5000;
 
+/// The most text one copy puts on the clipboard, in bytes. In base64 it
+/// stays under the 75 KB that terminals and multiplexers commonly accept in
+/// one OSC 52 sequence.
+pub const COPY_LIMIT: usize = 55_000;
+
+/// As many whole `lines` as fit [`COPY_LIMIT`], joined, and how many.
+pub(crate) fn clipboard(lines: &[String]) -> (String, usize) {
+    let mut size = 0;
+    let fit = lines
+        .iter()
+        .take_while(|line| {
+            size += line.len() + 1;
+            size <= COPY_LIMIT + 1
+        })
+        .count();
+    (lines[..fit].join("\n"), fit)
+}
+
 /// The Messages tab's columns.
 pub const COLUMNS: [&str; 6] = [
     "position",
@@ -73,6 +91,17 @@ fn read<'a>(catalogue: &Catalogue, bytes: &'a [u8]) -> Reading<'a> {
         .inspect(bytes)
 }
 
+/// A reading's match class and message name.
+fn classify(r: &Reading<'_>) -> (&'static str, String) {
+    match r {
+        Reading::Message(msg) => (msg.class.as_str(), msg.name.clone()),
+        Reading::Text(_) => ("Text", "?".to_owned()),
+        Reading::Padding(_) => ("Padding", "?".to_owned()),
+        Reading::Ambiguous(_) => ("Ambiguous", "?".to_owned()),
+        Reading::Framed(_) | Reading::Unknown(_) => ("Unknown", "?".to_owned()),
+    }
+}
+
 /// Decode `m`, read at `seen_ms`, with `catalogue` (none: shown as bytes).
 ///
 /// The values stay as they are: nothing is interpreted.
@@ -97,13 +126,7 @@ pub fn decode_with(
         || ("Unknown", "?".to_owned(), hex(&m.bytes), BTreeMap::new()),
         |c| {
             let r = read(c, &m.bytes);
-            let (class, name) = match &r {
-                Reading::Message(msg) => (msg.class.as_str(), msg.name.clone()),
-                Reading::Text(_) => ("Text", "?".to_owned()),
-                Reading::Padding(_) => ("Padding", "?".to_owned()),
-                Reading::Ambiguous(_) => ("Ambiguous", "?".to_owned()),
-                Reading::Framed(_) | Reading::Unknown(_) => ("Unknown", "?".to_owned()),
-            };
+            let (class, name) = classify(&r);
             let meanings = match (&r, interpreter) {
                 (Reading::Message(msg), Some(interpreter)) => interpreter.interpret(msg),
                 _ => BTreeMap::new(),
@@ -288,7 +311,7 @@ pub struct Messages {
     pub failure: Option<String>,
     /// Messages read since the tap opened.
     pub total: u64,
-    /// Stream bytes skipped (cleaned before they were read).
+    /// Stream bytes skipped (see [`Batch::skipped`]).
     pub skipped: u64,
     /// Fragmented messages cut by a skip.
     pub broken: u64,
@@ -376,29 +399,40 @@ impl Messages {
         }
         let n = batch.messages.len();
         self.total += u64::try_from(n).unwrap_or(u64::MAX);
-        // Every message is decoded for its type count (C6); only the newest
-        // RING stay in the list.
+        // Every message is counted by type (C6); only the newest RING stay in
+        // the list, so the older ones are read for their name alone: nothing
+        // of them is interpreted or rendered.
         let older = n.saturating_sub(RING);
         for (i, m) in batch.messages.into_iter().enumerate() {
+            if i < older {
+                let name = self
+                    .catalogue
+                    .as_deref()
+                    .map_or_else(|| "?".to_owned(), |c| classify(&read(c, &m.bytes)).1);
+                self.count(name, m.bytes.len());
+                self.dropped += 1;
+                continue;
+            }
             let d = decode_with(
                 self.catalogue.as_deref(),
                 self.interpreter.as_deref(),
                 m,
                 seen_ms,
             );
-            let k = self.kinds.entry(d.name.clone()).or_default();
-            k.count += 1;
-            k.bytes += u64::try_from(d.bytes.len()).unwrap_or(0);
-            if i < older {
-                self.dropped += 1;
-                continue;
-            }
+            self.count(d.name.clone(), d.bytes.len());
             if self.ring.len() == RING {
                 self.ring.pop_front();
                 self.dropped += 1;
             }
             self.ring.push_back(d);
         }
+    }
+
+    /// Count one message of type `name`.
+    fn count(&mut self, name: String, bytes: usize) {
+        let k = self.kinds.entry(name).or_default();
+        k.count += 1;
+        k.bytes += u64::try_from(bytes).unwrap_or(0);
     }
 
     /// Work out each type's rate since the last call, at `now_ms` (once per read).

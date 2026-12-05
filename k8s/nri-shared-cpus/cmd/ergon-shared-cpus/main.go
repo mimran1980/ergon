@@ -151,6 +151,9 @@ func run(configPath, nodeName string, nodes func(context.Context, string) (map[s
 	p.SetHostContract(func(shared, exclusive cpuset.Set) error {
 		return config.CheckContract(sources, shared, exclusive)
 	})
+	p.SetReservedCheck(func(shared cpuset.Set) error {
+		return config.CheckReservedSet(sources, shared)
+	})
 	if err := config.CheckContract(sources, cfg.Shared, cpuset.Set{}); err != nil {
 		log.Warn("node contract", "error", err.Error())
 		m.SetContractOK(false)
@@ -221,6 +224,7 @@ func runNRI(ctx context.Context, cfg *config.Config, p *nriplugin.Plugin, dp, bu
 		return fmt.Errorf("nri stub: %w", err)
 	}
 	p.SetResender(s.UpdateContainers)
+	p.SetRuntimeNRIVersion(s.RuntimeNRIVersion)
 
 	for {
 		if err := ctx.Err(); err != nil {

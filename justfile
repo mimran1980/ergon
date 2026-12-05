@@ -113,9 +113,9 @@ preflight:
     # crates, so fetch every target's crates first (r-efi et al.).
     cargo fetch --locked
     # The rest are independent (own mktemp directories; cargo's lock orders the
-    # ones that build; the two sbe-tool checks share one Gradle project, and
+    # ones that build; the sbe-tool checks share one Gradle project, and
     # test-generated-public-api.sh plants a change in api/generated/car_lean.txt
-    # that check-generated-public-api.sh reads, so each pair stays in one
+    # that check-generated-public-api.sh reads, so each group stays in one
     # command), so they run at the same time. Each runs to the end, its
     # output is printed whole, and any failure fails the recipe.
     @echo "=== policy self-tests, repository + docs, generated artifacts, config ==="
@@ -155,7 +155,7 @@ preflight:
         'bash scripts/tests/test-generated-public-api.sh && ./scripts/check-generated-public-api.sh' \
         'bash scripts/check-packaged-cluster-features.sh --list' \
         './scripts/regenerate-golden.sh --check' \
-        './scripts/regenerate-sbe-tool-reference.sh --check && ./scripts/regenerate-sbe-benchmark-reference.sh --check' \
+        './scripts/regenerate-sbe-tool-reference.sh --check && ./scripts/regenerate-sbe-benchmark-reference.sh --check && bash scripts/tests/test-sbe-inspect-json-reference.sh && ./scripts/regenerate-sbe-inspect-json-reference.sh --check' \
         './scripts/regenerate-codegen-matrix-fixture.py --check' \
         './scripts/check-mutation-config.sh' \
         './scripts/check-stale-deny-ignores.sh' \
@@ -432,6 +432,7 @@ test: policy
     @echo "=== 3/7 unit + integration tests ==="
     ./scripts/regenerate-golden.sh --check
     ./scripts/regenerate-sbe-tool-reference.sh --check
+    ./scripts/regenerate-sbe-inspect-json-reference.sh --check
     ./scripts/regenerate-codegen-matrix-fixture.py --check
     cargo check --manifest-path sbe/fuzz/Cargo.toml --bins
     cargo test --manifest-path sbe/miri-fixtures/Cargo.toml
@@ -498,6 +499,8 @@ test-all: policy test
 # Rebuild every pinned official sbe-tool reference in a temporary directory.
 check-sbe-references:
     ./scripts/regenerate-sbe-tool-reference.sh --check
+    bash scripts/tests/test-sbe-inspect-json-reference.sh
+    ./scripts/regenerate-sbe-inspect-json-reference.sh --check
 
 # Regenerate the checked-in generated-code golden through a non-test command.
 update-golden:

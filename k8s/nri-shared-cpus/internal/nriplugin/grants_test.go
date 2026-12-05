@@ -244,6 +244,56 @@ func TestResolveGrantsPtpMissing(t *testing.T) {
 	}
 }
 
+// The node's ptp field gates the pod's annotation: off refuses any device,
+// a path allows only that device, auto allows any the node has.
+func TestResolveGrantsPtpFollowsTheNodeConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, node, ask string
+		host            []string
+		want            string
+		refused         bool
+	}{
+		{name: "off refuses auto", node: "off", ask: "auto", host: []string{"/dev/ptp0"}, refused: true},
+		{name: "off refuses a path", node: "off", ask: "/dev/ptp0", host: []string{"/dev/ptp0"}, refused: true},
+		{name: "off with ask off grants nothing", node: "off", ask: "off", host: []string{"/dev/ptp0"}},
+		{name: "off with an empty ask grants nothing", node: "off", ask: "", host: []string{"/dev/ptp0"}},
+		{name: "auto grants the first", node: "auto", ask: "auto", host: []string{"/dev/ptp0", "/dev/ptp1"}, want: "/dev/ptp0"},
+		{name: "auto grants a named one", node: "auto", ask: "/dev/ptp1", host: []string{"/dev/ptp0", "/dev/ptp1"}, want: "/dev/ptp1"},
+		{name: "a path resolves auto to itself", node: "/dev/ptp1", ask: "auto", host: []string{"/dev/ptp0", "/dev/ptp1"}, want: "/dev/ptp1"},
+		{name: "a path grants itself", node: "/dev/ptp1", ask: "/dev/ptp1", host: []string{"/dev/ptp0", "/dev/ptp1"}, want: "/dev/ptp1"},
+		{name: "a path refuses another device", node: "/dev/ptp1", ask: "/dev/ptp0", host: []string{"/dev/ptp0", "/dev/ptp1"}, refused: true},
+		{name: "a path the node lacks is refused", node: "/dev/ptp3", ask: "auto", host: []string{"/dev/ptp0"}, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := grantConfig(t)
+			cfg.Ptp = tc.node
+			cfg.HostPtp = tc.host
+			r := baseRequest()
+			r.PodAnnotations = map[string]string{names.PtpPrefix + r.Container: tc.ask}
+			g, err := resolveGrants(cfg, &r)
+			if tc.refused {
+				if err == nil {
+					t.Fatalf("want a refusal, got %+v", g)
+				}
+				if tc.node == "off" && !strings.Contains(err.Error(), "ptp: off") {
+					t.Errorf("refusal %q must name the node's ptp: off", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := ""
+			if g != nil {
+				got = g.PtpDevice
+			}
+			if got != tc.want {
+				t.Errorf("ptp %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveGrantsNothing(t *testing.T) {
 	cfg := grantConfig(t)
 	r := baseRequest()

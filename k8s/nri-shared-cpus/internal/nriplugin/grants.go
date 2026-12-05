@@ -67,14 +67,16 @@ func resolveGrants(cfg *config.Config, r *Request) (*Grants, error) {
 
 	ptpAsk, hasPtp := lookup(r, names.PtpPrefix+r.Container)
 	if hasPtp {
-		dev, err := latency.PickPtp(cfg.HostPtp, ptpAsk)
+		dev, err := pickPtp(cfg, ptpAsk)
 		if err != nil {
 			return nil, err
 		}
 		g.PtpDevice = dev
 		// The node facts travel with the PHC: the app reads the NIC's node
-		// and the PHC name from one file.
-		g.NodeFacts = names.NodeFactsMountPoint
+		// and the PHC name from one file. No PHC, no host mount.
+		if dev != "" {
+			g.NodeFacts = names.NodeFactsMountPoint
+		}
 	}
 
 	// Item 1: a sized hugetlbfs mount for AERON_DIR. The size is the
@@ -126,6 +128,34 @@ func resolveGrants(cfg *config.Config, r *Request) (*Grants, error) {
 		return nil, nil
 	}
 	return g, nil
+}
+
+// pickPtp applies the node's ptp field before the pod's annotation: "off"
+// refuses any device, a /dev/ptp* path allows only that device, "auto"
+// allows any PHC the node has. A pod asking for "off" (or nothing) gets none.
+func pickPtp(cfg *config.Config, ask string) (string, error) {
+	allowed := cfg.HostPtp
+	switch cfg.Ptp {
+	case "auto":
+	case "off", "":
+		if s := strings.TrimSpace(ask); s != "" && s != "off" {
+			return "", refuse(0, "ptp-off",
+				"ptp.ergon.io: %q is asked for but this node has ptp: off", s)
+		}
+		return "", nil
+	default:
+		if s := strings.TrimSpace(ask); s != "auto" && s != "off" && s != "" && s != cfg.Ptp {
+			return "", refuse(0, "ptp-other",
+				"ptp.ergon.io: %q is asked for but this node allows only ptp: %s", s, cfg.Ptp)
+		}
+		allowed = nil
+		for _, d := range cfg.HostPtp {
+			if d == cfg.Ptp {
+				allowed = []string{d}
+			}
+		}
+	}
+	return latency.PickPtp(allowed, ask)
 }
 
 // lookup finds an annotation on the container first (a pod author cannot set

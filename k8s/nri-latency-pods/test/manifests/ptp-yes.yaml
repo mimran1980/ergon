@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Item 5, PHC granted: ptp.ergon.io: "auto". The plugin hands the pod the
-# node's /dev/ptp* read-only (NRI AddDevice) and bind-mounts the node facts
+# node's /dev/ptp* read-only (NRI AddDevice, then a device cgroup rule that
+# denies write) and bind-mounts the node facts
 # file so the app can read the NIC's node and PHC name
 # without a PSS-forbidden hostPath. Env: ERGON_PTP_DEVICE, ERGON_NODE_FACTS.
 # The app must not run a PTP daemon: a pod that steps the NIC clock affects

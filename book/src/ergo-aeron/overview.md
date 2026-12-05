@@ -95,13 +95,16 @@ Every action has a vim key and a plain key:
 
 {{#include ../../../aeron-tools/tests/book/keys.md}}
 
-`/` opens the filter: the typed characters must appear in a row in order
-(`bytrec` finds `Bytes received`); a query with no capital ignores case. The
-list keeps its order, and the matched characters are highlighted. Enter keeps
-the filter, Esc drops it.
+`/` opens the filter: a regular expression over the whole row (`bytes rec`
+or `bytes.*received` finds `Bytes received`); a query with no capital
+ignores case. A pattern that is not one yet, half typed, is matched as
+written, and the filter line says so. The list keeps its order, and the
+matched text is highlighted. Enter keeps the filter, Esc drops it.
 
 The mouse does the same: click a tab, a row or a column header (again to
-reverse, a third time to unsort), and the wheel scrolls. The selection stays
+reverse, a third time to unsort), and the wheel scrolls. `M` turns mouse
+capture off so the terminal can select text ([Copy and
+select](cli.md#copy-and-select)). The selection stays
 on the same counter or stream while the values change and the rows move.
 
 Space pauses the tables; the health line stays live. `m` marks: the `since

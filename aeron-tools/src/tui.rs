@@ -1,7 +1,7 @@
 //! The terminal UI: turns terminal events into the core's keys and actions,
 //! and draws [`Screen`]. No selection, filter or sort logic lives here.
 
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,10 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::archive::replay::{REPLAY_TAIL, ReplayFrom, Wanted};
 use crate::history::{Entry, History, Kind};
 use crate::keys::{KEYS, Key};
-use crate::monitor::{Action, Monitor, Preview, Screen};
+use crate::monitor::{Action, MATCH_LIMIT, Monitor, Preview, Screen};
 use crate::snapshot::{now_ms, read};
-use crate::style::{Icon, Look, Role, cell_role, row_look, verdict_look};
-use crate::tables::{TABS, Tab, clean};
+use crate::style::{Icon, Look, Role, cell_role, decoded_roles, row_look, verdict_look};
+use crate::tables::{TABS, Tab, clean, columns, printable};
 use crate::tap::{Feed, Start, Tap};
 use crate::writer::{InFlight, View};
 
@@ -41,6 +41,10 @@ pub struct Regions {
     pub list: (u16, u16),
     /// Help covers the screen: clicks select nothing.
     pub modal: bool,
+    /// Lines of help the popup could not show at once.
+    pub help_max: usize,
+    /// Mouse capture is off: an event still buffered does nothing.
+    pub mouse_off: bool,
 }
 
 const fn inside(x: u16, (from, to): (u16, u16)) -> bool {
@@ -52,6 +56,9 @@ impl Regions {
     /// row on screen; [`Monitor::apply`] adds the scroll offset.
     #[must_use]
     pub fn mouse(&self, m: MouseEvent) -> Option<Action> {
+        if self.mouse_off {
+            return None;
+        }
         match m.kind {
             MouseEventKind::ScrollUp => Some(Action::Up),
             MouseEventKind::ScrollDown => Some(Action::Down),
@@ -113,18 +120,61 @@ pub fn key(e: &KeyEvent) -> Option<Key> {
     })
 }
 
-/// One cell: its characters in `base`, the filter's matches in bold yellow.
-fn cell(text: &str, hits: Option<&Vec<usize>>, base: Style) -> Line<'static> {
+/// Chars past what is drawn that are still read, so a field name the edge
+/// cuts keeps its colour.
+const EDGE: usize = 64;
+
+/// The chars of `text` that fill `room` columns, as printed, each with its
+/// index in `text`. Zero-width ones are left out: they are never drawn, and
+/// they take no room from what follows them.
+fn drawn(text: &str, room: usize) -> Vec<(usize, char)> {
+    let mut used = 0;
+    // The list drops a halfwidth voiced mark, which the pane gives a column:
+    // `room` of them cost nothing, so kana still reaches a list cell's edge.
+    let mut free = room;
+    text.chars()
+        .map(printable)
+        .enumerate()
+        .filter(|&(_, c)| columns(c) > 0)
+        .take_while(|&(_, c)| {
+            let fits = used < room;
+            if matches!(c, '\u{ff9e}' | '\u{ff9f}') && free > 0 {
+                free -= 1;
+            } else {
+                used += columns(c);
+            }
+            fits
+        })
+        .collect()
+}
+
+/// One cell: its characters in `base`, each char's role over it when the
+/// cell is a decoded message (`look` set), the filter's matches in bold
+/// yellow. Only what `width` columns can show is read.
+fn cell(
+    text: &str,
+    hits: Option<&Vec<usize>>,
+    base: Style,
+    look: Option<Look>,
+    width: u16,
+) -> Line<'static> {
     let hit = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let shown = drawn(text, usize::from(width) + EDGE);
+    let text: String = shown.iter().map(|&(_, c)| c).collect();
+    let roles = look.map(|_| decoded_roles(&text)).unwrap_or_default();
     Line::from(
-        clean(text)
-            .chars()
+        shown
+            .into_iter()
             .enumerate()
-            .map(|(i, c)| {
-                let style = if hits.is_some_and(|h| h.contains(&i)) {
+            .map(|(at, (i, c))| {
+                // The positions are in order.
+                let style = if hits.is_some_and(|h| h.binary_search(&i).is_ok()) {
                     hit
                 } else {
-                    base
+                    match (look, roles.get(at)) {
+                        (Some(look), Some(&role)) => base.patch(look.style(role)),
+                        _ => base,
+                    }
                 };
                 Span::styled(c.to_string(), style)
             })
@@ -147,7 +197,7 @@ fn widths(screen: &Screen, total: u16) -> Vec<u16> {
                 .rows
                 .iter()
                 .filter_map(|r| r.get(i))
-                .map(|s| s.chars().count())
+                .map(|s| s.chars().take(60).count())
                 .chain([c.chars().count() + 2])
                 .max()
                 .unwrap_or(0);
@@ -168,52 +218,93 @@ fn widths(screen: &Screen, total: u16) -> Vec<u16> {
     w
 }
 
-/// The preview pane: the message's lines from its scroll offset, every
-/// match marked and the current one reversed.
-fn preview(frame: &mut Frame<'_>, area: Rect, p: &Preview) {
+/// The preview's lines that can be on an `area` this big, from its scroll
+/// offset: every match marked and the current one reversed, each char in its
+/// role.
+fn preview_text(p: &Preview, area: Rect, look: Look, zoomed: bool) -> Vec<Line<'static>> {
     let hit = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    let current = p.current.and_then(|i| p.matches.get(i)).copied();
-    let lines: Vec<Line<'_>> = p
-        .lines
+    let width = usize::from(area.width);
+    // Wrapped, the lines share the pane's columns; else each is cut at its
+    // edge. `area` holds the border and title too, which is more than the
+    // blanks a wrap drops.
+    let mut room = width * usize::from(area.height);
+    p.lines
         .iter()
         .enumerate()
         .skip(p.scroll)
-        .map(|(n, text)| {
-            let marks: Vec<_> = p.matches.iter().filter(|m| m.0 == n).collect();
-            Line::from(
-                text.chars()
+        // Only what can be on screen: each line takes a row at least.
+        .take(usize::from(area.height))
+        .map_while(|(n, text)| {
+            if room == 0 {
+                return None;
+            }
+            let shown = drawn(text, if zoomed { room } else { width } + EDGE);
+            if zoomed {
+                let used: usize = shown.iter().map(|&(_, c)| columns(c)).sum();
+                room = room.saturating_sub(used.max(width));
+            }
+            // This line's matches are in order, from `next` on.
+            let mut next = p.matches.partition_point(|m| m.0 < n);
+            let text: String = shown.iter().map(|&(_, c)| c).collect();
+            let roles = decoded_roles(&text);
+            Some(Line::from(
+                shown
+                    .into_iter()
                     .enumerate()
-                    .map(|(i, c)| {
-                        let inside = |m: &(usize, usize, usize)| i >= m.1 && i < m.2;
-                        let style = if current.is_some_and(|m| inside(&m)) {
-                            hit.add_modifier(Modifier::REVERSED)
-                        } else if marks.iter().any(|m| inside(m)) {
-                            hit
+                    .map(|(at, (i, c))| {
+                        while p.matches.get(next).is_some_and(|m| m.0 == n && m.2 <= i) {
+                            next += 1;
+                        }
+                        let style = if p.matches.get(next).is_some_and(|m| m.0 == n && m.1 <= i) {
+                            if p.current == Some(next) {
+                                hit.add_modifier(Modifier::REVERSED)
+                            } else {
+                                hit
+                            }
                         } else {
-                            Style::new()
+                            roles
+                                .get(at)
+                                .map_or_else(Style::new, |&role| look.style(role))
                         };
                         Span::styled(c.to_string(), style)
                     })
                     .collect::<Vec<_>>(),
-            )
+            ))
         })
-        .collect();
+        .collect()
+}
+
+/// The preview pane. Full screen (`zoomed`), long lines wrap.
+fn preview(frame: &mut Frame<'_>, area: Rect, p: &Preview, look: Look, zoomed: bool) {
+    let lines = preview_text(p, area, look, zoomed);
     let title = match (&p.error, p.current) {
         (Some(e), _) => format!(" preview: not a pattern: {e} "),
-        (None, Some(i)) => format!(" preview: match {} of {} (n, N) ", i + 1, p.matches.len()),
+        (None, Some(i)) => {
+            let found = p.matches.len();
+            // The search stops at its limit: there may be more.
+            let more = if found >= MATCH_LIMIT { "+" } else { "" };
+            format!(" preview: match {} of {found}{more} (n, N) ", i + 1)
+        }
         (None, None) if !p.query.is_empty() => " preview: no match ".into(),
-        (None, None) => " preview (/ searches, Esc closes) ".into(),
+        (None, None) if zoomed => {
+            " preview (/ searches, y copies, z or Esc: back to the list) ".into()
+        }
+        (None, None) => " preview (/ searches, z full screen, y copies, Esc closes) ".into(),
     };
-    frame.render_widget(
-        Paragraph::new(lines).block(Block::new().borders(Borders::LEFT).title(clean(&title))),
-        area,
-    );
+    let pane =
+        Paragraph::new(lines).block(Block::new().borders(Borders::LEFT).title(clean(&title)));
+    let pane = if zoomed {
+        pane.wrap(Wrap { trim: false })
+    } else {
+        pane
+    };
+    frame.render_widget(pane, area);
 }
 
 /// The pane right of the list: the row's detail, or a message's preview.
 fn side(frame: &mut Frame<'_>, area: Rect, screen: &Screen, look: Look) {
     if let Some(p) = &screen.preview {
-        preview(frame, area, p);
+        preview(frame, area, p, look, false);
     } else if let Some(pairs) = &screen.detail {
         let text: Vec<Line<'_>> = pairs
             .iter()
@@ -315,7 +406,8 @@ fn list_rows(
     look: Look,
     visible: u16,
     icons: bool,
-) -> (Vec<Row<'_>>, Vec<Line<'static>>) {
+    widths: &[u16],
+) -> (Vec<Row<'static>>, Vec<Line<'static>>) {
     let selected = look.style(Role::Selected);
     let mut gutter = vec![Line::from("")];
     let rows = screen
@@ -332,10 +424,13 @@ fn list_rows(
                 .and_then(|t| row_look(t, &screen.table.columns, row));
             let r = Row::new(row.iter().enumerate().map(|(c, t)| {
                 let name = screen.table.columns.get(c).copied().unwrap_or("");
+                let decoded = screen.tab.is_some_and(Tab::is_messages) && name == "decoded";
                 cell(
                     t,
                     hits.and_then(|h| h.get(c)),
                     look.style(cell_role(name, looked)),
+                    decoded.then_some(look),
+                    widths.get(c).copied().unwrap_or(0),
                 )
             }));
             if let (Some(set), true) = (look.icons, icons) {
@@ -373,6 +468,23 @@ pub fn draw_with(frame: &mut Frame<'_>, screen: &Screen, look: &Look) -> Regions
     if messages {
         frame.render_widget(Paragraph::new(clean(&screen.messages)), status);
     }
+    if screen.zoomed
+        && let Some(p) = &screen.preview
+    {
+        // The open preview on the whole body; the list is not drawn.
+        preview(frame, body, p, *look, true);
+        let (modal, help_max) = overlays(frame, screen, *look, area, body);
+        return Regions {
+            tabs: (tabs.y, ranges),
+            tab_ids: drawn_tabs(screen),
+            header: (body.y, Vec::new()),
+            body: (body.y, body.height),
+            list: (body.x, body.x),
+            modal,
+            help_max,
+            mouse_off: !screen.mouse,
+        };
+    }
     let (list, detail) = if screen.detail.is_some() || screen.preview.is_some() {
         let [l, d] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
             .areas(body);
@@ -395,7 +507,7 @@ pub fn draw_with(frame: &mut Frame<'_>, screen: &Screen, look: &Look) -> Regions
     });
     let header_ranges = column_ranges(grid.x, &w);
     let rows_visible = list.height.saturating_sub(1);
-    let (rows, icons) = list_rows(screen, *look, rows_visible, gutter > 0);
+    let (rows, icons) = list_rows(screen, *look, rows_visible, gutter > 0, &w);
     if gutter > 0 {
         frame.render_widget(
             Paragraph::new(icons),
@@ -426,9 +538,34 @@ pub fn draw_with(frame: &mut Frame<'_>, screen: &Screen, look: &Look) -> Regions
             bottom,
         );
     }
-    if screen.help {
-        help(frame, area);
+    let (modal, help_max) = overlays(frame, screen, *look, area, body);
+    Regions {
+        tabs: (tabs.y, ranges),
+        tab_ids: drawn_tabs(screen),
+        header: (list.y, header_ranges),
+        body: (list.y + 1, rows_visible),
+        list: (list.x, list.x.saturating_add(list.width)),
+        modal,
+        help_max,
+        mouse_off: !screen.mouse,
     }
+}
+
+/// What covers the list or the preview: the help, the history picker, the
+/// writer. Returns whether one takes the clicks, and the help lines that do
+/// not fit.
+fn overlays(
+    frame: &mut Frame<'_>,
+    screen: &Screen,
+    look: Look,
+    area: Rect,
+    body: Rect,
+) -> (bool, usize) {
+    let help_max = if screen.help {
+        help(frame, area, screen.help_scroll)
+    } else {
+        0
+    };
     if let Some(p) = &screen.picker {
         picker(frame, area, p);
     }
@@ -440,21 +577,15 @@ pub fn draw_with(frame: &mut Frame<'_>, screen: &Screen, look: &Look) -> Regions
             area.width,
             area.bottom().saturating_sub(body.y),
         );
-        crate::tui_writer::draw(frame, below, view, *look);
+        crate::tui_writer::draw(frame, below, view, look);
     }
-    Regions {
-        tabs: (tabs.y, ranges),
-        tab_ids: drawn_tabs(screen),
-        header: (list.y, header_ranges),
-        body: (list.y + 1, rows_visible),
-        list: (list.x, list.x.saturating_add(list.width)),
-        modal: screen.help
-            || screen.picker.is_some()
-            || matches!(
-                screen.writer,
-                Some(View::Menu { .. } | View::Confirm { .. })
-            ),
-    }
+    let modal = screen.help
+        || screen.picker.is_some()
+        || matches!(
+            screen.writer,
+            Some(View::Menu { .. } | View::Confirm { .. })
+        );
+    (modal, help_max)
 }
 
 /// The history picker (spec 8.8): the filter, then one line per entry, the
@@ -473,7 +604,8 @@ fn picker(frame: &mut Frame<'_>, area: Rect, p: &crate::monitor::Picker) {
             if c > 0 {
                 spans.push(Span::raw("  "));
             }
-            spans.extend(cell(text, hits.and_then(|h| h.get(c)), Style::new()).spans);
+            let hits = hits.and_then(|h| h.get(c));
+            spans.extend(cell(text, hits, Style::new(), None, area.width).spans);
         }
         let line = Line::from(spans);
         lines.push(if i == p.selected {
@@ -501,6 +633,15 @@ fn picker(frame: &mut Frame<'_>, area: Rect, p: &crate::monitor::Picker) {
         ),
         popup,
     );
+}
+
+/// What the filter line adds when the filter is not a regular expression.
+const fn literal_note(screen: &Screen) -> &'static str {
+    if screen.filter_literal {
+        "   (not a pattern: matched as written)"
+    } else {
+        ""
+    }
 }
 
 /// The status, health, tab and filter lines; returns each tab's column range.
@@ -537,6 +678,12 @@ fn bars(
     if screen.paused {
         head.push(Span::styled(
             mark(Icon::Paused, "[PAUSED]"),
+            look.style(Role::Warn),
+        ));
+    }
+    if !screen.mouse {
+        head.push(Span::styled(
+            "  [MOUSE OFF: select text; M turns it on]",
             look.style(Role::Warn),
         ));
     }
@@ -582,7 +729,15 @@ fn bars(
         spans.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs);
-    let (filter_text, filter_style) = match (&screen.preview, screen.editing) {
+    let (filter_text, filter_style) = filter_line(screen, look);
+    frame.render_widget(Paragraph::new(filter_text).style(filter_style), filter);
+    ranges
+}
+
+/// The filter line's text and style: the prompt, the filter being typed or
+/// kept, or the key hints.
+fn filter_line(screen: &Screen, look: Look) -> (String, Style) {
+    match (&screen.preview, screen.editing) {
         _ if screen.prompt.is_some() => (
             format!(
                 "control channel: {}_   (Enter connects, Esc cancels)",
@@ -591,18 +746,23 @@ fn bars(
             Style::new(),
         ),
         (Some(p), true) => (format!("preview /{}_", clean(&p.query)), Style::new()),
-        (None, true) => (format!("/{}_", clean(&screen.filter)), Style::new()),
+        (None, true) => (
+            format!("/{}_{}", clean(&screen.filter), literal_note(screen)),
+            Style::new(),
+        ),
         _ if screen.filter.is_empty() => (
             "? help   / filter   Space pause   m mark   s sort   q quit".into(),
             look.style(Role::Dim),
         ),
         _ => (
-            format!("/{}   (Esc clears)", clean(&screen.filter)),
+            format!(
+                "/{}   (Esc clears){}",
+                clean(&screen.filter),
+                literal_note(screen)
+            ),
             Style::new(),
         ),
-    };
-    frame.render_widget(Paragraph::new(filter_text).style(filter_style), filter);
-    ranges
+    }
 }
 
 fn column_ranges(start: u16, widths: &[u16]) -> Vec<(u16, u16)> {
@@ -617,7 +777,8 @@ fn column_ranges(start: u16, widths: &[u16]) -> Vec<(u16, u16)> {
         .collect()
 }
 
-fn help(frame: &mut Frame<'_>, area: Rect) {
+/// The key help from `scroll` lines down; returns the most it can scroll.
+fn help(frame: &mut Frame<'_>, area: Rect, scroll: usize) -> usize {
     let lines: Vec<Line<'_>> = KEYS
         .iter()
         .map(|b| {
@@ -637,6 +798,9 @@ fn help(frame: &mut Frame<'_>, area: Rect) {
         .chain([
             Line::from(""),
             Line::from("Mouse: click a tab, a row or a column header; wheel scrolls."),
+            Line::from(
+                "To select text with the mouse, M turns capture off (or start with --no-mouse).",
+            ),
         ])
         .collect();
     let height = u16::try_from(lines.len() + 2)
@@ -652,15 +816,23 @@ fn help(frame: &mut Frame<'_>, area: Rect) {
         width,
         height,
     );
+    let hidden = lines
+        .len()
+        .saturating_sub(usize::from(popup.height.saturating_sub(2)));
+    let title = if hidden > 0 {
+        " keys: vim  plain  action (j/k or wheel: scroll) "
+    } else {
+        " keys: vim  plain  action "
+    };
+    let scroll = u16::try_from(scroll.min(hidden)).unwrap_or(u16::MAX);
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::new()
-                .borders(Borders::ALL)
-                .title(" keys: vim  plain  action "),
-        ),
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .block(Block::new().borders(Borders::ALL).title(title)),
         popup,
     );
+    hidden
 }
 
 /// Open a passive tap on `stream` (and `session`) for the Messages tab, on
@@ -735,7 +907,7 @@ pub struct Session<'a> {
 pub fn run(session: Session<'_>, monitor: Monitor) -> io::Result<()> {
     let mut terminal = ratatui::init();
     let mut writes = InFlight::default();
-    let result = execute!(io::stdout(), EnableMouseCapture)
+    let result = capture(monitor.mouse())
         .and_then(|()| event_loop(&mut terminal, session, monitor, &mut writes));
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -744,6 +916,44 @@ pub fn run(session: Session<'_>, monitor: Monitor) -> io::Result<()> {
         crate::cli::report(line);
     }
     result
+}
+
+/// Capture the mouse, or give it back to the terminal so it selects text.
+fn capture(on: bool) -> io::Result<()> {
+    if on {
+        execute!(io::stdout(), EnableMouseCapture)
+    } else {
+        execute!(io::stdout(), DisableMouseCapture)
+    }
+}
+
+/// The OSC 52 sequence that sets the terminal's clipboard to `text`.
+///
+/// The terminal decodes it, so it works over ssh and `kubectl exec`; a
+/// terminal or multiplexer that does not allow it ignores it.
+#[must_use]
+pub fn osc52(text: &str) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("\x1b]52;c;");
+    for chunk in text.as_bytes().chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(
+                    DIGITS[usize::try_from((n >> shift) & 63).unwrap_or(0)],
+                ));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out.push('\x07');
+    out
 }
 
 /// Open `what` on the Messages tab and remember it with the schemas loaded.
@@ -937,6 +1147,7 @@ fn event_loop(
     let mut feed = start.and_then(|what| open(&mut s, &mut monitor, &what));
     let mut archive = (s.control.is_some() || s.archive_dir.is_some()).then(|| archive_feed(&s));
     let mut replay: Option<Feed> = None;
+    let mut captured = monitor.mouse();
     while !monitor.quit() && !crate::embedded::interrupted() {
         if Instant::now() >= next_read {
             monitor.poll(s.dir);
@@ -988,6 +1199,7 @@ fn event_loop(
             regions = draw_with(f, &monitor.screen(), &s.look);
         })?;
         monitor.set_page(usize::from(regions.body.1));
+        monitor.set_help_max(regions.help_max);
         // Arriving messages are drawn ten times a second, the rest four.
         let tick = if feed.is_some() || replay.is_some() {
             100
@@ -1018,6 +1230,161 @@ fn event_loop(
                 _ => {}
             }
         }
+        if monitor.mouse() != captured {
+            captured = monitor.mouse();
+            capture(captured)?;
+        }
+        if let Some(text) = monitor.take_copy() {
+            let mut out = io::stdout();
+            out.write_all(osc52(&text).as_bytes())?;
+            out.flush()?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::buffer::{Buffer, CellWidth as _};
+    use ratatui::widgets::Widget as _;
+
+    fn spans(lines: &[Line<'_>]) -> usize {
+        lines.iter().map(|l| l.spans.len()).sum()
+    }
+
+    #[test]
+    fn a_long_cell_costs_what_its_column_can_show() {
+        let text = "a".repeat(1 << 16);
+        let line = cell(&text, None, Style::new(), Some(Look::plain()), 20);
+        assert!(line.spans.len() <= 20 + 64, "{}", line.spans.len());
+        // A name the edge cuts is still read as a name.
+        let named = format!("{}longFieldName: 1", " ".repeat(16));
+        let line = cell(&named, None, Style::new(), Some(Look::plain()), 20);
+        assert!(line.spans.iter().any(|s| s.content == ":"));
+    }
+
+    #[test]
+    fn a_long_preview_line_costs_what_the_pane_can_show() {
+        let area = Rect::new(0, 0, 80, 10);
+        let long = Preview {
+            lines: vec!["a".repeat(1 << 16); 20],
+            ..Preview::default()
+        };
+        let clipped = preview_text(&long, area, Look::plain(), false);
+        assert!(spans(&clipped) <= 10 * (80 + 64), "{}", spans(&clipped));
+        // Wrapped, the first line alone fills the pane.
+        let wrapped = preview_text(&long, area, Look::plain(), true);
+        assert!(spans(&wrapped) <= 80 * 10 + 64, "{}", spans(&wrapped));
+        let short = Preview {
+            lines: vec!["b".into(); 20],
+            ..Preview::default()
+        };
+        assert_eq!(preview_text(&short, area, Look::plain(), true).len(), 10);
+    }
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn ratatui_never_draws_a_zero_width_char_alone_in_its_span() {
+        // What `drawn` relies on, for the list's lines and the preview's.
+        let spans = ["e", "\u{301}", "\u{200b}", "f"].map(Span::raw);
+        let line = Line::from(spans.to_vec());
+        let area = Rect::new(0, 0, 4, 1);
+        let mut list = Buffer::empty(area);
+        (&line).render(area, &mut list);
+        let mut wrapped = Buffer::empty(area);
+        Paragraph::new(line)
+            .wrap(Wrap { trim: false })
+            .render(area, &mut wrapped);
+        assert_eq!(list, Buffer::with_lines(["ef  "]));
+        assert_eq!(wrapped, list);
+    }
+
+    #[test]
+    fn columns_is_the_measure_ratatui_draws_by() {
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let c = printable(c);
+            let mut bytes = [0; 4];
+            let one: &str = c.encode_utf8(&mut bytes);
+            // The pane's measure.
+            assert_eq!(columns(c), usize::from(one.cell_width()), "{c:?}");
+            // The list's, which drops what it measures as nothing.
+            if !matches!(c, '\u{ff9e}' | '\u{ff9f}') {
+                assert_eq!(columns(c), Span::raw(one).width(), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn halfwidth_kana_does_not_push_text_out_of_its_cell() {
+        // The list draws each pair in one column, so all of this fits in 80.
+        let text = format!("{}ABCDEFG", "\u{ff76}\u{ff9e}".repeat(72));
+        let area = Rect::new(0, 0, 80, 1);
+        let mut buf = Buffer::empty(area);
+        (&cell(&text, None, Style::new(), None, 80)).render(area, &mut buf);
+        let row: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(row.contains("ABCDEFG"), "{row}");
+    }
+
+    #[test]
+    fn text_after_zero_width_chars_stays_on_screen() {
+        // Combining marks and zero-width spaces take no column, so what
+        // follows them still fits an 80-column cell or pane.
+        let cases = [
+            format!("{}ABCDEFG", "e\u{301}".repeat(72)),
+            format!("a{}ABCDEFG", "\u{200b}".repeat(2_000)),
+        ];
+        let area = Rect::new(0, 0, 80, 10);
+        for case in &cases {
+            let at = case.chars().count() - 1;
+            let line = cell(case, Some(&vec![at]), Style::new(), None, 80);
+            assert!(text(&line).ends_with("ABCDEFG"), "{}", text(&line));
+            let marked = line.spans.iter().filter(|s| s.style != Style::new());
+            assert_eq!(marked.map(|s| s.content.as_ref()).collect::<String>(), "G");
+            let p = Preview {
+                lines: vec![case.clone()],
+                ..Preview::default()
+            };
+            for zoomed in [false, true] {
+                let drawn = preview_text(&p, area, Look::plain(), zoomed);
+                assert!(text(&drawn[0]).ends_with("ABCDEFG"), "zoomed {zoomed}");
+            }
+        }
+        // Wrapped, a line of few columns leaves the pane to the next one.
+        for first in [
+            format!("a{}", "\u{200b}".repeat(2_000)),
+            "e\u{301}".repeat(400),
+        ] {
+            let p = Preview {
+                lines: vec![first, "SECOND_LINE".into()],
+                ..Preview::default()
+            };
+            let drawn = preview_text(&p, area, Look::plain(), true);
+            assert_eq!(drawn.get(1).map(|l| text(l)), Some("SECOND_LINE".into()));
+        }
+    }
+
+    #[test]
+    fn only_the_current_match_is_reversed() {
+        let p = Preview {
+            lines: vec!["stream 1001 session 7".into(), "  price: 12345".into()],
+            matches: vec![(1, 2, 7), (1, 9, 14)],
+            current: Some(1),
+            ..Preview::default()
+        };
+        let lines = preview_text(&p, Rect::new(0, 0, 80, 10), Look::plain(), false);
+        let marked = |line: &Line<'_>, modifier| {
+            line.spans
+                .iter()
+                .filter(|s| s.style.add_modifier.contains(modifier))
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(marked(&lines[0], Modifier::BOLD), "");
+        assert_eq!(marked(&lines[1], Modifier::BOLD), "price12345");
+        assert_eq!(marked(&lines[1], Modifier::REVERSED), "12345");
+    }
 }

@@ -6,6 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ./scripts/regenerate-sbe-tool-reference.sh --check
+bash scripts/tests/test-sbe-inspect-json-reference.sh
+./scripts/regenerate-sbe-inspect-json-reference.sh --check
 ./scripts/regenerate-golden.sh --check
 ./scripts/regenerate-codegen-matrix-fixture.py --check
 cargo test -p ergo-sbe --all-features --lib

@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::TestResult;
 use common::driver::Fixture;
@@ -474,6 +474,11 @@ fn the_log_and_the_request_use_the_approved_directory() -> TestResult {
     record.result("done", "test")?;
     for line in lines(&log)? {
         assert_eq!(line["dir"], fx.dir.display().to_string().as_str());
+    }
+    // Wait for the driver to take the request, then a little longer for a second.
+    let until = Instant::now() + Duration::from_secs(5);
+    while asked.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
     }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(asked.load(Ordering::SeqCst), 1);

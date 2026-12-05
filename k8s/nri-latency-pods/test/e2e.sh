@@ -14,6 +14,18 @@
 # builds the shared-cpus plugin from source and uses it as the fixture that
 # applies the grants.
 #
+# Two things are written on the Docker host and put back on exit (also on
+# error or interrupt; nothing can trap SIGKILL).
+#
+# Step 2: when the host has fewer than HUGEPAGES_NEEDED free 2 MiB pages, it
+# raises the 2 MiB pool (not namespaced, so this is the host's) and restores
+# the value it found. A host with enough free pages is not written.
+#
+# Step 4 also writes the Docker host's cgroup tree through a privileged
+# container (see reserve_node_cpus): only cgroups this run created, removed on
+# exit. The CPUs in the partition leave every other task on the host while the
+# pod runs.
+#
 # The five items under test:
 #   1 sized hugetlbfs mount for AERON_DIR
 #   2 cpuset.cpus.partition=isolated on the exclusive CPUs
@@ -44,8 +56,15 @@ TEST_IMAGE=ergon-latency-pods-demo:e2e-$STAMP
 PLUGIN_IMAGE_SRC=ergon-shared-cpus:dev
 TEST_IMAGE_SRC=ergon-latency-pods-demo:e2e
 TOOLS_VOL=ergon-latency-pods-tools
+# The kind node's cgroup parent, this run's own: see reserve_node_cpus.
+CGROUP_PARENT=ergone2e$STAMP.slice
 KIND_VERSION=v0.33.0
-KIND_NODE_IMAGE=kindest/node:v1.33.0
+# containerd 2.3.4: the io_uring seccomp widening needs >= 2.3 (earlier ones send
+# NRI no seccomp policy); the PHC's deny-write rule needs >= 2.2.
+KIND_NODE_IMAGE=kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+# A digest pull is listed with no tag, so it is looked up by reference.
+NODE_IMAGE_REF=${KIND_NODE_IMAGE%%:*}@${KIND_NODE_IMAGE#*@}
+node_image_kept=1 # 0 only when the image was absent at the start
 NS=ergon-latency-pods
 PROFILE_NAME=ergon-io-uring.json
 
@@ -57,6 +76,8 @@ kind() {
     docker run --rm --name "ergon-latency-pods-kind-$$" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -v "$TOOLS_VOL":/tools:ro \
+        -v "$HERE/docker-in-slice.sh":/usr/local/sbin/docker:ro \
+        -e ERGON_CGROUP_PARENT="$CGROUP_PARENT" \
         -v "$HERE":/e2e:ro \
         -w /tmp \
         --entrypoint /tools/kind \
@@ -149,6 +170,112 @@ pod_events() { kube get events -n "$1" --field-selector "involvedObject.name=$2"
 container_env() { kube exec "$1" -n "$2" -- sh -c "printf %s \"\${$3-UNSET}\"" 2>/dev/null || echo EXECFAIL; }
 plugin_logs() { kube logs -n ergon-system -l app=ergon-shared-cpus --tail=120 2>/dev/null || true; }
 
+# The 2 MiB pages hugepages-yes and hugepages-no ask for together (4Mi each).
+HUGEPAGES_NEEDED=4
+# The 2 MiB pool by size: /proc/sys/vm/nr_hugepages is the default page size's,
+# which may be 1 GiB.
+HUGEPAGES_SYSCTL=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+HUGEPAGES_FREE=/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages
+saved_nr_hugepages= # set only when this run changes the host's value
+
+reserve_hugepages() {
+    local total free
+    # shellcheck disable=SC2016 # expanded by the helper's shell
+    total=$(host_cgroup 'cat "$1"' sh "$HUGEPAGES_SYSCTL") || return 1
+    # shellcheck disable=SC2016
+    free=$(host_cgroup 'cat "$1"' sh "$HUGEPAGES_FREE") || return 1
+    say "  host nr_hugepages=$total, free=$free"
+    (( free >= HUGEPAGES_NEEDED )) && return 0
+    saved_nr_hugepages=$total
+    # shellcheck disable=SC2016 # expanded by the helper's shell
+    host_cgroup 'echo "$2" >"$1"' sh "$HUGEPAGES_SYSCTL" $((total + HUGEPAGES_NEEDED - free))
+}
+
+# Puts back what reserve_hugepages found, and reads it back.
+restore_hugepages() {
+    [[ -n "$saved_nr_hugepages" ]] || return 0
+    # shellcheck disable=SC2016
+    host_cgroup 'echo "$2" >"$1"; [ "$(cat "$1")" = "$2" ]' sh "$HUGEPAGES_SYSCTL" "$saved_nr_hugepages"
+}
+
+# A privileged shell on the Docker host: host_cgroup <script> [args...]. No
+# name, so one an interrupt left behind cannot block the next; cleanup finds
+# them by the label.
+HELPER_LABEL=ergon-latency-pods-cgroup=$$
+host_cgroup() {
+    docker run --rm --label "$HELPER_LABEL" --privileged --cgroupns=host \
+        alpine sh -euc "$@"
+}
+
+# A kind node's cgroup root is not the machine's. A remote partition needs the
+# CPUs in cpuset.cpus.exclusive on every cgroup below the real root, and the
+# hook can only write the ones inside the node, so without this the kernel
+# answers "isolated invalid (Invalid cpu list in cpuset.cpus.exclusive)".
+# Reserve what the kubelet can hand out (all but reservedSystemCPUs 0,1 in
+# kind.yaml) on the two levels above: this run's parent slice and the node's
+# own cgroup. No cgroup that this run did not create is written.
+reserve_node_cpus() {
+    local id
+    id=$(docker inspect -f '{{.Id}}' "$NODE") || return 1
+    # shellcheck disable=SC2016 # expanded by the helper's shell, not this one
+    host_cgroup '
+        cd "/sys/fs/cgroup/$1"
+        node=docker-$2.scope               # systemd cgroup driver
+        [ -d "$node" ] || node=$2          # cgroupfs driver
+        online=$(cat cpuset.cpus.effective)
+        cpus=2-${online##*[-,]}
+        for f in cpuset.cpus.exclusive "$node/cpuset.cpus.exclusive"; do
+            echo "$cpus" >"$f"
+            echo "  $1/$f = $(cat "$f"), effective $(cat "$f.effective")"
+            [ -n "$(cat "$f.effective")" ]
+        done' sh "$CGROUP_PARENT" "$id"
+}
+
+# The reservation is cleared first, deepest cgroup first, so the CPUs come back
+# even when the slice cannot be removed. systemd hosts keep an empty, unused
+# slice unit listed until reboot.
+CGROUP_ROOT=/sys/fs/cgroup
+remove_cgroup_parent() {
+    # shellcheck disable=SC2016
+    host_cgroup '
+        d=$1
+        [ -d "$d" ] || exit 0
+        find "$d" -depth -name cpuset.cpus.exclusive | while read -r f; do
+            echo >"$f" || echo "  could not clear $f"
+        done
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            rmdir "$d" 2>/dev/null || true
+            [ -d "$d" ] || exit 0
+            sleep 1
+        done
+        echo "  $d is still there, cpuset.cpus.exclusive: $(cat "$d/cpuset.cpus.exclusive")"
+        exit 1' sh "$CGROUP_ROOT/$CGROUP_PARENT"
+}
+
+# Expand a kernel cpulist ("0,2-3") or comma list to one CPU per line: the
+# kernel prints ranges, ERGON_ISOLATED_CPUS never does. Anything else, such as
+# the MISSING or EXECFAIL of a read that failed, is an error and not CPU 0.
+cpus_of() {
+    tr ',' '\n' | awk -F- '
+        !/^([0-9]+(-[0-9]+)?)?$/ { exit 1 }
+        NF { for (c = $1 + 0; c <= $NF + 0; c++) print c }'
+}
+is_cpu_list() {
+    local a
+    a=$(cpus_of <<<"$1") && [[ -n "$a" ]]
+}
+# Both are CPU lists naming the same CPUs.
+same_cpus() {
+    local a b
+    a=$(cpus_of <<<"$1") && b=$(cpus_of <<<"$2") && [[ -n "$a" && "$a" == "$b" ]]
+}
+# Both are CPU lists and every CPU of the first is in the second.
+has_cpus() {
+    local need have
+    need=$(cpus_of <<<"$1") && have=$(cpus_of <<<"$2") && [[ -n "$need" && -n "$have" ]] || return 1
+    ! grep -vxFq -f <(printf '%s\n' "$have") <<<"$need"
+}
+
 # containerd can SEGV once (seen in RunPodSandbox for coredns on kind in
 # Docker Desktop) and then refuse to start: the CRI sandbox store lists a
 # sandbox whose metadata is gone, and every start fatals with
@@ -208,11 +335,33 @@ cleanup() {
     set +e
     say ""
     say "########## cleanup (rc=$rc) ##########"
+    # kind runs from the tools volume: everything it has to say is asked before
+    # that volume is removed, or Docker would create it again.
+    local clusters="(not listed: no kind binary)"
     if docker volume inspect "$TOOLS_VOL" >/dev/null 2>&1; then
         kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
         kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
+        clusters=$(kind get clusters 2>&1) || clusters="NOT listed: $clusters"
     fi
     docker rm -f "$NODE" >/dev/null 2>&1
+    # A helper an interrupt left running must not write after the restore.
+    local helper
+    while read -r helper; do
+        [[ -z "$helper" ]] && continue
+        say "  rm helper $helper"; docker rm -f "$helper" >/dev/null 2>&1
+    done < <(docker ps -aq --filter "label=$HELPER_LABEL")
+    if ! restore_hugepages; then
+        say "  FAIL: the 2 MiB nr_hugepages NOT verified restored to $saved_nr_hugepages"
+        rc=1
+    elif [[ -n "$saved_nr_hugepages" ]]; then
+        say "  the 2 MiB nr_hugepages is back to $saved_nr_hugepages"
+    fi
+    if remove_cgroup_parent; then
+        say "  cgroup $CGROUP_PARENT is gone"
+    else
+        say "  FAIL: cgroup $CGROUP_PARENT NOT verified removed (it may still reserve CPUs)"
+        rc=1
+    fi
     local c v img
     while read -r c; do
         [[ -z "$c" ]] && continue
@@ -231,13 +380,17 @@ cleanup() {
     while read -r img; do
         [[ -z "$img" || "$img" == "<none>:<none>" ]] && continue
         if ! grep -qxF "$img" <<<"$pre_images" \
-            && [[ "$img" == ergon-latency-pods-* || "$img" == "$PLUGIN_IMAGE" || "$img" == "$TEST_IMAGE" || "$img" == "$KIND_NODE_IMAGE" ]]; then
+            && [[ "$img" == ergon-latency-pods-* || "$img" == "$PLUGIN_IMAGE" || "$img" == "$TEST_IMAGE" ]]; then
             say "  rmi $img"; docker rmi -f "$img" >/dev/null 2>&1
         fi
     done < <(docker images --format '{{.Repository}}:{{.Tag}}')
+    if [[ "$node_image_kept" == 0 ]] && docker image inspect "$NODE_IMAGE_REF" >/dev/null 2>&1; then
+        say "  rmi $NODE_IMAGE_REF"
+        docker rmi "$NODE_IMAGE_REF" >/dev/null 2>&1 || say "  $NODE_IMAGE_REF NOT removed (in use?)"
+    fi
     say ""
     say "=== what is left ==="
-    say "--- kind clusters ---"; kind get clusters 2>/dev/null || echo "(none)"
+    say "--- kind clusters ---"; say "$clusters"
     say "--- docker ps -a ---"; docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
     say "--- docker images ---"; docker images --format '{{.Repository}}:{{.Tag}}'
     say "--- docker volume ls ---"; docker volume ls --format '{{.Name}}'
@@ -247,7 +400,7 @@ cleanup() {
 # The node is usable when it is Ready and containerd answers.
 node_ready() {
     local ready
-    ready=$(kube get node -o jsonpath='{.items[0].conditions[?(@.type=="Ready")].status}' 2>/dev/null) || return 1
+    ready=$(kube get node -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) || return 1
     grep -q True <<<"$ready"
 }
 
@@ -291,6 +444,8 @@ run_step() {
     say "########## step $n: $name ##########"
     if (( n >= 2 )); then
         ensure_node || say "  (node still unhealthy at the start of step $n)"
+        # Earlier steps' pods hold CPU: a 6-CPU node cannot fit them all.
+        kube delete pod --all -n "$NS" --timeout=60s >/dev/null 2>&1 || true
     fi
     set +e; "$@"; rc=$?; set -e
     if (( rc == 0 )) && (( step_failed == 0 )); then
@@ -389,7 +544,7 @@ step2_deploy() {
     say "  kind node kernel: $kver"
 
     say "== reserve hugepages, make the node advertise them =="
-    node sh -c 'echo 32 > /proc/sys/vm/nr_hugepages' >/dev/null 2>&1 || true
+    must reserve_hugepages || return 1
     node sh -c 'cat /proc/meminfo | grep -i hugepage' || true
     local i alloc=""
     for i in $(seq 1 60); do
@@ -421,7 +576,9 @@ step2_deploy() {
     # The plugin only stats these to get major/minor for NRI AddDevice. A
     # char node with any numbers proves the grant path; a real NIC PHC is the
     # lab's job.
-    node sh -c 'test -c /dev/ptp0 || mknod /dev/ptp0 c 249 0' || say "  (mknod /dev/ptp0 failed)"
+    # Major 60 is reserved for local use, so no driver answers it. A dynamic
+    # major (249) is a real device on some hosts (rtc).
+    node sh -c 'test -c /dev/ptp0 || mknod /dev/ptp0 c 60 0' || say "  (mknod /dev/ptp0 failed)"
     node sh -c 'test -c /dev/cpu_dma_latency || mknod /dev/cpu_dma_latency c 10 142' || say "  (mknod /dev/cpu_dma_latency failed)"
     node sh -c 'ls -l /dev/ptp* /dev/cpu_dma_latency 2>/dev/null' || true
 
@@ -463,7 +620,7 @@ step3_hugepages() {
     ev=$(pod_events "$NS" hugepages-nolimit)
     say "  $ev"
     check "annotation without hugepages-2Mi is refused" \
-        grep -qi "hugepages-2Mi\|CreateContainerError" <<<"$ev"
+        grep -q "hugepages.ergon.io" <<<"$ev"
     check "the refusal names the fix (add a hugepages-2Mi limit)" \
         grep -qi "hugepages-2Mi" <<<"$ev"
     must kube delete pod hugepages-nolimit -n "$NS" --wait=false >/dev/null || true
@@ -534,7 +691,7 @@ step4_partition() {
     ev=$(pod_events "$NS" partition-no)
     say "  $ev"
     check "cpu-partition value other than isolated is refused" \
-        grep -qi "isolated\|CreateContainerError" <<<"$ev"
+        grep -q "cpu-partition.ergon.io" <<<"$ev"
     must kube delete pod partition-no -n "$NS" --wait=false >/dev/null || true
 
     must kube apply -f /root/partition-absent.yaml || return 1
@@ -542,6 +699,13 @@ step4_partition() {
     check "no annotation: no ERGON_ISOLATED_CGROUP" \
         kube exec partition-absent -n "$NS" -- sh -c 'test -z "${ERGON_ISOLATED_CGROUP:-}"'
 
+    must kube delete pod partition-absent -n "$NS" --timeout=60s >/dev/null || return 1
+    # The kind node's root has this file exactly when the kernel does.
+    local exclusive=0
+    if node test -e /sys/fs/cgroup/cpuset.cpus.exclusive; then
+        exclusive=1
+        must reserve_node_cpus || return 1
+    fi
     must kube apply -f /root/partition-yes.yaml || return 1
     local phase
     phase=$(pod_phase partition-yes "$NS")
@@ -553,11 +717,10 @@ step4_partition() {
     if [[ "$phase" != Running ]]; then
         ev=$(pod_events "$NS" partition-yes)
         say "  $ev"
-        local kver
-        kver=$(node uname -r 2>/dev/null || echo unknown)
-        say "  kernel: $kver"
-        check "partition-yes runs, or fails closed naming the kernel (< 6.1)" \
-            grep -qi "6\.1\|kernel\|partition\|CreateContainerError" <<<"$ev"
+        say "  kernel: $(node uname -r 2>/dev/null || echo unknown)"
+        # A refusal is only a pass where the kernel cannot do it at all.
+        check "partition-yes runs (this kernel has cpuset.cpus.exclusive)" test "$exclusive" -eq 0
+        check "the refusal names cpuset.cpus.exclusive" grep -q "cpuset.cpus.exclusive" <<<"$ev"
         return $step_failed
     fi
 
@@ -568,14 +731,14 @@ step4_partition() {
     say "  ERGON_ISOLATED_CGROUP=$cg ERGON_ISOLATED_CPUS=$isolated ERGON_SHARED_CPUS=$shared"
     check "ERGON_ISOLATED_CGROUP is set and names the child" \
         bash -c "[[ -n \"$cg\" && \"$cg\" == *ergon-isolated ]]"
-    check "ERGON_ISOLATED_CPUS is set" bash -c "[[ -n \"$isolated\" ]]"
+    check "ERGON_ISOLATED_CPUS is set" is_cpu_list "$isolated"
 
     local child_cpus child_part parent_part parent_cpus
     child_cpus=$(node sh -c "cat '$cg/cpuset.cpus'" 2>/dev/null || echo MISSING)
     child_part=$(node sh -c "cat '$cg/cpuset.cpus.partition'" 2>/dev/null || echo MISSING)
     say "  child cpuset.cpus=$child_cpus partition=$child_part"
     check "child cpuset.cpus is exactly the exclusive CPUs" \
-        bash -c "[[ \"$child_cpus\" == \"$isolated\" ]]"
+        same_cpus "$child_cpus" "$isolated"
     check "cpuset.cpus.partition reads isolated (not 'isolated invalid')" \
         bash -c "[[ \"$child_part\" == isolated ]]"
 
@@ -585,9 +748,9 @@ step4_partition() {
     parent_part=$(node sh -c "cat '$parent/cpuset.cpus.partition'" 2>/dev/null || echo MISSING)
     say "  parent cpuset.cpus=$parent_cpus partition=$parent_part"
     check "parent keeps the exclusive CPUs (helpers stay load-balanced)" \
-        bash -c "[[ \",$parent_cpus,\" == *\",${isolated%%,*},\"* ]]"
+        has_cpus "$isolated" "$parent_cpus"
     check "parent is not an isolated partition" \
-        bash -c "[[ \"$parent_part\" != isolated ]]"
+        bash -c "[[ \"$parent_part\" != isolated && \"$parent_part\" != MISSING ]]"
 
     # Move-then-pin: a tid that lands in the child must run on the exclusive
     # CPUs. (The loop thread does this at start-up.)
@@ -615,7 +778,7 @@ step5_seccomp() {
     ev=$(pod_events "$NS" seccomp-unconfined)
     say "  $ev"
     check "seccomp.ergon.io: unconfined is refused" \
-        grep -qi "unconfined\|refused\|io-uring\|CreateContainerError" <<<"$ev"
+        grep -q '"unconfined" is refused' <<<"$ev"
     check "the refusal names io-uring as the fix" \
         grep -qi "io-uring" <<<"$ev"
     must kube delete pod seccomp-unconfined -n "$NS" --wait=false >/dev/null || true
@@ -654,7 +817,11 @@ step6_admission() {
         "$KIT/admission/examples/bad-sidecar.yaml" bad-sidecar.yaml \
         "$KIT/admission/examples/bad-no-priority.yaml" bad-no-priority.yaml \
         "$KIT/admission/examples/bad-no-required-plugins.yaml" bad-no-required-plugins.yaml \
+        "$KIT/admission/examples/bad-helper-priority.yaml" bad-helper-priority.yaml \
+        "$KIT/admission/examples/bad-low-priority.yaml" bad-low-priority.yaml \
         "$KIT/admission/examples/bad-plugin-substring.yaml" bad-plugin-substring.yaml \
+        "$KIT/admission/examples/bad-required-plugins-container-key.yaml" bad-rp-container-key.yaml \
+        "$KIT/admission/examples/bad-required-plugins-comment.yaml" bad-rp-comment.yaml \
         "$KIT/admission/examples/bad-shared-one-container.yaml" bad-shared-one-container.yaml \
         "$KIT/admission/examples/bad-fractional-cpu.yaml" bad-fractional-cpu.yaml \
         "$KIT/admission/examples/good-pod.yaml" good-pod.yaml \
@@ -662,6 +829,7 @@ step6_admission() {
         "$HERE/manifests/probe-in-other-ns.yaml" probe-other.yaml || return 1
     must kube apply -f /root/priority-class.yaml || return 1
     must kube apply -f /root/vap.yaml || return 1
+    must kube create priorityclass latency-low --value=0 || return 1
     sleep 3
 
     reject_apply "livenessProbe.exec pod rejected" "livenessProbe" \
@@ -678,8 +846,24 @@ step6_admission() {
         kube apply -f /root/bad-no-priority.yaml
     reject_apply "pod without required-plugins rejected" "required-plugins" \
         kube apply -f /root/bad-no-required-plugins.yaml
+    reject_apply "hot pod on the helper priority class rejected" "priorityClassName" \
+        kube apply -f /root/bad-helper-priority.yaml
+    reject_apply "hot pod on a low priority class rejected" "above 100" \
+        kube apply -f /root/bad-low-priority.yaml
+    # A globalDefault class fills in an omitted priorityClassName before the
+    # policy sees the pod, so the name alone proves nothing.
+    must kube create priorityclass latency-default --value=0 --global-default || return 1
+    sleep 3
+    reject_apply "hot pod given a low globalDefault class rejected" "above 100" \
+        kube apply -f /root/bad-no-priority.yaml
+    must kube delete priorityclass latency-default latency-low || return 1
+    sleep 3
     reject_apply "plugin name substring rejected" "exact plugin" \
         kube apply -f /root/bad-plugin-substring.yaml
+    reject_apply "per-container required-plugins key that drops the plugin rejected" "exact plugin" \
+        kube apply -f /root/bad-rp-container-key.yaml
+    reject_apply "required-plugins value hiding the token behind a comment rejected" "exact plugin" \
+        kube apply -f /root/bad-rp-comment.yaml
     reject_apply "shared resource required on each container" "each application container" \
         kube apply -f /root/bad-shared-one-container.yaml
     reject_apply "fractional cpu rejected" "whole-number" \
@@ -709,7 +893,7 @@ step7_devices() {
     ev=$(pod_events "$NS" ptp-bad)
     say "  $ev"
     check "a /dev/ptp* this node lacks is refused" \
-        grep -qi "ptp9\|not on this node\|CreateContainerError" <<<"$ev"
+        grep -q '"/dev/ptp9" is not on this node' <<<"$ev"
     check "the refusal lists the node's devices" grep -q "ptp" <<<"$ev"
     must kube delete pod ptp-bad -n "$NS" --wait=false >/dev/null || true
 
@@ -721,6 +905,20 @@ step7_devices() {
         kube exec ptp-yes -n "$NS" -- sh -c 'test "$ERGON_PTP_DEVICE" = /dev/ptp0'
     check "ERGON_NODE_FACTS is set" \
         kube exec ptp-yes -n "$NS" -- sh -c 'test -n "$ERGON_NODE_FACTS"'
+    # Read-only in the device cgroup too: NRI's AddDevice allows rw whatever
+    # the file mode, and root (this image's user) opens a 0444 node for
+    # write. The fake node has no driver, so an open the cgroup allows fails
+    # with ENXIO; one it denies fails with EPERM.
+    local wr rd
+    wr=$(kube exec ptp-yes -n "$NS" -- sh -c ': >> /dev/ptp0' 2>&1 || true)
+    rd=$(kube exec ptp-yes -n "$NS" -- sh -c ': < /dev/ptp0' 2>&1 || true)
+    say "  open for write: ${wr:-opened}; open for read: ${rd:-opened}"
+    check "root cannot open the PHC for write (device cgroup)" \
+        grep -qi "not permitted" <<<"$wr"
+    # ENXIO is the allowed open reaching the missing driver. A missing node, a
+    # denied open or a failed exec says something else.
+    check "the PHC can be opened for read" \
+        grep -qi "no such device or address" <<<"$rd"
     # The bind of /run/ergon/node.json is unverified in kind: if the runtime
     # refuses the file bind, the adjustment is still correct.
     if kube exec ptp-yes -n "$NS" -- test -f /run/ergon/node.json 2>/dev/null; then
@@ -800,6 +998,29 @@ step8_rlimits() {
     return $step_failed
 }
 
+# ---------------------------------------------------------------- ptp: off
+
+# The node's ptp field gates the annotation: with ptp: "off" a pod asking for
+# the PHC is refused, not granted. Last step: it leaves the plugin on ptp: off.
+step9_ptp_off() {
+    must copy_apply "$HERE/manifests/ptp-yes.yaml" ptp-off.yaml || return 1
+    must node sed -i 's/name: ptp-yes/name: ptp-off/' /root/ptp-off.yaml || return 1
+    must node sh -c 'kubectl --kubeconfig /etc/kubernetes/admin.conf -n ergon-system get cm ergon-shared-cpus -o yaml \
+        | sed "s/ptp: \"auto\"/ptp: \"off\"/" \
+        | kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f -' >/dev/null || return 1
+    must kube -n ergon-system rollout restart ds/ergon-shared-cpus >/dev/null || return 1
+    must kube -n ergon-system rollout status ds/ergon-shared-cpus --timeout=120s || return 1
+    must kube apply -f /root/ptp-off.yaml || return 1
+    sleep 6
+    local ev
+    ev=$(pod_events "$NS" ptp-off)
+    say "  $ev"
+    check "ptp: off on the node refuses a pod's PHC request" grep -q "ptp: off" <<<"$ev"
+    check "the refused pod is not running" \
+        bash -c '[[ "$1" != Running ]]' _ "$(pod_phase ptp-off "$NS")"
+    return $step_failed
+}
+
 # ---------------------------------------------------------------- main
 
 # E2E_LIB_ONLY=1 sources the assertion helpers and stops before any cluster.
@@ -812,6 +1033,7 @@ fi
 pre_images=$(docker images --format '{{.Repository}}:{{.Tag}}')
 pre_containers=$(docker ps -a --format '{{.Names}}')
 pre_volumes=$(docker volume ls --format '{{.Name}}')
+docker image inspect "$NODE_IMAGE_REF" >/dev/null 2>&1 || node_image_kept=0
 trap cleanup EXIT INT TERM HUP
 
 cpus=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 0)
@@ -830,6 +1052,7 @@ run_step 5 "item 3: io_uring seccomp (not Unconfined)" step5_seccomp
 run_step 6 "item 4: admission strips exec probes and sidecars" step6_admission
 run_step 7 "item 5: NRI device grants (ptp, cpuqos)" step7_devices
 run_step 8 "ride-along: plain rlimits (no scheduler change)" step8_rlimits
+run_step 9 "item 5: ptp: off on the node refuses the PHC" step9_ptp_off
 
 say ""
 say "======== results ========"

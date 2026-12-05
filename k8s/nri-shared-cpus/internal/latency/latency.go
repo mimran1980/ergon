@@ -279,7 +279,8 @@ func cloneSeccomp(req *SeccompPolicy) *SeccompPolicy {
 
 // WithIOUring returns the policy to apply. ModeIOUring clones the request's
 // policy whole and appends one allow rule for the io_uring syscalls; never
-// Unconfined. ModeRuntimeDefault returns the request's policy unchanged.
+// Unconfined. A request with no policy (an Unconfined pod) is refused, never
+// widened from nothing. ModeRuntimeDefault returns the request's policy unchanged.
 // ModeUnconfined is refused by default (PSS Baseline forbids it).
 func WithIOUring(req *SeccompPolicy, mode string) (*SeccompPolicy, error) {
 	switch mode {
@@ -291,10 +292,14 @@ func WithIOUring(req *SeccompPolicy, mode string) (*SeccompPolicy, error) {
 	case ModeUnconfined:
 		return nil, grantErr("seccomp", "seccomp.ergon.io: %q is refused; use %q (RuntimeDefault plus io_uring)", ModeUnconfined, ModeIOUring)
 	case ModeIOUring:
-		base := cloneSeccomp(req)
-		if base == nil {
-			base = &SeccompPolicy{DefaultAction: "SCMP_ACT_ERRNO"}
+		if req == nil {
+			// Widening no policy would build a deny-all one: the container
+			// would die at start with an obscure error.
+			return nil, grantErr("seccomp", "seccomp.ergon.io: %q widens the container's seccomp policy, but it has none: "+
+				"the pod's seccompProfile is Unconfined, or the runtime sends no policy to NRI (containerd before 2.3). "+
+				"Set seccompProfile RuntimeDefault on containerd 2.3 or later, or use the Localhost io_uring profile", ModeIOUring)
 		}
+		base := cloneSeccomp(req)
 		base.Syscalls = append(base.Syscalls, SeccompSyscall{
 			Names:  append([]string(nil), ioUringSyscalls...),
 			Action: "SCMP_ACT_ALLOW",

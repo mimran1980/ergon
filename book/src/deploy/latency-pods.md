@@ -138,7 +138,9 @@ reads every write back; a write that does not stick fails the create.
 driver does **not** use io_uring; the grant is for applications that do.
 It is a clone
 of the pod's own seccomp profile with the `io_uring_*` calls allowed,
-never `Unconfined`, which the plugin refuses.
+never `Unconfined`, which the plugin refuses. The grant needs containerd 2.3
+or later: earlier versions send NRI no seccomp policy, so the plugin refuses it
+there, and the `Localhost` profile is the way.
 
 ### 4. Admission
 
@@ -150,8 +152,15 @@ budget and can run on the hot core.
 
 The policy refuses both on pods labelled `ergon.io/latency: "hot"`. It
 also requires a `priorityClassName` (eviction and preemption stop a hot
-pod mid-trade), the `ergon.io/shared-millicpus` resource, and the
-`required-plugins.noderesource.dev` annotation naming the plugin.
+pod mid-trade) other than `ergon-helper` and with a value above 100, the
+`ergon.io/shared-millicpus` resource, and the
+`required-plugins.noderesource.dev` annotation naming the plugin. Every
+form of that key NRI reads (`/container.<name>`, `/pod`) must name it too,
+as a plain list of quoted names with nothing after it.
+
+A PriorityClass is cluster-wide, so keep `ergon-hot` out of other
+namespaces with a `ResourceQuota` (`k8s/nri-latency-pods/README.md`,
+item 4).
 
 `httpGet`, `tcpSocket` and `grpc` readiness probes are fine: they run
 from outside the container.
@@ -159,7 +168,11 @@ from outside the container.
 ### 5. Devices
 
 The NIC's PHC (`/dev/ptp*`) for clock work, and on x86
-`/dev/cpu_dma_latency` so a pod can cap C-states. The cap's effect is not
+`/dev/cpu_dma_latency` so a pod can cap C-states. The PHC is granted only
+when the node's `ptp` setting allows it (`"off"`, the default, refuses the
+annotation), and read-only: a device cgroup rule denies write, so even
+root in the pod cannot step the NIC clock. That needs containerd 2.2 or
+later; older runtimes drop the rule, so the grant is refused there. The cap's effect is not
 measured here, and a spinning core never idles, so treat the grant as
 access, not a latency win. On arm64 the plugin ignores
 the `cpuqos` annotation (`k8s/nri-latency-pods/README.md`, item 5).

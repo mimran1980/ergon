@@ -17,9 +17,36 @@ use super::error::{Fault, FaultKind, IncludeCause};
 use super::ext::{extension_content, merge_extensions};
 use super::message::parse_message;
 use super::registry::TypeRegistry;
-use super::types::parse_types_node;
+use super::types::{parse_types_node, resolve_pending_composites};
 use super::warn::WarnState;
 use crate::ir::Extensions;
+
+/// Deepest element nesting a schema document may have. The parser,
+/// resolver and generator recurse once per nested `<group>` or
+/// `<composite>`, so an unbounded depth (a hostile or fetched schema)
+/// would overflow the stack and abort the process.
+pub(crate) const MAX_ELEMENT_DEPTH: usize = 64;
+
+/// Reject a document nested deeper than [`MAX_ELEMENT_DEPTH`] before
+/// anything recurses into it. Iterative, so the check itself cannot overflow.
+pub(crate) fn check_nesting_depth(root: Node<'_, '_>) -> Result<(), Fault> {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_ELEMENT_DEPTH {
+            return Err(Fault::invalid(
+                node,
+                "element nesting depth",
+                format!("deeper than {MAX_ELEMENT_DEPTH} levels"),
+            ));
+        }
+        stack.extend(
+            node.children()
+                .filter(Node::is_element)
+                .map(|child| (child, depth + 1)),
+        );
+    }
+    Ok(())
+}
 
 /// DFS include graph: the stack is the in-flight visit path; `finished` files
 /// are skipped (diamond/shared includes), not treated as cycles.
@@ -124,11 +151,16 @@ pub(crate) fn parse_schema(
         }
     }
 
+    // Composites that named a type from a later block or include.
+    resolve_pending_composites(&mut registry, &mut tokens, warn_state)?;
+
     // Gap 3: validate header type structure (must have the required fields).
     validate_header_type(&header_type, &registry)?;
 
     // Second pass: parse every message and reject duplicate message names.
     let mut seen_message_names: HashSet<String> = HashSet::new();
+    // Composites used by a `<data>` of this or an earlier message.
+    let mut data_types: HashSet<String> = HashSet::new();
     for child in element_children(root) {
         if child.tag_name().name() == "message" {
             let msg_name = string_attr(child, "name", "message @name")?;
@@ -139,9 +171,18 @@ pub(crate) fn parse_schema(
                     string_attr(child, "name", "message @name")?,
                 ));
             }
-            parse_message(child, &header_type, &registry, &mut tokens, warn_state)?;
+            parse_message(
+                child,
+                &header_type,
+                &registry,
+                &mut tokens,
+                warn_state,
+                &mut data_types,
+            )?;
         }
     }
+
+    mark_var_data_composites(&mut tokens);
 
     Ok(Ir {
         package,
@@ -155,6 +196,36 @@ pub(crate) fn parse_schema(
         sources: Vec::new(),
         extensions,
     })
+}
+
+/// A composite that only `<data>` elements use is generated as its `length`
+/// prefix: its `varData` is variable length. One that also has fixed bytes (a
+/// field of a message before its first `<data>`, or a member of another
+/// composite) keeps every member, as sbe-tool lays those out.
+fn mark_var_data_composites(tokens: &mut [Token]) {
+    let composites_after = |signal: Signal| -> HashSet<String> {
+        tokens
+            .windows(2)
+            .filter(|w| w[0].signal == signal && w[1].signal == Signal::BeginComposite)
+            .map(|w| w[1].name.clone())
+            .collect()
+    };
+    let fixed = composites_after(Signal::BeginField);
+    let mut used = composites_after(Signal::BeginVarData);
+    used.retain(|name| !fixed.contains(name));
+    let mut open = Vec::new();
+    for token in tokens {
+        match token.signal {
+            Signal::BeginComposite => open.push(used.contains(&token.name)),
+            Signal::EndComposite => {
+                open.pop();
+            }
+            Signal::BeginField if token.name == "varData" && open.last() == Some(&true) => {
+                token.encoding.is_variable_length = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn validate_header_type(
@@ -305,6 +376,7 @@ fn ingest_included_document(
     let Some(inc_node) = included_doc.root().children().find(Node::is_element) else {
         return Ok(());
     };
+    check_nesting_depth(inc_node)?;
     merge_extensions(extensions, extension_content(inc_node));
     match inc_node.tag_name().name() {
         "types" => {

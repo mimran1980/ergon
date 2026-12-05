@@ -3,13 +3,16 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/cpuset"
 )
@@ -51,30 +54,48 @@ type kubeletArgv struct {
 	cfg, dir    string
 	cfgSet      bool
 	dirSet      bool
+	// node is a node's kubelet, not another program whose name starts so.
+	node bool
 }
 
 // kubeletProcs is what the proc tree shows of kubelets.
 type kubeletProcs struct {
 	visible bool
 	procs   []*kubeletArgv // by pid
-	notes   []string       // processes that could not be read
+	notes   []string       // what could not be read: each may hide a kubelet's flags
 }
 
 // findKubeletProcs reads the proc tree in batches, up to maxProcEntries
 // entries. A process is a kubelet when argv[0]'s base name starts with
 // "kubelet" (a wrapper, a versioned binary) or its second word is "kubelet"
-// (hyperkube kubelet). Entries with an empty or unreadable cmdline (zombies,
-// kernel threads) are skipped.
+// (hyperkube kubelet). Entries with an empty cmdline (zombies, kernel threads)
+// and processes that exit during the scan are skipped. Anything else that
+// cannot be read, or a scan that stops short, is noted.
 func findKubeletProcs(procRoot string) kubeletProcs {
 	var out kubeletProcs
 	d, err := os.Open(procRoot)
 	if err != nil {
+		out.notes = append(out.notes, fmt.Sprintf("the host proc cannot be opened: %v", err))
 		return out
 	}
 	defer d.Close()
 	out.visible = true
-	for seen := 0; seen < maxProcEntries; {
-		names, err := d.Readdirnames(min(procBatch, maxProcEntries-seen))
+	// One note for all unreadable cmdlines: there can be one per process.
+	unread, firstPid := 0, 0
+	var firstErr error
+	failed := func(pid int, err error) {
+		// ENOENT and ESRCH: the process has exited.
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if unread == 0 {
+			firstPid, firstErr = pid, err
+		}
+		unread++
+	}
+	for seen := 0; err == nil && seen < maxProcEntries; {
+		var names []string
+		names, err = d.Readdirnames(min(procBatch, maxProcEntries-seen))
 		for _, name := range names {
 			seen++
 			pid, aerr := strconv.Atoi(name)
@@ -83,13 +104,20 @@ func findKubeletProcs(procRoot string) kubeletProcs {
 			}
 			cmdline := filepath.Join(procRoot, name, "cmdline")
 			peek, perr := readPrefix(cmdline, peekCmdline)
-			if perr != nil || len(peek) == 0 || !looksLikeKubelet(string(peek)) {
+			if perr != nil {
+				failed(pid, perr)
+				continue
+			}
+			if len(peek) == 0 || !looksLikeKubelet(string(peek)) {
 				continue
 			}
 			data, over, rerr := readCapped(cmdline, maxCmdline)
 			switch {
-			case rerr != nil || len(data) == 0 && !over:
-				continue // gone, or emptied meanwhile
+			case rerr != nil:
+				failed(pid, rerr)
+				continue
+			case len(data) == 0 && !over:
+				continue // emptied meanwhile
 			case over:
 				out.notes = append(out.notes, fmt.Sprintf("the cmdline of kubelet pid %d is longer than %d bytes", pid, maxCmdline))
 				continue
@@ -105,9 +133,15 @@ func findKubeletProcs(procRoot string) kubeletProcs {
 			}
 			out.procs = append(out.procs, a)
 		}
-		if err != nil {
-			break
-		}
+	}
+	switch {
+	case err == nil:
+		out.notes = append(out.notes, fmt.Sprintf("the host proc was not read to the end: more than %d entries", maxProcEntries))
+	case !errors.Is(err, io.EOF):
+		out.notes = append(out.notes, fmt.Sprintf("the host proc was not read to the end: %v", err))
+	}
+	if unread > 0 {
+		out.notes = append(out.notes, fmt.Sprintf("%d process cmdlines cannot be read, first pid %d: %v", unread, firstPid, firstErr))
 	}
 	sort.Slice(out.procs, func(i, j int) bool { return out.procs[i].pid < out.procs[j].pid })
 	return out
@@ -191,6 +225,8 @@ func parseKubeletArgv(pid int, words []string) (*kubeletArgv, error) {
 			a.options[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
+	a.node = a.cfgSet || a.dirSet || len(words) > 0 && filepath.Base(words[0]) == "kubelet" ||
+		len(words) > 1 && words[1] == "kubelet"
 	return a, nil
 }
 
@@ -217,8 +253,8 @@ type effectiveKubelet struct {
 	views []view
 	// conflict is set when live argv and the /configz copy disagree.
 	conflict string
-	// body and reserved are the kubelet file overlaid with the first
-	// kubelet process's flags: the configuration the other rows check.
+	// body is the kubelet file overlaid with the first kubelet process's
+	// flags, and reserved is argvReserved's set: what the other rows check.
 	body     kubeletBody
 	reserved cpuset.Set
 	// notes are information for explain and the plugin log, never a refusal
@@ -227,9 +263,8 @@ type effectiveKubelet struct {
 }
 
 // effectiveSettings merges the sources (see the top of this file).
-func effectiveSettings(src Sources, file kubeletBody, fileReserved cpuset.Set) effectiveKubelet {
-	e := effectiveKubelet{body: file, reserved: fileReserved}
-	found := findKubeletProcs(src.ProcRoot)
+func effectiveSettings(src Sources, found kubeletProcs, file kubeletBody) effectiveKubelet {
+	e := effectiveKubelet{body: file}
 	e.notes = append(e.notes, found.notes...)
 
 	var z *kubeletBody
@@ -291,6 +326,40 @@ func effectiveSettings(src Sources, file kubeletBody, fileReserved cpuset.Set) e
 	return e
 }
 
+// argvReserved is the reserved set the running kubelets use, SMT or not: a
+// --reserved-cpus flag overrides the file, and a node kubelet without one uses
+// the file. Of several sets, the first that does not hold shared is returned.
+// unknown says why the set cannot be told.
+func argvReserved(src Sources, found kubeletProcs, file, shared cpuset.Set) (cpuset.Set, []string) {
+	unknown := append([]string(nil), found.notes...)
+	var sets []cpuset.Set
+	for _, p := range found.procs {
+		switch {
+		case p.reservedSet:
+			set, err := parseMaybeCPUList(p.reserved)
+			if err != nil {
+				unknown = append(unknown, fmt.Sprintf("kubelet pid %d has --reserved-cpus %q: %v", p.pid, p.reserved, err))
+				continue
+			}
+			sets = append(sets, set)
+		case p.node:
+			if why := fileUntrusted(src, p); why != "" {
+				unknown = append(unknown, why)
+			}
+			sets = append(sets, file)
+		}
+	}
+	for _, set := range sets {
+		if !shared.IsSubsetOf(set) {
+			return set, unknown
+		}
+	}
+	if len(sets) == 0 {
+		return file, unknown
+	}
+	return sets[0], unknown
+}
+
 // overlay applies one kubelet process's flags over the file.
 func (e *effectiveKubelet) overlay(p *kubeletArgv) {
 	if p.policySet {
@@ -298,13 +367,6 @@ func (e *effectiveKubelet) overlay(p *kubeletArgv) {
 	}
 	if p.optionsSet {
 		e.body.CPUManagerPolicyOptions = p.options
-	}
-	if p.reservedSet {
-		if r, err := parseMaybeCPUList(p.reserved); err == nil {
-			e.reserved, e.body.ReservedSystemCPUs = r, p.reserved
-		} else {
-			e.notes = append(e.notes, fmt.Sprintf("the kubelet argv (pid %d) has --reserved-cpus %q: %v", p.pid, p.reserved, err))
-		}
 	}
 }
 

@@ -417,14 +417,18 @@ pub(crate) fn owner_accessor_names<'n>(
 /// domain getter, or `*_as`) a non-constant one has. They convert what the
 /// constant's `*_wire` getter returns, so a field whose constant getter does
 /// not return its wire type (a multi-character `char` constant, which is a
-/// `&'static str`) gets none. A constant never has a setter.
+/// `&'static str`) gets none. Nor does a `char` of a type with a declared
+/// `length`, read as one char: its selectors convert `[u8; N]`. A constant
+/// never has a setter.
 pub(crate) fn constant_converts(f: &MessageField) -> bool {
     f.presence == Presence::Constant
         && match &f.field_type {
-            FieldType::Primitive(PrimitiveType::Char, None) => f
-                .constant_value
-                .as_ref()
-                .is_some_and(|value| value.len() <= 1),
+            FieldType::Primitive(PrimitiveType::Char, None) => {
+                !f.char_length_dropped
+                    && f.constant_value
+                        .as_ref()
+                        .is_some_and(|value| value.len() <= 1)
+            }
             FieldType::Primitive(_, None) | FieldType::Enum { .. } | FieldType::Set { .. } => {
                 f.constant_value.is_some()
             }

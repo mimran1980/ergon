@@ -2,6 +2,141 @@
 
 ## [Unreleased]
 
+## [0.1.45] — 2026-12-05
+
+This release has breaking changes: some composite fields change the wire `blockLength`,
+and a `char` constant set by `valueRef` now reads as `u8`. Regenerate your codecs at
+both ends.
+
+### Added
+
+- Show decimals in `ergo-aeron`: a `mantissa` and `exponent` (or `scale`) composite, and a
+  field whose foreign-namespace `exponent` or `scale` attribute names its exponent field.
+- Colour the `ergo-aeron` Messages list and preview by kind of value.
+- Add `z` (full-screen preview), `y` (copy the preview with OSC 52), `M` (mouse capture
+  off and on) and `--no-mouse` to the `ergo-aeron` terminal UI.
+- Show a client's name from its heartbeat label in `ergo-aeron`'s owner links and, as
+  `[owner NAME]`, on the counters it owns.
+- Keep a field's extension attributes in `ergo-sbe-inspect`'s `FieldSchema::attributes`.
+  Breaking: code that builds a `FieldSchema` with a struct literal must add the field or
+  `..FieldSchema::default()`.
+- Suggest close names ("did you mean") when an `ergo-sbe` `field_path`, `semantic_type`
+  or `extension_attr` selector matches no field.
+- Add the book page "Using ergon-tune".
+
+### Changed
+
+- Wire change, matching sbe-tool: a `<field>` whose composite a `<data>` of the same or
+  an earlier message uses takes no block space and has no generated field, so the
+  message or group `blockLength` shrinks. An earlier message keeps the field. A
+  non-constant field of another type after such a field in the same message or group, or
+  a non-zero `offset` on it, is now an error.
+- Take a `char` constant set by `valueRef` (on a field, `<type>` or composite member) as
+  the char it names, as sbe-tool does. Breaking: its getter returns `u8` (`b'C'`), not
+  the reference as `&'static str` (`"Model.Charlie"`).
+  - A plain `type="char"` field with a domain-type selector now has a domain getter and
+    `u8` on `*_wire`; a `char` type with a declared `length` still has no domain getter.
+  - The IR's `constant_value` holds the char, so `ergo-sbe-inspect`'s `compact` and
+    `pretty` print it and such a schema gets a new `SCHEMA_SHA256`. Code that builds an
+    `Encoding` without `..Default::default()` must supply the new `char_length_dropped`.
+  - A `char` constant `<type>` or composite member is refused if its `valueRef` is not a
+    value of a `char` enum, or names an enum of a later `<types>` block or include.
+- Print constants in `ergo-sbe-inspect`'s `json` as sbe-tool's `JsonPrinter` does:
+  numbers as numbers (`9000`, not `"9000"`), an enum field as the value name (`"C"`, not
+  `"Model.C"`) and a `valueRef` as the value it names; a `uint64` above `i64::MAX` stays
+  unsigned. `compact` and `pretty` change only for a `valueRef` on a `char`, above.
+  Breaking: readers of the old strings must change. `Value::Constant` gains `typed`,
+  which code that builds one must supply; a pattern naming every field adds `..`.
+- Print a single `char` field in `ergo-sbe-inspect`'s `json` as a string (`"A"`, not
+  `65`), also in `ergo-aeron`'s JSON `reading`. A zero byte is `"\u0000"` (an optional
+  field at its null stays `null`) and a byte above `0x7f` is sign-extended.
+  Breaking: readers of the old numbers must change.
+- `ergo-sbe` now refuses schemas it accepted but generated wrong or uncompilable code
+  for. `docs/SBE_COMPATIBILITY.md` lists those sbe-tool accepts.
+  - A nested enum, set or composite reusing the name of a different earlier type.
+  - An enum `validValue` that is invalid for its encoding, a duplicate or the null.
+  - An integer constant that is not an in-range decimal or `0x`/`0X` literal.
+  - An invalid or duplicate name or a duplicate id inside a group, an invalid set or
+    choice name, or a set reusing a type name.
+  - A document nested more than 64 elements deep.
+  - An `offset`, `length`, `blockLength` or layout end above 2147483647 (the new
+    `ResolveError::LayoutTooLarge` for a layout).
+- An integer enum `validValue` or constant is stored in canonical form (`+7`, `07` and
+  `0x07` become `7`), which changes `SCHEMA_SHA256` for a schema that spelt it otherwise.
+- A group `blockLength` too large for its dimension header is now
+  `GenerateError::HeaderValueOutOfRange`, not a generator panic.
+- `ergo-aeron` interprets messages read inside var data at any depth; the
+  `ergo-sbe-inspect` renderer hook gets their fields as `payload/field` paths.
+- The `ergo-aeron` terminal UI shows what values mean from the start (`i` hides them);
+  the command line still needs `--interpret`.
+- The `ergo-aeron` list filter is now a regular expression (matched as written if it is
+  not a valid one) and marks matches in the first 1,024 columns of a cell.
+- In the `ergo-aeron` terminal UI, `Left` and `h` no longer quit (`q` and `Esc` do), the
+  key help scrolls, and the preview search stops at 10,000 matches.
+- Breaking, in the `ergo_aeron_tools` library: the `fuzzy` module is removed;
+  `monitor::Action` gains variants; `monitor::Screen`, `tui::Regions` and `cli::Args`
+  gain public fields.
+- `just run-sample` reports each step, names its Aeron clients and first writes an
+  advisory `ergon-tune` report to `samples/exchange-example/target/ergon-tune.log`.
+- `ergon-tune --require` exits 1 when there are no hot CPUs to check.
+- `ergon-tune` reports T9 as not checked and T21 as unknown under `--root` (so
+  `--require` no longer refuses on T21 there), and T2, T20 and N5 as unknown when a
+  NIC's IRQs cannot be read.
+- `ergon-shared-cpus` is stricter about shared-CPU opt-ins:
+  - All of them, not only hot ones, are refused when `sharedCpus` is outside the
+    kubelet's reserved set, or that set or an override cannot be read or told
+    (`hotContract.mode: warn` lets them through).
+  - A running kubelet's `--reserved-cpus` now wins over its file on every node. With
+    `--config-dir` (EKS AL2023) and no such flag, set `hostContract.kubeletConfigDir`.
+  - It runs at most 4 node checks of each kind at once; while 4 are stuck, further
+    creates that need that check fail it.
+  - It re-widens only a container whose CPU env is consistent with the shared CPUs.
+- `ergon-shared-cpus` refuses `seccomp.ergon.io: io-uring` on a container with no seccomp
+  policy (`Unconfined`, or containerd before 2.3), and `ptp.ergon.io` before containerd
+  2.2.
+- The hot-pod admission policy refuses `priorityClassName: ergon-helper` and any priority
+  of 100 or less.
+
+### Fixed
+
+- Fix an `ergo-aeron-cluster` connect with `ingress_endpoints` failing when one member's
+  publication cannot be added: it now skips that member. If a connect then times out it
+  returns `ClusterError::ConnectFailed` naming it, not `ClusterError::Timeout`.
+- Fix a composite used only by `<data>`, with no `length="0"` on `varData`, generating
+  code that panics or reads past its buffer. `var_data` and the `new` parameter become a
+  zero-length array, which breaks code naming the old scalar type. The wire is unchanged.
+- Fix `var_data` and `new` panicking for such a composite that is also used as fixed
+  bytes (or comes from a `with_shared` schema with no `<data>` of it), and a `varData`
+  member taking no space when no `<data>` uses its composite. The struct grows by the
+  member; the `<data>` wire prefix is unchanged.
+- Fix a composite `<ref>` to a later-declared type being dropped, giving wrong sizes and
+  offsets (unknown and cyclic refs are now errors), and `<ref offset>` being ignored.
+- Fix a `char` constant of `'`, `\`, a tab or a line break not compiling, a `char` enum
+  value of one space becoming 0 (and read as invalid by `ergo-sbe-inspect`), and `0X`
+  hex integers being refused.
+- `ergo-aeron`'s embedded receiver now counts data it never received as skipped bytes,
+  instead of losing messages silently.
+- Ctrl-C, SIGTERM and SIGHUP now end `ergo-aeron messages --follow` with status 0 after
+  it reports what it lost; a run still going 5 seconds later, including a stuck
+  `--embedded` or `replay --follow` one, exits with status 130.
+- Fix wrong meanings beside values in `ergo-aeron` (scaled zeros and floats, far-future
+  timestamps, units guessed from descriptions); an out-of-range converter `exponent` or
+  `decimals` is now refused.
+- Fix the `ergo-aeron` preview search marking the same columns on every line, and text
+  after zero-width or halfwidth characters going missing from the screen.
+- Security: fix `ergon-shared-cpus` granting the NIC PHC when the node's `ptp` is off
+  (the default), and granting it writable. A `/dev/ptp*` value allows only that device.
+  Recreate pods granted a PHC earlier.
+- Security: fix the hot-pod admission policy accepting a `required-plugins` list that NRI
+  reads as empty.
+- Fix a slow `ergon-shared-cpus` node check letting a pod start with none of its changes.
+- Fix `hugepages.ergon.io` and `cpu-partition.ergon.io` wrongly refusing pods (containerd
+  hugepages limits, the `cgroupfs` driver).
+- Fix `ergon-shared-cpus` keeping a refused pod's reservation, re-widening a container
+  from a hand-set `ERGON_SHARED_CPUS`, mounting node facts for `ptp: "off"` and reading
+  the pod cgroup when no grant needs it.
+- Fix the chart rendering `extraHostPaths[].readOnly: false` as `true`.
+
 ## [0.1.44] — 2026-12-04
 
 This release fixes an out-of-bounds read in generated decoders. Regenerate your codecs

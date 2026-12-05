@@ -62,6 +62,8 @@ func testPluginSiblings(t *testing.T, shared string, siblings map[int]cpuset.Set
 	}
 	m := metrics.New()
 	p := New(cfg, siblings, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), m)
+	// containerd 2.2: the first runtime that applies device cgroup rules.
+	p.SetRuntimeNRIVersion(func() string { return "v0.11.0" })
 	p.ResendDelay = 0
 	p.After = func(_ time.Duration, fn func()) { go fn() }
 	return testPluginResult{Plugin: p, m: m}
@@ -316,6 +318,7 @@ func TestUpdateRewidens(t *testing.T) {
 	c := ctr("ctr-1", "0,1,4,5", map[string]string{
 		names.EnvIsolated: "1,5",
 		names.EnvShared:   "0",
+		names.EnvMilli:    "250",
 	}, map[string]string{names.MilliAnnotation: "250"})
 	res := &api.LinuxResources{Cpu: &api.LinuxCPU{Cpus: "1,5"}} // kubelet narrowed it
 	updates, err := p.UpdateContainer(context.Background(), pod(), c, res)
@@ -338,6 +341,7 @@ func TestUpdateMemoryOnlyIsUntouched(t *testing.T) {
 	c := ctr("ctr-1", "0,1,4,5", map[string]string{
 		names.EnvIsolated: "1,5",
 		names.EnvShared:   "0",
+		names.EnvMilli:    "250",
 	}, map[string]string{names.MilliAnnotation: "250"})
 	res := &api.LinuxResources{Memory: &api.LinuxMemory{Limit: &api.OptionalInt64{Value: 1 << 30}}}
 	updates, err := p.UpdateContainer(context.Background(), pod(), c, res)
@@ -367,6 +371,7 @@ func TestUpdateResizeMarksStale(t *testing.T) {
 	c := ctr("ctr-1", "0,1,4,5", map[string]string{
 		names.EnvIsolated: "1,5",
 		names.EnvShared:   "0",
+		names.EnvMilli:    "250",
 	}, map[string]string{names.MilliAnnotation: "250"})
 	res := &api.LinuxResources{Cpu: &api.LinuxCPU{Cpus: "1,2,5"}} // resized
 	updates, err := p.UpdateContainer(context.Background(), pod(), c, res)
@@ -430,6 +435,34 @@ func TestSynchronizeUnhandled(t *testing.T) {
 	}
 	if got := p.m.Counter("unhandled"); got != 1 {
 		t.Errorf("unhandled = %d, want 1", got)
+	}
+}
+
+// A container created while the plugin was down keeps the pod's own env. A
+// hand-set ERGON_SHARED_CPUS alone, or with a request that is not the
+// marker's, is not what the plugin writes and is not re-widened.
+func TestSynchronizeHandSetSharedAloneIsUnhandled(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"shared only":   {names.EnvShared: "0"},
+		"no request":    {names.EnvShared: "0", names.EnvIsolated: "1,5"},
+		"no exclusive":  {names.EnvShared: "0", names.EnvMilli: "250"},
+		"other request": {names.EnvShared: "0", names.EnvIsolated: "1,5", names.EnvMilli: "100"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := testPlugin(t, "0,4")
+			c := ctr("ctr-1", "1,5", env, map[string]string{names.MilliAnnotation: "250"})
+			c.State = api.ContainerState_CONTAINER_RUNNING
+			updates, err := p.Synchronize(context.Background(), []*api.PodSandbox{pod()}, []*api.Container{c})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(updates) != 0 {
+				t.Fatalf("got %d updates, want 0", len(updates))
+			}
+			if got := p.m.Counter("unhandled"); got != 1 {
+				t.Errorf("unhandled = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -792,6 +825,7 @@ func TestUpdateForeignSharedIsNotWidened(t *testing.T) {
 	c := ctr("ctr-1", "1,5", map[string]string{
 		names.EnvIsolated: "1,5",
 		names.EnvShared:   "2", // CPU 2 is not in sharedCpus 0,4
+		names.EnvMilli:    "250",
 	}, map[string]string{names.MilliAnnotation: "250"})
 	res := &api.LinuxResources{Cpu: &api.LinuxCPU{Cpus: "1,5"}}
 	updates, err := p.UpdateContainer(context.Background(), pod(), c, res)
@@ -870,6 +904,7 @@ func TestUpdateIneligibleQuotaIsNotWidened(t *testing.T) {
 	c := ctr("ctr-1", "0,1,4,5", map[string]string{
 		names.EnvIsolated: "1,5",
 		names.EnvShared:   "0",
+		names.EnvMilli:    "250",
 	}, map[string]string{names.MilliAnnotation: "250"})
 	q := int64(200000)
 	res := &api.LinuxResources{Cpu: &api.LinuxCPU{Cpus: "1,5", Quota: &api.OptionalInt64{Value: q}}}
@@ -896,6 +931,7 @@ func TestUpdateKubeletCpusetOnlyIsNotIneligible(t *testing.T) {
 	c := ctr("ctr-1", "0,1,5", map[string]string{
 		names.EnvIsolated: "1,5",
 		names.EnvShared:   "0",
+		names.EnvMilli:    "250",
 	}, map[string]string{names.MilliAnnotation: "250"})
 	// Exactly what a kubelet cpuset-only update looks like in NRI: the cpuset
 	// is the exclusive CPUs, shares and quota are zero values.
@@ -1455,5 +1491,55 @@ func TestResendUpdatesDoesNotRaceStopContainer(t *testing.T) {
 	case err := <-errCh:
 		t.Fatal(err)
 	default:
+	}
+}
+
+// The env this plugin writes is whole: exclusive CPUs that parse and are none
+// of the shared ones, and the burst when there is a burst marker. Anything
+// else was set by hand and is neither re-widened on sync nor on update.
+func TestForgedEnvIsUnhandled(t *testing.T) {
+	whole := func(iso, burst string) map[string]string {
+		env := map[string]string{names.EnvShared: "0", names.EnvMilli: "250", names.EnvIsolated: iso}
+		if burst != "" {
+			env[names.EnvBurst] = burst
+		}
+		return env
+	}
+	for name, tc := range map[string]struct {
+		env   map[string]string
+		burst string // the burst marker
+		ours  bool
+	}{
+		"as written":                 {env: whole("1,5", ""), ours: true},
+		"as written with a burst":    {env: whole("1,5", "1"), burst: "1", ours: true},
+		"exclusive does not parse":   {env: whole("anything", "")},
+		"exclusive is a shared CPU":  {env: whole("0,5", "")},
+		"burst marker, no burst env": {env: whole("1,5", ""), burst: "1"},
+		"another burst":              {env: whole("1,5", "2"), burst: "1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := testPlugin(t, "0,4")
+			ann := map[string]string{names.MilliAnnotation: "250"}
+			if tc.burst != "" {
+				ann[names.BurstAnnotation] = tc.burst
+			}
+			c := ctr("ctr-1", "1,5", tc.env, ann)
+			c.State = api.ContainerState_CONTAINER_RUNNING
+			want := 0
+			if tc.ours {
+				want = 1
+			}
+			synced, err := p.Synchronize(context.Background(), []*api.PodSandbox{pod()}, []*api.Container{c})
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated, err := p.UpdateContainer(context.Background(), pod(), c, c.Linux.Resources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(synced) != want || len(updated) != want {
+				t.Fatalf("%d sync and %d update re-widens, want %d of each", len(synced), len(updated), want)
+			}
+		})
 	}
 }

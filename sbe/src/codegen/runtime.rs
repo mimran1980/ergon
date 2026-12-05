@@ -1480,8 +1480,9 @@ pub(crate) fn constant_value_expr(prim: PrimitiveType, val: &str) -> String {
         };
     }
     match prim {
-        // parser validates single-char constants, generator trusts it; add a debug_assert! if parser ever skips validation
-        PrimitiveType::Char => format!("b'{}'", val),
+        // The parser checks a single-char constant is one ASCII character; a
+        // byte literal cannot hold `'`, `\` or a line break unescaped.
+        PrimitiveType::Char => format!("b'{}'", val.as_bytes().escape_ascii()),
         _ => val.to_string(),
     }
 }

@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use common::{BUILT, TestResult, VERSION, healthy, position, set};
 use ergo_aeron_tools::health::BUILT_CNC_VERSION;
 use ergo_aeron_tools::{
-    Action, Counter, ErrorEntry, Key, LossEntry, Monitor, Snapshot, Source, TABS, Tab, Verdict,
-    json, judge, streams, table, version_guard,
+    Action, Counter, ErrorEntry, Key, KeyMap, LossEntry, Monitor, Snapshot, Source, TABS, Tab,
+    Verdict, json, judge, streams, table, version_guard,
 };
 
 const fn no_mark() -> Option<&'static HashMap<i32, i64>> {
@@ -149,14 +149,15 @@ fn the_filter_keeps_matching_rows_and_reports_each_cells_matches() {
     let mut m = monitor_with(small(10_000, 100));
     m.key(Key::Char('/'));
     assert!(m.screen().editing);
-    for c in "bytrec".chars() {
+    // A regular expression: the letters must stand together.
+    for c in "bytes rec".chars() {
         m.key(Key::Char(c));
     }
     let s = m.screen();
-    assert_eq!(s.filter, "bytrec");
+    assert_eq!(s.filter, "bytes rec");
     assert_eq!(ids(&m), ["1"]);
     // Row "1 0 900 - - Bytes received": the matches lie in the label cell.
-    assert_eq!(s.hits[0][5], [0, 1, 2, 6, 7, 8]);
+    assert_eq!(s.hits[0][5], [0, 1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(s.hits[0][..5].iter().all(Vec::is_empty));
     m.key(Key::Backspace);
     m.key(Key::Backspace);
@@ -164,12 +165,12 @@ fn the_filter_keeps_matching_rows_and_reports_each_cells_matches() {
     assert_eq!(ids(&m), ["0", "1"]);
     m.key(Key::Enter);
     assert!(!m.screen().editing);
-    assert_eq!(m.screen().filter, "byt");
+    assert_eq!(m.screen().filter, "bytes ");
     // While typing, keys are text: `q` does not quit.
     m.key(Key::Char('/'));
     m.key(Key::Char('q'));
     assert!(!m.quit());
-    assert!(ids(&m).is_empty(), "no row has b, y, t then q");
+    assert!(ids(&m).is_empty(), "no row has `bytes q`");
     m.key(Key::Esc);
     assert!(
         m.screen().filter.is_empty(),
@@ -195,6 +196,23 @@ fn a_capital_in_the_filter_makes_case_count() {
         m.apply(Action::Input(c));
     }
     assert_eq!(ids(&m), Vec::<String>::new());
+}
+
+#[test]
+fn left_and_h_close_what_is_open_but_never_quit() {
+    let mut keys = KeyMap::default();
+    for key in [Key::Left, Key::Char('h')] {
+        let mut m = monitor_with(small(10_000, 100));
+        m.apply(Action::Help);
+        // Once to close the help, once more with nothing left to close.
+        for _ in 0..2 {
+            if let Some(action) = keys.feed(key) {
+                m.apply(action);
+            }
+        }
+        assert!(!m.screen().help, "{key:?} did not close the help");
+        assert!(!m.quit(), "{key:?} quit");
+    }
 }
 
 #[test]

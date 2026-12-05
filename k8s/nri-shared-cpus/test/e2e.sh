@@ -12,7 +12,9 @@
 #   test/e2e.sh
 #
 # Needs: docker, bash. Fails (does not skip) if the Docker daemon has fewer
-# than 6 CPUs (12 where a core has two threads, see TPC below).
+# than 8 CPUs (12 where a core has two threads, see TPC below). 8: two are
+# reserved, kube-system and the plugin request just under one, step 10 asks for
+# 5 CPUs of pods at once and step 12 for 4.8.
 #
 # Note on errexit: bash turns -e off for the body of a function invoked as an
 # `if` condition, so step functions must not rely on it. They use `must` for
@@ -436,7 +438,7 @@ step_preflight() {
     local ncpu sib0 sib1
     ncpu=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 0)
     say "docker daemon CPUs: $ncpu"
-    check "at least 6 CPUs in the Docker daemon" test "$ncpu" -ge 6
+    check "at least 8 CPUs in the Docker daemon" test "$ncpu" -ge 8
     docker version --format 'docker server {{.Server.Version}}' || step_failed=1
 
     sib0=$(daemon_siblings 0)
@@ -1581,7 +1583,7 @@ pre_images=$(docker images --format '{{.Repository}}:{{.Tag}}' | sort)
 pre_containers=$(docker ps -a --format '{{.Names}}' | sort)
 pre_volumes=$(docker volume ls --format '{{.Name}}' | sort)
 
-run_step 0 "preflight: at least 6 CPUs" step_preflight
+run_step 0 "preflight: at least 8 CPUs" step_preflight
 run_step 1 "unit tests, build images, kind load" step1_build_load
 run_step 2 "deploy namespace, ConfigMap, DaemonSet" step2_deploy
 run_step 3 "node allocatable = 4000" step3_allocatable

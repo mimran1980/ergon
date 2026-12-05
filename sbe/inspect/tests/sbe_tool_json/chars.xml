@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Single `char` fields holding each byte JsonPrinter treats differently, for
+     the JsonPrinter comparison (T2). Each field is named for its byte in
+     chars.sbe. -->
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="chars" id="10" version="0"
+                   byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint8"/>
+        </composite>
+        <type name="OptChar" primitiveType="char" presence="optional"/>
+        <composite name="Parts">
+            <type name="inner" primitiveType="char"/>
+            <type name="n" primitiveType="uint8"/>
+        </composite>
+    </types>
+    <sbe:message name="Chars" id="1">
+        <field name="printable" id="1" type="char"/>
+        <field name="quote" id="2" type="char"/>
+        <field name="backslash" id="3" type="char"/>
+        <field name="lineFeed" id="4" type="char"/>
+        <field name="tab" id="5" type="char"/>
+        <field name="startOfHeading" id="6" type="char"/>
+        <field name="backspace" id="7" type="char"/>
+        <field name="formFeed" id="8" type="char"/>
+        <field name="carriageReturn" id="9" type="char"/>
+        <field name="unitSeparator" id="10" type="char"/>
+        <field name="delete" id="11" type="char"/>
+        <field name="x80" id="12" type="char"/>
+        <field name="xE9" id="13" type="char"/>
+        <field name="xFF" id="14" type="char"/>
+        <field name="zero" id="15" type="char"/>
+        <field name="optionalNull" id="16" type="OptChar"/>
+        <field name="optionalSet" id="17" type="OptChar"/>
+        <field name="parts" id="18" type="Parts"/>
+        <group name="items" id="19" dimensionType="groupSizeEncoding">
+            <field name="c" id="20" type="char"/>
+        </group>
+    </sbe:message>
+</sbe:messageSchema>

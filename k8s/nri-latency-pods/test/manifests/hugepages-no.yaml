@@ -15,6 +15,6 @@ spec:
       imagePullPolicy: Never
       command: ["sleep", "3600"]
       resources:
-        # Same shape as hugepages-yes (16Mi = 8 pages; the e2e reserves 32).
-        requests: { cpu: "100m", memory: 32Mi, hugepages-2Mi: 16Mi }
-        limits:   { cpu: "100m", memory: 32Mi, hugepages-2Mi: 16Mi }
+        # Same shape as hugepages-yes (4Mi = 2 pages; see HUGEPAGES_NEEDED).
+        requests: { cpu: "100m", memory: 32Mi, hugepages-2Mi: 4Mi }
+        limits:   { cpu: "100m", memory: 32Mi, hugepages-2Mi: 4Mi }

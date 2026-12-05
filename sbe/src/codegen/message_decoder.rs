@@ -1330,6 +1330,7 @@ pub(crate) fn generate_message_decoder(
         let vd_snake = to_snake_case(&vd.name);
         let vd_snake_ident = syn::Ident::new(&vd_snake, proc_macro2::Span::call_site());
         let type_pascal_ident = syn::Ident::new(&type_pascal, proc_macro2::Span::call_site());
+        let header_expr = vardata_header_expr(elements, &vd.type_name, &type_pascal_ident);
         let len_field_ident = syn::Ident::new(&len_field, proc_macro2::Span::call_site());
         let prefix_size_lit =
             syn::LitInt::new(&prefix_size.to_string(), proc_macro2::Span::call_site());
@@ -1386,7 +1387,7 @@ pub(crate) fn generate_message_decoder(
                         self.buf.as_ptr().add(offset) as *const [u8; #prefix_size_lit]
                     )
                 };
-                let header = #type_pascal_ident(bytes);
+                let header = #header_expr;
                 let wire_length = header.#len_field_ident() as u64;
                 let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
                     stringify!(#vd_snake_ident),
@@ -1647,6 +1648,7 @@ pub(crate) fn generate_message_decoder(
         let vd_snake = to_snake_case(&vd.name);
         let ps_lit = syn::LitInt::new(&prefix_size.to_string(), proc_macro2::Span::call_site());
         let tp_ident = syn::Ident::new(&type_pascal, proc_macro2::Span::call_site());
+        let header_expr = vardata_header_expr(elements, &vd.type_name, &tp_ident);
         let lf_ident = syn::Ident::new(&len_field, proc_macro2::Span::call_site());
         let max_lit = super::runtime::var_data_max_lit(vd.max_length);
         verify_stmts.push(quote::quote! {
@@ -1663,7 +1665,7 @@ pub(crate) fn generate_message_decoder(
                 // `offset + ps <= buf.len()` (no overflow possible).
                 let bytes: [u8; #ps_lit] =
                     unsafe { read_bytes_unchecked::<#ps_lit>(buf, offset) };
-                let var_header = #tp_ident(bytes);
+                let var_header = #header_expr;
                 let len = var_header.#lf_ident() as u64;
                 let (_, data_end) = match sbe_rt::checked_var_data_bounds::<true, #max_lit>(
                     #vd_snake,

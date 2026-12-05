@@ -6,11 +6,13 @@
 //! composite of that name, whose member offsets `resolve_schema` fills (the
 //! copies inlined into a message keep the registry's unresolved offsets).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use ergo_sbe::{ByteOrder, Ir, Presence, PrimitiveType, Signal, Token};
+use ergo_sbe::{ByteOrder, Encoding, ExtensionAttr, Ir, Presence, PrimitiveType, Signal, Token};
 
-use crate::reading::{FieldSchema, SchemaRef};
+use crate::reading::{FieldSchema, SchemaRef, Value};
 
 /// Deepest group or composite nesting accepted. A schema is untrusted input,
 /// and the walker recurses once per level.
@@ -78,6 +80,9 @@ pub struct FieldPlan {
     pub type_name: Option<String>,
     /// The field's description, if it has one.
     pub description: Option<String>,
+    /// The attributes the SBE grammar does not define, as the schema writes
+    /// them on the field. Shared, so reading a field copies none.
+    pub attributes: Arc<[ExtensionAttr]>,
     pub kind: FieldKind,
 }
 
@@ -88,6 +93,7 @@ impl FieldPlan {
             semantic_type: self.semantic_type.clone(),
             type_name: self.type_name.clone(),
             description: self.description.clone(),
+            attributes: self.attributes.clone(),
         }
     }
 }
@@ -95,7 +101,11 @@ impl FieldPlan {
 #[derive(Debug)]
 pub enum FieldKind {
     /// `presence="constant"`: no wire bytes.
-    Constant { value: String, chars: bool },
+    Constant {
+        value: String,
+        chars: bool,
+        typed: Box<Value<'static>>,
+    },
     Primitive {
         prim: PrimitiveType,
         /// `Some` for a fixed-length array (`length` attribute).
@@ -194,6 +204,30 @@ fn closing(tokens: &[Token], start: usize) -> Option<usize> {
 /// Compiles one schema; holds the top-level composites by name.
 struct Compiler<'t> {
     composites: HashMap<&'t str, &'t [Token]>,
+    /// Each enum valid value's literal, by (enum, value) name.
+    enum_values: HashMap<(&'t str, &'t str), &'t str>,
+}
+
+fn enum_values(tokens: &[Token]) -> HashMap<(&str, &str), &str> {
+    let mut values = HashMap::new();
+    let mut name = None;
+    for token in tokens {
+        match token.signal {
+            Signal::BeginEnum => name = Some(token.name.as_str()),
+            Signal::EndEnum => name = None,
+            Signal::Encoding => {
+                if let (Some(name), Some(text)) = (name, token.encoding.constant_value.as_deref()) {
+                    values.insert((name, token.name.as_str()), text);
+                }
+            }
+            _ => {}
+        }
+    }
+    values
+}
+
+fn characters(text: &str) -> Value<'static> {
+    Value::Chars(Cow::Owned(text.as_bytes().to_vec()))
 }
 
 type Plan<T> = Result<T, String>;
@@ -223,7 +257,10 @@ pub fn compile(ir: &Ir) -> Plan<SchemaPlan> {
         }
         i = end;
     }
-    let compiler = Compiler { composites };
+    let compiler = Compiler {
+        composites,
+        enum_values: enum_values(tokens),
+    };
     let header = compiler.header(&ir.header_type)?;
     let mut messages = Vec::with_capacity(messages_at.len());
     for range in messages_at {
@@ -387,9 +424,7 @@ impl<'t> Compiler<'t> {
             ),
         };
         let kind = if enc.presence == Presence::Constant {
-            let chars = enc.primitive_type == Some(PrimitiveType::Char);
-            let value = enc.constant_value.clone().unwrap_or_default();
-            FieldKind::Constant { value, chars }
+            self.constant(enc, inner)
         } else {
             match inner.map(|t| t.signal) {
                 Some(Signal::BeginComposite) => {
@@ -459,8 +494,69 @@ impl<'t> Compiler<'t> {
             semantic_type,
             type_name,
             description,
+            attributes: begin.extensions.attributes.as_slice().into(),
             kind,
         })
+    }
+
+    /// A `presence="constant"` field; `inner` is its type's own token, if
+    /// it has one.
+    fn constant(&self, enc: &Encoding, inner: Option<&Token>) -> FieldKind {
+        let value = enc.constant_value.clone().unwrap_or_default();
+        let chars = enc.primitive_type == Some(PrimitiveType::Char);
+        let typed = Box::new(match inner {
+            Some(ty) if ty.signal == Signal::BeginEnum => self.constant_enum(&value, ty),
+            // The parser has already put the named char in place of a `valueRef`.
+            _ if chars => characters(&value),
+            _ => self.constant_primitive(&value, enc.primitive_type),
+        });
+        FieldKind::Constant {
+            value,
+            chars,
+            typed,
+        }
+    }
+
+    /// A constant enum field's `valueRef` as the reading of an enum: the
+    /// valid value it names.
+    fn constant_enum(&self, value_ref: &str, ty: &Token) -> Value<'static> {
+        let found = value_ref.split_once('.').and_then(|r| {
+            let raw = literal(self.enum_values.get(&r)?, ty.encoding.primitive_type?)?;
+            Some((r.1.to_string(), raw))
+        });
+        match found {
+            Some((name, raw)) => Value::Enum {
+                name: Some(name),
+                raw,
+            },
+            None => characters(value_ref),
+        }
+    }
+
+    /// A constant of a primitive field, as a wire value of `prim` reads.
+    fn constant_primitive(&self, text: &str, prim: Option<PrimitiveType>) -> Value<'static> {
+        let text = text
+            .split_once('.')
+            .and_then(|r| self.enum_values.get(&r).copied())
+            .unwrap_or(text);
+        let number = match prim {
+            None | Some(PrimitiveType::Char) => None,
+            Some(PrimitiveType::Float) => text.parse().ok().map(Value::Float),
+            Some(PrimitiveType::Double) => text.parse().ok().map(Value::Double),
+            Some(
+                PrimitiveType::Int8
+                | PrimitiveType::Int16
+                | PrimitiveType::Int32
+                | PrimitiveType::Int64,
+            ) => text.parse().ok().map(Value::Int),
+            Some(
+                PrimitiveType::UInt8
+                | PrimitiveType::UInt16
+                | PrimitiveType::UInt32
+                | PrimitiveType::UInt64,
+            ) => text.parse().ok().map(Value::UInt),
+        };
+        number.unwrap_or_else(|| characters(text))
     }
 
     fn group(&self, item: &[Token], depth: usize) -> Plan<GroupPlan> {
@@ -533,12 +629,13 @@ pub fn is_utf8(encoding: Option<&str>) -> bool {
 
 /// An enum valid value's literal as raw wire bits: a number, or one `char`.
 fn literal(text: &str, prim: PrimitiveType) -> Option<u64> {
-    let text = text.trim();
+    // Untrimmed: a lone space is a `char` value.
     if prim == PrimitiveType::Char
         && let [byte] = text.as_bytes()
     {
         return Some(u64::from(*byte));
     }
+    let text = text.trim();
     if let Ok(v) = text.parse::<u64>() {
         return Some(v);
     }

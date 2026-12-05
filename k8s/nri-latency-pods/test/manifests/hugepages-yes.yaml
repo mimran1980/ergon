@@ -22,7 +22,7 @@ spec:
       imagePullPolicy: Never
       command: ["sleep", "3600"]
       resources:
-        # 16Mi = 8 pages. The e2e reserves 32 pages on the kind node, so this
-        # fits and the mount's size= is still large enough to see in /proc/mounts.
-        requests: { cpu: "100m", memory: 32Mi, hugepages-2Mi: 16Mi }
-        limits:   { cpu: "100m", memory: 32Mi, hugepages-2Mi: 16Mi }
+        # 4Mi = 2 pages (see HUGEPAGES_NEEDED in e2e.sh), and the mount's size=
+        # shows in /proc/mounts.
+        requests: { cpu: "100m", memory: 32Mi, hugepages-2Mi: 4Mi }
+        limits:   { cpu: "100m", memory: 32Mi, hugepages-2Mi: 4Mi }

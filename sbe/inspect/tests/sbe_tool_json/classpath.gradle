@@ -1,0 +1,18 @@
+// Gradle init script for scripts/regenerate-sbe-inspect-json-reference.sh:
+// builds sbe-tool and prints its runtime classpath, so the pinned
+// simple-binary-encoding submodule is used as it is and never modified.
+gradle.rootProject {
+    afterEvaluate {
+        // Init scripts also run for the buildSrc build, which has no sbe-tool.
+        if (findProject(':sbe-tool') == null) {
+            return
+        }
+        def classpath = project(':sbe-tool').sourceSets.main.runtimeClasspath
+        tasks.register('printSbeToolClasspath') {
+            dependsOn classpath
+            doLast {
+                println 'SBE_TOOL_CLASSPATH=' + classpath.asPath
+            }
+        }
+    }
+}

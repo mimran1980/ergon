@@ -10,7 +10,8 @@ usage() {
     cat >&2 <<'USAGE'
 usage: kubectl aeron nodes                       the ergo-aeron pod of each node
        kubectl aeron health [NODE] [ARGS...]     driver health, of every node by default:
-                                                 exit 0 OK or WARN, 1 ALARM, 2 unreadable
+                                                 exit 0 OK or WARN, 1 ALARM (or kubectl
+                                                 exec itself failed), 2 unreadable
        kubectl aeron tui NODE [ARGS...]          the terminal UI
        kubectl aeron COMMAND NODE [ARGS...]      any ergo-aeron subcommand:
                                                  streams, counters, messages, ...

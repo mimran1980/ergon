@@ -108,7 +108,8 @@ pub struct Batch {
     /// Whole messages, in stream order.
     pub messages: Vec<Captured>,
     /// Bytes of the stream skipped because the driver had cleaned or
-    /// overwritten them before the tap read them.
+    /// overwritten them before the tap read them. Embedded mode: bytes its
+    /// driver never received and filled with padding.
     pub skipped: u64,
     /// Fragmented messages lost because a skip cut their fragments.
     pub broken: u64,

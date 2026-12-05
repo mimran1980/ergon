@@ -502,6 +502,34 @@ fn t2_says_so_when_a_device_has_no_interrupts() -> R {
     Ok(())
 }
 
+#[test]
+fn t2_is_unknown_when_a_legacy_irq_cannot_be_read() -> R {
+    // A device with no msi_irqs whose legacy IRQ cannot be proven idle is
+    // unknown, never "has no interrupts".
+    let f = c7i_tuned("t2-legacy")?;
+    f.pci("0000:00:08.0", "vfio-pci", -1, &[])?;
+    let nic = Nic::Pci("0000:00:08.0".into());
+    let hot = HotSet::new().with(2, Role::Sender);
+    // IRQ 11 with no descriptor (the kernel keeps one per allocated IRQ):
+    // nothing can fire.
+    f.file("/sys/bus/pci/devices/0000:00:08.0/irq", "11\n")?;
+    assert_only_ok(&t2_nic_irqs(&f.host(), &nic, &hot), "T2");
+    // A descriptor that cannot be looked into (here it is not a directory; a
+    // hardened sysfs gives EACCES) is not an absent one.
+    f.file("/sys/kernel/irq/11", "")?;
+    let v = t2_nic_irqs(&f.host(), &nic, &hot);
+    assert!(v.len() == 1 && v[0].is_unknown(), "{v:#?}");
+    // No /sys/kernel/irq at all (a kernel without sparse IRQs): cannot tell.
+    f.remove("/sys/kernel/irq")?;
+    let v = t2_nic_irqs(&f.host(), &nic, &hot);
+    assert!(v.len() == 1 && v[0].is_unknown(), "{v:#?}");
+    // The irq file unreadable: cannot tell either.
+    f.remove("/sys/bus/pci/devices/0000:00:08.0/irq")?;
+    let v = t2_nic_irqs(&f.host(), &nic, &hot);
+    assert!(v.len() == 1 && v[0].is_unknown(), "{v:#?}");
+    Ok(())
+}
+
 // ---------------------------------------------------------------- T3
 
 #[test]

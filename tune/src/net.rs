@@ -242,15 +242,30 @@ pub fn nic_irqs(host: &Host, nic: &Nic) -> Result<Vec<NicIrq>, ReadError> {
                 kind: std::io::ErrorKind::NotFound,
                 ..
             }) => {
-                let legacy = host.read_i64(&format!("{dir}/irq")).unwrap_or(0);
+                // A legacy IRQ counts when a handler is on it. Only a
+                // number with no descriptor proves there is none: an
+                // unreadable `irq`, or no /sys/kernel/irq to look in, is
+                // unknown, never "no interrupts".
+                let legacy = host.read_i64(&format!("{dir}/irq"))?;
                 match u32::try_from(legacy) {
-                    Ok(n)
-                        if n > 0
-                            && host
-                                .read_line(&format!("/sys/kernel/irq/{n}/actions"))
-                                .is_ok_and(|a| !a.is_empty()) =>
-                    {
-                        vec![n]
+                    Ok(n) if n > 0 => {
+                        if !host.is_dir("/sys/kernel/irq") {
+                            return Err(ReadError::Io {
+                                path: "/sys/kernel/irq".to_owned(),
+                                kind: std::io::ErrorKind::NotFound,
+                            });
+                        }
+                        // Read, not `exists`: that is false for any error,
+                        // EACCES included.
+                        match host.read_line(&format!("/sys/kernel/irq/{n}/actions")) {
+                            Ok(a) if !a.is_empty() => vec![n],
+                            Ok(_)
+                            | Err(ReadError::Io {
+                                kind: std::io::ErrorKind::NotFound,
+                                ..
+                            }) => Vec::new(),
+                            Err(e) => return Err(e),
+                        }
                     }
                     _ => Vec::new(),
                 }

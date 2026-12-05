@@ -220,7 +220,7 @@ impl Writer {
             Stage::Menu { actions, selected } => match action {
                 Action::Up => *selected = selected.saturating_sub(1),
                 Action::Down => *selected = (*selected + 1).min(actions.len().saturating_sub(1)),
-                Action::Back => self.stage = Stage::Closed,
+                Action::Back | Action::Close => self.stage = Stage::Closed,
                 // Only `driver terminate` is offered so far.
                 Action::Open => return self.preview(),
                 _ => {}
@@ -234,7 +234,7 @@ impl Writer {
                     confirm.typed.pop();
                     confirm.wrong = false;
                 }
-                Action::Back => self.stage = Stage::Closed,
+                Action::Back | Action::Close => self.stage = Stage::Closed,
                 Action::InputDone if confirm.typed != confirm.plan.token => confirm.wrong = true,
                 Action::InputDone => {
                     self.request = self.writes.clone().map(|writes| Request {

@@ -124,6 +124,13 @@ is parent-owned and not delegatable, so the plugin writes it. Needs
 `AddLinuxUnified("cpuset.cpus.partition")` on the container cgroup: that would
 strip load balancing from the shared CPUs.
 
+A node that is itself a container (kind) cannot do this alone: its cgroup root
+is not the machine's, the hook cannot reach the levels above it, and the kernel
+answers `isolated invalid (Invalid cpu list in cpuset.cpus.exclusive)`. The
+kind e2e reserves the CPUs on those two levels from the Docker host first
+(`reserve_node_cpus` in `test/e2e.sh`). On a node that is a machine or a VM
+there is nothing above the root to reserve.
+
 ### Item 3: never Unconfined
 
 containerd 2.x `RuntimeDefault` blocks `io_uring_*` (containerd PR #9320).
@@ -133,7 +140,8 @@ containerd 2.x `RuntimeDefault` blocks `io_uring_*` (containerd PR #9320).
 
 1. **Plugin (primary):** `seccomp.ergon.io/<ctr>: "io-uring"`, no pod
    security field. List the plugin in `required-plugins.noderesource.dev` so
-   the create fails closed if it is absent.
+   the create fails closed if it is absent. Needs containerd 2.3 or later:
+   earlier versions send NRI no seccomp policy, so the ask is refused.
 2. **No-plugin fallback:** pod field
    `seccompProfile: {type: Localhost, localhostProfile: ergon-io-uring.json}`.
    The file goes on the node at `/var/lib/kubelet/seccomp/`. PSS Baseline
@@ -155,11 +163,33 @@ label):
   sidecar shares the pod's CPU budget and wakes on the hot core);
 - `ergon.io/shared-millicpus` requested on every application container, and
   `required-plugins.noderesource.dev` listing the exact token
-  `"ergon-shared-cpus"` (a substring does not count);
+  `"ergon-shared-cpus"` (a substring does not count). Every form of the key
+  NRI reads (`/container.<name>`, `/pod`) must list it too, and the value
+  must be a plain list of quoted names with nothing after it (NRI parses it
+  as YAML, so a trailing `# comment` could hide the token). Do not set
+  containerd's `tolerate_missing_plugins_annotation`: a pod carrying that
+  annotation would skip the check, and the policy does not know its name;
 - a whole-number `cpu` request equal to its limit, and `resizePolicy:
   RestartContainer` for `cpu`;
-- a `priorityClassName` set (`admission/priority-class.yaml` has `ergon-hot`
-  and `ergon-helper` with `preemptionPolicy: Never`).
+- a `priorityClassName` set, not `ergon-helper`, whose value is above 100
+  (`admission/priority-class.yaml` has `ergon-hot`, and `ergon-helper`, value
+  100, with `preemptionPolicy: Never`). The value is checked because a
+  `globalDefault` class fills in an omitted name. An update of a running hot
+  pod at 100 or below is refused too.
+
+A PriorityClass is cluster-wide: a pod in any namespace can name `ergon-hot`
+and preempt others. In each namespace that must not, set a quota:
+
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata: { name: no-ergon-hot, namespace: other }
+spec:
+  hard: { pods: "0" }
+  scopeSelector:
+    matchExpressions:
+      - { scopeName: PriorityClass, operator: In, values: [ergon-hot] }
+```
 
 A `MutatingAdmissionPolicy` that strips `livenessProbe` from legacy manifests
 is optional and off by default.
@@ -173,6 +203,13 @@ paths stay the container's `/dev/...` names.
 
 - **PHC** (`ptp.ergon.io`): read-only `/dev/ptp*`, plus a read-only bind of
   `/run/ergon/node.json` so the app can read the NIC's node and PHC name.
+  A pod that asks for no PHC (`"off"` or `""`) gets neither.
+  Only when the node's config allows it: `ptp: "off"` (the default) refuses
+  the annotation, a `/dev/ptp*` path allows only that device, `"auto"` any.
+  Read-only holds for root too: the plugin adds a device cgroup rule that
+  denies write, so no pod can `clock_settime` or `clock_adjtime` the PHC.
+  This needs containerd >= 2.2: older runtimes drop the rule without an
+  error, so the plugin refuses the grant there.
   The node keeps chrony on the PHC. Do not run a PTP daemon in a pod: a
   pod that steps the NIC clock affects every tenant.
 - **PM QoS** (`cpuqos.ergon.io`, x86 only, default-off): writable
@@ -230,13 +267,19 @@ scheduling policy.
 | `node/irq-affinity.service` | Node config helper. Keeps the kept-CPU default for NIC IRQs (never the shared CPUs) |
 | `node-checks.md` | the node checklist |
 | `test/e2e.sh` | kind e2e, one check per extension, everything torn down in a trap |
+| `test/docker-in-slice.sh` | puts the kind node under a cgroup of the run's own, for the partition step |
 | `test/manifests/` | one manifest per e2e case (`*-yes`, `*-no`, `*-nolimit`, `*-bad`, `seccomp-localhost`) |
 
 The two `node/` files are node config, not pod extensions.
 
 ## Build and test
 
-Nothing is installed on the host. Go, C and kind run in containers.
+Nothing is installed on the host. Go, C and kind run in containers. The e2e's
+partition step does write the Docker host's cgroup tree (its own cgroups, from a
+privileged container) and takes the pod's exclusive CPUs from every other task
+on the host while the pod runs. The hugepage step needs 4 free 2 MiB pages: a
+host with fewer has its 2 MiB `nr_hugepages` raised for the run and restored on exit
+(not on `SIGKILL`).
 
 ```sh
 # plugin (includes the grants)

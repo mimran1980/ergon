@@ -5,10 +5,12 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{BUILT, TestResult, healthy, position};
-use ergo_aeron_tools::interpret::{Interpreter, builtin::enum_name};
-use ergo_aeron_tools::messages::RING;
+use ergo_aeron_tools::interpret::{Interpreter, builtin::enum_name, converter};
+use ergo_aeron_tools::messages::{COPY_LIMIT, RING};
+use ergo_aeron_tools::monitor::{MATCH_LIMIT, search};
 use ergo_aeron_tools::tap::{Batch, Captured};
 use ergo_aeron_tools::{Action, KEYS, Key, Monitor, TABS, Tab, messages};
 use ergo_sbe_inspect::Catalogue;
@@ -106,7 +108,7 @@ fn car_bytes() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn the_fuzzy_filter_keeps_matching_messages_in_time_order() -> TestResult {
+fn the_list_filter_keeps_matching_messages_in_time_order() -> TestResult {
     let mut m = monitor()?;
     let car = car()?;
     m.take(
@@ -125,6 +127,41 @@ fn the_fuzzy_filter_keeps_matching_messages_in_time_order() -> TestResult {
         5,
         "the matched characters are marked"
     );
+    Ok(())
+}
+
+#[test]
+fn a_filter_matching_everything_keeps_marks_only_for_what_a_screen_can_show() -> TestResult {
+    let mut m = monitor()?;
+    // Payloads no schema reads: each decoded line is far wider than a screen.
+    m.take(batch(&vec![vec![0xab; 4096]; 150], 0), 1_000);
+    m.apply(Action::Search);
+    m.key(Key::Char('.'));
+    m.apply(Action::InputDone);
+    m.apply(Action::Top);
+    let s = m.screen();
+    assert_eq!(s.table.rows.len(), 150);
+    assert!(
+        s.table.rows[0][5].chars().count() > 8_000,
+        "the line is whole"
+    );
+    assert!(s.hits[0].iter().any(|cell| !cell.is_empty()));
+    for (i, row) in s.hits.iter().enumerate() {
+        let most = if i < 100 { 1024 } else { 0 };
+        let longest = row.iter().map(Vec::len).max().unwrap_or(0);
+        assert!(longest <= most, "row {i}: {longest} marks in a cell");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_preview_search_stops_at_its_limit() -> TestResult {
+    // A frame searches the whole preview again, so what it holds is bounded.
+    let line = format!("é{}", "z".repeat(5_999));
+    let found = search("z", &[line, "z".repeat(6_000)])?;
+    assert_eq!(found.len(), MATCH_LIMIT);
+    assert_eq!(found[0], (0, 1, 2));
+    assert_eq!(found[MATCH_LIMIT - 1], (1, 4_000, 4_001));
     Ok(())
 }
 
@@ -257,6 +294,8 @@ fn t19_no_key_changes_the_preview_text() -> TestResult {
         if matches!(
             b.action,
             Action::Back
+                // Closes the preview, as Back does.
+                | Action::Close
                 | Action::Open
                 | Action::Search
                 | Action::NextTab
@@ -264,6 +303,8 @@ fn t19_no_key_changes_the_preview_text() -> TestResult {
                 | Action::Help
                 // Opens the history picker, which then takes the keys (modes.rs).
                 | Action::History
+                // Shows the same text full screen (tui_style.rs).
+                | Action::Zoom
         ) {
             continue;
         }
@@ -462,18 +503,11 @@ fn a_decoded_message_shows_what_its_values_mean() -> TestResult {
 }
 
 #[test]
-fn the_interpret_key_shows_what_the_values_mean() -> TestResult {
+fn the_meanings_are_shown_from_the_start_and_the_interpret_key_hides_them() -> TestResult {
     let mut m = trade_monitor()?;
     m.take(batch(&[trade()], 0), 1_000);
-    let before = m.screen().table.rows[0][5].clone();
-    assert!(
-        !before.contains("->"),
-        "the values are as they are on the wire: {before}"
-    );
-
-    // The key turns the meanings on: the raw value first, what it means next
-    // to it, and a guess marked with a question mark.
-    m.key(Key::Char('i'));
+    // The raw value first, what it means next to it, and a guess marked
+    // with a question mark.
     let after = m.screen().table.rows[0][5].clone();
     assert!(
         after.contains("ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)"),
@@ -501,10 +535,140 @@ fn the_interpret_key_shows_what_the_values_mean() -> TestResult {
         p.lines
     );
 
-    // And off again: the reading is the one it was.
+    // The key hides them: the values are as they are on the wire.
+    m.apply(Action::Back);
     m.key(Key::Char('i'));
-    assert_eq!(m.screen().table.rows[0][5], before);
+    let before = m.screen().table.rows[0][5].clone();
+    assert!(
+        !before.contains("->"),
+        "the values are as they are on the wire: {before}"
+    );
+    assert!(!m.screen().messages.contains("interpret"));
+    // And on again.
+    m.key(Key::Char('i'));
+    assert_eq!(m.screen().table.rows[0][5], after);
     Ok(())
+}
+
+/// The sample's shape: a message inside another's var data. Its values mean
+/// something too, in the list, the preview and the JSON.
+#[test]
+fn a_message_nested_in_var_data_shows_what_its_values_mean() -> TestResult {
+    let mut m = Monitor::new(BUILT).with_schemas(Arc::new(nested_catalogue()?));
+    m.tapped("stream 1001 session 7 aeron:ipc (publication)".into());
+    on_messages(&mut m);
+    m.take(batch(&[app_message(&trade_in_app())], 0), 1_000);
+    let row = m.screen().table.rows[0][5].clone();
+    let stamp =
+        "exchangeTimestamp: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, schema)";
+    assert!(row.contains(stamp), "{row}");
+    assert!(
+        row.contains("mantissa: 12345 -> 123.45 (1e-2, schema)"),
+        "{row}"
+    );
+    m.apply(Action::Open);
+    let p = m.screen().preview.ok_or("open")?;
+    assert!(p.lines.iter().any(|l| l.contains(stamp)), "{:?}", p.lines);
+
+    let d = messages::decode_with(
+        Some(&nested_catalogue()?),
+        Some(&Interpreter::standard()),
+        captured(app_message(&trade_in_app())),
+        1_000,
+    );
+    let json = messages::json(Some(&nested_catalogue()?), &d);
+    let meanings = &json["interpreted"];
+    assert_eq!(
+        meanings["payload/exchangeTimestamp"]["interpreted"]["value"],
+        "2025-12-01 00:00:00.000000000 UTC"
+    );
+    assert_eq!(
+        meanings["payload/price.mantissa"]["interpreted"]["value"],
+        "123.45"
+    );
+    assert_eq!(meanings["payload/price.mantissa"]["raw"], 12_345);
+    Ok(())
+}
+
+/// The list filter is a regular expression over the whole line, meanings
+/// and nested values included: a number matches only where its digits
+/// stand together.
+#[test]
+fn the_list_filter_matches_a_number_only_where_it_stands() -> TestResult {
+    let mut m = Monitor::new(BUILT).with_schemas(Arc::new(nested_catalogue()?));
+    m.tapped("stream 1001 session 7 aeron:ipc (publication)".into());
+    on_messages(&mut m);
+    m.take(batch(&[app_message(&trade_in_app())], 0), 1_000);
+    let filter = |m: &mut Monitor, text: &str| {
+        m.apply(Action::Search);
+        for c in text.chars() {
+            m.key(Key::Char(c));
+        }
+        m.key(Key::Enter);
+        let rows = m.screen().table.rows.len();
+        m.apply(Action::Back);
+        rows
+    };
+    // Every character is in the line, in order, but never together.
+    assert_eq!(filter(&mut m, "4545"), 0);
+    assert_eq!(filter(&mut m, "BuyBTC"), 0);
+    assert_eq!(filter(&mut m, "17645472"), 1);
+    // The nested trade's meaning is in the line.
+    assert_eq!(filter(&mut m, "2025-12-01"), 1);
+    assert_eq!(filter(&mut m, "123\\.45"), 1);
+    // Half typed: matched as it is written, and the filter line says so.
+    m.apply(Action::Search);
+    for c in "123.4(".chars() {
+        m.key(Key::Char(c));
+    }
+    let s = m.screen();
+    assert_eq!(s.table.rows.len(), 0);
+    assert!(s.filter_literal, "the filter line says it is literal");
+    Ok(())
+}
+
+/// The catalogue of the sample's schema: an `AppMessage` whose var data
+/// holds a `Trade` or an `L2Book`.
+fn nested_catalogue() -> Result<Catalogue, Box<dyn std::error::Error>> {
+    Ok(Catalogue::builder()
+        .path(format!(
+            "{ROOT}/../samples/exchange-example/schemas/normalized-app.xml"
+        ))?
+        .build()?)
+}
+
+/// The sample's `Trade`: price 123.45, size 2.
+fn trade_in_app() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for v in [44u16, 3, 92, 0] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes.push(1);
+    bytes.extend_from_slice(&1_764_547_200_000_000_000u64.to_le_bytes());
+    bytes.extend_from_slice(&1_764_547_200_000_000_500u64.to_le_bytes());
+    bytes.extend_from_slice(&7u64.to_le_bytes());
+    bytes.extend_from_slice(&12_345i64.to_le_bytes());
+    bytes.push((-2i8).cast_unsigned());
+    bytes.extend_from_slice(&2i64.to_le_bytes());
+    bytes.push(0);
+    bytes.push(1);
+    bytes.extend_from_slice(&7u32.to_le_bytes());
+    bytes.extend_from_slice(b"BTCUSDT");
+    bytes
+}
+
+/// The sample's `AppMessage` holding `payload`.
+fn app_message(payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for v in [8u16, 1, 92, 0] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes.extend_from_slice(&1_764_547_200_000_000_000u64.to_le_bytes());
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(b"app");
+    bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(0).to_le_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
 }
 
 #[test]
@@ -546,5 +710,156 @@ fn with_no_interpreter_the_reading_is_the_one_it_was() -> TestResult {
     // The JSON carries no interpretation either.
     let json = messages::json(Some(&catalogue), &plain);
     assert_eq!(json["interpreted"], serde_json::json!({}));
+    Ok(())
+}
+
+/// The sample's `L2Book` as `just run-sample` publishes it: one bid and one
+/// ask, price 50000.12 x 0.25 and 50000.14 x 0.1.
+fn book_in_app() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for v in [25u16, 2, 92, 0] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes.push(1);
+    bytes.extend_from_slice(&1_764_547_200_000_000_000u64.to_le_bytes());
+    bytes.extend_from_slice(&1_764_547_200_000_000_500u64.to_le_bytes());
+    bytes.extend_from_slice(&7u64.to_le_bytes());
+    for (price, size) in [(5_000_012i64, 250i64), (5_000_014, 100)] {
+        bytes.extend_from_slice(&18u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&price.to_le_bytes());
+        bytes.push((-2i8).cast_unsigned());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.push((-3i8).cast_unsigned());
+    }
+    bytes.extend_from_slice(&7u32.to_le_bytes());
+    bytes.extend_from_slice(b"BTCUSDT");
+    bytes
+}
+
+/// What the owner of the sample reads: the nested book's and trade's
+/// timestamps as dates, prices and sizes as decimals, in the list line and
+/// in the preview.
+#[test]
+fn the_samples_book_and_trade_show_dates_and_decimals_in_the_list_and_the_preview() -> TestResult {
+    let dates = [
+        "exchangeTimestamp: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC",
+        "receiveTimestamp: 1764547200000000500 -> 2025-12-01 00:00:00.000000500 UTC",
+    ];
+    let cases: [(Vec<u8>, &[&str]); 2] = [
+        (
+            book_in_app(),
+            &[
+                "mantissa: 5000012 -> 50000.12 (1e-2, schema)",
+                "mantissa: 250 -> 0.25 (1e-3, schema)",
+                "mantissa: 5000014 -> 50000.14 (1e-2, schema)",
+                "mantissa: 100 -> 0.1 (1e-3, schema)",
+            ],
+        ),
+        (
+            trade_in_app(),
+            &[
+                "mantissa: 12345 -> 123.45 (1e-2, schema)",
+                "mantissa: 2 -> 2 (1e0, schema)",
+            ],
+        ),
+    ];
+    for (payload, decimals) in cases {
+        let mut m = Monitor::new(BUILT).with_schemas(Arc::new(nested_catalogue()?));
+        m.tapped("stream 1002 session 7 aeron:ipc (publication)".into());
+        on_messages(&mut m);
+        m.take(batch(&[app_message(&payload)], 0), 1_000);
+        let row = m.screen().table.rows[0][5].clone();
+        m.apply(Action::Open);
+        let preview = m.screen().preview.ok_or("open")?.lines.join("\n");
+        for meaning in dates.iter().chain(decimals) {
+            assert!(row.contains(meaning), "list, {meaning}: {row}");
+            assert!(preview.contains(meaning), "preview, {meaning}: {preview}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zoom_belongs_to_one_open_preview() -> TestResult {
+    let mut m = monitor()?;
+    let car = car()?;
+    m.take(batch(std::slice::from_ref(&car), 0), 1);
+    m.apply(Action::Open);
+    m.apply(Action::Zoom);
+    assert!(m.screen().zoomed);
+    // Another tab has its own preview state.
+    m.apply(Action::SelectTab(0));
+    assert!(!m.screen().zoomed);
+    on_messages(&mut m);
+    assert!(m.screen().zoomed, "still zoomed on coming back");
+    // Its message falls off the ring: the preview closes, and the zoom with it.
+    m.take(batch(&vec![vec![1_u8; 4]; RING], 160), 2);
+    assert!(m.screen().preview.is_none());
+    m.apply(Action::Open);
+    assert!(m.screen().preview.is_some());
+    assert!(!m.screen().zoomed, "a new preview is beside the list");
+    // A new tap starts unzoomed too.
+    m.apply(Action::Zoom);
+    m.tapped("t".into());
+    m.take(batch(std::slice::from_ref(&car), 0), 3);
+    m.apply(Action::Open);
+    assert!(!m.screen().zoomed);
+    Ok(())
+}
+
+#[test]
+fn a_copy_is_bounded_and_says_what_was_left_out() -> TestResult {
+    // With no schema the preview is the bytes in hex, one line per 16.
+    let mut bare = Monitor::new(BUILT);
+    bare.tapped("t".into());
+    on_messages(&mut bare);
+    bare.take(batch(&[vec![0xab; 4 << 20]], 0), 1);
+    bare.apply(Action::Open);
+    bare.apply(Action::Copy);
+    let text = bare.take_copy().ok_or("copied")?;
+    assert!(text.len() <= COPY_LIMIT, "{}", text.len());
+    assert!(text.ends_with("ab ab"), "cut between lines");
+    let status = bare.screen().status;
+    let copied = text.lines().count();
+    let all = bare.screen().preview.ok_or("open")?.lines.len();
+    assert!(
+        status.contains(&format!("copied only the first {copied} of {all} lines")),
+        "{status}"
+    );
+    // A small preview is copied whole.
+    let mut m = monitor()?;
+    m.take(batch(&[car()?], 0), 1);
+    m.apply(Action::Open);
+    m.apply(Action::Copy);
+    let lines = m.screen().preview.ok_or("open")?.lines;
+    assert_eq!(m.take_copy(), Some(lines.join("\n")));
+    Ok(())
+}
+
+#[test]
+fn a_message_that_falls_off_before_it_is_listed_is_counted_but_not_interpreted() -> TestResult {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let interpreter = Interpreter::builder()
+        .convert_field(
+            "Trade",
+            "ts",
+            converter(move |_| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                None
+            }),
+        )
+        .without_guessing()
+        .build();
+    let mut m = trade_monitor()?.with_interpreter(Arc::new(interpreter));
+    m.take(batch(&vec![trade(); RING + 25], 0), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), RING);
+    assert_eq!(
+        type_row(&m, "Trade").map(|r| r[1].clone()),
+        Some((RING + 25).to_string()),
+        "all are still counted by type"
+    );
+    assert_eq!(m.messages().dropped, 25);
     Ok(())
 }

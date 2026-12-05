@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# A hot pod the validating policy REJECTS: the bare key lists the plugin, but
+# the per-container key empties the list. NRI reads the per-container key
+# first, so without the policy the container would be created with no plugin.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: latency-bad-required-plugins-container-key
+  namespace: ergon-latency-pods
+  labels:
+    ergon.io/latency: "hot"
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+    required-plugins.noderesource.dev/container.app: '[]'
+spec:
+  priorityClassName: ergon-hot
+  containers:
+    - name: app
+      image: ergon-latency-pods-demo:e2e
+      command: ["sleep", "3600"]
+      resources:
+        requests: { cpu: "2", memory: 1Gi, ergon.io/shared-millicpus: "250" }
+        limits:   { cpu: "2", memory: 1Gi, ergon.io/shared-millicpus: "250" }
+      resizePolicy:
+        - resourceName: cpu
+          restartPolicy: RestartContainer

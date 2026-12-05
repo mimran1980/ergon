@@ -5,8 +5,11 @@
 // CPU env and the start-affinity hook, and keeps the union when the kubelet
 // writes the cpuset again.
 //
-// Handlers do no I/O besides logging: NRI drops a plugin that takes longer
-// than its request timeout (2 s by default) and goes on without its changes.
+// NRI drops a plugin that takes longer than its request timeout (2 s by
+// default) and goes on without its changes. CreateContainer reads node files
+// (the node checks; for the grants that need them, the pod cgroup and the
+// device nodes), so a node check that would overrun is cut off and counts as
+// failed.
 package nriplugin
 
 import (
@@ -21,6 +24,7 @@ import (
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
+	"golang.org/x/mod/semver"
 
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/assign"
 	"github.com/mimran1980/ergon/k8s/nri-shared-cpus/internal/config"
@@ -33,6 +37,22 @@ import (
 // DefaultResendDelay is how long after Synchronize the re-widen updates are
 // sent again: containerd only logs a failed sync update.
 const DefaultResendDelay = 2 * time.Second
+
+// minDeviceRuleNRI is the first NRI release whose runtime side applies a
+// plugin's device cgroup rules (containerd 2.2). Older runtimes drop them
+// without an error.
+const minDeviceRuleNRI = "v0.10.0"
+
+// defaultCheckBudget bounds a node check on a request with no deadline: half
+// of NRI's default request timeout.
+const defaultCheckBudget = time.Second
+
+// maxStuckChecks bounds the node checks of one kind running at once. A check
+// stuck in a read cannot be cancelled and keeps its slot until the read
+// returns; while all are taken, further creates that need that check fail it.
+const maxStuckChecks = 4
+
+var errSlowCheck = errors.New("node check did not finish inside the NRI request timeout")
 
 // Resender sends unsolicited container updates and returns the failed ones
 // (the NRI stub's UpdateContainers).
@@ -57,6 +77,13 @@ type Plugin struct {
 	// contract is re-read on every hot create. Nil refuses hot creates and
 	// leaves every other create alone.
 	contract func(shared, exclusive cpuset.Set) error
+	// reserved is re-read on every other shared-CPU opt-in; nil checks nothing.
+	reserved func(shared cpuset.Set) error
+	// hotSlots and reservedSlots hold one token per running check of each
+	// kind (maxStuckChecks), so one stuck kind does not starve the other.
+	hotSlots, reservedSlots chan struct{}
+	// runtimeNRI is the NRI version of the connected runtime; nil is unknown.
+	runtimeNRI func() string
 	// notifier posts the pod Event for a failed contract; nil posts none.
 	notifier Notifier
 	// touched holds the containers whose state moved on after a Synchronize.
@@ -78,6 +105,9 @@ func New(cfg *config.Config, siblings map[int]cpuset.Set, log *slog.Logger, m *m
 		After:       func(d time.Duration, f func()) { time.AfterFunc(d, f) },
 		table:       assign.New(cfg.Shared),
 		touched:     map[string]bool{},
+
+		hotSlots:      make(chan struct{}, maxStuckChecks),
+		reservedSlots: make(chan struct{}, maxStuckChecks),
 	}
 }
 
@@ -135,6 +165,91 @@ func (p *Plugin) SetHostContract(fn func(shared, exclusive cpuset.Set) error) {
 	p.mu.Lock()
 	p.contract = fn
 	p.mu.Unlock()
+}
+
+// SetReservedCheck installs the check that every non-hot shared-CPU opt-in
+// has to pass: shared inside the kubelet's reservedSystemCPUs.
+func (p *Plugin) SetReservedCheck(fn func(shared cpuset.Set) error) {
+	p.mu.Lock()
+	p.reserved = fn
+	p.mu.Unlock()
+}
+
+// SetRuntimeNRIVersion sets where the connected runtime's NRI version is
+// read (the stub's RuntimeNRIVersion). Without it a grant that depends on the
+// version is refused.
+func (p *Plugin) SetRuntimeNRIVersion(fn func() string) {
+	p.mu.Lock()
+	p.runtimeNRI = fn
+	p.mu.Unlock()
+}
+
+func (p *Plugin) runtimeNRIVersion() string {
+	p.mu.Lock()
+	fn := p.runtimeNRI
+	p.mu.Unlock()
+	if fn == nil {
+		return ""
+	}
+	return fn()
+}
+
+// withinDeadline runs a node check inside half of what is left of the
+// request, so that the refusal still reaches the runtime in time. slots bounds
+// the checks still running, the ones already given up on included.
+func withinDeadline(ctx context.Context, slots chan struct{}, check func() error) error {
+	budget := defaultCheckBudget
+	if d, ok := ctx.Deadline(); ok {
+		budget = time.Until(d) / 2
+	}
+	// With a free slot, select could still take it for a request that is over.
+	if ctx.Err() != nil || budget <= 0 {
+		return errSlowCheck
+	}
+	expired := time.NewTimer(budget)
+	defer expired.Stop()
+	select {
+	case slots <- struct{}{}:
+	case <-expired.C:
+		return errSlowCheck
+	case <-ctx.Done():
+		return errSlowCheck
+	}
+	done := make(chan error, 1) // buffered: a late check does not block
+	go func() {
+		err := check()
+		<-slots
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-expired.C:
+		return errSlowCheck
+	case <-ctx.Done():
+		return errSlowCheck
+	}
+}
+
+// failedCheck turns a failed node check into this create's refusal, or in
+// warn mode into a warning and nil.
+func (p *Plugin) failedCheck(pod *api.PodSandbox, r Request, reason string, err error) error {
+	p.metrics.SetContractOK(false)
+	short := contractMessage(err)
+	args := []any{"pod", r.Namespace + "/" + r.PodName, "container", r.Container, "reason", reason, "error", err.Error()}
+	// Warn mode lets the create go on, but never past a plugin that has
+	// no contract to check. Enforce is the default.
+	if p.cfg.HotContractMode != config.HotContractWarn || errors.Is(err, errNoContract) {
+		p.metrics.Refused(reason)
+		// The log has the full detail; the pod gets the short message.
+		p.log.Warn("create refused", args...)
+		p.notify(pod, ReasonRefused, short)
+		return refuse(9, reason, "%s", short)
+	}
+	p.metrics.Warned(reason)
+	p.log.Warn("node contract failed; hotContract.mode is warn, so the create goes on", args...)
+	p.notify(pod, ReasonWarned, short)
+	return nil
 }
 
 // OnConnected sets a function called on every new NRI connection (Configure).
@@ -292,7 +407,7 @@ func setupOf(cfg *config.Config, pod *api.PodSandbox, ctr *api.Container, env ma
 	width := assign.Need(milli)
 	if bv, has := burstMarker(pod, ctr, source); has {
 		burst, err := parseBurst(bv)
-		if err != nil || burst < width {
+		if err != nil || burst < width || env[names.EnvBurst] != bv {
 			return true, false, setup{}
 		}
 		width = burst
@@ -301,11 +416,17 @@ func setupOf(cfg *config.Config, pod *api.PodSandbox, ctr *api.Container, env ma
 		return true, false, setup{}
 	}
 	sharedText, hasShared := env[names.EnvShared]
-	if !hasShared {
+	// The plugin writes the request and the exclusive CPUs with the shared
+	// set. A container created while it was down keeps the pod's env, and a
+	// partial or inconsistent hand-set copy is not that. (A pod that copies
+	// the whole env right cannot be told apart.)
+	if !hasShared || env[names.EnvMilli] != strconv.Itoa(milli) {
 		return true, false, setup{}
 	}
 	shared, err := cpuset.Parse(sharedText)
-	if err != nil || shared.Len() != width {
+	exclusive, isoErr := cpuset.Parse(env[names.EnvIsolated])
+	if err != nil || shared.Len() != width ||
+		isoErr != nil || exclusive.IsEmpty() || !exclusive.Intersection(shared).IsEmpty() {
 		return true, false, setup{}
 	}
 	return true, true, setup{shared: shared, milli: milli, source: source}
@@ -339,36 +460,28 @@ func (p *Plugin) publishTable() {
 // CreateContainer widens an opted-in container's cpuset, sets its env and
 // injects the start-affinity hook. A container that breaks a rule is not
 // created.
-func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
+func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	r := requestFrom(pod, ctr)
-	if pod.GetLabels()[names.LatencyLabel] == names.LatencyHot {
-		if err := p.hotContract(r); err != nil {
-			p.metrics.SetContractOK(false)
-			short := contractMessage(err)
-			// Warn mode lets the create go on, but never past a plugin that has
-			// no contract to check. Enforce is the default.
-			if p.cfg.HotContractMode != config.HotContractWarn || errors.Is(err, errNoContract) {
-				p.metrics.Refused("node-contract")
-				// The log has the full detail; the pod gets the short message.
-				p.log.Warn("create refused", "pod", r.Namespace+"/"+r.PodName, "container", r.Container,
-					"reason", "node-contract", "error", err.Error())
-				p.notify(pod, ReasonRefused, short)
-				return nil, nil, refuse(9, "node-contract", "%s", short)
+	hot := pod.GetLabels()[names.LatencyLabel] == names.LatencyHot
+	if hot {
+		// A copy: a check that was cut off still runs while r is written below.
+		checked := r
+		if err := withinDeadline(ctx, p.hotSlots, func() error { return p.hotContract(checked) }); err != nil {
+			if refused := p.failedCheck(pod, r, "node-contract", err); refused != nil {
+				return nil, nil, refused
 			}
-			p.metrics.Warned("node-contract")
-			p.log.Warn("node contract failed; hotContract.mode is warn, so the create goes on",
-				"pod", r.Namespace+"/"+r.PodName, "container", r.Container,
-				"reason", "node-contract", "error", err.Error())
-			p.notify(pod, ReasonWarned, short)
 		} else {
 			p.metrics.SetContractOK(true)
 		}
 	}
 	// Kubernetes writes the hugepages-2Mi limit on the pod cgroup and never
-	// on the OCI/NRI container, so read it from there when NRI has none.
-	if r.HugepageLimitBytes == 0 {
+	// on the OCI/NRI container, so read it from there when NRI has none. Only
+	// the hugepages grant uses it: other creates do no cgroup I/O.
+	if _, asked := lookup(&r, names.HugepagesPrefix+r.Container); asked && r.HugepageLimitBytes == 0 {
+		// The pod cgroup is the sandbox's cgroup parent. The sandbox's own
+		// cgroups path is the pause container's, which has no limit.
 		r.HugepageLimitBytes = hugepageLimitFromCgroup(p.cfg.CgroupRoot,
-			pod.GetLinux().GetCgroupsPath(), ctr.GetLinux().GetCgroupsPath())
+			pod.GetLinux().GetCgroupParent(), ctr.GetLinux().GetCgroupsPath())
 	}
 	d, err := Admit(p.cfg, r)
 	logArgs := []any{"pod", r.Namespace + "/" + r.PodName, "container", r.Container,
@@ -390,6 +503,17 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	}
 	if d == nil {
 		return nil, nil, nil
+	}
+	// A hot create already ran this as part of the whole contract.
+	p.mu.Lock()
+	reserved := p.reserved
+	p.mu.Unlock()
+	if d.Source != "" && !hot && reserved != nil {
+		if err := withinDeadline(ctx, p.reservedSlots, func() error { return reserved(p.cfg.Shared) }); err != nil {
+			if refused := p.failedCheck(pod, r, "reserved-set", err); refused != nil {
+				return nil, nil, refused
+			}
+		}
 	}
 	// The exclusive CPUs have to be able to keep their own physical cores.
 	// On SMT a core split between exclusive and shared runs the hot thread and
@@ -435,7 +559,15 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	}
 	if d.Grants != nil {
 		if err := p.applyGrants(adj, d.Grants, d, ctr, logArgs); err != nil {
-			p.metrics.Refused("partition")
+			var ref *Refusal
+			reason := "partition"
+			if errors.As(err, &ref) && strings.HasPrefix(ref.Reason, "ptp-") {
+				reason = ref.Reason
+			}
+			p.metrics.Refused(reason)
+			p.log.Warn("create refused", append(logArgs, "reason", reason, "error", err.Error())...)
+			// The create never runs, so no Stop or Remove follows.
+			p.release(ctr.GetId())
 			return nil, nil, err
 		}
 	}
@@ -468,15 +600,18 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 // is opt-in by annotation. A grant that cannot be applied is a typed refusal
 // (fail closed): the container is not created.
 func (p *Plugin) applyGrants(adj *api.ContainerAdjustment, g *Grants, d *Decision, ctr *api.Container, logArgs []any) error {
+	// Counted only once nothing can refuse the create any more.
+	var granted [][2]string
+	count := func(kind, value string) { granted = append(granted, [2]string{kind, value}) }
 	for _, r := range g.Rlimits {
 		adj.AddRlimit(r.Type, r.Hard, r.Soft)
-		p.metrics.Grant("rlimit", r.Type)
+		count("rlimit", r.Type)
 	}
 	if g.Seccomp != nil {
 		adj.SetLinuxSeccompPolicy(toAPISeccomp(g.Seccomp))
-		p.metrics.Grant("seccomp", g.SeccompMode)
+		count("seccomp", g.SeccompMode)
 	} else if g.SeccompMode != "" {
-		p.metrics.Grant("seccomp", g.SeccompMode)
+		count("seccomp", g.SeccompMode)
 	}
 	if g.NumaMems != "" {
 		adj.SetLinuxCPUSetMems(g.NumaMems)
@@ -484,10 +619,21 @@ func (p *Plugin) applyGrants(adj *api.ContainerAdjustment, g *Grants, d *Decisio
 		// constant is in the NRI proto; set it via the string form the API
 		// exposes.
 		adj.SetLinuxMemoryPolicy(api.MpolMode_MPOL_BIND, g.NumaMems)
-		p.metrics.Grant("numa", g.NumaMems)
+		count("numa", g.NumaMems)
 	}
 	if g.PtpDevice != "" {
+		// Refused rather than granted writable: see minDeviceRuleNRI. An
+		// unknown version compares as older than any release.
+		if v := p.runtimeNRIVersion(); semver.Compare(v, minDeviceRuleNRI) < 0 {
+			return refuse(0, "ptp-runtime", "ptp.ergon.io: the PHC is granted read-only, which needs containerd 2.2 or later "+
+				"(NRI %s or later); this runtime has NRI %q and would leave it writable", minDeviceRuleNRI, v)
+		}
 		major, minor := p.ptpNumbers(g.PtpDevice)
+		if major == 0 && minor == 0 {
+			// Without the numbers the read-only rule below would miss the device.
+			return refuse(0, "ptp-unreadable", "ptp.ergon.io: cannot read the device numbers of %s under %s",
+				g.PtpDevice, p.cfg.DevRoot)
+		}
 		adj.AddDevice(&api.LinuxDevice{
 			Path:     g.PtpDevice,
 			Type:     "c",
@@ -495,7 +641,19 @@ func (p *Plugin) applyGrants(adj *api.ContainerAdjustment, g *Grants, d *Decisio
 			Minor:    minor,
 			FileMode: &api.OptionalFileMode{Value: 0o444},
 		})
-		p.metrics.Grant("ptp", g.PtpDevice)
+		// AddDevice always allows rw in the device cgroup (NRI's AccessString
+		// starts from "rw" whatever the file mode), and a root process can
+		// open a 0444 node for write. The runtime applies resource rules after
+		// device rules, so this deny leaves the PHC read-only: no
+		// clock_settime or clock_adjtime on the NIC clock from a pod.
+		addDeviceRule(adj, &api.LinuxDeviceCgroup{
+			Allow:  false,
+			Type:   "c",
+			Major:  api.Int64(major),
+			Minor:  api.Int64(minor),
+			Access: "w",
+		})
+		count("ptp", g.PtpDevice)
 	}
 	if g.NodeFacts != "" {
 		adj.AddMount(&api.Mount{
@@ -504,7 +662,7 @@ func (p *Plugin) applyGrants(adj *api.ContainerAdjustment, g *Grants, d *Decisio
 			Type:        "bind",
 			Options:     []string{"ro", "bind"},
 		})
-		p.metrics.Grant("node-facts", names.NodeFactsMountPoint)
+		count("node-facts", names.NodeFactsMountPoint)
 	}
 	if g.CpuqosDevice != "" {
 		// The app writes its PM QoS request here, so it needs write access.
@@ -516,7 +674,7 @@ func (p *Plugin) applyGrants(adj *api.ContainerAdjustment, g *Grants, d *Decisio
 			Minor:    minor,
 			FileMode: &api.OptionalFileMode{Value: 0o666},
 		})
-		p.metrics.Grant("cpuqos", g.CpuqosDevice)
+		count("cpuqos", g.CpuqosDevice)
 	}
 	if g.Hugepage != nil {
 		// Only the sized hugetlbfs mount. Kubernetes already put the hugetlb
@@ -528,7 +686,7 @@ func (p *Plugin) applyGrants(adj *api.ContainerAdjustment, g *Grants, d *Decisio
 			Source:      g.Hugepage.Source,
 			Options:     g.Hugepage.Options,
 		})
-		p.metrics.Grant("hugepages", g.Hugepage.PageSize)
+		count("hugepages", g.Hugepage.PageSize)
 	}
 	if g.CpuPartition {
 		if d.Exclusive.IsEmpty() {
@@ -539,10 +697,13 @@ func (p *Plugin) applyGrants(adj *api.ContainerAdjustment, g *Grants, d *Decisio
 			return err
 		}
 		g.Partition = &latency.PartitionGrant{Child: child, Exclusive: d.Exclusive.List()}
-		p.metrics.Grant("partition", names.CpuPartitionValue)
+		count("partition", names.CpuPartitionValue)
 	}
 	for _, kv := range GrantEnv(g, p.cfg) {
 		adj.AddEnv(kv.Key, kv.Value)
+	}
+	for _, g := range granted {
+		p.metrics.Grant(g[0], g[1])
 	}
 	p.log.Info("grants", append(logArgs,
 		"rlimits", len(g.Rlimits), "seccomp", g.SeccompMode, "numa", g.NumaMems,

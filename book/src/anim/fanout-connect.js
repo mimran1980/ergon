@@ -3,21 +3,21 @@
 // Sources:
 //   cluster/src/config.rs:298    ingress_endpoints validates the map at the call site
 //   cluster/src/endpoints.rs:23  parse_ingress_endpoints: entries sorted by member id
-//   cluster/src/client.rs:196    the request lands once: a second copy at the leader leaves a session
-//   cluster/src/client.rs:254    offer_connect: `sent` stops a second copy
-//   cluster/src/client.rs:277    on_redirect clears the correlation id, request bytes and `sent`
-//   cluster/src/client.rs:285    on_challenge mints a new id for the challenge response
-//   cluster/src/client.rs:416    redirect_members keeps only the leader's member
-//   cluster/src/client.rs:430    open_member: async add of one exclusive publication
-//   cluster/src/client.rs:460    take_connected: first connected member (or the preferred one)
-//   cluster/src/client.rs:643    connect_single: one channel, blocking add, reconnect_ingress on redirect
-//   cluster/src/client.rs:669    connect_fanout: the loop drawn here
-//   cluster/src/client.rs:713    the one request is offered on the held ingress only
-//   cluster/src/client.rs:722    classify_handshake on each egress event
-//   cluster/src/client.rs:753    drop(members) closes every publication but the leader's
-//   cluster/src/client.rs:787    accept only the SessionEvent or Challenge that echoes the id
-//   cluster/src/client.rs:1802   AsyncClusterConnect opens the same per-member publications
-//   cluster/src/protocol.rs:149  SessionEvent with another correlation id -> Ignore (:185 Challenge)
+//   cluster/src/client.rs:311    the request lands once: a second copy at the leader leaves a session
+//   cluster/src/client.rs:369    offer_connect: `sent` stops a second copy
+//   cluster/src/client.rs:392    on_redirect clears the correlation id, request bytes and `sent`
+//   cluster/src/client.rs:400    on_challenge mints a new id for the challenge response
+//   cluster/src/client.rs:531    redirect_members keeps only the leader's member
+//   cluster/src/client.rs:545    open_member: async add of one exclusive publication
+//   cluster/src/client.rs:591    take_connected: first connected member (or the preferred one)
+//   cluster/src/client.rs:786    connect_single: one channel, blocking add, reconnect_ingress on redirect
+//   cluster/src/client.rs:814    connect_fanout: the loop drawn here
+//   cluster/src/client.rs:861    the one request is offered on the held ingress only
+//   cluster/src/client.rs:870    classify_handshake on each egress event
+//   cluster/src/client.rs:901    drop(members) closes every publication but the leader's
+//   cluster/src/client.rs:935    accept only the SessionEvent or Challenge that echoes the id
+//   cluster/src/client.rs:2077   AsyncClusterConnect opens the same per-member publications
+//   cluster/src/protocol.rs:168  SessionEvent with another correlation id -> Ignore (:206 Challenge)
 //   cluster/src/poller.rs:129    parse_leader_endpoint: leader_member_id looked up in the detail map
 // Illustrative: which member connects first, that it is a follower, that
 // member 2 leads, and the ids 7 and 8. The book records no

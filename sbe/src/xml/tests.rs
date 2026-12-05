@@ -4905,3 +4905,649 @@ fn sbe_namespace_misspelling_is_rejected_under_an_unnamespaced_root() {
         "a misspelt element in the SBE namespace must not be dropped as extension content"
     );
 }
+
+// ---- Schema validation: refs across `<types>` blocks, nested type names,
+// ---- value text, group member names, nesting depth and offset bounds.
+
+fn schema_xml(types: &str, messages: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="0" byteOrder="littleEndian">
+  <types>{HEADER_TYPES}
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+  </types>
+  {types}
+  {messages}
+</messageSchema>"#
+    )
+}
+
+/// Size and direct member offsets of the first top-level composite `name`.
+fn composite_layout(ir: &Ir, name: &str) -> Result<(usize, Vec<(String, usize)>), String> {
+    let start = ir
+        .tokens
+        .iter()
+        .position(|t| t.signal == Signal::BeginComposite && t.name == name)
+        .ok_or_else(|| format!("no composite {name}"))?;
+    let size = ir.tokens[start]
+        .encoding
+        .offset
+        .ok_or_else(|| format!("{name} has no resolved size"))?;
+    let mut members = Vec::new();
+    let mut depth = 0usize;
+    for t in &ir.tokens[start + 1..] {
+        match t.signal {
+            Signal::EndComposite if depth == 0 => break,
+            Signal::BeginField => {
+                if depth == 0 {
+                    members.push((t.name.clone(), t.encoding.offset.unwrap_or(usize::MAX)));
+                }
+                depth += 1;
+            }
+            Signal::EndField => depth -= 1,
+            _ => {}
+        }
+    }
+    Ok((size, members))
+}
+
+fn message_block_length(ir: &Ir, name: &str) -> Option<usize> {
+    ir.tokens
+        .iter()
+        .find(|t| t.signal == Signal::BeginMessage && t.name == name)
+        .and_then(|t| t.encoding.offset)
+}
+
+const PX_LATER_ENUM: &str = r#"
+  <types>
+    <composite name="Px">
+      <type name="a" primitiveType="uint32"/>
+      <ref name="side" type="Side"/>
+      <type name="b" primitiveType="uint32"/>
+    </composite>
+  </types>
+  <types>
+    <enum name="Side" encodingType="uint8"><validValue name="Buy">1</validValue></enum>
+  </types>"#;
+
+#[test]
+fn composite_ref_to_type_in_later_types_block_keeps_its_member()
+-> Result<(), Box<dyn std::error::Error>> {
+    let xml = schema_xml(
+        PX_LATER_ENUM,
+        r#"<message name="M" id="1"><field name="px" id="1" type="Px"/></message>"#,
+    );
+    let ir = parse(crate::SchemaSource::xml(&xml))?;
+    let (size, members) = composite_layout(&ir, "Px")?;
+    assert_eq!(size, 9, "sbe-tool resolves the ref across <types> blocks");
+    assert_eq!(
+        members,
+        vec![("a".into(), 0), ("side".into(), 4), ("b".into(), 5)]
+    );
+    assert_eq!(message_block_length(&ir, "M"), Some(9));
+    Ok(())
+}
+
+#[test]
+fn composite_ref_chain_across_later_blocks_resolves() -> Result<(), Box<dyn std::error::Error>> {
+    // Outer -> Mid (next block) -> Leaf (block after that).
+    let xml = schema_xml(
+        r#"
+  <types><composite name="Outer"><ref name="mid" type="Mid"/><type name="z" primitiveType="uint8"/></composite></types>
+  <types><composite name="Mid"><ref name="leaf" type="Leaf"/></composite></types>
+  <types><type name="Leaf" primitiveType="uint64"/></types>"#,
+        r#"<message name="M" id="1"><field name="o" id="1" type="Outer"/></message>"#,
+    );
+    let ir = parse(crate::SchemaSource::xml(&xml))?;
+    let (size, members) = composite_layout(&ir, "Outer")?;
+    assert_eq!(size, 9);
+    assert_eq!(members, vec![("mid".into(), 0), ("z".into(), 8)]);
+    Ok(())
+}
+
+#[test]
+fn composite_ref_to_type_in_later_include_resolves() -> Result<(), Box<dyn std::error::Error>> {
+    // sbe-tool parses with XInclude, so a ref may name a type an include
+    // brings in after the composite.
+    let dir = std::env::temp_dir().join(format!("ergon_xml_ref_later_inc_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let inc = dir.join("side.xml");
+    std::fs::write(
+        &inc,
+        r#"<?xml version="1.0"?>
+<types><enum name="Side" encodingType="uint8"><validValue name="Buy">1</validValue></enum></types>"#,
+    )?;
+    let xml = schema_xml(
+        &format!(
+            r#"<types><composite name="Px"><type name="a" primitiveType="uint32"/><ref name="side" type="Side"/><type name="b" primitiveType="uint32"/></composite></types>
+  <include href="{}"/>"#,
+            inc.display()
+        ),
+        r#"<message name="M" id="1"><field name="px" id="1" type="Px"/></message>"#,
+    );
+    let parsed = parse(crate::SchemaSource::xml(&xml));
+    std::fs::remove_dir_all(&dir).ok();
+    let ir = parsed?;
+    let (size, members) = composite_layout(&ir, "Px")?;
+    assert_eq!(size, 9);
+    assert_eq!(members[2], ("b".into(), 5));
+    Ok(())
+}
+
+#[test]
+fn composite_ref_to_unknown_type_is_error() {
+    let xml = schema_xml(
+        r#"<types><composite name="Px"><type name="a" primitiveType="uint32"/><ref name="x" type="Typo"/></composite></types>"#,
+        r#"<message name="M" id="1"><field name="px" id="1" type="Px"/></message>"#,
+    );
+    let err = parse(crate::SchemaSource::xml(&xml)).unwrap_err();
+    assert!(matches!(err, ParseError::Invalid { .. }), "{err:?}");
+    assert!(format!("{err:?}").contains("Typo"), "{err:?}");
+}
+
+#[test]
+fn composite_ref_cycle_is_error() {
+    let xml = schema_xml(
+        r#"<types>
+    <composite name="A"><type name="x" primitiveType="uint8"/><ref name="b" type="B"/></composite>
+    <composite name="B"><type name="y" primitiveType="uint8"/><ref name="a" type="A"/></composite>
+  </types>"#,
+        r#"<message name="M" id="1"><field name="a" id="1" type="A"/></message>"#,
+    );
+    let err = parse(crate::SchemaSource::xml(&xml)).unwrap_err();
+    assert!(matches!(err, ParseError::Invalid { .. }), "{err:?}");
+    assert!(format!("{err:?}").contains("circular"), "{err:?}");
+}
+
+#[test]
+fn composite_ref_offset_is_applied() -> Result<(), Box<dyn std::error::Error>> {
+    // sbe-tool applies `<ref offset>` to the referenced member.
+    let xml = schema_xml(
+        r#"<types>
+    <type name="Qty" primitiveType="uint32"/>
+    <composite name="Px"><type name="a" primitiveType="uint8"/><ref name="q" type="Qty" offset="4"/></composite>
+  </types>"#,
+        r#"<message name="M" id="1"><field name="px" id="1" type="Px"/></message>"#,
+    );
+    let ir = parse(crate::SchemaSource::xml(&xml))?;
+    let (size, members) = composite_layout(&ir, "Px")?;
+    assert_eq!(members, vec![("a".into(), 0), ("q".into(), 4)]);
+    assert_eq!(size, 8);
+    Ok(())
+}
+
+#[test]
+fn nested_enum_with_name_of_a_different_type_is_error() {
+    let xml = schema_xml(
+        r#"<types>
+    <enum name="E" encodingType="uint8"><validValue name="A">1</validValue></enum>
+    <composite name="C">
+      <enum name="E" encodingType="uint32"><validValue name="A">1</validValue></enum>
+      <type name="x" primitiveType="uint8"/>
+    </composite>
+  </types>"#,
+        r#"<message name="M" id="1"><field name="c" id="1" type="C"/></message>"#,
+    );
+    let err = parse(crate::SchemaSource::xml(&xml)).unwrap_err();
+    assert!(matches!(err, ParseError::Invalid { .. }), "{err:?}");
+}
+
+#[test]
+fn nested_set_and_composite_with_name_of_a_different_type_are_errors() {
+    for nested in [
+        r#"<set name="S" encodingType="uint32"><choice name="a">0</choice></set>"#,
+        r#"<composite name="S"><type name="w" primitiveType="uint64"/></composite>"#,
+    ] {
+        let xml = schema_xml(
+            &format!(
+                r#"<types>
+    <set name="S" encodingType="uint8"><choice name="a">0</choice></set>
+    <composite name="C">{nested}<type name="x" primitiveType="uint8"/></composite>
+  </types>"#
+            ),
+            r#"<message name="M" id="1"><field name="c" id="1" type="C"/></message>"#,
+        );
+        assert!(
+            parse(crate::SchemaSource::xml(&xml)).is_err(),
+            "nested {nested} must not silently reuse the earlier S"
+        );
+    }
+}
+
+#[test]
+fn nested_enum_repeated_with_the_same_definition_is_accepted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let nested =
+        r#"<enum name="E" encodingType="uint8"><validValue name="A">1</validValue></enum>"#;
+    let xml = schema_xml(
+        &format!(
+            r#"<types>
+    <composite name="C1">{nested}<type name="x" primitiveType="uint8"/></composite>
+    <composite name="C2"><!-- same enum, own comment -->{nested}<type name="y" primitiveType="uint16"/></composite>
+  </types>"#
+        ),
+        r#"<message name="M" id="1"><field name="c1" id="1" type="C1"/><field name="c2" id="2" type="C2"/></message>"#,
+    );
+    let ir = parse(crate::SchemaSource::xml(&xml))?;
+    assert_eq!(composite_layout(&ir, "C1")?.0, 2);
+    assert_eq!(composite_layout(&ir, "C2")?.0, 3);
+    Ok(())
+}
+
+#[test]
+fn composite_member_named_vardata_outside_data_keeps_its_size()
+-> Result<(), Box<dyn std::error::Error>> {
+    let xml = schema_xml(
+        r#"<types><composite name="P"><type name="varData" primitiveType="uint32"/><type name="x" primitiveType="uint8"/></composite></types>"#,
+        r#"<message name="M" id="1"><field name="p" id="1" type="P"/></message>"#,
+    );
+    let ir = parse(crate::SchemaSource::xml(&xml))?;
+    let (size, members) = composite_layout(&ir, "P")?;
+    assert_eq!(members, vec![("varData".into(), 0), ("x".into(), 4)]);
+    assert_eq!(size, 5);
+    assert_eq!(message_block_length(&ir, "M"), Some(5));
+    Ok(())
+}
+
+#[test]
+fn integer_constant_spellings_share_one_value_and_hash() -> Result<(), Box<dyn std::error::Error>> {
+    let parsed = |body: &str, attr: &str| {
+        let xml = schema_xml(
+            &format!(
+                r#"<types><type name="C" primitiveType="uint8" presence="constant">{body}</type></types>"#
+            ),
+            &format!(
+                r#"<message name="M" id="1"><field name="c" id="1" type="C"/><field name="d" id="2" type="uint8" presence="constant" constantValue="{attr}"/></message>"#
+            ),
+        );
+        parse(crate::SchemaSource::xml(&xml))
+    };
+    let canonical = parsed("7", "8")?;
+    let spelt = parsed("+7", "08")?;
+    let hex = parsed("0x07", "0x8")?;
+    for ir in [&canonical, &spelt, &hex] {
+        let values: Vec<_> = ["c", "d"]
+            .iter()
+            .map(|name| {
+                ir.tokens
+                    .iter()
+                    .find(|t| t.signal == Signal::BeginField && t.name == *name)
+                    .and_then(|t| t.encoding.constant_value.clone())
+            })
+            .collect();
+        assert_eq!(values, [Some("7".into()), Some("8".into())]);
+    }
+    assert_eq!(
+        crate::codegen::runtime::compute_schema_sha256(&canonical),
+        crate::codegen::runtime::compute_schema_sha256(&spelt)
+    );
+    Ok(())
+}
+
+#[test]
+fn enum_valid_value_text_is_validated() {
+    for (encoding, values) in [
+        ("uint8", r#"<validValue name="A">300</validValue>"#),
+        ("uint8", r#"<validValue name="A">-1</validValue>"#),
+        ("uint8", r#"<validValue name="A">abc</validValue>"#),
+        ("uint8", r#"<validValue name="A"></validValue>"#),
+        ("int8", r#"<validValue name="A">u8::MAX</validValue>"#),
+        ("char", r#"<validValue name="A">AB</validValue>"#),
+        ("char", r#"<validValue name="A">65</validValue>"#),
+        ("char", r#"<validValue name="A"></validValue>"#),
+        (
+            "uint8",
+            r#"<validValue name="A">1</validValue><validValue name="B">+1</validValue>"#,
+        ),
+        (
+            "uint8",
+            r#"<validValue name="A">1</validValue><validValue name="B">01</validValue>"#,
+        ),
+    ] {
+        let xml = schema_xml(
+            &format!(r#"<types><enum name="E" encodingType="{encoding}">{values}</enum></types>"#),
+            r#"<message name="M" id="1"><field name="e" id="1" type="E"/></message>"#,
+        );
+        let err = parse(crate::SchemaSource::xml(&xml));
+        assert!(
+            matches!(err, Err(ParseError::Invalid { .. })),
+            "{encoding} {values}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn enum_valid_value_with_plus_sign_is_stored_canonically() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Java's Short.parseShort accepts "+7"; the stored value is the number.
+    let xml = schema_xml(
+        r#"<types><enum name="E" encodingType="uint8"><validValue name="A">+7</validValue><validValue name="B">08</validValue></enum></types>"#,
+        r#"<message name="M" id="1"><field name="e" id="1" type="E"/></message>"#,
+    );
+    let ir = parse(crate::SchemaSource::xml(&xml))?;
+    let values: Vec<_> = ir
+        .tokens
+        .iter()
+        .filter(|t| t.signal == Signal::Encoding && (t.name == "A" || t.name == "B"))
+        .map(|t| t.encoding.constant_value.clone())
+        .collect();
+    assert_eq!(values[..2], [Some("7".into()), Some("8".into())]);
+    Ok(())
+}
+
+#[test]
+fn enum_valid_value_equal_to_effective_null_is_error() {
+    for enum_xml in [
+        // No typedef: the primitive's null (255) applies.
+        r#"<enum name="E" encodingType="uint8"><validValue name="X">255</validValue></enum>"#,
+        r#"<enum name="E" encodingType="int8"><validValue name="X">-128</validValue></enum>"#,
+        // The enum's own nullValue.
+        r#"<enum name="E" encodingType="uint8" nullValue="5"><validValue name="X">5</validValue></enum>"#,
+    ] {
+        let xml = schema_xml(
+            &format!("<types>{enum_xml}</types>"),
+            r#"<message name="M" id="1"><field name="e" id="1" type="E"/></message>"#,
+        );
+        assert!(
+            matches!(
+                parse(crate::SchemaSource::xml(&xml)),
+                Err(ParseError::Invalid { .. })
+            ),
+            "{enum_xml}"
+        );
+    }
+}
+
+#[test]
+fn integer_constants_are_validated() {
+    for cv in [
+        "a b",
+        "300",
+        "-1",
+        "u8::MAX",
+        "1+1",
+        "0x100",
+        "0x",
+        "0x+1",
+        r#"include_bytes!(&quot;/etc/hosts&quot;)[0]"#,
+        "",
+    ] {
+        let xml = schema_xml(
+            "",
+            &format!(
+                r#"<message name="M" id="1"><field name="c" id="1" type="uint8" presence="constant" constantValue="{cv}"/></message>"#
+            ),
+        );
+        assert!(
+            matches!(
+                parse(crate::SchemaSource::xml(&xml)),
+                Err(ParseError::Invalid { .. } | ParseError::Missing { .. })
+            ),
+            "constantValue {cv:?} must be refused"
+        );
+    }
+    for body in ["300", "u8::MAX", "1+1"] {
+        let xml = schema_xml(
+            &format!(
+                r#"<types><type name="K" primitiveType="uint8" presence="constant">{body}</type></types>"#
+            ),
+            r#"<message name="M" id="1"><field name="c" id="1" type="K"/></message>"#,
+        );
+        assert!(
+            matches!(
+                parse(crate::SchemaSource::xml(&xml)),
+                Err(ParseError::Invalid { .. })
+            ),
+            "constant <type> body {body:?} must be refused"
+        );
+    }
+    // A `length="1"` char constant longer than one character is malformed.
+    let xml = schema_xml(
+        r#"<types><type name="K" primitiveType="char" length="1" presence="constant">AB</type></types>"#,
+        r#"<message name="M" id="1"><field name="c" id="1" type="K"/></message>"#,
+    );
+    assert!(parse(crate::SchemaSource::xml(&xml)).is_err());
+}
+
+#[test]
+fn group_members_get_name_and_duplicate_checks() {
+    for group_body in [
+        r#"<field name="a" id="1" type="uint8"/><field name="a" id="2" type="uint8"/>"#,
+        r#"<field name="a" id="1" type="uint8"/><field name="b" id="1" type="uint8"/>"#,
+        r#"<field name="a.b" id="1" type="uint8"/>"#,
+        r#"<field name="1x" id="1" type="uint8"/>"#,
+        r#"<group name="h" id="3"><field name="q" id="1" type="uint8"/><field name="q" id="2" type="uint8"/></group>"#,
+    ] {
+        let xml = schema_xml(
+            "",
+            &format!(
+                r#"<message name="M" id="1"><group name="g" id="2">{group_body}</group></message>"#
+            ),
+        );
+        let err = parse(crate::SchemaSource::xml(&xml));
+        assert!(
+            matches!(err, Err(ParseError::Invalid { .. })),
+            "{group_body}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn member_ids_and_names_are_scoped_per_group() -> Result<(), Box<dyn std::error::Error>> {
+    // sbe-tool checks uniqueness per member list, so sibling groups and the
+    // message may reuse an id or a name.
+    let xml = schema_xml(
+        "",
+        r#"<message name="M" id="1">
+    <field name="a" id="1" type="uint8"/>
+    <group name="g1" id="2"><field name="a" id="1" type="uint8"/></group>
+    <group name="g2" id="3"><field name="a" id="1" type="uint8"/></group>
+  </message>"#,
+    );
+    parse(crate::SchemaSource::xml(&xml))?;
+    Ok(())
+}
+
+#[test]
+fn set_names_and_choice_names_are_checked() {
+    for types in [
+        r#"<set name="a.b" encodingType="uint8"><choice name="x">0</choice></set>"#,
+        r#"<set name="S" encodingType="uint8"><choice name="1st">0</choice></set>"#,
+        r#"<enum name="S" encodingType="uint8"><validValue name="A">1</validValue></enum>
+           <set name="S" encodingType="uint8"><choice name="x">0</choice></set>"#,
+    ] {
+        let xml = schema_xml(
+            &format!("<types>{types}</types>"),
+            r#"<message name="M" id="1"><field name="f" id="1" type="uint8"/></message>"#,
+        );
+        assert!(
+            matches!(
+                parse(crate::SchemaSource::xml(&xml)),
+                Err(ParseError::Invalid { .. })
+            ),
+            "{types}"
+        );
+    }
+}
+
+fn parse_on_small_stack(xml: String) -> Result<Result<(), ParseError>, Box<dyn std::error::Error>> {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || parse(crate::SchemaSource::xml(&xml)).map(|_| ()))?
+        .join()
+        .map_err(|_| "parse panicked".into())
+}
+
+#[test]
+fn deeply_nested_groups_are_an_error_not_a_stack_overflow() -> Result<(), Box<dyn std::error::Error>>
+{
+    let depth = 10_000;
+    let mut body = String::with_capacity(depth * 80);
+    for _ in 0..depth {
+        body.push_str(r#"<group name="g" id="2" dimensionType="groupSizeEncoding">"#);
+    }
+    for _ in 0..depth {
+        body.push_str("</group>");
+    }
+    let xml = schema_xml("", &format!(r#"<message name="M" id="1">{body}</message>"#));
+    let err = parse_on_small_stack(xml)?.unwrap_err();
+    assert!(matches!(err, ParseError::Invalid { .. }), "{err:?}");
+    assert!(format!("{err:?}").contains("nesting"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn group_nesting_at_the_cap_parses() -> Result<(), Box<dyn std::error::Error>> {
+    // messageSchema > message > group^n > field: the deepest accepted chain.
+    let groups = super::MAX_ELEMENT_DEPTH - 3;
+    let mut body = String::new();
+    for i in 0..groups {
+        body.push_str(&format!(r#"<group name="g{i}" id="{}">"#, i + 2));
+    }
+    body.push_str(r#"<field name="x" id="1" type="uint8"/>"#);
+    for _ in 0..groups {
+        body.push_str("</group>");
+    }
+    let xml = schema_xml("", &format!(r#"<message name="M" id="1">{body}</message>"#));
+    parse_on_small_stack(xml)??;
+    Ok(())
+}
+
+#[test]
+fn huge_offsets_and_lengths_are_errors_not_overflow() {
+    for (types, field) in [
+        (
+            "",
+            r#"<field name="a" id="1" type="uint8" offset="18446744073709551615"/>"#,
+        ),
+        (
+            "",
+            r#"<field name="a" id="1" type="uint8" offset="2147483648"/>"#,
+        ),
+        (
+            r#"<types><type name="T" primitiveType="uint16" length="9223372036854775807"/></types>"#,
+            r#"<field name="a" id="1" type="T"/>"#,
+        ),
+        (
+            r#"<types><composite name="C"><type name="a" primitiveType="uint64" length="2147483647"/><type name="b" primitiveType="uint64" length="2147483647"/></composite></types>"#,
+            r#"<field name="a" id="1" type="C"/>"#,
+        ),
+    ] {
+        let xml = schema_xml(
+            types,
+            &format!(r#"<message name="M" id="1">{field}</message>"#),
+        );
+        let result = std::panic::catch_unwind(|| parse(crate::SchemaSource::xml(&xml)));
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "{types} {field}: expected Err, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn group_block_length_wider_than_dimension_field_is_generate_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let small = r#"<types><composite name="small"><type name="blockLength" primitiveType="uint8"/><type name="numInGroup" primitiveType="uint8"/></composite></types>"#;
+    for group in [
+        r#"<group name="g" id="2" dimensionType="small" blockLength="300"><field name="x" id="1" type="uint8"/></group>"#,
+        r#"<group name="g" id="2" blockLength="70000"><field name="x" id="1" type="uint8"/></group>"#,
+        r#"<group name="o" id="3"><group name="g" id="2" dimensionType="small" blockLength="256"><field name="x" id="1" type="uint8"/></group></group>"#,
+    ] {
+        let xml = schema_xml(
+            small,
+            &format!(r#"<message name="M" id="1">{group}</message>"#),
+        );
+        let schema = crate::Schema::from_ir(parse(crate::SchemaSource::xml(&xml))?);
+        let result = std::panic::catch_unwind(|| {
+            crate::Generator::new(crate::GenerationConfig::new("m"))
+                .generate(&schema)
+                .map(|_| ())
+        });
+        assert!(
+            matches!(
+                result,
+                Ok(Err(crate::GenerateError::HeaderValueOutOfRange { .. }))
+            ),
+            "{group}: {result:?}"
+        );
+    }
+    // 255 fits a uint8 dimension blockLength and stays accepted.
+    let xml = schema_xml(
+        small,
+        r#"<message name="M" id="1"><group name="g" id="2" dimensionType="small" blockLength="255"><field name="x" id="1" type="uint8"/></group></message>"#,
+    );
+    let schema = crate::Schema::from_ir(parse(crate::SchemaSource::xml(&xml))?);
+    crate::Generator::new(crate::GenerationConfig::new("m")).generate(&schema)?;
+    Ok(())
+}
+
+/// The rendered error of a one-field schema that must not parse.
+fn parse_error_text(types: &str, field: &str) -> String {
+    let xml = schema_xml(
+        types,
+        &format!(r#"<message name="M" id="1">{field}</message>"#),
+    );
+    parse(crate::SchemaSource::xml(&xml))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default()
+}
+
+#[test]
+fn layout_past_the_largest_int_is_not_reported_as_an_overlap() {
+    let error = parse_error_text(
+        r#"<types><composite name="C"><type name="a" primitiveType="uint64" length="2147483647"/><type name="b" primitiveType="uint64" length="2147483647"/></composite></types>"#,
+        r#"<field name="a" id="1" type="C"/>"#,
+    );
+    assert!(
+        error.contains("`a` ends past the largest allowed layout size 2147483647"),
+        "{error}"
+    );
+}
+
+#[test]
+fn integer_above_the_limit_is_reported_as_too_large() {
+    let uint8 = r#"<types><type name="T" primitiveType="uint8" length="2147483648"/></types>"#;
+    for (types, field) in [
+        (uint8, r#"<field name="a" id="1" type="T"/>"#),
+        (
+            "",
+            r#"<field name="a" id="1" type="uint8" offset="2147483648"/>"#,
+        ),
+        (
+            "",
+            r#"<group name="g" id="1" blockLength="99999999999999999999"/>"#,
+        ),
+    ] {
+        let error = parse_error_text(types, field);
+        assert!(
+            error.contains("is above the largest allowed value 2147483647"),
+            "{field}: {error}"
+        );
+    }
+    let error = parse_error_text("", r#"<field name="a" id="1" type="uint8" offset="-1"/>"#);
+    assert!(
+        error.contains("'-1' is not a valid non-negative integer"),
+        "{error}"
+    );
+}
+
+#[test]
+fn upper_case_hex_prefix_is_an_integer_constant() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = schema_xml(
+        "",
+        r#"<message name="M" id="1"><field name="c" id="1" type="uint8" presence="constant" constantValue="0X1f"/></message>"#,
+    );
+    let ir = parse(crate::SchemaSource::xml(&xml))?;
+    let value = ir
+        .tokens
+        .iter()
+        .find(|t| t.name == "c")
+        .and_then(|t| t.encoding.constant_value.as_deref());
+    assert_eq!(value, Some("31"));
+    Ok(())
+}

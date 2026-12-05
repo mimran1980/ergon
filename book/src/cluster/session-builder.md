@@ -79,6 +79,14 @@ than at `validate()` or the first `poll()`.
 The fan-out sends one `SessionConnectRequest`, not one per member, as Java's
 client does: a second copy reaching the leader would leave a session behind.
 
+The fan-out skips a member whose publication cannot be added and connects
+through the others. The add's error ends the connect only once no member is
+left. A REDIRECT keeps only the leader's member, so a leader that cannot be
+added still ends the connect. Java's client skips such a member too, but adds it
+again after a "temporarily unavailable" error; this client does not. A connect
+that times out names the skipped members in `ClusterError::ConnectFailed`, on
+`connect_async` too, in place of its `ClusterError::Timeout`.
+
 <div class="ergon-anim" data-anim="fanout-connect" data-title="Multi-member ingress: connect to all, keep the leader's"></div>
 
 *Animation, in words:* with three endpoints, `connect` (and `connect_async`)

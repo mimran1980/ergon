@@ -244,6 +244,7 @@ func TestUpdateRewidensABurstContainerToBothSharedCPUs(t *testing.T) {
 		names.EnvIsolated: "1,5",
 		names.EnvShared:   "0,4",
 		names.EnvBurst:    "2",
+		names.EnvMilli:    "50",
 	}, map[string]string{names.MilliAnnotation: "50", names.BurstAnnotation: "2"})
 	res := &api.LinuxResources{Cpu: &api.LinuxCPU{Cpus: "1,5"}}
 	updates, err := p.UpdateContainer(context.Background(), pod(), c, res)

@@ -48,7 +48,8 @@ default directory. It is created here and nowhere else:
   another driver;
 - it is removed on exit, on SIGINT, SIGTERM and SIGHUP, on a closed pipe and
   after a failed start, but never while a live driver is in it. A process
-  killed with SIGKILL leaves it behind.
+  killed with SIGKILL leaves it behind, as can one ended because it was still
+  running 5 seconds after a signal, stuck or not.
 
 The driver runs in shared threading mode with the `sleep-ns` idle strategy
 (1 ms), so it sleeps when idle and needs no CPU of its own; its own logs use
@@ -75,7 +76,7 @@ Every viewer subscription gets these options, whatever the typed URI says:
 
 | Option | What it does for the viewer |
 |---|---|
-| `reliable=false` | a gap is filled locally; no NAK asks the publisher to resend |
+| `reliable=false` | a gap is filled locally and its bytes are counted as `skipped`; no NAK asks the publisher to resend |
 | `tether=false` | stated plainly; it does not make its driver drop a lagging viewer (see below) |
 | `untethered-window-limit-timeout=500ms`, `untethered-resting-timeout=1s` | the same: they never act on the viewer (Aeron's defaults are 5 s and 10 s) |
 | `group=false` | stated plainly; with `reliable=false` it changes nothing on the wire |
@@ -110,9 +111,17 @@ It leaves without reading the backlog, says why (on standard error, and on
 the Messages tab's status line), and rejoins at the live position a second
 later. If its driver is still closing the endpoint it left and says to retry,
 it tries again 100 ms later, at most 20 times; after that the error, with the
-driver's words, ends the stream. A gap from loss is not lag: it does not
-count. Known limitation: over UDP the embedded viewer can lose data at a term
-end without saying so.
+driver's words, ends the stream.
+
+A gap from loss is not lag, so the viewer does not leave for it. Its driver
+fills the gap with padding, and the viewer adds the bytes its driver's loss
+report records to `skipped` (`lost: skipped N bytes ...` on standard error,
+`skipped` on the Messages tab's status line). That covers a datagram lost in
+the network and one the kernel dropped because the viewer's socket buffer was
+full, which a stall of its driver's thread of about ten milliseconds can
+cause. Known limitation: over UDP the embedded viewer can lose data at a term
+end.
+
 A fatal error from Aeron's client (the driver went away, or the
 process was suspended for longer than the driver timeout) ends the stream the
 same way, through the next read, so the directory is removed and the terminal

@@ -100,6 +100,7 @@
 # ergon-tune
 
 - [Host checks](./tune/overview.md)
+- [Using ergon-tune](./tune/usage.md)
 
 # Kubernetes: start here
 

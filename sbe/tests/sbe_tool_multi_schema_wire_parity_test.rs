@@ -112,6 +112,8 @@ fn all_reference_message_headers_follow_schema_byte_order() {
         ("uint64_vardata_be", "uint64-vardata-be-schema.xml", true),
         ("group_null_init_le", "group-null-init-le-schema.xml", false),
         ("group_null_init_be", "group-null-init-be-schema.xml", true),
+        ("shared_var_data", "shared-var-data-schema.xml", false),
+        ("char_value_ref", "char-value-ref-schema.xml", false),
     ];
 
     // Independent cases: run in parallel, fail with the first failing case.
@@ -3975,6 +3977,237 @@ fn extension_car_versioned_fields() {
     );
 }
 
+// ── composite shared by <field> and <data> ────────────────────────────────
+
+/// sbe-tool turns a composite variable length at its first `<data>`: a field of
+/// it in that message or a later one takes no block bytes (its accessor would
+/// overlap the var data, so ergon generates none), while an earlier message
+/// keeps the field.
+#[test]
+fn composite_shared_by_field_and_data_is_byte_identical() {
+    dual_encode_run(
+        "composite_shared_field_data",
+        &schema("shared-var-data-schema.xml"),
+        "shared_var_data",
+        r###"
+        use tool::{
+            Decoder, Encoder, ReadBuf, WriteBuf,
+            message_header_codec::{ENCODED_LENGTH as HEADER, MessageHeaderDecoder as ToolHeader},
+            plain_codec::PlainEncoder as ToolPlain,
+            shared_codec::{SharedDecoder as ToolSharedDec, SharedEncoder as ToolShared},
+            grouped_codec::{GroupedEncoder as ToolGrouped, encoder::LegsEncoder},
+            nested_codec::NestedEncoder as ToolNested,
+            later_codec::LaterEncoder as ToolLater,
+        };
+
+        // Before the first <data>: every field keeps its bytes.
+        let mut e = [0u8; 64];
+        let len = PlainEncoder::wrap_and_apply_header(&mut e, 0)
+            .fixed(&PlainFixedFields {
+                head: Pair([7, 8]),
+                extra: Blob([9, 10]),
+                note: Text([0x0b, 0x0c]),
+                seq: 0x0e0d,
+            })
+            .encoded_length_with_header();
+        let mut t = [0u8; 64];
+        let mut enc = ToolPlain::default().wrap(WriteBuf::new(&mut t), HEADER);
+        enc = enc.header(0).parent()?;
+        let mut head = enc.head_encoder();
+        head.length(7).var_data(8);
+        enc = head.parent()?;
+        let mut extra = enc.extra_encoder();
+        extra.length(9).var_data(10);
+        enc = extra.parent()?;
+        let mut note = enc.note_encoder();
+        note.length(0x0c0b);
+        enc = note.parent()?;
+        enc.seq(0x0e0d);
+        let tl = enc.get_limit();
+        assert_frames_eq("plain", &e[..len], &t[..tl]);
+        assert_eq!(&e[..len], &[8, 0, 1, 0, 0xd2, 7, 0, 0, 7, 8, 9, 10, 11, 12, 13, 14]);
+
+        // The message with the <data>: only `head` is in the block.
+        let mut e = [0u8; 64];
+        let len = SharedEncoder::wrap_and_apply_header(&mut e, 0)
+            .fixed(&SharedFixedFields { head: Pair([7, 8]) })
+            .blob_data(b"xyz")?
+            .text_data(b"hi")?
+            .encoded_length_with_header();
+        let mut t = [0u8; 64];
+        let mut enc = ToolShared::default().wrap(WriteBuf::new(&mut t), HEADER);
+        enc = enc.header(0).parent()?;
+        let mut head = enc.head_encoder();
+        head.length(7).var_data(8);
+        enc = head.parent()?;
+        enc.blob_data(b"xyz");
+        enc.text_data(b"hi");
+        let tl = enc.get_limit();
+        assert_frames_eq("shared", &e[..len], &t[..tl]);
+        assert_eq!(
+            &e[..len],
+            &[2, 0, 2, 0, 0xd2, 7, 0, 0, 7, 8, 3, b'x', b'y', b'z', 2, 0, b'h', b'i']
+        );
+        let dec = SharedDecoder::try_from(&t[..tl])?;
+        assert_eq!(dec.head_value(), Pair([7, 8]));
+        assert_eq!(dec.blob_data_slice()?, b"xyz");
+        SharedDecoder::verify(&t[..tl])?;
+        let memo = SharedDecoder::try_from(&t[..tl])?.memoized();
+        assert_eq!(memo.blob_data()?, b"xyz");
+        assert_eq!(memo.text_data()?, b"hi");
+        let header = ToolHeader::default().wrap(ReadBuf::new(&e[..len]), 0);
+        let mut dec = ToolSharedDec::default().header(header, 0);
+        let at = dec.blob_data_decoder();
+        assert_eq!(dec.blob_data_slice(at), b"xyz");
+        let at = dec.text_data_decoder();
+        assert_eq!(dec.text_data_slice(at), b"hi");
+
+        // The same inside a group entry.
+        let mut e = [0u8; 64];
+        let len = GroupedEncoder::wrap_and_apply_header(&mut e, 0)
+            .fixed(&GroupedFixedFields { head: Pair([7, 8]) })
+            .legs(1, |g| {
+                g.add(|mut leg| {
+                    leg.side(0x11);
+                    leg.leg_data(b"xyz")
+                })?;
+                Ok(())
+            })?
+            .encoded_length_with_header();
+        let mut t = [0u8; 64];
+        let mut enc = ToolGrouped::default().wrap(WriteBuf::new(&mut t), HEADER);
+        enc = enc.header(0).parent()?;
+        let mut head = enc.head_encoder();
+        head.length(7).var_data(8);
+        enc = head.parent()?;
+        let mut legs = enc.legs_encoder(1, LegsEncoder::default());
+        legs.advance()?;
+        legs.side(0x11).leg_data(b"xyz");
+        let enc = legs.parent()?;
+        let tl = enc.get_limit();
+        assert_frames_eq("grouped", &e[..len], &t[..tl]);
+        assert_eq!(&e[8..len], &[7, 8, 1, 0, 1, 0x11, 3, b'x', b'y', b'z']);
+        let mut read = 0;
+        for leg in GroupedDecoder::try_from(&t[..tl])?.legs()? {
+            assert_eq!(leg?.leg_data()?, b"xyz");
+            read += 1;
+        }
+        assert_eq!(read, 1);
+
+        // A `<ref>` inside another composite keeps its full size.
+        let mut e = [0u8; 64];
+        let len = NestedEncoder::wrap_and_apply_header(&mut e, 0)
+            .fixed(&NestedFixedFields { outer: Outer([1, 2, 3]) })
+            .blob_data(b"xyz")?
+            .encoded_length_with_header();
+        let mut t = [0u8; 64];
+        let mut enc = ToolNested::default().wrap(WriteBuf::new(&mut t), HEADER);
+        enc = enc.header(0).parent()?;
+        let mut outer = enc.outer_encoder();
+        outer.x(1);
+        let mut inner = outer.inner_encoder();
+        inner.length(2).var_data(3);
+        outer = inner.parent()?;
+        enc = outer.parent()?;
+        enc.blob_data(b"xyz");
+        let tl = enc.get_limit();
+        assert_frames_eq("nested", &e[..len], &t[..tl]);
+
+        // A later message without any <data>: `extra` is still out, and the
+        // declared blockLength stays.
+        let mut e = [0u8; 64];
+        let len = LaterEncoder::wrap_and_apply_header(&mut e, 0)
+            .fixed(&LaterFixedFields { head: Pair([7, 8]) })
+            .encoded_length_with_header();
+        let mut t = [0u8; 64];
+        let mut enc = ToolLater::default().wrap(WriteBuf::new(&mut t), HEADER);
+        enc = enc.header(0).parent()?;
+        let mut head = enc.head_encoder();
+        head.length(7).var_data(8);
+        enc = head.parent()?;
+        let tl = enc.get_limit();
+        assert_frames_eq("later", &e[..len], &t[..tl]);
+        println!("PASS: composite_shared_by_field_and_data_is_byte_identical");
+        "###,
+    );
+}
+
+// ── a char field set by valueRef ──────────────────────────────────────────
+
+/// A constant takes no wire space, so beside byte parity both decoders must
+/// give the same `u8` at message, group and nested-group level.
+#[test]
+fn char_value_ref_is_the_same_char_as_sbe_tool() {
+    dual_encode_run(
+        "char_value_ref",
+        &schema("char-value-ref-schema.xml"),
+        "char_value_ref",
+        r###"
+        use tool::{
+            Encoder, ReadBuf, WriteBuf,
+            message_header_codec::{ENCODED_LENGTH as HEADER, MessageHeaderDecoder as ToolHeader},
+            chars_codec::{
+                CharsDecoder as ToolDec, CharsEncoder as ToolEnc,
+                encoder::{CellsEncoder, RowsEncoder},
+            },
+        };
+
+        let mut e = [0u8; 64];
+        let len = CharsEncoder::wrap_and_apply_header(&mut e, 0)
+            .fixed(&CharsFixedFields { seq: 7 })
+            .rows(1, |g| {
+                g.add(|mut row| {
+                    row.qty(1);
+                    row.cells(1, |c| {
+                        c.add(|mut cell| {
+                            cell.qty(2);
+                            Ok(())
+                        })?;
+                        Ok(())
+                    })
+                })?;
+                Ok(())
+            })?
+            .encoded_length_with_header();
+
+        let mut t = [0u8; 64];
+        let mut enc = ToolEnc::default().wrap(WriteBuf::new(&mut t), HEADER);
+        enc = enc.header(0).parent()?;
+        enc.seq(7);
+        let mut rows = enc.rows_encoder(1, RowsEncoder::default());
+        rows.advance()?;
+        rows.qty(1);
+        let mut cells = rows.cells_encoder(1, CellsEncoder::default());
+        cells.advance()?;
+        cells.qty(2);
+        let mut rows = cells.parent()?;
+        let enc = rows.parent()?;
+        let tl = enc.get_limit();
+        assert_frames_eq("char_value_ref", &e[..len], &t[..tl]);
+
+        let ergo = CharsDecoder::try_from(&t[..tl])?;
+        let header = ToolHeader::default().wrap(ReadBuf::new(&e[..len]), 0);
+        let tool = ToolDec::default().header(header, 0);
+        let message: u8 = ergo.raw_char();
+        assert_eq!((message, tool.raw_char()), (b'C', b'C'));
+        let memo: u8 = CharsDecoder::try_from(&t[..tl])?.memoized().raw_char();
+        assert_eq!(memo, b'C');
+        let mut ergo_rows = ergo.rows()?;
+        let mut tool_rows = tool.rows_decoder();
+        let mut ergo_row = ergo_rows.next().ok_or("no row")??;
+        tool_rows.advance()?;
+        let row: u8 = ergo_row.raw_char();
+        assert_eq!((row, tool_rows.raw_char()), (b'A', b'A'));
+        let ergo_cell = ergo_row.cells()?.next().ok_or("no cell")?;
+        let mut tool_cells = tool_rows.cells_decoder();
+        tool_cells.advance()?;
+        let cell: u8 = ergo_cell.raw_char();
+        assert_eq!((cell, tool_cells.raw_char()), (b'C', b'C'));
+        println!("PASS: char_value_ref_is_the_same_char_as_sbe_tool");
+        "###,
+    );
+}
+
 // ── reference inventory ───────────────────────────────────────────────────
 
 #[test]
@@ -4025,6 +4258,8 @@ fn all_vendored_reference_crates_have_manifests() {
         "custom_header_layout_be",
         "uint64_vardata_be",
         "small_header",
+        "shared_var_data",
+        "char_value_ref",
     ];
     for k in keys {
         let p = Paths::sbe_tool_reference(k).join("Cargo.toml");

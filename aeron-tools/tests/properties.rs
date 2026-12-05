@@ -1,12 +1,13 @@
 //! Hostile values in a read (any counter value, time, id or text) and any
 //! key sequence never panic the core, and the view state stays in bounds;
-//! the list filter's matches spell the query (T22's properties). Malformed
+//! the list filter matches any text it is typed as, and marks only what
+//! it matched (T22's properties). Malformed
 //! file bytes are covered by `tests/hostile.rs`.
 
 mod common;
 
 use common::{BUILT, healthy};
-use ergo_aeron_tools::fuzzy::matches;
+use ergo_aeron_tools::filter::ListFilter;
 use ergo_aeron_tools::snapshot::StreamKey;
 use ergo_aeron_tools::{
     Action, Counter, ErrorEntry, LossEntry, Monitor, Snapshot, Source, TABS, json, streams, table,
@@ -163,25 +164,36 @@ proptest! {
     }
 
     #[test]
-    fn filter_matches_spell_the_query(query in ".{0,6}", line in ".{0,40}") {
-        if let Some(hits) = matches(&query, &line) {
+    fn filter_marks_only_chars_of_the_line(query in ".{0,6}", line in ".{0,40}") {
+        if let Some(hits) = ListFilter::new(&query).matches(&line) {
             prop_assert!(hits.windows(2).all(|w| w[0] < w[1]));
-            let chars: Vec<char> = line.chars().collect();
-            let fold = !query.chars().any(char::is_uppercase);
-            prop_assert_eq!(hits.len(), query.chars().count());
-            for (&p, q) in hits.iter().zip(query.chars()) {
-                let c = chars.get(p).copied();
-                prop_assert!(c.is_some());
-                let c = c.unwrap_or_default();
-                let same = c == q || (fold && c.to_lowercase().eq(q.to_lowercase()));
-                prop_assert!(same, "{c:?} at {p} for {q:?}");
-            }
+            let len = line.chars().count();
+            prop_assert!(hits.iter().all(|&p| p < len), "{hits:?} in {line:?}");
         }
     }
 
     #[test]
-    fn a_subsequence_always_matches(line in ".{0,40}", picks in proptest::collection::vec(any::<bool>(), 40)) {
-        let query: String = line.chars().zip(&picks).filter(|(_, k)| **k).map(|(c, _)| c).collect();
-        prop_assert!(matches(&query, &line).is_some(), "{query:?} in {line:?}");
+    fn keeping_a_line_agrees_with_marking_it(query in ".{0,6}", line in ".{0,40}") {
+        let filter = ListFilter::new(&query);
+        prop_assert_eq!(filter.is_match(&line), filter.matches(&line).is_some());
+    }
+
+    #[test]
+    fn a_piece_of_the_line_typed_as_it_is_always_matches(
+        line in "[a-z0-9 .()\\[*+?]{1,40}",
+        from in 0usize..40,
+        len in 1usize..10,
+    ) {
+        // Typed as written, special characters and all: a regular expression
+        // when it is one, else matched literally.
+        let chars: Vec<char> = line.chars().collect();
+        let from = from.min(chars.len() - 1);
+        let query: String = chars[from..(from + len).min(chars.len())].iter().collect();
+        let filter = ListFilter::new(&regex::escape(&query));
+        prop_assert!(filter.matches(&line).is_some(), "{query:?} in {line:?}");
+        let literal = ListFilter::new(&query);
+        if literal.literal() {
+            prop_assert!(literal.matches(&line).is_some(), "{query:?} in {line:?}");
+        }
     }
 }

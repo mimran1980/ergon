@@ -11,13 +11,18 @@
 //! - `--nic`: a data NIC, a kernel interface (`ens6`) or a DPDK port's PCI
 //!   address (`0000:00:06.0`); adds T2, T6 and T20. Repeatable.
 //! - `--family`: the instance family (`c7i`, `c7a`, `c8g`, `c9g`); adds T26.
-//! - `--tcp`: the app sends latency-sensitive TCP (T21 warns, not informs).
+//! - `--tcp`: the app sends latency-sensitive TCP (T21 warns, not informs;
+//!   under `--root` T21 is not read: the tree's `/proc/sys/net` need not be the
+//!   application's network namespace).
 //! - `--busy-poll`: sockets busy-poll (K5 asks for `CAP_NET_ADMIN`).
 //! - `--component`: who runs on the hot CPUs, for T3's severity (default md).
 //! - `--root`: check a tree mounted from a node (`/host`), not `/`.
 //! - `--all`: print the checks that passed too.
 //! - `--require`: exit 1 when a start under `ERGON_HOST_CHECKS=require`
-//!   would refuse.
+//!   would refuse, or when there are no hot CPUs to check.
+//!
+//! Under `--root`, T9 is not run: `/proc/self` there is this process, not an
+//! app's.
 //!
 //! Exit status: 0 reported, 1 refused (`--require`), 2 usage.
 
@@ -96,6 +101,41 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
+/// T21 under `--root`: `<root>/proc/sys/net/ipv4` need not be the
+/// application's. A mounted procfs answers for the reader's network
+/// namespace; a captured tree for the one it was captured in.
+fn t21_not_checked() -> Finding {
+    Finding {
+        id: "T21",
+        severity: Severity::Info,
+        status: Status::Unknown(
+            "/proc/sys/net there need not be the application's network namespace (a mounted \
+             procfs answers for ergon-tune's own, a captured tree for the one it was captured \
+             in): run it without --root in the namespace the application sends from"
+                .to_owned(),
+        ),
+        message: "TCP autocorking not checked under --root".to_owned(),
+        evidence: "network_namespaces(7) (files under /proc/sys/net are per network namespace)",
+    }
+}
+
+/// T9 under `--root`: `<root>/proc/self/cgroup` is this process's cgroup as
+/// the mounted procfs sees it (with a private cgroup namespace, `0::/`, which
+/// then reads the node's root cgroup), never an app's. Say so rather than
+/// report a quota-free ok.
+fn t9_not_checked() -> Finding {
+    Finding {
+        id: "T9",
+        severity: Severity::Info,
+        status: Status::Finding,
+        message: "CPU quota not checked under --root: /proc/self is ergon-tune's own process, \
+                  not an app's. The app checks its own quota at start (ERGON_HOST_CHECKS), or \
+                  run ergon-tune in the app's container"
+            .to_owned(),
+        evidence: "Linux Documentation/admin-guide/cgroup-v2.rst (cgroup namespaces, /proc/<pid>/cgroup)",
+    }
+}
+
 fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
     let mut f = Vec::new();
     f.extend(t1_isolation(host, spin));
@@ -103,7 +143,11 @@ fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
     f.push(t10_smt_on(host));
     f.extend(t3_thp(host, a.component));
     f.push(t5_numa_balancing(host));
-    f.push(t9_cpu_quota(host));
+    f.push(if host.is_live() {
+        t9_cpu_quota(host)
+    } else {
+        t9_not_checked()
+    });
     f.push(t12_clocksource(host));
     f.push(t13_workqueue_cpumask(host, spin));
     f.push(t14_compaction(host));
@@ -111,7 +155,11 @@ fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
     f.push(t16_instrumentation(host));
     f.push(t17_ksm(host));
     f.push(t18_steal(host, spin));
-    f.push(t21_tcp_autocorking(host, a.tcp));
+    f.push(if host.is_live() {
+        t21_tcp_autocorking(host, a.tcp)
+    } else {
+        t21_not_checked()
+    });
     f.push(t25_frequency(host));
     if let Some(family) = &a.family {
         f.extend(t26_family_layout(host, family, spin));
@@ -159,10 +207,11 @@ fn main() -> ExitCode {
         }
     };
     let host = a.root.as_deref().map_or_else(Host::system, Host::at);
-    let (cpus, from) = a.hot.as_ref().map_or_else(
-        || (isolated_cpus(&host).unwrap_or_default(), "isolated"),
-        |c| (c.clone(), "--hot"),
-    );
+    let (cpus, from) = match (&a.hot, isolated_cpus(&host)) {
+        (Some(c), _) => (c.clone(), "--hot".to_owned()),
+        (None, Ok(c)) => (c, "isolated".to_owned()),
+        (None, Err(e)) => (CpuSet::new(), format!("isolated: cannot read {e}")),
+    };
     let mut spin = HotSet::new();
     for c in cpus.iter() {
         spin.push(c, Role::Loop);
@@ -188,6 +237,11 @@ fn main() -> ExitCode {
         }
     }
     println!("summary: {warn} warnings, {info} info, {unknown} unknown, {ok} ok");
+    if a.require && cpus.is_empty() {
+        // The per-CPU checks passed only because they had no CPU to look at.
+        eprintln!("refused: no hot CPUs to check ({from}); name them with --hot");
+        return ExitCode::from(1);
+    }
     if a.require
         && let Some(refusal) = HostCheckPolicy::Require.refusal(&all)
     {

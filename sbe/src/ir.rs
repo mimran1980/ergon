@@ -176,9 +176,15 @@ pub struct Encoding {
     /// Human-readable description from XML; `None` when absent.
     pub description: Option<String>,
     /// Constant value for `presence="constant"` fields; `None` otherwise.
+    /// A `valueRef` on a `char` is the char it names; on a number or an enum
+    /// it stays `Enum.value`.
     pub constant_value: Option<String>,
     /// Array length for fixed-size primitive arrays.
     pub length: Option<usize>,
+    /// Whether a `char` `valueRef` constant, read as the one char, dropped a
+    /// declared `length`. A domain type for that `char` type converts
+    /// `[u8; N]`, so the constant gets no domain getter.
+    pub char_length_dropped: bool,
     /// Epoch for timestamp encoding (e.g. "unix"); `None` when not declared.
     pub epoch: Option<String>,
     /// Time unit for timestamp encoding (e.g. "nanoseconds"); `None` when not declared.

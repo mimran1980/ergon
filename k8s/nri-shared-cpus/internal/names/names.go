@@ -7,10 +7,15 @@ package names
 
 import "regexp"
 
-// requiredPluginToken is the RE2 match the validating policy uses. A
-// substring of the plugin name (not-ergon-shared-cpus, ergon-shared-cpus-extra)
-// does not count. The annotation value is a JSON list of quoted names.
-var requiredPluginToken = regexp.MustCompile(`(^|\[|,)\s*"` + PluginName + `"\s*(,|\]|$)`)
+// RequiredPluginPattern is the RE2 match the validating policy uses on every
+// required-plugins.noderesource.dev key. The whole value must be a flat list
+// of plain quoted names, one of them exactly the plugin's: NRI parses it as
+// YAML, so a trailing comment or an escaped quote could otherwise hide the
+// token while the text still contains it. A substring of the plugin name
+// (not-ergon-shared-cpus, ergon-shared-cpus-extra) does not count.
+const RequiredPluginPattern = `^\s*\[\s*("[^"\\]*"\s*,\s*)*"` + PluginName + `"(\s*,\s*"[^"\\]*")*\s*\]\s*$`
+
+var requiredPluginToken = regexp.MustCompile(RequiredPluginPattern)
 
 // RequiredPluginListed reports whether annotation, the
 // required-plugins.noderesource.dev value, names this plugin as one token.

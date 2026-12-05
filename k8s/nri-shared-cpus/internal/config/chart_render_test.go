@@ -489,3 +489,28 @@ func daemonPod(t *testing.T, rendered string) string {
 	t.Fatal("no DaemonSet in render")
 	return ""
 }
+
+// extraHostPaths[].readOnly defaults to true, and an explicit false is
+// honoured: Helm's `default` treats false as empty, so it cannot be used.
+func TestChartExtraHostPathReadOnly(t *testing.T) {
+	chart := chartRoot(t)
+	for _, tc := range []struct {
+		set, want string
+	}{
+		{"", "readOnly: true"},
+		{"extraHostPaths[0].readOnly=true", "readOnly: true"},
+		{"extraHostPaths[0].readOnly=false", "readOnly: false"},
+	} {
+		args := []string{"template", "rel", chart,
+			"--set", "extraHostPaths[0].name=extra",
+			"--set", "extraHostPaths[0].path=/opt/extra",
+			"--set", "extraHostPaths[0].mountPath=/host/extra"}
+		if tc.set != "" {
+			args = append(args, "--set", tc.set)
+		}
+		ds := daemonPod(t, helmOut(t, args...))
+		if want := "mountPath: /host/extra\n              " + tc.want; !strings.Contains(ds, want) {
+			t.Errorf("--set %q: render is missing %q\n%s", tc.set, want, ds)
+		}
+	}
+}

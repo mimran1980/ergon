@@ -569,3 +569,94 @@ func TestVMBusNIC(t *testing.T) {
 		}
 	})
 }
+
+// CheckReservedSet gates every non-hot shared-CPU opt-in. Once a kubelet
+// config is mounted, anything that stops it knowing the reserved set refuses,
+// and every mounted source of that set has to hold the shared CPUs. The
+// fixtures have one thread per core (no SMT).
+func TestCheckReservedSetFailsClosed(t *testing.T) {
+	write := func(t *testing.T, path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kubelet := func(t *testing.T, fx fixture, flags ...string) {
+		writeProc(t, fx, 977, "kubelet", append([]string{"/usr/bin/kubelet"}, flags...)...)
+	}
+	cases := []struct {
+		name string
+		edit func(t *testing.T, fx *fixture)
+		want string // "" passes
+	}{
+		{"all sources agree", func(*testing.T, *fixture) {}, ""},
+		{"no sysfs to read: the reserved set does not need it", func(_ *testing.T, fx *fixture) {
+			fx.src.SysRoot = "/nonexistent"
+		}, ""},
+		{"a host proc that is not there: the kubelet's flags are unknown", func(_ *testing.T, fx *fixture) {
+			fx.src.ProcRoot = "/nonexistent"
+		}, "cannot be opened"},
+		{"outside the file, with an unreadable sysfs", func(t *testing.T, fx *fixture) {
+			fx.src.ConfigZ, fx.src.Overrides = "", ""
+			write(t, filepath.Join(fx.src.SysRoot, "devices/system/cpu/online"), "garbage\n")
+			write(t, fx.src.KubeletConfig, staticKubelet("2", "true"))
+		}, "reserved-set mismatch"},
+		{"the mounted file is missing", func(_ *testing.T, fx *fixture) {
+			fx.src.KubeletConfig += ".gone"
+		}, "kubelet configuration"},
+		{"the mounted file does not parse", func(t *testing.T, fx *fixture) {
+			write(t, fx.src.KubeletConfig, "reservedSystemCPUs: [\n")
+		}, "kubelet configuration"},
+		{"a drop-in the kubelet would reject", func(t *testing.T, fx *fixture) {
+			fx.src.KubeletConfigDir = t.TempDir()
+			write(t, filepath.Join(fx.src.KubeletConfigDir, "10.conf"), "")
+		}, "drop-in"},
+		{"the running kubelet's flag excludes a shared CPU", func(t *testing.T, fx *fixture) {
+			fx.src.ConfigZ, fx.src.Overrides = "", ""
+			kubelet(t, *fx, "--reserved-cpus=2")
+		}, "reserved-set mismatch"},
+		{"the running kubelet's flag reserves what the file does not", func(t *testing.T, fx *fixture) {
+			fx.src.ConfigZ, fx.src.Overrides = "", ""
+			write(t, fx.src.KubeletConfig, staticKubelet("2", "true"))
+			kubelet(t, *fx, "--reserved-cpus", "0-2")
+		}, ""},
+		{"configz excludes a shared CPU", func(t *testing.T, fx *fixture) {
+			write(t, fx.src.ConfigZ, staticConfigZ("2"))
+		}, "reserved-set mismatch"},
+		{"a mounted configz that cannot be read", func(_ *testing.T, fx *fixture) {
+			fx.src.ConfigZ += ".gone"
+		}, "kubelet configz"},
+		{"an override excludes a shared CPU", func(t *testing.T, fx *fixture) {
+			write(t, fx.src.Overrides, "--reserved-cpus=2\n")
+		}, "reserved-set mismatch"},
+		{"mounted overrides that cannot be read", func(_ *testing.T, fx *fixture) {
+			fx.src.Overrides += ".gone"
+		}, "kubelet overrides"},
+		{"no kubelet config mounted: unknown, not wrong", func(_ *testing.T, fx *fixture) {
+			fx.src.KubeletConfig = ""
+		}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fx := tradingFixture(t)
+			c.edit(t, &fx)
+			err := CheckReservedSet(fx.src, mustShared(t, "0-1"))
+			if c.want == "" {
+				if err != nil {
+					t.Fatalf("want a pass, got %v", err)
+				}
+				return
+			}
+			wantRefusal(t, err, c.want)
+		})
+	}
+}
+
+// The running kubelet's --reserved-cpus is the reserved set on a node without
+// SMT too, for hot creates as for the rest.
+func TestHotContractReadsArgvReservedWithoutSMT(t *testing.T) {
+	fx := tradingFixture(t)
+	fx.src.ConfigZ, fx.src.Overrides = "", ""
+	writeProc(t, fx, 977, "kubelet", "/usr/bin/kubelet", "--reserved-cpus=2")
+	wantRefusal(t, CheckContract(fx.src, mustShared(t, "0-1"), cpuset.Set{}), "reserved-set mismatch")
+}

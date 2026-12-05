@@ -42,7 +42,8 @@ ergo-aeron --aeron-dir target/fixture-aeron --schema sbe/tests/fixtures/schemas/
 ```
 
 Under the tabs, a line says what is tapped, how many messages were read, and
-what was lost: bytes `skipped` because the driver had already cleaned them,
+what was lost: bytes `skipped` because the driver had already cleaned them
+(through the embedded receiver: because its driver never received them),
 messages `dropped` because the screen fell behind its reader or they fell off
 the list (it keeps the newest 5000), and fragmented messages `cut` by a skip.
 Each row is one message: its stream position, when the tap read it, its
@@ -55,45 +56,100 @@ its message while new ones arrive.
 
 ## Filter, pause and the preview
 
-`/` filters the list as on every tab: the typed characters must appear in a
-row in order, and the list stays in time order. Space pauses the list (the
-tap goes on reading; resume shows what arrived).
+`/` filters the list as on every tab, with a regular expression over the
+whole row (every column, the decoded line in full, nested messages and the
+meanings shown included). Lower case ignores case; a capital makes it exact.
+So `1796343325338615000` keeps only rows where those digits stand together.
+A pattern that is not a regular expression yet (`123.4(` while typing) is
+matched as written, and the filter line says so. The matched text is
+marked, and the list stays in time order. Space pauses the list (the tap
+goes on reading; resume shows what arrived).
 
 Enter opens the selected message's preview beside the list: its position and
 size, then the message indented, one field per line. While it is open, the
 movement keys scroll it, and `/` searches it with a regular expression
 (lower case ignores case, as the filter does); every match is marked, the
-current one reversed, and `n` and `N` move between them. Esc while typing
-the pattern clears it; otherwise Esc closes the preview. No key changes the
+current one reversed, and `n` and `N` move between them. The search stops at
+its first 10000 matches, and the title then reads `of 10000+`. `z` shows the
+preview full screen, the list hidden and long lines wrapped, and `z` again
+or Esc brings the list back. `y` copies the preview, as plain text, to the
+clipboard ([Copy and select](cli.md#copy-and-select)). Esc while typing the
+pattern clears it; otherwise Esc closes the preview. No key changes the
 text.
+
+The list line and the preview are coloured by what each part is: field
+names cyan, strings and enum names green, what a value means bold, `null`
+and `absent` dim, numbers in the terminal's own colour. Without colour
+(`NO_COLOR`, `--color never`) only the bold and dim stay. The command line's
+output is never coloured this way.
 
 ## What the values mean
 
-A decoded number says what is on the wire: `ts: 1764547200000000000`. With
-`--interpret` the tool also says what it means: `ts: 1764547200000000000 ->
-2025-12-01 00:00:00.000000000 UTC (ns, name?)`. The brackets say how it was
-worked out: `converter` (one of yours), `schema` (the schema's `semanticType`,
-the name of its type, or a unit in its description), `name?` (the field's
-name) or `range?` (the value alone). A `?` marks a guess.
+A decoded number says what is on the wire: `ts: 1764547200000000000`. The
+terminal UI, and the command line with `--interpret`, also say what it
+means: `ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns,
+name?)`. The brackets say how it was worked out: `converter` (one of yours),
+`schema` (what the schema declares), `name?` (the field's name) or `range?`
+(the value alone). A `?` marks a guess.
 
 The rules, and the first that matches wins:
 
 | Order | Rule | Example |
 |---|---|---|
 | 1 | a converter you registered | every field of type `Price` |
-| 2 | the schema | `semanticType="UTCTimestamp"`, a type named `Price`, "price in 1e-8" |
-| 3 | the field's name | `ts`, `tradePrice`, `orderQty`, `spreadBps`, `fillPct` |
-| 4 | the value | a plain integer between 2000-01-01 and 2030-12-31 |
+| 2 | a scale the schema declares | a decimal composite; a field whose attribute names its exponent |
+| 3 | the rest of the schema | `semanticType="UTCTimestamp"`, a type named `Price`, "price in 1e-8" |
+| 4 | the field's name | `ts`, `tradePrice`, `orderQty`, `spreadBps`, `fillPct` |
+| 5 | the value | a plain integer between 2000-01-01 and 2030-12-31 |
 
 A count or an id is never read as a date (`orderId`, `timestampCount`,
 `size`), and a null sentinel (`i64::MIN`, `u64::MAX`, the schema's null
-value) is never interpreted.
+value) is never interpreted. Nothing is clamped or rounded to fit: a
+timestamp past what an `i64` of milliseconds holds stays raw, a scaled
+`float` keeps all its digits, and a description gives a scale only as
+`1e-8`, `10^-8` or `scale 8`, within ±18.
 
-Without `--interpret`, and with no converters file named, the values are as
-they are on the wire, byte for byte as before.
+### Decimals
 
-In the terminal UI `i` turns the meanings on and off, and the message's
-preview says how each value was worked out:
+A composite of exactly two members, a whole number named `mantissa` and one
+named `exponent` (value = mantissa × 10^exponent) or `scale`
+(× 10^-scale), is one decimal. The exponent may be on the wire or a constant
+in the schema.
+The meaning is shown on the mantissa, so the raw parts stay in sight:
+
+```text
+price: { mantissa: 12345 -> 123.45 (1e-2, schema), exponent: -2 }
+```
+
+A field may name the field that holds its exponent instead, with an
+attribute of a namespace of your own whose local name is `exponent` or
+`scale` (the prefix does not matter):
+
+```text
+<messageSchema ... xmlns:q="urn:example:quote">
+  ...
+  <field name="last" id="4" type="int64" q:exponent="lastExp"/>
+  <field name="lastExp" id="5" type="int8"/>
+```
+
+The named field is looked up in the same group entry (or composite) first,
+then outwards to the message root. The code generator and the XSD check
+accept such attributes. An exponent that is missing, null or outside ±18
+leaves the value raw: it is never guessed.
+
+### Messages inside messages
+
+A message read inside another's var data (the sample's `AppMessage`, whose
+`payload` holds a `Trade` or an `L2Book`) is interpreted too, at any depth.
+Its paths start with the data field's and a `/`: `payload/exchangeTimestamp`,
+`payload/bids[0].price.mantissa`. A framed record inside var data adds its
+index (`payload/0/ts`), and a message read after the first adds `+/`.
+
+Without `--interpret`, and with no converters file named, the command line's
+values are as they are on the wire, byte for byte as before.
+
+In the terminal UI the meanings are shown from the start; `i` hides them and
+shows them again. The message's preview says how each value was worked out:
 
 ```text
   ts: 1764547200000000000 -> 2025-12-01 00:00:00.000000000 UTC (ns, name?)

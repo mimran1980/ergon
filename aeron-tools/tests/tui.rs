@@ -292,10 +292,138 @@ fn help_lists_every_binding() -> TestResult {
     let mut m = Monitor::new(BUILT);
     m.update(healthy(10_000));
     m.apply(Action::Help);
+    // On 30 rows the popup does not fit: it scrolls to the rest.
+    let (lines, regions) = render(&mut m, 100, 30)?;
+    let top = lines.join("\n");
+    assert!(
+        top.contains("scroll"),
+        "the title says there is more: {top}"
+    );
+    m.set_help_max(regions.help_max);
+    m.apply(Action::Bottom);
     let (lines, _) = render(&mut m, 100, 30)?;
-    let text = lines.join("\n");
+    let bottom = lines.join("\n");
+    assert!(bottom.contains("--no-mouse"), "{bottom}");
     for b in ergo_aeron_tools::KEYS {
-        assert!(text.contains(b.help), "{:?} missing from help", b.help);
+        assert!(
+            top.contains(b.help) || bottom.contains(b.help),
+            "{:?} missing from help",
+            b.help
+        );
     }
+    // One step back up from the end is visible at once, and the wheel and
+    // movement keys scroll the help, not the list under it.
+    let selected = m.screen().selected;
+    m.apply(Action::Up);
+    let (lines, _) = render(&mut m, 100, 30)?;
+    assert_ne!(lines.join("\n"), bottom);
+    assert_eq!(m.screen().selected, selected);
+    // Opened again, it starts at the top.
+    m.apply(Action::Help);
+    m.apply(Action::Help);
+    let (lines, _) = render(&mut m, 100, 30)?;
+    assert_eq!(lines.join("\n"), top);
+    Ok(())
+}
+
+#[test]
+fn a_payload_of_a_mebibyte_is_filtered_and_drawn_in_bounded_time() -> TestResult {
+    let schema = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../sbe/tests/fixtures/schemas/car.xml"
+    );
+    let catalogue = ergo_sbe_inspect::Catalogue::builder()
+        .path(schema)?
+        .build()?;
+    let mut m = Monitor::new(BUILT).with_schemas(std::sync::Arc::new(catalogue));
+    m.tapped("t".into());
+    let messages = TABS.iter().position(|t| t.tab == Tab::Messages);
+    m.apply(Action::SelectTab(messages.ok_or("no Messages tab")?));
+    // No schema reads it: one decoded line of two million chars.
+    let message = Captured {
+        position: 0,
+        session_id: 1,
+        stream_id: 9,
+        bytes: vec![0xab; 1 << 20],
+    };
+    m.take(
+        Batch {
+            messages: vec![message],
+            ..Batch::default()
+        },
+        1,
+    );
+    // Twenty frames, filtered by what matches every char, then with the
+    // preview open and searched for the same.
+    let started = std::time::Instant::now();
+    let twenty_frames = |m: &mut Monitor| -> TestResult {
+        m.apply(Action::Search);
+        m.key(Key::Char('.'));
+        m.apply(Action::InputDone);
+        for _ in 0..20 {
+            render(m, 120, 30)?;
+        }
+        Ok(())
+    };
+    twenty_frames(&mut m)?;
+    assert!(
+        started.elapsed().as_secs() < 20,
+        "the list: {:?}",
+        started.elapsed()
+    );
+    m.apply(Action::Open);
+    twenty_frames(&mut m)?;
+    let (lines, _) = render(&mut m, 120, 30)?;
+    assert!(lines.join("\n").contains("of 10000+"), "{lines:?}");
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    Ok(())
+}
+
+#[test]
+fn a_zoomed_preview_draws_the_overlays_that_take_its_keys() -> TestResult {
+    let mut m = Monitor::new(BUILT);
+    m.update(healthy(10_000));
+    m.tapped("t".into());
+    let messages = TABS.iter().position(|t| t.tab == Tab::Messages);
+    m.apply(Action::SelectTab(messages.ok_or("no Messages tab")?));
+    m.take(
+        Batch {
+            messages: vec![Captured {
+                position: 0,
+                session_id: 7,
+                stream_id: 1001,
+                bytes: vec![1, 2, 3],
+            }],
+            ..Batch::default()
+        },
+        1,
+    );
+    m.apply(Action::Open);
+    m.apply(Action::Zoom);
+    m.apply(Action::History);
+    let (lines, regions) = render(&mut m, 90, 20)?;
+    assert!(m.screen().zoomed);
+    assert!(
+        lines.iter().any(|l| l.contains("history: type to filter")),
+        "{lines:#?}"
+    );
+    assert!(regions.modal);
+    Ok(())
+}
+
+#[test]
+fn with_capture_off_a_buffered_mouse_event_does_nothing() -> TestResult {
+    let mut m = Monitor::new(BUILT);
+    m.update(healthy(10_000));
+    let (_, on) = render(&mut m, 90, 20)?;
+    let wheel = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        ..click(0, 0)
+    };
+    assert_eq!(on.mouse(wheel), Some(Action::Down));
+    m.apply(Action::Mouse);
+    let (_, off) = render(&mut m, 90, 20)?;
+    assert_eq!(off.mouse(wheel), None);
+    assert_eq!(off.mouse(click(1, off.tabs.0)), None);
     Ok(())
 }

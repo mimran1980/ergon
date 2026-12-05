@@ -17,6 +17,7 @@
 use crate::ir::{Presence, PrimitiveType};
 use crate::structured_ir::{
     FieldType, MessageField, MessageStructure, SchemaElements, get_vardata_info, rust_type,
+    vardata_header_expr,
 };
 
 use super::conversion_helpers::{
@@ -203,6 +204,7 @@ pub(crate) fn generate_memoized_decoder(
         let vd_snake = to_snake_case(&vd.name);
         let vd_ident = syn::Ident::new(&vd_snake, span);
         let type_pascal_ident = syn::Ident::new(&type_pascal, span);
+        let header_expr = vardata_header_expr(elements, &vd.type_name, &type_pascal_ident);
         let len_field_ident = syn::Ident::new(&len_field, span);
         let prefix_lit = syn::LitInt::new(&prefix_size.to_string(), span);
         let slot_lit = syn::LitInt::new(&vd_idx.to_string(), span);
@@ -247,7 +249,7 @@ pub(crate) fn generate_memoized_decoder(
                 // `offset + prefix <= buf.len()` without an overflowing add.
                 let bytes: [u8; #prefix_lit] =
                     unsafe { read_bytes_unchecked::<#prefix_lit>(buf, offset) };
-                let header = #type_pascal_ident(bytes);
+                let header = #header_expr;
                 let wire_length = header.#len_field_ident() as u64;
                 let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
                     stringify!(#vd_ident),

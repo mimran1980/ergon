@@ -5,6 +5,7 @@
 //! [`Monitor::screen`].
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use serde::Serialize;
 
 use crate::actions::Report;
 use crate::archive::{Control, DEFAULT_CONTROL_STREAM};
-use crate::fuzzy;
+use crate::filter::{ListFilter, MARK_LIMIT, char_spans};
 use crate::health::{Built, Health, judge};
 use crate::history::{Entry, Kind};
 use crate::interpret::Interpreter;
@@ -22,12 +23,18 @@ use crate::links::Target;
 use crate::messages::{Decoded, Messages};
 use crate::snapshot::{Snapshot, now_ms, read};
 use crate::streams::IPC_PREFIX;
-use crate::tables::{Source, TABS, Tab, Table, row_key, table};
+use crate::tables::{Source, TABS, Tab, Table, columns, row_key, table};
 use crate::tap::Batch;
 use crate::writer::{Request, View, Writer, Writes};
 
 /// Reads of history kept per counter for the sparkline (C2).
 pub const HISTORY: usize = 60;
+
+/// The most matches [`search`] finds.
+pub const MATCH_LIMIT: usize = 10_000;
+
+/// The fewest rows whose filter matches a frame marks.
+const MARKED_ROWS: usize = 100;
 
 /// Everything a front end can ask the core to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -53,6 +60,9 @@ pub enum Action {
     /// Close help, the filter box, the detail or the filter, in that order;
     /// with none open, quit.
     Back,
+    /// As [`Action::Back`], but with nothing open it does nothing: an arrow
+    /// pressed once too often must not end the program.
+    Close,
     /// Start typing a filter.
     Search,
     /// Next row that matches (the list shows only matching rows).
@@ -101,6 +111,12 @@ pub enum Action {
     Connect,
     /// List the write actions the shown tab can take (only with `--write`).
     Writes,
+    /// Turn mouse capture off, so the terminal selects text, or on again.
+    Mouse,
+    /// The open preview on the whole body, the list hidden, or back.
+    Zoom,
+    /// Copy the open preview, as plain text, to the clipboard (OSC 52).
+    Copy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -108,8 +124,11 @@ struct TabView {
     selected: usize,
     offset: usize,
     sort: Option<(usize, bool)>,
-    filter: String,
+    /// Compiled when its text changes, not on each draw.
+    filter: ListFilter,
     open: bool,
+    /// The open preview fills the body.
+    zoomed: bool,
     /// The preview's search pattern, first line shown, current match.
     query: String,
     scroll: usize,
@@ -129,7 +148,8 @@ pub struct Preview {
     pub scroll: usize,
     /// The search pattern (a regular expression; smart case as the filter).
     pub query: String,
-    /// Each match: line, first char, char after the last.
+    /// Each match: line, first char, char after the last; at most
+    /// [`MATCH_LIMIT`].
     pub matches: Vec<(usize, usize, usize)>,
     /// The current match, in `matches`.
     pub current: Option<usize>,
@@ -139,7 +159,7 @@ pub struct Preview {
 
 /// Matches of `query` in `lines` as (line, first char, char after last).
 /// Smart case: no capital in the pattern ignores case. Empty matches are
-/// left out.
+/// left out, and so is every match past the first [`MATCH_LIMIT`].
 ///
 /// # Errors
 ///
@@ -153,14 +173,12 @@ pub fn search(query: &str, lines: &[String]) -> Result<Vec<(usize, usize, usize)
         .size_limit(1 << 20)
         .build()
         .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for (n, line) in lines.iter().enumerate() {
-        for m in re.find_iter(line).filter(|m| !m.is_empty()) {
-            let from = line[..m.start()].chars().count();
-            out.push((n, from, from + m.as_str().chars().count()));
-        }
-    }
-    Ok(out)
+    let found = lines.iter().enumerate().flat_map(|(n, line)| {
+        char_spans(&re, line)
+            .filter(|(from, to)| from < to)
+            .map(move |(from, to)| (n, from, to))
+    });
+    Ok(found.take(MATCH_LIMIT).collect())
 }
 
 /// What a front end draws.
@@ -172,6 +190,8 @@ pub struct Screen {
     /// Its rows after the filter and sort.
     pub table: Table,
     /// Per row, per cell: char indices the filter matched, for highlighting.
+    /// Filled for the rows from `offset` a screen can show, empty elsewhere,
+    /// and in each cell's first [`MARK_LIMIT`] columns.
     pub hits: Vec<Vec<Vec<usize>>>,
     /// Selected row, in `table.rows`.
     pub selected: Option<usize>,
@@ -181,12 +201,21 @@ pub struct Screen {
     pub sort: Option<(usize, bool)>,
     /// The filter text.
     pub filter: String,
+    /// The filter is not a regular expression, so it is matched as the
+    /// text it is.
+    pub filter_literal: bool,
     /// The filter box has the keyboard.
     pub editing: bool,
+    /// The terminal UI captures the mouse (off: the terminal selects text).
+    pub mouse: bool,
+    /// The open preview fills the body, the list hidden.
+    pub zoomed: bool,
     /// The selected row as column, value pairs, when its detail is open.
     pub detail: Option<Vec<(String, String)>>,
     /// Help is shown.
     pub help: bool,
+    /// Lines of help scrolled off the top.
+    pub help_scroll: usize,
     /// The tables are paused.
     pub paused: bool,
     /// The health line (C1, C7).
@@ -256,6 +285,7 @@ pub struct Picker {
 }
 
 /// The core: reads in, actions in, a [`Screen`] out.
+#[allow(clippy::struct_excessive_bools)] // independent toggles the keys flip
 #[derive(Clone, Debug)]
 pub struct Monitor {
     built: Built,
@@ -288,7 +318,11 @@ pub struct Monitor {
     /// History entries the picker offers ([`Self::with_history`]).
     remembered: Vec<Entry>,
     /// The picker's filter and selection, while it is open.
-    picking: Option<(String, usize)>,
+    picking: Option<(ListFilter, usize)>,
+    /// Lines of help scrolled off the top, and the most that can be (the
+    /// front end says: [`Self::set_help_max`]).
+    help_scroll: usize,
+    help_max: usize,
     picked: Option<Entry>,
     mode: Mode,
     /// The archive tabs shown: only those whose source (`--control`,
@@ -309,6 +343,10 @@ pub struct Monitor {
     /// The control channel being typed.
     prompt: Option<String>,
     writer: Writer,
+    /// The terminal UI captures the mouse.
+    mouse: bool,
+    /// Text to copy to the clipboard, until the front end takes it.
+    copy_request: Option<String>,
 }
 
 /// An archive found in the counters, and what the user asked of it.
@@ -323,9 +361,12 @@ type StreamLog = ((i32, i32), Vec<(String, String)>);
 
 impl Monitor {
     /// An empty monitor judging versions against `built`.
+    ///
+    /// The Messages and Payload tabs show what the values mean from the
+    /// start, with the standard rules; the `Interpret` action hides them.
     #[must_use]
     pub fn new(built: Built) -> Self {
-        Self {
+        let mut monitor = Self {
             messages: Messages::default(),
             interpreter: None,
             frozen_messages: None,
@@ -364,7 +405,13 @@ impl Monitor {
             connect_request: None,
             prompt: None,
             writer: Writer::default(),
-        }
+            mouse: true,
+            help_scroll: 0,
+            help_max: 0,
+            copy_request: None,
+        };
+        monitor.read_with(Some(Arc::new(Interpreter::standard())));
+        monitor
     }
 
     /// Allow the write actions (`--write`). Without this the tool only reads.
@@ -487,7 +534,7 @@ impl Monitor {
             Action::InputBack => {
                 typed.pop();
             }
-            Action::InputDone | Action::Back => {
+            Action::InputDone | Action::Back | Action::Close => {
                 let channel = self.prompt.take().unwrap_or_default();
                 self.editing = false;
                 if action == Action::InputDone {
@@ -531,8 +578,7 @@ impl Monitor {
     /// Decode the Messages and Payload tabs' messages with `catalogue`.
     #[must_use]
     pub fn with_schemas(mut self, catalogue: Arc<Catalogue>) -> Self {
-        self.payload = Messages::new(Some(Arc::clone(&catalogue)));
-        self.messages = Messages::new(Some(catalogue));
+        self.set_schemas(catalogue);
         self
     }
 
@@ -619,7 +665,6 @@ impl Monitor {
         if let Some(key) = key
             && let Some(at) = self
                 .filtered_tab(i)
-                .0
                 .rows
                 .iter()
                 .position(|r| row_key(tab, r) == key)
@@ -718,7 +763,7 @@ impl Monitor {
 
     fn take_into(&mut self, tab: Tab, batch: Batch, seen_ms: i64) {
         let i = Self::index(tab);
-        let rows = self.filtered_tab(i).0.rows.len();
+        let rows = self.filtered_tab(i).rows.len();
         // An open preview pins its message: it never follows the newest.
         let at_end = !self.views[i].open && self.views[i].selected + 1 >= rows;
         let key = self.selected_key(i);
@@ -727,7 +772,7 @@ impl Monitor {
             _ => self.messages.take(batch, seen_ms),
         }
         if at_end {
-            let rows = self.filtered_tab(i).0.rows.len();
+            let rows = self.filtered_tab(i).rows.len();
             self.views[i].selected = rows.saturating_sub(1);
         } else {
             self.refind_message(tab, key.as_deref());
@@ -739,7 +784,7 @@ impl Monitor {
     /// changed; a preview whose message has gone closes.
     fn refind_message(&mut self, tab: Tab, key: Option<&str>) {
         let i = Self::index(tab);
-        let rows = self.filtered_tab(i).0.rows;
+        let rows = self.filtered_tab(i).rows;
         let at = key.and_then(|k| rows.iter().position(|r| row_key(tab, r) == k));
         let v = &mut self.views[i];
         match at {
@@ -785,7 +830,6 @@ impl Monitor {
             let tab = TABS[i].tab;
             if let Some(at) = self
                 .filtered_tab(i)
-                .0
                 .rows
                 .iter()
                 .position(|r| row_key(tab, r) == key)
@@ -806,7 +850,7 @@ impl Monitor {
         if self.tab() != Tab::Streams || !self.views[i].open {
             return None;
         }
-        let rows = self.filtered_tab(i).0.rows;
+        let rows = self.filtered_tab(i).rows;
         let row = rows.get(self.views[i].selected)?;
         Some((row.first()?.parse().ok()?, row.get(1)?.parse().ok()?))
     }
@@ -940,7 +984,7 @@ impl Monitor {
 
     /// The offered entries that match the picker's filter, with their rows
     /// and match positions.
-    fn picker_rows(&self, filter: &str) -> (Vec<&Entry>, Table, Vec<Vec<Vec<usize>>>) {
+    fn picker_rows(&self, filter: &ListFilter) -> (Vec<&Entry>, Table, Vec<Vec<Vec<usize>>>) {
         let offered = self.offered();
         let mut table = crate::history::table(offered.iter().copied());
         let mut kept = Vec::new();
@@ -959,7 +1003,7 @@ impl Monitor {
 
     /// Open the history picker; typing goes to its filter.
     fn open_picker(&mut self) {
-        self.picking = Some((String::new(), 0));
+        self.picking = Some((ListFilter::default(), 0));
         self.editing = true;
         self.help = false;
     }
@@ -977,13 +1021,11 @@ impl Monitor {
         match action {
             Action::Up => next.1 = selected.saturating_sub(1),
             Action::Down => next.1 = (selected + 1).min(last),
-            Action::Input(c) => {
-                next.0.push(c);
-                next.1 = 0;
-            }
+            Action::Input(c) => next = (ListFilter::new(&format!("{}{c}", next.0.query())), 0),
             Action::InputBack => {
-                next.0.pop();
-                next.1 = 0;
+                let mut text = next.0.query().to_owned();
+                text.pop();
+                next = (ListFilter::new(&text), 0);
             }
             Action::InputDone => {
                 self.picked = chosen;
@@ -991,7 +1033,7 @@ impl Monitor {
                 self.editing = false;
                 return;
             }
-            Action::Back => {
+            Action::Back | Action::Close => {
                 self.picking = None;
                 self.editing = false;
                 return;
@@ -1019,6 +1061,9 @@ impl Monitor {
             self.picker_action(action);
             return;
         }
+        if self.help && self.help_action(action) {
+            return;
+        }
         if self.previewing() && self.preview_action(action) {
             return;
         }
@@ -1027,6 +1072,9 @@ impl Monitor {
         match action {
             Action::Watch => self.watch(),
             Action::Interpret => self.toggle_interpret(),
+            Action::Mouse => self.mouse = !self.mouse,
+            Action::Zoom => self.zoom(),
+            Action::Copy => self.copy(),
             Action::Up | Action::PrevMatch => self.move_by(-1),
             Action::Down | Action::NextMatch => self.move_by(1),
             Action::PageUp => self.move_by(-isize::try_from(half).unwrap_or(1)),
@@ -1036,17 +1084,10 @@ impl Monitor {
             Action::NextTab => self.tab = self.step_tab(false),
             Action::PrevTab => self.tab = self.step_tab(true),
             Action::SelectTab(n) if self.is_shown(n) => self.tab = n,
-            Action::SelectTab(_) => {}
-            Action::Open => {
-                if len > 0 {
-                    let v = self.view();
-                    v.open = true;
-                    v.scroll = 0;
-                    v.current = 0;
-                    v.link = 0;
-                }
-            }
-            Action::Back => self.back(),
+            Action::Open if len > 0 => self.open_detail(),
+            Action::SelectTab(_) | Action::Open => {}
+            Action::Back => self.back(true),
+            Action::Close => self.back(false),
             Action::Search => self.editing = true,
             Action::Input(c) => self.edit(|f| f.push(c)),
             Action::InputBack => self.edit(|f| {
@@ -1085,7 +1126,10 @@ impl Monitor {
                     v.selected = at;
                 }
             }
-            Action::Help => self.help = !self.help,
+            Action::Help => {
+                self.help = !self.help;
+                self.help_scroll = 0;
+            }
             Action::History => self.open_picker(),
             Action::Writes => {
                 self.help = false;
@@ -1098,6 +1142,27 @@ impl Monitor {
         }
         self.clamp();
         self.refresh_stream_log();
+    }
+
+    /// Open the selected row's detail, from its top.
+    const fn open_detail(&mut self) {
+        let v = self.view();
+        // A preview opened afresh is beside the list.
+        v.zoomed &= v.open;
+        v.open = true;
+        v.scroll = 0;
+        v.current = 0;
+        v.link = 0;
+    }
+
+    /// The open preview full screen, or back beside the list.
+    fn zoom(&mut self) {
+        if self.previewing() {
+            let v = self.view();
+            v.zoomed = !v.zoomed;
+        } else {
+            self.jump_note = Some("z: open a message's preview first (Enter)".into());
+        }
     }
 
     /// Pause or resume the live view.
@@ -1210,7 +1275,7 @@ impl Monitor {
         self.messages.set_interpreter(interpreter);
     }
 
-    fn back(&mut self) {
+    fn back(&mut self, may_quit: bool) {
         let previewing = self.previewing();
         if self.help {
             self.help = false;
@@ -1219,16 +1284,20 @@ impl Monitor {
             if previewing {
                 self.view().query.clear();
             } else {
-                self.view().filter.clear();
+                self.view().filter = ListFilter::default();
             }
         } else if self.writer.dismiss() {
             // The write's result line is on top, so it goes first.
+        } else if self.view().zoomed && previewing {
+            self.view().zoomed = false;
         } else if self.view().open {
             let v = self.view();
             v.open = false;
             v.query.clear();
-        } else if !self.view().filter.is_empty() {
-            self.view().filter.clear();
+        } else if !self.view().filter.query().is_empty() {
+            self.view().filter = ListFilter::default();
+        } else if !may_quit {
+            // Nothing left to close.
         } else if self.writer.running() {
             // Quitting would end the wait for a write nobody has seen end.
             self.jump_note =
@@ -1236,6 +1305,69 @@ impl Monitor {
         } else {
             self.quit = true;
         }
+    }
+
+    /// Ask the front end to copy the open preview, as plain text.
+    fn copy(&mut self) {
+        match self.preview_lines() {
+            Some(lines) => {
+                let (text, copied) = crate::messages::clipboard(&lines);
+                let all = lines.len();
+                self.jump_note = Some(if copied == all {
+                    format!("copied the preview ({all} lines) to the clipboard (OSC 52)")
+                } else {
+                    format!(
+                        "copied only the first {copied} of {all} lines: terminals limit the clipboard (OSC 52)"
+                    )
+                });
+                self.copy_request = Some(text);
+            }
+            None => {
+                self.jump_note = Some("y: open a message's preview first (Enter)".into());
+            }
+        }
+    }
+
+    /// Movement while help is shown scrolls it; false for any other action.
+    fn help_action(&mut self, action: Action) -> bool {
+        let half = (self.page / 2).max(1);
+        let at = self.help_scroll;
+        self.help_scroll = match action {
+            Action::Up | Action::PrevMatch => at.saturating_sub(1),
+            Action::Down | Action::NextMatch => at.saturating_add(1),
+            Action::PageUp => at.saturating_sub(half),
+            Action::PageDown => at.saturating_add(half),
+            Action::Top => 0,
+            Action::Bottom => self.help_max,
+            _ => return false,
+        }
+        .min(self.help_max);
+        true
+    }
+
+    /// How many lines of help the front end's popup cannot show at once.
+    pub fn set_help_max(&mut self, lines: usize) {
+        self.help_max = lines;
+        self.help_scroll = self.help_scroll.min(lines);
+    }
+
+    /// The text the user asked to copy to the clipboard, once.
+    pub const fn take_copy(&mut self) -> Option<String> {
+        self.copy_request.take()
+    }
+
+    /// Whether the terminal UI captures the mouse (the `Mouse` action and
+    /// `--no-mouse` turn it off, so the terminal selects text).
+    #[must_use]
+    pub const fn mouse(&self) -> bool {
+        self.mouse
+    }
+
+    /// Start with mouse capture on or off (`--no-mouse`).
+    #[must_use]
+    pub const fn with_mouse(mut self, on: bool) -> Self {
+        self.mouse = on;
+        self
     }
 
     fn edit(&mut self, f: impl FnOnce(&mut String)) {
@@ -1251,7 +1383,9 @@ impl Monitor {
             return;
         }
         let v = self.view();
-        f(&mut v.filter);
+        let mut text = v.filter.query().to_owned();
+        f(&mut text);
+        v.filter = ListFilter::new(&text);
         v.selected = 0;
         v.offset = 0;
     }
@@ -1361,10 +1495,10 @@ impl Monitor {
         if !self.is_shown(i) {
             return false;
         }
-        let find = |m: &Self| m.filtered_tab(i).0.rows.iter().position(|r| is(r));
+        let find = |m: &Self| m.filtered_tab(i).rows.iter().position(|r| is(r));
         let mut at = find(self);
-        if at.is_none() && !self.views[i].filter.is_empty() {
-            self.views[i].filter.clear();
+        if at.is_none() && !self.views[i].filter.query().is_empty() {
+            self.views[i].filter = ListFilter::default();
             at = find(self);
         }
         let Some(at) = at else { return false };
@@ -1492,31 +1626,27 @@ impl Monitor {
     }
 
     fn visible(&self) -> Table {
-        self.filtered().0
-    }
-
-    fn filtered(&self) -> (Table, Vec<Vec<Vec<usize>>>) {
         self.filtered_tab(self.tab % TABS.len())
     }
 
     /// The key of tab `i`'s selected row, if it has rows.
     fn selected_key(&self, i: usize) -> Option<String> {
-        let rows = self.filtered_tab(i).0.rows;
+        let rows = self.filtered_tab(i).rows;
         rows.get(self.views[i].selected)
             .map(|r| row_key(TABS[i].tab, r))
     }
 
-    fn filtered_tab(&self, i: usize) -> (Table, Vec<Vec<Vec<usize>>>) {
+    fn filtered_tab(&self, i: usize) -> Table {
         let view = &self.views[i];
         let mut table = self.raw_tab(i);
-        let mut rows: Vec<(Vec<String>, Vec<Vec<usize>>)> = table
-            .rows
-            .drain(..)
-            .filter_map(|row| hits(&view.filter, &row).map(|h| (row, h)))
-            .collect();
+        if !view.filter.query().is_empty() {
+            table
+                .rows
+                .retain(|row| view.filter.is_match(&row.join(" ")));
+        }
         if let Some((col, desc)) = view.sort {
             let numeric = table.numeric.get(col).copied().unwrap_or(false);
-            rows.sort_by(|(left, _), (right, _)| {
+            table.rows.sort_by(|left, right| {
                 let (left, right) = (left.get(col), right.get(col));
                 let order = if numeric {
                     let number = |s: Option<&String>| s.and_then(|s| s.parse::<f64>().ok());
@@ -1529,9 +1659,7 @@ impl Monitor {
                 if desc { order.reverse() } else { order }
             });
         }
-        let (rows, hits) = rows.into_iter().unzip();
-        table.rows = rows;
-        (table, hits)
+        table
     }
 
     /// The baseline the mark took, counter id to value.
@@ -1596,7 +1724,7 @@ impl Monitor {
                 selected: (*selected).min(entries.len().saturating_sub(1)),
                 table,
                 hits,
-                filter: filter.clone(),
+                filter: filter.query().to_owned(),
             }
         })
     }
@@ -1622,7 +1750,11 @@ impl Monitor {
     #[must_use]
     pub fn screen(&self) -> Screen {
         let v = &self.views[self.tab % TABS.len()];
-        let (table, hits) = self.filtered();
+        let table = self.visible();
+        // The page is the last frame's, so a screen just made taller is
+        // covered too.
+        let shown = v.offset..v.offset.saturating_add(self.page.max(MARKED_ROWS));
+        let hits = marks(&v.filter, &table.rows, &shown);
         let selected = (!table.rows.is_empty()).then_some(v.selected);
         let messages_tab = self.tab().is_messages();
         let preview = self.preview_lines().map(|lines| {
@@ -1689,8 +1821,11 @@ impl Monitor {
             selected,
             offset: v.offset,
             sort: v.sort,
-            filter: v.filter.clone(),
+            filter: v.filter.query().to_owned(),
+            filter_literal: v.filter.literal(),
             editing: self.editing,
+            mouse: self.mouse,
+            zoomed: v.zoomed && preview.is_some(),
             detail_scroll: if self.tab() == Tab::Counters && detail.is_some() {
                 v.scroll
             } else {
@@ -1698,6 +1833,7 @@ impl Monitor {
             },
             detail,
             help: self.help,
+            help_scroll: self.help_scroll,
             paused: self.frozen.is_some() || self.frozen_messages.is_some(),
             health: self.health(),
             status,
@@ -1735,28 +1871,88 @@ fn archives(ids: &BTreeSet<i64>) -> String {
     }
 }
 
+/// [`hits`] for the rows in `shown`; every other row stays empty, so what a
+/// frame holds does not grow with the list.
+fn marks(filter: &ListFilter, rows: &[Vec<String>], shown: &Range<usize>) -> Vec<Vec<Vec<usize>>> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            // No filter marks nothing: do not read the row for it.
+            (shown.contains(&i) && !filter.query().is_empty())
+                .then(|| hits(filter, row))
+                .flatten()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// Per-cell match positions of `filter` over the row's cells joined by a
 /// space, or `None` when the row does not match.
-fn hits(filter: &str, row: &[String]) -> Option<Vec<Vec<usize>>> {
-    let line = row.join(" ");
-    let found = fuzzy::matches(filter, &line)?;
-    let mut per = vec![Vec::new(); row.len()];
-    let mut start = 0;
-    let mut it = found.into_iter().peekable();
-    for (cell, text) in per.iter_mut().zip(row) {
-        let end = start + text.chars().count();
-        while let Some(&p) = it.peek() {
-            if p >= end {
-                break;
+///
+/// Each cell is marked on its own first [`MARK_LIMIT`] columns, as each is
+/// cut on screen on its own; a zero-width char is never drawn, so never marked.
+fn hits(filter: &ListFilter, row: &[String]) -> Option<Vec<Vec<usize>>> {
+    // Where each cell starts in the joined row, and the runs of chars there
+    // that a screen can draw.
+    let mut starts = Vec::with_capacity(row.len());
+    let mut shown: Vec<Range<usize>> = Vec::new();
+    let mut at = 0;
+    for text in row {
+        starts.push(at);
+        let mut used = 0;
+        let mut chars = text.chars();
+        while used < MARK_LIMIT
+            && let Some(c) = chars.next()
+        {
+            let wide = columns(c);
+            if wide > 0 {
+                match shown.last_mut() {
+                    Some(run) if run.end == at => run.end += 1,
+                    _ => shown.push(at..at + 1),
+                }
             }
-            cell.push(p - start);
-            it.next();
+            used += wide;
+            at += 1;
         }
-        start = end + 1;
-        // A match on the joining space belongs to no cell.
-        while it.peek().is_some_and(|&p| p < start) {
-            it.next();
-        }
+        // The rest of the cell, and the joining space.
+        at += chars.count() + 1;
     }
+    let mut found = filter.matches_in(&row.join(" "), &shown)?;
+    // The positions are in order: cut them off cell by cell, from the last.
+    let mut per: Vec<Vec<usize>> = starts
+        .iter()
+        .rev()
+        .map(|&start| {
+            let own = found.split_off(found.partition_point(|&p| p < start));
+            own.into_iter().map(|p| p - start).collect()
+        })
+        .collect();
+    per.reverse();
     Some(per)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListFilter, hits};
+
+    fn marked(query: &str, cells: &[String]) -> Option<Vec<Vec<usize>>> {
+        hits(&ListFilter::new(query), cells)
+    }
+
+    #[test]
+    fn a_long_cell_does_not_take_the_marks_of_the_cells_after_it() {
+        // Drawn cut at its column, so the next cell is on screen.
+        let row = ["a".repeat(2_000), "zz".into()];
+        assert_eq!(marked("zz", &row), Some(vec![vec![], vec![0, 1]]));
+        let all = marked(".", &row).unwrap_or_default();
+        assert_eq!(all[0], (0..1024).collect::<Vec<_>>());
+        assert_eq!(all[1], [0, 1]);
+    }
+
+    #[test]
+    fn zero_width_chars_are_not_marked_and_do_not_count() {
+        let row = [format!("a{}V", "\u{200b}".repeat(2_000))];
+        assert_eq!(marked("V", &row), Some(vec![vec![2_001]]));
+        assert_eq!(marked(".", &row), Some(vec![vec![0, 2_001]]));
+    }
 }

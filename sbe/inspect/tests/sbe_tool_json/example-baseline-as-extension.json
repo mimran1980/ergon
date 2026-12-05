@@ -1,0 +1,79 @@
+{
+    "serialNumber": 1234,
+    "modelYear": 2013,
+    "available": "T",
+    "code": "A",
+    "someNumbers": [1, 2, 3, 4],
+    "vehicleCode": "abcdef",
+    "extras": { "sunRoof": false, "sportsPack": true, "cruiseControl": true },
+    "discountedModel": "C",
+    "engine": 
+    {
+        "capacity": 2000,
+        "numCylinders": 4,
+        "maxRpm": 9000,
+        "manufacturerCode": "123",
+        "fuel": "Petrol",
+        "efficiency": 35,
+        "boosterEnabled": "T",
+        "booster": 
+        {
+            "BoostType": "NITROUS",
+            "horsePower": 200
+        }
+    },
+    "uuid": [-9223372036854775808, -9223372036854775808],
+    "cupHolderCount": 255,
+    "fuelFigures": [
+    {
+        "speed": 30,
+        "mpg": 35.9,
+        "usageDescription": "Urban Cycle"
+    },
+    {
+        "speed": 55,
+        "mpg": 49.0,
+        "usageDescription": "Combined Cycle"
+    },
+    {
+        "speed": 75,
+        "mpg": 40.0,
+        "usageDescription": "Highway Cycle"
+    }],
+    "performanceFigures": [
+    {
+        "octaneRating": 95,
+        "acceleration": [
+        {
+            "mph": 30,
+            "seconds": 4.0
+        },
+        {
+            "mph": 60,
+            "seconds": 7.5
+        },
+        {
+            "mph": 100,
+            "seconds": 12.2
+        }]
+    },
+    {
+        "octaneRating": 99,
+        "acceleration": [
+        {
+            "mph": 30,
+            "seconds": 3.8
+        },
+        {
+            "mph": 60,
+            "seconds": 7.1
+        },
+        {
+            "mph": 100,
+            "seconds": 11.8
+        }]
+    }],
+    "manufacturer": "Honda",
+    "model": "Civic VTi",
+    "activationCode": "abcdef"
+}

@@ -1,6 +1,7 @@
 //! Type registry and named-type → token expansion.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use roxmltree::Node;
 
@@ -11,6 +12,18 @@ use crate::ir::{Encoding, Ir, Presence, PrimitiveType, Signal, Token};
 pub(crate) struct TypeRegistry {
     pub(crate) registry: HashMap<String, Vec<Token>>,
     pub(crate) encodings: HashMap<String, Encoding>,
+    /// Composites waiting for a type a later `<types>` block or include
+    /// declares; expanded once every block has been read.
+    pub(crate) pending_composites: Vec<PendingComposite>,
+}
+
+/// A `<composite>` that names a type not registered yet. sbe-tool looks a
+/// `<ref>` up across the whole (XIncluded) document, so the composite waits
+/// for the rest of the schema. The node is found again by its start offset
+/// in its own document's text.
+pub(crate) struct PendingComposite {
+    pub(crate) text: Rc<str>,
+    pub(crate) start: usize,
 }
 
 impl TypeRegistry {
@@ -55,6 +68,7 @@ impl TypeRegistry {
         Self {
             registry: HashMap::new(),
             encodings,
+            pending_composites: Vec::new(),
         }
     }
 
@@ -89,6 +103,7 @@ impl TypeRegistry {
 /// Helper to parse optional u64 values from strings (like nullValue).
 /// Returns `None` for empty strings; `Some` for valid values.
 /// Prefer [`try_parse_u64_val`] when an attribute is present and must fail closed.
+#[cfg(test)]
 pub(crate) fn parse_u64_val(s: &str, prim_type: Option<PrimitiveType>) -> Option<u64> {
     try_parse_u64_val(s, prim_type).ok().flatten()
 }
@@ -121,6 +136,58 @@ pub(crate) fn check_float_constant(prim: Option<PrimitiveType>, val: &str) -> Re
     } else {
         Err(format!("'{val}' is not a valid float constant"))
     }
+}
+
+/// Check constant text the way sbe-tool's `PrimitiveValue.parse` does and
+/// return the text codegen splices into Rust source: an integer in canonical
+/// decimal (`+7` and `07` become `7`) and in range for `prim`. Char text is
+/// returned unchanged; with `length="1"` it must be one ASCII character
+/// (sbe-tool takes longer text without a `length` as a string constant).
+pub(crate) fn canonical_constant(
+    prim: Option<PrimitiveType>,
+    length: Option<usize>,
+    val: &str,
+) -> Result<String, String> {
+    match prim {
+        Some(PrimitiveType::Float | PrimitiveType::Double) => {
+            check_float_constant(prim, val).map(|()| val.to_string())
+        }
+        Some(PrimitiveType::Char) if length == Some(1) => {
+            single_char_value(val).map(|_| val.to_string())
+        }
+        Some(PrimitiveType::Char) => Ok(val.to_string()),
+        Some(p) => canonical_integer(p, val).map(|(_, text)| text),
+        None => Ok(val.to_string()),
+    }
+}
+
+/// A single-char value: exactly one ASCII character (sbe-tool rejects longer text).
+pub(crate) fn single_char_value(val: &str) -> Result<u8, String> {
+    match val.as_bytes() {
+        [b] if b.is_ascii() => Ok(*b),
+        _ => Err(format!("'{val}' is not a single ASCII character")),
+    }
+}
+
+/// Parse integer text for `prim` (range-checked) and return its wire bits and
+/// canonical decimal text.
+pub(crate) fn canonical_integer(prim: PrimitiveType, val: &str) -> Result<(u64, String), String> {
+    // sbe-tool refuses hex; ergon has always taken it, as it is a Rust literal.
+    let hex = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X"));
+    let decimal = match hex.filter(|hex| !hex.starts_with('+')) {
+        Some(hex) => u64::from_str_radix(hex, 16)
+            .map_err(|_| format!("'{val}' is not a valid hex integer"))?
+            .to_string(),
+        None => val.to_string(),
+    };
+    let bits = try_parse_u64_val(&decimal, Some(prim))?
+        .ok_or_else(|| "empty value; expected an integer".to_string())?;
+    let text = if prim.is_signed_int() {
+        (bits as i64).to_string()
+    } else {
+        bits.to_string()
+    };
+    Ok((bits, text))
 }
 
 /// Fallible null/min/max parser. Empty → `Ok(None)`. Present-but-invalid → `Err`.
@@ -327,13 +394,17 @@ pub(crate) fn estimate_composite_member_size(
             .grammar_attr("length")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1);
-        return Some(prim.size() * len);
+        return Some(prim.size().saturating_mul(len));
     }
     let ref_name = node
         .grammar_attr("ref")
         .or_else(|| node.grammar_attr("type"))?;
     if let Some(enc) = registry.encodings.get(ref_name) {
-        return Some(enc.primitive_type?.size() * enc.length.unwrap_or(1));
+        return Some(
+            enc.primitive_type?
+                .size()
+                .saturating_mul(enc.length.unwrap_or(1)),
+        );
     }
     compute_type_size(ref_name, registry)
 }
@@ -341,7 +412,11 @@ pub(crate) fn estimate_composite_member_size(
 pub(crate) fn compute_type_size(type_name: &str, registry: &TypeRegistry) -> Option<usize> {
     // Simple (primitive) encoding
     if let Some(enc) = registry.encodings.get(type_name) {
-        return Some(enc.primitive_type?.size() * enc.length.unwrap_or(1));
+        return Some(
+            enc.primitive_type?
+                .size()
+                .saturating_mul(enc.length.unwrap_or(1)),
+        );
     }
 
     let tokens = registry.registry.get(type_name)?;
@@ -358,8 +433,12 @@ pub(crate) fn compute_type_size(type_name: &str, registry: &TypeRegistry) -> Opt
                 if token.signal == Signal::BeginField
                     && token.encoding.presence != Presence::Constant
                 {
-                    total +=
-                        token.encoding.primitive_type?.size() * token.encoding.length.unwrap_or(1);
+                    total = token
+                        .encoding
+                        .primitive_type?
+                        .size()
+                        .saturating_mul(token.encoding.length.unwrap_or(1))
+                        .saturating_add(total);
                 }
             }
             Some(total)

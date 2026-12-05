@@ -376,6 +376,16 @@ fn read_errors(cnc: &AeronCnc, dir: &Path, notes: &mut Vec<String>) -> Vec<Error
     errors
 }
 
+/// The loss report alone (none of [`read`]'s counter and error-log walks), or
+/// `None` when it will not read.
+pub(crate) fn losses(dir: &Path) -> Option<Vec<LossEntry>> {
+    let path = CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    let cnc = AeronCnc::open(&path).ok()?;
+    let mut notes = Vec::new();
+    let losses = read_losses(&cnc, dir, &mut notes);
+    notes.is_empty().then_some(losses)
+}
+
 /// The loss report, or nothing and a note when it will not read.
 fn read_losses(cnc: &AeronCnc, dir: &Path, notes: &mut Vec<String>) -> Vec<LossEntry> {
     let mut losses = Vec::new();

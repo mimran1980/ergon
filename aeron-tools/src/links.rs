@@ -313,7 +313,7 @@ pub fn related(s: &Snapshot, id: i32) -> Vec<Link> {
     let ids = ids_for(s, c);
     let mut out = Vec::new();
     owner(s, c, &ids, &mut out);
-    owned(s, &ids, &mut out);
+    owned(s, c, &ids, &mut out);
     stream(s, c, &ids, &mut out);
     channel(s, c, &ids, &mut out);
     recording(s, c, &ids, &mut out);
@@ -323,11 +323,49 @@ pub fn related(s: &Snapshot, id: i32) -> Vec<Link> {
     out
 }
 
+/// The client's name in a client heartbeat's label, if the client gave one.
+///
+/// The driver labels the counter `client-heartbeat: id=N`; the client then
+/// appends ` name=NAME version=V commit=C` (Aeron's `ClientConductor` and
+/// `aeron_client_conductor.c`), cut short at the label's maximum length.
+#[must_use]
+pub fn client_name(label: &str) -> Option<&str> {
+    let (_, rest) = label.split_once(" name=")?;
+    let name = rest.split_once(" version=").map_or(rest, |(name, _)| name);
+    Some(name.trim()).filter(|n| !n.is_empty())
+}
+
+/// `client N`, with its name when its heartbeat's label carries one.
+fn client_text(client: i64, beat: Option<&Counter>) -> String {
+    beat.and_then(|b| client_name(&b.label)).map_or_else(
+        || format!("client {client}"),
+        |name| format!("client {client} ({name})"),
+    )
+}
+
+/// The client's name, by client id, of every heartbeat whose label carries
+/// one.
+#[must_use]
+pub fn client_names(s: &Snapshot) -> std::collections::HashMap<i64, String> {
+    s.counters
+        .iter()
+        .filter(|b| b.type_id == HEARTBEAT)
+        .filter_map(|b| Some((ids_for(s, b).client_id?, client_name(&b.label)?.to_owned())))
+        .collect()
+}
+
+/// The client that owns counter `c` of `s`, by its client id.
+#[must_use]
+pub fn owner_id(s: &Snapshot, c: &Counter) -> Option<i64> {
+    s.details.get(&c.id).map(|d| d.owner_id).filter(|o| *o >= 0)
+}
+
 fn owner(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
     let Some(client) = ids.owner_id else { return };
     let beat = s.counters.iter().find(|b| {
         b.type_id == HEARTBEAT && b.id != c.id && ids_for(s, b).client_id == Some(client)
     });
+    let who = client_text(client, beat);
     out.push(beat.map_or_else(
         || {
             link(
@@ -342,7 +380,7 @@ fn owner(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
             link(
                 "owner",
                 format!(
-                    "client {client}, last heartbeat {} ms before this read (counter {})",
+                    "{who}, last heartbeat {} ms before this read (counter {})",
                     s.taken_ms.saturating_sub(b.value).max(0),
                     b.id
                 ),
@@ -353,17 +391,18 @@ fn owner(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
 }
 
 /// A heartbeat's client: the counters it owns.
-fn owned(s: &Snapshot, ids: &Ids, out: &mut Vec<Link>) {
+fn owned(s: &Snapshot, beat: &Counter, ids: &Ids, out: &mut Vec<Link>) {
     let Some(client) = ids.client_id else { return };
     let mine: Vec<&Counter> = s
         .counters
         .iter()
         .filter(|o| o.type_id != HEARTBEAT && ids_for(s, o).owner_id == Some(client))
         .collect();
+    let by = client_name(&beat.label).map_or_else(String::new, |name| format!(" ({name})"));
     for o in mine.iter().take(OWNED_SHOWN) {
         out.push(link(
             "owns",
-            format!("counter {} {} = {}", o.id, short_name(o), o.value),
+            format!("counter {} {} = {}{by}", o.id, short_name(o), o.value),
             Some(Target::Counter(o.id)),
         ));
     }
@@ -371,8 +410,9 @@ fn owned(s: &Snapshot, ids: &Ids, out: &mut Vec<Link>) {
         out.push(link(
             "owns more",
             format!(
-                "and {} more counters of client {client} (filter the Counters tab or use --type)",
-                mine.len() - OWNED_SHOWN
+                "and {} more counters of {} (filter the Counters tab or use --type)",
+                mine.len() - OWNED_SHOWN,
+                client_text(client, Some(beat))
             ),
             None,
         ));

@@ -137,6 +137,10 @@ const SYSTEM_COUNTER: i32 = 0;
 /// (`AERON_COUNTER_CHANNEL_ENDPOINT_STATUS_ERRORED`).
 const CHANNEL_ENDPOINT_ERRORED: i64 = -1;
 const OVER_RUNS_LABEL: &str = "Flow control over runs";
+/// The system counter of gaps a receiver filled with padding instead of
+/// getting them (`reliable=false`): the only sign of that loss, besides the
+/// bytes in the driver's loss report.
+const GAP_FILLS_LABEL: &str = "Loss gap fills";
 /// Frame alignment and the smallest term (`aeron_logbuffer_descriptor.h`).
 const ALIGN: i64 = 32;
 const MIN_TERM: i64 = 64 * 1024;
@@ -567,6 +571,11 @@ pub struct Viewer {
     over_bound: u32,
     /// The driver's count of dropped frames at the last check that left.
     overruns_seen: i64,
+    /// The driver's count of filled gaps, and the loss report's bytes for
+    /// this stream, already counted. Taken once at [`Viewer::open`]: a leave
+    /// or a rejoin must not forget loss that has not been counted yet.
+    gap_fills_seen: i64,
+    lost_seen: i64,
     /// Refusals to hand out before asking Aeron (the test seam of
     /// [`Viewer::rejoin_failing`]); empty in normal use.
     refusals: VecDeque<String>,
@@ -809,10 +818,14 @@ impl Viewer {
             rejoin_tries: 0,
             over_bound: 0,
             overruns_seen: 0,
+            gap_fills_seen: 0,
+            lost_seen: 0,
             refusals: VecDeque::new(),
             terms: HashMap::new(),
             _claim: claim,
         };
+        viewer.gap_fills_seen = viewer.system_counter(GAP_FILLS_LABEL);
+        viewer.lost_seen = viewer.lost_bytes().unwrap_or(0);
         viewer.subscription = Some(viewer.subscribe()?);
         Ok(viewer)
     }
@@ -893,21 +906,54 @@ impl Viewer {
         // The count belongs to the driver and outlives a subscription (an
         // earlier viewer's, the image this one left, still dropping): only
         // frames dropped from now on are this subscription's.
-        self.overruns_seen = self.overruns_now();
+        self.overruns_seen = self.system_counter(OVER_RUNS_LABEL);
         Ok(subscription)
     }
 
-    /// The driver's count of frames dropped beyond a receiver's accept limit.
-    fn overruns_now(&self) -> i64 {
+    /// The value of the driver's system counter labelled `wanted`.
+    fn system_counter(&self, wanted: &str) -> i64 {
         let mut count = 0;
         self.aeron.counters_reader().foreach_counter_fn(
             |value, _id, type_id, _key: &[u8], label: &str| {
-                if type_id == SYSTEM_COUNTER && label == OVER_RUNS_LABEL {
+                if type_id == SYSTEM_COUNTER && label == wanted {
                     count = value;
                 }
             },
         );
         count
+    }
+
+    /// The bytes the driver's loss report holds for this stream, over every
+    /// row (one per image, so a rejoin adds one), or `None` when the report
+    /// will not read. The driver is the viewer's own, so every row is a loss
+    /// of its subscription.
+    fn lost_bytes(&self) -> Option<i64> {
+        Some(
+            crate::snapshot::losses(&self.dir)?
+                .iter()
+                .filter(|l| l.stream_id == self.stream_id)
+                .fold(0, |sum: i64, l| sum.saturating_add(l.bytes)),
+        )
+    }
+
+    /// Add to `batch` the bytes of the gaps the driver filled since the last
+    /// call. The driver writes the report row before it counts the fill.
+    // shortcut: a full loss report (1 MiB, one row per image) takes no new
+    // row, so the loss of an image that appears after that is not counted;
+    // count the fills too if a viewer ever runs through thousands of rejoins.
+    fn count_gap_fills(&mut self, batch: &mut Batch) {
+        let fills = self.system_counter(GAP_FILLS_LABEL);
+        if fills == self.gap_fills_seen {
+            return;
+        }
+        // An unreadable report leaves the count behind, to try again.
+        let Some(bytes) = self.lost_bytes() else {
+            return;
+        };
+        let new = u64::try_from(bytes.saturating_sub(self.lost_seen)).unwrap_or(0);
+        batch.skipped = batch.skipped.saturating_add(new);
+        self.gap_fills_seen = fills;
+        self.lost_seen = bytes;
     }
 
     /// What is joined, safe to print.
@@ -1102,12 +1148,22 @@ impl Viewer {
     /// at most every few milliseconds, check the lag: a viewer behind by
     /// more than its bound closes its subscription without reading the
     /// backlog (said in [`Batch::left`]) and joins again later, at the live
-    /// position.
+    /// position. Bytes the driver never received and filled with padding are
+    /// counted in [`Batch::skipped`].
     ///
     /// # Errors
     ///
     /// [`TapError::Viewer`] when Aeron fails a poll or a new subscription.
     pub fn poll(&mut self, max_bytes: usize) -> Result<Batch, TapError> {
+        let mut batch = self.receive(max_bytes)?;
+        // After the read, on every path, so a gap's bytes reach the caller
+        // in the same batch as the first messages beyond it.
+        self.count_gap_fills(&mut batch);
+        Ok(batch)
+    }
+
+    /// [`Viewer::poll`] without the count of filled gaps.
+    fn receive(&mut self, max_bytes: usize) -> Result<Batch, TapError> {
         if let Some(why) = self.failure.fatal() {
             return Err(TapError::Viewer(why));
         }

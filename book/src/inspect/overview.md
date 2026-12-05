@@ -125,6 +125,24 @@ evidence first, then one field per line:
 {{#include ../../../sbe/inspect/tests/book/car.json.txt}}
 ```
 
+A single `char` field prints in `json` as a string of one char, a zero byte as
+`"\u0000"`; as in `JsonPrinter`, a byte above `0x7f` is sign-extended (`0xe9`
+is U+FFE9). A constant prints as a number, or as a string for `char`; a constant
+enum field as the value's name alone (`"C"`); a `valueRef` on a number or
+`char` field as the value it refers to. `fields` is shaped as the output of
+sbe-tool's `JsonPrinter`, and differs from it on purpose here:
+
+| Value | `JsonPrinter` | `json` |
+|---|---|---|
+| A set | `{ "sportsPack": true, "sunRoof": false }` | `["sportsPack"]`: the bits set |
+| An optional field holding null | the type's raw null value | `null` |
+| A field newer than the writer's version | the type's raw null value | `{"absent":true}` |
+| A constant newer than the writer's version | its value | `{"absent":true}` |
+| Binary var data | `"ff007f"` | `"0xff007f"`: not a string of text |
+| A `uint64` above `i64::MAX` | a negative number | the unsigned number |
+| A `float` constant such as `0.1` | its digits as a `double`: `0.10000000149011612` | `0.1` |
+| A constant that is not finite | `"0/0"`, `"1/0"`, `"-1/0"` | `"NaN"`, `"inf"`, `"-inf"`; a `-NaN` as its bits (`"NaN(0xffc00000)"` for a `float`) |
+
 `compact` prints every field the generated `Display` prints, with the same
 name and value text, and more: the fields `Display` skips (constants such as
 `maxRpm`, and fixed arrays such as `someNumbers`), and the raw value wherever

@@ -139,7 +139,7 @@ recording goes on. Ctrl-C or SIGTERM ends `--follow` cleanly.
 In the terminal UI, `w` (or `F4`) on a recording of the Recordings tab replays
 it onto the Payload tab: from the start of the term that holds the byte 1 MiB
 before the end (only a term's start is known to be a frame), then live while it
-records. The tab has what the Messages tab has: the fuzzy filter (`/`), the
+records. The tab has what the Messages tab has: the list filter (`/`), the
 preview with its regular expression search (`Enter`, then `/`), the counts per
 message type, `i` and `Space`. It keeps the newest 5000 messages, and the
 filter searches those. `w` on another recording starts again.

@@ -292,6 +292,158 @@ fn fan_out_connect_reassembles_a_fragmented_event() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+/// The driver rejects this port, so a publication add for it fails.
+const REJECTED: &str = "localhost:99999";
+/// Member 0 of the fake cluster, and a member 1 that cannot be added.
+const ONE_REJECTED: &str = "0=localhost:19231,1=localhost:99999";
+
+/// A fan-out builder over `endpoints`.
+fn fan_out_builder(
+    endpoints: &str,
+    message_timeout: Duration,
+) -> Result<SessionBuilder, ClusterError> {
+    SessionBuilder::default()
+        .ingress_channel("aeron:udp")?
+        .ingress_endpoints(endpoints)?
+        .egress_channel(CLIENT_EGRESS)?
+        .message_timeout(message_timeout)
+}
+
+/// The error of an async connect that must fail.
+fn async_connect_error(builder: SessionBuilder, dir: &str) -> Result<ClusterError, Box<dyn Error>> {
+    let mut connecting = builder.connect_async(dir);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        match connecting.poll() {
+            Err(error) => return Ok(error),
+            Ok(false) => return Err("the connect completed".into()),
+            Ok(true) => thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    Err(format!("connect stuck at {:?}", connecting.step()).into())
+}
+
+/// Java's `MemberIngress` keeps a member whose add failed out of the connect
+/// and goes on with the others.
+#[test]
+#[serial]
+fn blocking_fan_out_skips_a_member_that_cannot_be_added() -> Result<(), Box<dyn Error>> {
+    let client_driver = launch_own_driver("parity-skip-blocking")?;
+    let cluster = FakeCluster::launch()?;
+    let connecting = connect_on_thread(
+        || fan_out_builder(ONE_REJECTED, CONNECT_TIMEOUT),
+        &client_driver.dir,
+    );
+    let heard = await_request(&cluster, &[0, 1], || {
+        if connecting.is_finished() {
+            return Err("the connect ended unanswered".into());
+        }
+        Ok(())
+    });
+    let (member, correlation) = match heard {
+        Ok(heard) => heard,
+        Err(error) => return Err(format!("{error}: {:?}", connecting.join()).into()),
+    };
+    let _egress = answer_ok(&cluster, member, correlation)?;
+    let session = connecting.join().map_err(|_| "connect thread panicked")??;
+    assert_eq!(session, fake::CLUSTER_SESSION_ID);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn async_fan_out_skips_a_member_that_cannot_be_added() -> Result<(), Box<dyn Error>> {
+    let client_driver = launch_own_driver("parity-skip-async")?;
+    let cluster = FakeCluster::launch()?;
+    let mut connecting =
+        fan_out_builder(ONE_REJECTED, CONNECT_TIMEOUT)?.connect_async(client_driver.dir.as_str());
+    let (member, correlation) = await_request(&cluster, &[0, 1], || {
+        connecting.poll()?;
+        Ok(())
+    })?;
+    let _egress = answer_ok(&cluster, member, correlation)?;
+    let client = finish(connecting)?;
+    assert_eq!(client.cluster_session_id(), fake::CLUSTER_SESSION_ID);
+    Ok(())
+}
+
+/// With no member left to connect through, the add's own error ends the
+/// connect at once.
+#[test]
+#[serial]
+fn a_fan_out_connect_with_no_member_left_reports_the_add_error() -> Result<(), Box<dyn Error>> {
+    let client_driver = launch_own_driver("parity-none-added")?;
+    let endpoints = "0=localhost:99998,1=localhost:99999";
+    let blocking = AeronCluster::connect(
+        &fan_out_builder(endpoints, CONNECT_TIMEOUT)?,
+        &client_driver.dir,
+    )
+    .err()
+    .ok_or("the blocking connect succeeded")?;
+    let polled = async_connect_error(
+        fan_out_builder(endpoints, CONNECT_TIMEOUT)?,
+        &client_driver.dir,
+    )?;
+    for error in [blocking, polled] {
+        assert!(
+            matches!(error, ClusterError::Aeron { context: "pub", .. }),
+            "{error:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A REDIRECT to the skipped member adds its publication again, and that
+/// failure is the only member left.
+#[test]
+#[serial]
+fn a_redirect_to_a_member_that_cannot_be_added_reports_it() -> Result<(), Box<dyn Error>> {
+    let client_driver = launch_own_driver("parity-redirect-rejected")?;
+    let cluster = FakeCluster::launch()?;
+    let mut connecting =
+        fan_out_builder(ONE_REJECTED, CONNECT_TIMEOUT)?.connect_async(client_driver.dir.as_str());
+    let (_, correlation) = await_request(&cluster, &[0, 1], || {
+        connecting.poll()?;
+        Ok(())
+    })?;
+    let egress = cluster.egress()?;
+    offer(
+        &egress,
+        &session_event(EventCode::REDIRECT, 1, ONE_REJECTED, correlation)?,
+    )?;
+    let error = finish(connecting)
+        .err()
+        .ok_or("the connect succeeded")?
+        .downcast::<ClusterError>()?;
+    assert!(
+        matches!(*error, ClusterError::Aeron { context: "pub", .. }),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+/// Java reports the failed adds with the connect timeout.
+#[test]
+#[serial]
+fn a_timed_out_fan_out_connect_names_the_members_it_skipped() -> Result<(), Box<dyn Error>> {
+    let client_driver = launch_own_driver("parity-skip-timeout")?;
+    // Nothing listens at member 0, and member 1 cannot be added.
+    let endpoints = "0=localhost:19239,1=localhost:99999";
+    let timeout = Duration::from_secs(2);
+    let blocking = AeronCluster::connect(&fan_out_builder(endpoints, timeout)?, &client_driver.dir)
+        .err()
+        .ok_or("the blocking connect succeeded")?;
+    let polled = async_connect_error(fan_out_builder(endpoints, timeout)?, &client_driver.dir)?;
+    for error in [blocking, polled] {
+        let ClusterError::ConnectFailed { reason } = &error else {
+            return Err(format!("expected ConnectFailed, got {error:?}").into());
+        };
+        assert!(reason.contains("timeout"), "{reason}");
+        assert!(reason.contains(REJECTED), "{reason}");
+    }
+    Ok(())
+}
+
 /// Java's `AsyncConnect` throws `ClusterException(detail)` on a
 /// `SessionEvent(ERROR)` for its request, rather than wait out the message
 /// timeout.

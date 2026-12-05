@@ -108,16 +108,19 @@ func kubeletChecks(body kubeletBody, reserved, shared cpuset.Set) []Check {
 	} else {
 		out = append(out, passCheck("exclusive-cpu-quota-gate", gate+" unset (the default)", gateWant))
 	}
+	return append(out, reservedSetCheck(reserved, shared))
+}
+
+// reservedSetCheck is "every shared CPU is in reservedSystemCPUs".
+func reservedSetCheck(reserved, shared cpuset.Set) Check {
 	reservedWant := fmt.Sprintf("shared CPUs %s inside reservedSystemCPUs", shared)
 	if !shared.IsSubsetOf(reserved) {
-		out = append(out, failCheck("reserved-set",
+		return failCheck("reserved-set",
 			fmt.Sprintf("reserved-set mismatch: shared %s is outside reservedSystemCPUs %s", shared, reserved), reservedWant,
-			"add the shared CPUs to reservedSystemCPUs in the kubelet config, or change sharedCpus in the plugin config"))
-	} else {
-		out = append(out, passCheck("reserved-set",
-			fmt.Sprintf("shared %s inside reservedSystemCPUs %s", shared, reserved), reservedWant))
+			"add the shared CPUs to reservedSystemCPUs in the kubelet config, or change sharedCpus in the plugin config")
 	}
-	return out
+	return passCheck("reserved-set",
+		fmt.Sprintf("shared %s inside reservedSystemCPUs %s", shared, reserved), reservedWant)
 }
 
 // sharedCPUChecks are the checks of the shared CPUs against the kernel's CPU

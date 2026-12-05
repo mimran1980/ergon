@@ -12,7 +12,7 @@ pub mod toml;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ergo_sbe_inspect::{Field, FieldSchema, Message, Value as ReadingValue};
+use ergo_sbe_inspect::{Field, FieldSchema, Message, Reading, Value as ReadingValue};
 
 pub use builtin::{
     bps, by_description, by_semantic_type, by_type_name, duration_ms, duration_ns, duration_us,
@@ -254,10 +254,18 @@ struct Rule {
 ///
 /// 1. a converter registered for the field, its `semanticType` or its type
 ///    name;
-/// 2. the schema: its `semanticType`, the name of its type, or the unit in
-///    its description;
-/// 3. the field's name;
-/// 4. the value itself: a plain integer that lands in the years a
+/// 2. a scale the schema declares: the mantissa of a composite of exactly
+///    a `mantissa` and an `exponent` (value = mantissa × 10^exponent) or a
+///    `scale` (× 10^-scale), the exponent on the wire or a constant; or a
+///    field with a foreign-namespace attribute whose local name is
+///    `exponent` or `scale` and whose value names the field holding it,
+///    looked up in the same group entry or composite first, then outwards to
+///    the message root. An exponent that is missing, null or outside ±18
+///    leaves the value raw: it is never guessed;
+/// 3. the rest of the schema: its `semanticType`, the name of its type, or
+///    the unit in its description;
+/// 4. the field's name;
+/// 5. the value itself: a plain integer that lands in the years a
 ///    timestamp can.
 ///
 /// The last two are guesses, and every interpretation says which way it was
@@ -308,26 +316,68 @@ impl Interpreter {
         }
     }
 
-    /// What the message's fields mean, by the path of the field in it.
+    /// What the message's fields mean, by the path of the field in the
+    /// reading.
+    ///
+    /// A message read inside var data is interpreted too, at any depth, by
+    /// the paths the renderer's hook asks for
+    /// ([`ergo_sbe_inspect::Reading::compact_with`]): `payload/ts` for a message
+    /// in the data field `payload`, `payload/0/ts` for a framed record in
+    /// it, `+/ts` for the message read after this one.
     #[must_use]
     pub fn interpret(&self, message: &Message<'_>) -> Interpretations {
         let mut out = Interpretations::new();
-        self.fields(&message.name, "", &message.fields, None, &mut out);
+        self.message(message, "", &mut out);
         out
     }
 
+    /// A message read at `base` (empty at the top), and the message after it.
+    fn message(&self, message: &Message<'_>, base: &str, out: &mut Interpretations) {
+        let place = Place {
+            message: &message.name,
+            base,
+            parent: String::new(),
+            scopes: vec![message.fields.as_slice()],
+            decimal: None,
+        };
+        self.fields(&place, &message.fields, None, out);
+        if let Some(next) = &message.trailing {
+            self.reading(next, &format!("{base}+/"), out);
+        }
+    }
+
+    /// A reading inside var data at `base`. An ambiguous one is not
+    /// interpreted: none of its candidates is the reading.
+    fn reading(&self, reading: &Reading<'_>, base: &str, out: &mut Interpretations) {
+        match reading {
+            Reading::Message(message) => self.message(message, base, out),
+            Reading::Framed(framed) => {
+                for (i, record) in framed.records.iter().enumerate() {
+                    self.reading(&record.reading, &format!("{base}{i}/"), out);
+                }
+            }
+            Reading::Text(_)
+            | Reading::Ambiguous(_)
+            | Reading::Padding(_)
+            | Reading::Unknown(_) => {}
+        }
+    }
+
     /// The fields of a message, a composite or a group entry.
-    fn fields(
+    fn fields<'r, 'a>(
         &self,
-        message: &str,
-        parent: &str,
-        fields: &[Field<'_>],
+        place: &Place<'r, 'a>,
+        fields: &'r [Field<'a>],
         inherited: Option<&Hints>,
         out: &mut Interpretations,
     ) {
         for field in fields {
-            let path = format!("{parent}{}", field.name);
-            let hints = Hints::of(&field.schema, inherited);
+            let path = format!("{}{}", place.parent, field.name);
+            let mut hints = Hints::of(&field.schema, inherited);
+            hints.scale = match &place.decimal {
+                Some((mantissa, scale)) if *mantissa == field.name => Some(*scale),
+                _ => declared_scale(&field.schema, &place.scopes),
+            };
             match &field.value {
                 ReadingValue::Composite(members) => {
                     // A composite with one member describes it: the member
@@ -337,16 +387,24 @@ impl Interpreter {
                     } else {
                         None
                     };
-                    self.fields(message, &format!("{path}."), members, inner.as_ref(), out);
+                    let child = place.inside(format!("{path}."), members, decimal(members));
+                    self.fields(&child, members, inner.as_ref(), out);
                 }
                 ReadingValue::Group(group) => {
                     for (i, entry) in group.entries.iter().enumerate() {
-                        self.fields(message, &format!("{path}[{i}]."), entry, None, out);
+                        let child = place.inside(format!("{path}[{i}]."), entry, None);
+                        self.fields(&child, entry, None, out);
+                    }
+                }
+                ReadingValue::Data(data) => {
+                    if let Some(nested) = &data.nested {
+                        self.reading(nested, &format!("{}{path}/", place.base), out);
                     }
                 }
                 _ => {
-                    if let Some(interpretation) = self.meaning(message, &path, field, &hints) {
-                        out.insert(path, interpretation);
+                    if let Some(interpretation) = self.meaning(place.message, &path, field, &hints)
+                    {
+                        out.insert(format!("{}{path}", place.base), interpretation);
                     }
                 }
             }
@@ -389,21 +447,33 @@ impl Interpreter {
         if !self.guessing {
             return None;
         }
-        // 2. the schema.
+        // 2. a scale the schema declares: a decimal composite's exponent, or
+        // an attribute naming the field that holds it. One that cannot be
+        // read leaves the value raw: it is never guessed.
+        if let Some(scale) = hints.scale {
+            let Scale::Exponent(exponent) = scale else {
+                return None;
+            };
+            return scaled(exponent)(raw.clone()).map(|mut i| {
+                i.how = How::Schema;
+                i
+            });
+        }
+        // 3. the rest of the schema.
         if let Some(converter) = schema_converter(hints) {
             return converter(raw.clone()).map(|mut i| {
                 i.how = How::Schema;
                 i
             });
         }
-        // 3. the name.
+        // 4. the name.
         if let Some((converter, how)) = self.name_converter(name, raw) {
             return converter(raw.clone()).map(|mut i| {
                 i.how = how;
                 i
             });
         }
-        // 4. the range.
+        // 5. the range.
         let unit = rules::unit_for(raw.as_integer()?)?;
         epoch_of(unit)(raw.clone()).map(|mut i| {
             i.how = How::Range;
@@ -575,6 +645,134 @@ struct Hints {
     semantic_type: Option<String>,
     type_name: Option<String>,
     description: Option<String>,
+    /// The scale the schema declares for the field, if it declares one.
+    scale: Option<Scale>,
+}
+
+/// A scale the schema declares for a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scale {
+    /// The value is the field times ten to this power.
+    Exponent(i32),
+    /// Declared, but missing, null or out of range: the value stays raw.
+    Unreadable,
+}
+
+/// The widest exponent shown as a decimal ([`scaled`]'s range).
+const MAX_EXPONENT: i64 = 18;
+
+/// Where the fields being walked sit.
+struct Place<'r, 'a> {
+    /// The message's name, for the field rules.
+    message: &'r str,
+    /// Before every path: where the message sits in the whole reading
+    /// (`payload/`), empty at the top.
+    base: &'r str,
+    /// The path in the message so far (`bids[0].`).
+    parent: String,
+    /// The field lists a scale attribute's field is looked up in, the
+    /// message root first and the innermost last.
+    scopes: Vec<&'r [Field<'a>]>,
+    /// In a decimal composite: the mantissa's name and its scale.
+    decimal: Option<(String, Scale)>,
+}
+
+impl<'r, 'a> Place<'r, 'a> {
+    /// The place inside a composite or a group entry at `parent`.
+    fn inside(
+        &self,
+        parent: String,
+        fields: &'r [Field<'a>],
+        decimal: Option<(String, Scale)>,
+    ) -> Self {
+        let mut scopes = Vec::with_capacity(self.scopes.len() + 1);
+        scopes.extend_from_slice(&self.scopes);
+        scopes.push(fields);
+        Self {
+            message: self.message,
+            base: self.base,
+            parent,
+            scopes,
+            decimal,
+        }
+    }
+}
+
+/// A whole number from a field's value: on the wire, or a constant.
+/// `None` for anything else, and for a null.
+fn whole(value: &ReadingValue<'_>) -> Option<i64> {
+    match value {
+        ReadingValue::Int(x) => (*x != i64::MIN).then_some(*x),
+        ReadingValue::UInt(x) => i64::try_from(*x).ok(),
+        ReadingValue::Constant {
+            value,
+            chars: false,
+            ..
+        } => value.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The scale of `exponent` (an `exponent` member or field: × 10^e) or of
+/// `scale` (× 10^-s); unreadable outside ±18.
+fn scale_of(value: Option<i64>, is_scale: bool) -> Scale {
+    value
+        .map(|v| if is_scale { v.saturating_neg() } else { v })
+        // Not `abs`: a constant can be `i64::MIN`.
+        .filter(|e| (-MAX_EXPONENT..=MAX_EXPONENT).contains(e))
+        .and_then(|e| i32::try_from(e).ok())
+        .map_or(Scale::Unreadable, Scale::Exponent)
+}
+
+/// A composite of exactly a whole-number `mantissa` and an `exponent` or
+/// `scale`: the mantissa's name and its scale. Any other pair of integers (a
+/// timestamp and a scale, say) is not a decimal.
+fn decimal(members: &[Field<'_>]) -> Option<(String, Scale)> {
+    let [a, b] = members else {
+        return None;
+    };
+    let is_exponent = |f: &Field<'_>| matches!(f.name.as_str(), "exponent" | "scale");
+    let (mantissa, exponent) = match (is_exponent(a), is_exponent(b)) {
+        (false, true) => (a, b),
+        (true, false) => (b, a),
+        _ => return None,
+    };
+    if mantissa.name != "mantissa" {
+        return None;
+    }
+    let integer = |v: &ReadingValue<'_>| {
+        matches!(
+            v,
+            ReadingValue::Int(_)
+                | ReadingValue::UInt(_)
+                | ReadingValue::Null
+                | ReadingValue::Absent
+        )
+    };
+    let exponent_kind = matches!(exponent.value, ReadingValue::Constant { chars: false, .. })
+        || integer(&exponent.value);
+    if !integer(&mantissa.value) || !exponent_kind {
+        return None;
+    }
+    let scale = scale_of(whole(&exponent.value), exponent.name == "scale");
+    Some((mantissa.name.clone(), scale))
+}
+
+/// The scale a field's foreign-namespace `exponent` or `scale` attribute
+/// declares: the field it names, looked up from the innermost scope out.
+fn declared_scale(schema: &FieldSchema, scopes: &[&[Field<'_>]]) -> Option<Scale> {
+    let attribute = schema
+        .attributes
+        .iter()
+        .find(|a| a.namespace.is_some() && matches!(a.local_name.as_str(), "exponent" | "scale"))?;
+    let named = scopes
+        .iter()
+        .rev()
+        .find_map(|scope| scope.iter().find(|f| f.name == attribute.value));
+    Some(scale_of(
+        named.and_then(|f| whole(&f.value)),
+        attribute.local_name == "scale",
+    ))
 }
 
 impl Hints {
@@ -593,6 +791,7 @@ impl Hints {
                 schema.description.as_ref(),
                 inherited.map(|h| &h.description),
             ),
+            scale: None,
         }
     }
 }
@@ -832,6 +1031,243 @@ mod tests {
                 .get("plain")
                 .map(super::Interpretation::text),
             Some("1764547200000 -> 2025-12-01 00:00:00.000 UTC (ms, range?)".into())
+        );
+        Ok(())
+    }
+
+    /// An envelope whose var data holds a fill: decimals as composites (the
+    /// exponent on the wire, or a constant), a price scaled by another field
+    /// named in an attribute, and a group whose entries are scaled by a
+    /// root field.
+    const NESTED: &str = r#"<messageSchema package="nest" id="8" version="0" xmlns:q="urn:example:quote">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <composite name="varDataEncoding">
+      <type name="length" primitiveType="uint32"/>
+      <type name="varData" primitiveType="uint8" length="0"/>
+    </composite>
+    <composite name="Dec">
+      <type name="mantissa" primitiveType="int64"/>
+      <type name="exponent" primitiveType="int8"/>
+    </composite>
+    <composite name="Milli">
+      <type name="mantissa" primitiveType="int64"/>
+      <type name="exponent" primitiveType="int8" presence="constant">-3</type>
+    </composite>
+  </types>
+  <message name="Envelope" id="1">
+    <field name="sentTs" id="1" type="uint64" semanticType="UTCTimestamp"/>
+    <data name="payload" id="2" type="varDataEncoding"/>
+  </message>
+  <message name="Fill" id="2">
+    <field name="ts" id="1" type="uint64" semanticType="UTCTimestamp"/>
+    <field name="px" id="2" type="Dec"/>
+    <field name="qty" id="3" type="Milli"/>
+    <field name="last" id="4" type="int64" q:exponent="lastExp"/>
+    <field name="lastExp" id="5" type="int8"/>
+    <field name="digits" id="6" type="uint8"/>
+    <field name="orphan" id="7" type="int64" q:exponent="nothing"/>
+    <group name="legs" id="8" dimensionType="groupSizeEncoding">
+      <field name="legPx" id="1" type="int64" q:scale="digits"/>
+    </group>
+  </message>
+</messageSchema>"#;
+
+    /// The fill, its decimals' exponents given.
+    fn fill(px_exponent: i8, last_exponent: i8) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [43u16, 2, 8, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&1_764_547_200_000_000_000u64.to_le_bytes());
+        out.extend_from_slice(&12_345i64.to_le_bytes());
+        out.push(px_exponent.cast_unsigned());
+        out.extend_from_slice(&2_500i64.to_le_bytes());
+        out.extend_from_slice(&987i64.to_le_bytes());
+        out.push(last_exponent.cast_unsigned());
+        out.push(2);
+        out.extend_from_slice(&1_764_547_200_000i64.to_le_bytes());
+        for v in [8u16, 2] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for leg in [10_050i64, 10_075] {
+            out.extend_from_slice(&leg.to_le_bytes());
+        }
+        out
+    }
+
+    /// The envelope holding `inner` in its var data.
+    fn envelope(inner: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [8u16, 1, 8, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&1_764_547_200_000_000_000u64.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(inner.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(inner);
+        out
+    }
+
+    fn interpret_nested(
+        interpreter: &Interpreter,
+        bytes: &[u8],
+    ) -> Result<Interpretations, Box<dyn Error>> {
+        let catalogue = Catalogue::builder().xml("nest", NESTED)?.build()?;
+        let reading = Inspector::new(&catalogue)
+            .with_framing(Framing::Single)
+            .inspect(bytes);
+        let Reading::Message(message) = reading else {
+            return Err(format!("the bytes are not a message: {reading:?}").into());
+        };
+        Ok(interpreter.interpret(&message))
+    }
+
+    #[test]
+    fn a_message_nested_in_var_data_is_interpreted() -> Result<(), Box<dyn Error>> {
+        let interpretations = interpret_nested(&Interpreter::standard(), &envelope(&fill(-2, -1)))?;
+        assert_eq!(
+            value(&interpretations, "sentTs"),
+            Some("2025-12-01 00:00:00.000000000 UTC".into())
+        );
+        assert_eq!(
+            value(&interpretations, "payload/ts"),
+            Some("2025-12-01 00:00:00.000000000 UTC".into())
+        );
+        assert_eq!(how(&interpretations, "payload/ts"), Some(How::Schema));
+        Ok(())
+    }
+
+    #[test]
+    fn a_mantissa_and_exponent_composite_is_one_decimal() -> Result<(), Box<dyn Error>> {
+        let interpretations = interpret_nested(&Interpreter::standard(), &envelope(&fill(-2, -1)))?;
+        assert_eq!(
+            value(&interpretations, "payload/px.mantissa"),
+            Some("123.45".into())
+        );
+        assert_eq!(
+            how(&interpretations, "payload/px.mantissa"),
+            Some(How::Schema)
+        );
+        // A constant exponent is not on the wire, and still applies.
+        assert_eq!(
+            value(&interpretations, "payload/qty.mantissa"),
+            Some("2.5".into())
+        );
+        // The exponent itself means nothing more.
+        assert_eq!(value(&interpretations, "payload/px.exponent"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_attribute_scales_a_field_by_the_field_it_names() -> Result<(), Box<dyn Error>> {
+        let interpretations = interpret_nested(&Interpreter::standard(), &envelope(&fill(-2, -1)))?;
+        assert_eq!(value(&interpretations, "payload/last"), Some("98.7".into()));
+        // A group entry's field is scaled by a root field (`scale` 2 is
+        // two decimal places).
+        assert_eq!(
+            value(&interpretations, "payload/legs[1].legPx"),
+            Some("100.75".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_exponent_that_cannot_be_read_leaves_the_value_raw() -> Result<(), Box<dyn Error>> {
+        // Out of range, and a field the attribute names that is not there:
+        // raw, and never guessed (`orphan` would read as a timestamp by
+        // its range).
+        let interpretations =
+            interpret_nested(&Interpreter::standard(), &envelope(&fill(40, -100)))?;
+        assert_eq!(value(&interpretations, "payload/px.mantissa"), None);
+        assert_eq!(value(&interpretations, "payload/last"), None);
+        assert_eq!(value(&interpretations, "payload/orphan"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_user_converter_wins_over_a_declared_scale() -> Result<(), Box<dyn Error>> {
+        let interpreter = Interpreter::builder()
+            .convert_field("Fill", "px.mantissa", bps())
+            .build();
+        let interpretations = interpret_nested(&interpreter, &envelope(&fill(-2, -1)))?;
+        assert_eq!(
+            value(&interpretations, "payload/px.mantissa"),
+            Some("12345 bps".into())
+        );
+        assert_eq!(
+            how(&interpretations, "payload/px.mantissa"),
+            Some(How::Converter)
+        );
+        Ok(())
+    }
+
+    /// A constant exponent is schema text, so it can say anything an `i64`
+    /// holds; and a two-member composite is a decimal only when the other
+    /// member is the mantissa.
+    const ODD: &str = r#"<messageSchema package="odd" id="7" version="0" xmlns:q="urn:example:quote">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="Floor">
+      <type name="mantissa" primitiveType="int64"/>
+      <type name="exponent" primitiveType="int64" presence="constant">-9223372036854775808</type>
+    </composite>
+    <composite name="Stamp">
+      <type name="ts" primitiveType="uint64" semanticType="UTCTimestamp"/>
+      <type name="scale" primitiveType="uint8"/>
+    </composite>
+  </types>
+  <message name="Odd" id="1">
+    <field name="px" id="1" type="Floor"/>
+    <field name="at" id="2" type="Stamp"/>
+    <field name="last" id="3" type="int64" q:exponent="px"/>
+  </message>
+</messageSchema>"#;
+
+    fn odd() -> Result<Interpretations, Box<dyn Error>> {
+        let mut bytes = Vec::new();
+        for v in [25u16, 1, 7, 0] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&12_345i64.to_le_bytes());
+        bytes.extend_from_slice(&1_764_547_200_000_000_000u64.to_le_bytes());
+        bytes.push(2);
+        bytes.extend_from_slice(&5i64.to_le_bytes());
+        let catalogue = Catalogue::builder().xml("odd", ODD)?.build()?;
+        let reading = Inspector::new(&catalogue)
+            .with_framing(Framing::Single)
+            .inspect(&bytes);
+        let Reading::Message(message) = reading else {
+            return Err(format!("the bytes are not a message: {reading:?}").into());
+        };
+        Ok(Interpreter::standard().interpret(&message))
+    }
+
+    #[test]
+    fn a_constant_exponent_of_the_lowest_i64_leaves_the_value_raw() -> Result<(), Box<dyn Error>> {
+        assert_eq!(value(&odd()?, "px.mantissa"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_timestamp_beside_a_scale_is_not_a_decimal() -> Result<(), Box<dyn Error>> {
+        let interpretations = odd()?;
+        assert_eq!(
+            value(&interpretations, "at.ts"),
+            Some("2025-12-01 00:00:00.000000000 UTC".into())
         );
         Ok(())
     }

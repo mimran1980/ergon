@@ -5,6 +5,7 @@ package nriplugin
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -83,7 +84,8 @@ func TestShippedAdmissionPolicy(t *testing.T) {
 		"preStop",
 		"object.spec.containers.all",
 		"ergon.io/shared-millicpus",
-		`matches('(^|\\[|,)\\s*"ergon-shared-cpus"\\s*(,|\\]|$)')`,
+		"object.metadata.annotations.all(k,",
+		"k.startsWith('required-plugins.noderesource.dev/')",
 		"quantity(c.resources.requests['cpu']).isInteger()",
 		"quantity(c.resources.requests['cpu']).compareTo(quantity(c.resources.limits['cpu']))",
 		"quantity(c.resources.requests[k]).compareTo(quantity(c.resources.limits[k]))",
@@ -91,6 +93,8 @@ func TestShippedAdmissionPolicy(t *testing.T) {
 		"RestartContainer",
 		"kind: ValidatingAdmissionPolicyBinding",
 		"priorityClassName",
+		"object.spec.priorityClassName != 'ergon-helper'",
+		"has(object.spec.priority) && object.spec.priority > 100",
 	} {
 		if !strings.Contains(text, needle) {
 			t.Errorf("policy lacks %q", needle)
@@ -121,6 +125,17 @@ func TestShippedAdmissionPolicy(t *testing.T) {
 	}
 	if names.RequiredPluginListed(`["ergon-shared-cpus-extra"]`) || names.RequiredPluginListed(`["not-ergon-shared-cpus"]`) {
 		t.Fatal("a plugin-name substring was accepted")
+	}
+	// The policy's required-plugins regex is the Go matcher's, so the
+	// values the names tests deny are denied at admission too. CEL and Go
+	// regexp are both RE2; the YAML holds the pattern in a CEL string, with
+	// each backslash doubled.
+	m := regexp.MustCompile(`\.matches\('([^']*)'\)`).FindAllStringSubmatch(text, -1)
+	if len(m) != 1 {
+		t.Fatalf("want one .matches(...) in the policy, got %d", len(m))
+	}
+	if got := strings.ReplaceAll(m[0][1], `\\`, `\`); got != names.RequiredPluginPattern {
+		t.Errorf("policy regex %q, want the Go matcher's %q", got, names.RequiredPluginPattern)
 	}
 	t.Log("startup, readiness and liveness exec probes and a lifecycle exec handler are in the shipped policy")
 	t.Log("ordinary pods are outside the hot match; valid hot pods keep a whole-number cpu and RestartContainer")

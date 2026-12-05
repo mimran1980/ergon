@@ -554,20 +554,36 @@ fn open_member(aeron: &Aeron, builder: &crate::SessionBuilder, endpoint: &str) -
     })
 }
 
-fn poll_member_adds(members: &mut [MemberIngress]) -> Result<(), ClusterError> {
-    for member in members {
-        if member.publication.is_some() {
-            continue;
-        }
+/// Polls each member's pending add. A member whose add fails is skipped: it is
+/// removed, so its add is not polled again and a REDIRECT to it adds afresh,
+/// and noted in `failures` for a connect that times out. The add's error is
+/// returned once no member is left. Java skips it too, but adds again after a
+/// "temporarily unavailable" error, which this does not.
+fn poll_member_adds(members: &mut Vec<MemberIngress>, failures: &mut String) -> Result<(), ClusterError> {
+    let mut last_error = None;
+    members.retain_mut(|member| {
         let Some(add) = member.add.as_ref() else {
-            continue;
+            return true;
         };
-        if let Some(publication) = add.poll().map_err(|error| ClusterError::aeron("pub", error))? {
-            member.publication = Some(publication);
-            member.add = None;
+        match add.poll() {
+            Ok(Some(publication)) => {
+                member.publication = Some(publication);
+                member.add = None;
+                true
+            }
+            Ok(None) => true,
+            Err(error) => {
+                let error = ClusterError::aeron("pub", error);
+                *failures = format!("{failures}; ingress to {} not added: {error}", member.endpoint);
+                last_error = Some(error);
+                false
+            }
         }
+    });
+    match last_error {
+        Some(error) if members.is_empty() => Err(error),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The connected publication whose endpoint matches `preferred`, when set.
@@ -718,8 +734,12 @@ impl AeronCluster {
     /// [`ClusterError::ConnectFailed`] with the cluster's detail, at once, when
     /// it answers `SessionEvent(ERROR)` (a client version it does not accept,
     /// or its session limit reached). [`ClusterError::Aeron`] when the client,
-    /// its publication or its subscription cannot be created. A channel or
-    /// builder error when the builder's settings are invalid.
+    /// its publication or its subscription cannot be created. With ingress
+    /// endpoints, a member whose publication cannot be added is skipped: that
+    /// error is returned only once no member is left, which includes a
+    /// REDIRECT to a leader that cannot be added, and a connect that times
+    /// out names the skipped members. A channel or builder error when the
+    /// builder's settings are invalid.
     pub fn connect(builder: &crate::SessionBuilder, aeron_dir: &str) -> Result<Self, ClusterError> {
         builder.validate()?;
         if builder.ingress_endpoints.is_some() {
@@ -815,6 +835,7 @@ impl AeronCluster {
         let mut ingress = None;
         let mut active_endpoint = None;
         let mut preferred = None;
+        let mut member_failures = String::new();
         let mut attempt = ConnectAttempt::new(builder);
         let deadline = checked_deadline("connect", builder.message_timeout_ms)?;
         let idle = builder.idle.clone();
@@ -825,7 +846,7 @@ impl AeronCluster {
                     .poll()
                     .map_err(|error| ClusterError::aeron("sub", error))?;
             }
-            poll_member_adds(&mut members)?;
+            poll_member_adds(&mut members, &mut member_failures)?;
             if ingress.is_none()
                 && let Some((endpoint, publication)) = take_connected(&mut members, preferred.as_deref())
             {
@@ -874,7 +895,7 @@ impl AeronCluster {
         }
         let Some(established) = established else {
             return Err(ClusterError::ConnectFailed {
-                reason: "timeout waiting for SessionEvent(OK)".into(),
+                reason: format!("timeout waiting for SessionEvent(OK){member_failures}"),
             });
         };
         drop(members);
@@ -1883,6 +1904,8 @@ pub struct AsyncClusterConnect {
     connect_assembler: Option<AeronFragmentClosureAssembler>,
     /// Every member while `ingressEndpoints` is set. Empty for one channel.
     members: Vec<MemberIngress>,
+    /// The members skipped because their add failed, for the timeout's reason.
+    member_failures: String,
     builder: crate::SessionBuilder,
     aeron_dir: String,
     attempt: ConnectAttempt,
@@ -1932,6 +1955,7 @@ impl AsyncClusterConnect {
             egress: None,
             connect_assembler: None,
             members: Vec::new(),
+            member_failures: String::new(),
             builder,
             aeron_dir,
             attempt,
@@ -1989,8 +2013,9 @@ impl AsyncClusterConnect {
     /// # Errors
     ///
     /// [`ClusterError::Timeout`] when the connect has not completed within the
-    /// message timeout; otherwise as [`AeronCluster::connect`] for the step that
-    /// failed.
+    /// message timeout, or [`ClusterError::ConnectFailed`] naming the members
+    /// when some could not be added; otherwise as [`AeronCluster::connect`] for
+    /// the step that failed.
     pub fn poll(&mut self) -> Result<bool, ClusterError> {
         let deadline = if let Some(deadline) = self.deadline {
             deadline
@@ -2002,9 +2027,15 @@ impl AsyncClusterConnect {
         // No deadline check once complete: an extra poll after a slow but
         // successful connect must not throw the connection away.
         if !self.is_complete() && Instant::now() > deadline {
-            return Err(ClusterError::Timeout {
+            let timeout = ClusterError::Timeout {
                 phase: "async_connect",
                 after_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            };
+            if self.member_failures.is_empty() {
+                return Err(timeout);
+            }
+            return Err(ClusterError::ConnectFailed {
+                reason: format!("{timeout}{}", self.member_failures),
             });
         }
         match self.step {
@@ -2013,7 +2044,7 @@ impl AsyncClusterConnect {
                 // Retry the offer across polls until the publication connects
                 // and the request lands. A frozen driver leaves the step here.
                 self.poll_pending_transport()?;
-                poll_member_adds(&mut self.members)?;
+                poll_member_adds(&mut self.members, &mut self.member_failures)?;
                 self.adopt_connected_member();
                 prepare_attempt(&mut self.attempt, self.aeron.as_ref())?;
                 if offer_connect_on(&mut self.attempt, self.ingress.as_ref())? {
@@ -2060,7 +2091,7 @@ impl AsyncClusterConnect {
             self.aeron = Some(aeron);
         }
         self.poll_pending_transport()?;
-        poll_member_adds(&mut self.members)?;
+        poll_member_adds(&mut self.members, &mut self.member_failures)?;
         self.adopt_connected_member();
         if self.attempt.response_channel.is_none()
             && let Some(egress) = &self.egress

@@ -14,8 +14,12 @@ run-sample mode="live":
         archive) ergo_features=tui,static,archive; sample_features=archive; ./scripts/fetch-aeron-jars.sh ;;
         *) echo "unknown mode '{{mode}}' (modes: live, archive)" >&2; exit 2 ;;
     esac
-    cargo build --quiet -p ergo-aeron-tools --no-default-features --features "$ergo_features"
-    cargo build --quiet --manifest-path samples/exchange-example/Cargo.toml --example live --features "$sample_features"
+    # Each step says what it is doing, so a slow one does not look like a hang.
+    say() { echo "run-sample: $*" >&2; }
+    say "building ergo-aeron (a first build compiles Aeron and takes minutes)"
+    cargo build -p ergo-aeron-tools --no-default-features --features "$ergo_features"
+    say "building the sample"
+    cargo build --manifest-path samples/exchange-example/Cargo.toml --example live --features "$sample_features"
     ergo="${CARGO_TARGET_DIR:-target}/debug/ergo-aeron"
     live="${CARGO_TARGET_DIR:-samples/exchange-example/target}/debug/examples/live"
     run="$PWD/samples/exchange-example/target"
@@ -25,6 +29,26 @@ run-sample mode="live":
     archive="$run/aeron-archive"
     archive_log="$run/archive.log"
     : >"$log" >"$archive_log"
+    # Host checks before the sample starts, into the log. Advisory only: every
+    # failure here is caught, so nothing stops or fails the sample. On a host
+    # where ergon-tune does not apply (not Linux) the log says so.
+    tune_log="$run/ergon-tune.log"
+    : >"$tune_log"
+    [ "$(uname -s)" = Linux ] \
+        || echo "ergon-tune checks Linux hosts; this host is $(uname -s): its checks do not apply here." >>"$tune_log"
+    say "building ergon-tune (host checks for the log)"
+    if cargo build -p ergon-tune; then
+        "${CARGO_TARGET_DIR:-target}/debug/ergon-tune" >>"$tune_log" 2>&1 \
+            || echo "ergon-tune exited $? (advisory only; the sample runs regardless)" >>"$tune_log"
+    else
+        echo "ergon-tune did not build (advisory only; the sample runs regardless)" >>"$tune_log"
+    fi
+    warn=$(sed -n 's/^summary: \([0-9][0-9]*\) warnings,.*/\1/p' "$tune_log" | tail -n 1)
+    if [ -z "$warn" ] || [ "$warn" = 0 ]; then
+        say "ergon-tune report: $tune_log"
+    else
+        say "ergon-tune report: $tune_log ($warn warnings)"
+    fi
     pid="" jvm=""
     # TERM, then KILL after 10 s. Returns the exit status. Clear the variable
     # afterwards, so a reaped PID is never signalled again.
@@ -38,6 +62,7 @@ run-sample mode="live":
     # must not cut this short.
     stop() {
         trap '' INT TERM HUP
+        [ -z "$jvm$pid" ] || say "stopping"
         [ -z "$jvm" ] || stop_one "$jvm" || true
         [ -z "$pid" ] || stop_one "$pid" || true
         jvm="" pid=""
@@ -46,10 +71,12 @@ run-sample mode="live":
     trap 'exit 130' INT TERM HUP
     # Wait up to 30 s for a line of the sample's log.
     await() {
-        for _ in $(seq 300); do
+        say "waiting for $2 (up to 30 s; log: $log)"
+        for i in $(seq 300); do
             grep -q "$1" "$log" && return
             kill -0 "$pid" 2>/dev/null || break
             [ -z "$jvm" ] || kill -0 "$jvm" 2>/dev/null || break
+            [ $((i % 50)) -ne 0 ] || say "still waiting for $2, $((i / 10)) s; last line: $(tail -n 1 "$log")"
             sleep 0.1
         done
         grep -q "$1" "$log" && return
@@ -59,12 +86,14 @@ run-sample mode="live":
         [ "{{mode}}" != archive ] || cat "$archive_log" >&2
         exit 1
     }
+    say "starting the media driver, publishers and consumers"
     "$live" "$dir" >"$log" 2>&1 &
     pid=$!
     view=(--aeron-dir "$dir" --schema samples/exchange-example/schemas/normalized-app.xml --interpret --no-history)
     if [ "{{mode}}" = archive ]; then
         # Started once the driver is up; the sample waits for it, then records.
-        await '^driver '
+        await '^driver ' 'the media driver'
+        say "starting the Java Aeron Archive"
         version=$(sed -n 's/^aeron=//p' .upstream-pins)
         # Replaces the previous run's recordings.
         "${JAVA_HOME:+$JAVA_HOME/bin/}java" -Xmx128m -XX:+UseSerialGC \
@@ -82,8 +111,10 @@ run-sample mode="live":
         jvm=$!
         view+=(--control aeron:ipc --archive-dir "$archive")
     fi
-    await '^ready'
+    await '^ready' 'every consumer to receive 20 messages'
+    say "ready"
     if [ -t 0 ] && [ -t 1 ]; then
+        say "opening the viewer (q quits and stops the sample)"
         # Opens on the books of stream 1002; the other tabs list the rest.
         "$ergo" "${view[@]}" --stream 1002
     else

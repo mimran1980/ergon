@@ -184,8 +184,7 @@ fn w12_only_the_exact_token_sends_and_only_once() -> TestResult {
 
     let report = request.run(|| false, || {});
     m.write_done(&report);
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    asked_once(&asked);
     // The test driver's hook records the request and runs on: unconfirmed.
     assert!(
         matches!(report.outcome, Outcome::Unconfirmed(_)),

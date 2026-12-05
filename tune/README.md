@@ -47,7 +47,7 @@ Checks of a Linux host's low-latency settings, for start-up and housekeeping.
 | T18 | no steal on the busy-spinning CPUs since boot (`/proc/stat`; info) |
 | T19 | `FaultWatch`: a hot thread takes no page fault while it runs |
 | T20 | the CPUs that take the data NICs' interrupts sleep no deeper than C1 (exit latency 1 µs; cpuidle `disable` and `pm_qos_resume_latency_us` counted). Warns for an IRQ CPU that may enter C1E or C6, with the per-CPU `disable` lines, `intel_idle.max_cstate=1` / `processor.max_cstate=1` and `/dev/cpu_dma_latency` as fixes (node settings on Kubernetes). Info for `acpi_idle` stopping at C1, and for a hot CPU that sleeps (the conductor). No cpuidle driver (Graviton) is ok |
-| T21 | TCP autocorking off (`net.ipv4.tcp_autocorking` 0, in the process's network namespace): on, a small send waits for the previous one's transmit to complete, even with `TCP_NODELAY`. A warning for a caller sending latency-sensitive TCP, info otherwise. Fix `sysctl -w net.ipv4.tcp_autocorking=0`; on Kubernetes in the pod's `securityContext.sysctls` (an unsafe sysctl the kubelet must allow), or on the node for a `hostNetwork` pod |
+| T21 | TCP autocorking off (`net.ipv4.tcp_autocorking` 0, in the process's network namespace): on, a small send waits for the previous one's transmit to complete, even with `TCP_NODELAY`. A warning for a caller sending latency-sensitive TCP, info otherwise. Fix `sysctl -w net.ipv4.tcp_autocorking=0`; on Kubernetes in the pod's `securityContext.sysctls` (an unsafe sysctl the kubelet must allow), or on the node for a `hostNetwork` pod. Unknown under `ergon-tune --root`: the tree's `/proc/sys/net` need not be the application's namespace |
 | T22 | No Aeron affinity setting named as before Aeron 1.54 (`AERON_DRIVER_CPUSET_AFFINITY`, `AERON_DRIVER_CPUSET_WARNINGS_AS_ERRORS`): 1.54 ignores those names. Fix: rename to `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` and `AERON_THREAD_AFFINITY_FAIL_ON_VALIDATION_ERRORS` |
 | T23 | `AERON_DIR` on hugetlbfs has `AERON_FILE_PAGE_SIZE=2097152` and `AERON_TERM_BUFFER_SPARSE_FILE=false`. The nri-shared-cpus plugin sets both when `hugepages.ergon.io/<container>` is `2M` and the container has a `hugepages-2Mi` limit. The process still sets `AERON_DIR` to `$ERGON_HUGEPAGES_DIR/aeron`. The address, the gateway and the PCI address are never filled in |
 | T24 | a DPDK NIC pair, injected by a NIC device plugin not shipped here, for a caller on DPDK: `RUSTERON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}` missing, empty or unparsable warns with the exact keys; all three set, the finding prints the copy lines built from them (copied, never guessed). Off when this process is not on DPDK, ok with no pair granted: no device plugin granted a pair, not a guessed address. Reads only: no export, no bind, no `AERON_DIR`, never unknown |
@@ -153,9 +153,9 @@ ergon-tune --root /host --hot 2-7 --require     # a pod with the node's / at /ho
 | `--tcp` | the app sends latency-sensitive TCP: T21 warns |
 | `--busy-poll` | sockets busy-poll: K5 asks for `CAP_NET_ADMIN` |
 | `--component io\|md\|rt` | who spins, for T3's severity (default `md`) |
-| `--root DIR` | check a mounted tree instead of `/` |
+| `--root DIR` | check a mounted tree instead of `/`; T9 (CPU quota) is not checked there, since `/proc/self` is ergon-tune itself: the app checks its own quota at start |
 | `--all` | print the checks that passed too |
-| `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start |
+| `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start, or when there are no hot CPUs to check |
 
 Each line is a finding (`WARN`, `info`, `UNKNOWN`, `ok`) with its evidence and
 its fix; a summary line ends the output. Exit status: 0 reported, 1 refused

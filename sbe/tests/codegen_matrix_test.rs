@@ -269,7 +269,17 @@ const VARIANTS: &[Variant] = &[
         name: "domain_objects_and_domain_types",
         domain_impls: true,
         build: |c| with_matrix_domain_types(c.with_domain_objects(DomainVarData::Bytes)),
-        module_suffix: "",
+        // A char constant of the mapped `[u8; 4]` type is the one u8, with no
+        // domain getter (which would need `TryFromSbe<u8>`).
+        module_suffix: r#"
+            fn _mapped_char_value_ref(
+                f: &FlatDecoder<'_>,
+                r: &NestedRowsEntryDecoder<'_>,
+                c: &NestedRowsCellsEntryDecoder<'_>,
+            ) -> [u8; 3] {
+                [f.k_char_ref_dom_wire(), r.k_char_ref_dom_wire(), c.k_char_ref_dom_wire()]
+            }
+        "#,
         expect_src: &[],
     },
     Variant {
@@ -283,8 +293,33 @@ const VARIANTS: &[Variant] = &[
         name: "domain_objects_no_conversions",
         domain_impls: false,
         build: |c| c.with_domain_objects(DomainVarData::Bytes),
-        module_suffix: "",
-        expect_src: &[],
+        // A composite shared by <field> and <data>: the earlier message keeps
+        // both members at every depth, the later one gives its fields no bytes.
+        module_suffix: r#"
+            const _: () = assert!(core::mem::size_of::<SharedTail>() == 2);
+            const _: () = assert!(core::mem::size_of::<BareTail>() == 1);
+            const _: () = assert!(SharedFixedEncoder::BLOCK_LENGTH == 2);
+            const _: () = assert!(SharedDataEncoder::BLOCK_LENGTH == 4);
+            // A char set by valueRef is a u8 at every location, not text.
+            fn _char_value_refs(
+                f: &FlatDecoder<'_>,
+                r: &NestedRowsEntryDecoder<'_>,
+                c: &NestedRowsCellsEntryDecoder<'_>,
+                e: Escapes,
+            ) -> [u8; 7] {
+                [
+                    f.k_char_ref(),
+                    f.k_char_ref_tag(),
+                    r.k_char_ref(),
+                    r.k_char_ref_tag(),
+                    c.k_char_ref(),
+                    c.k_char_ref_tag(),
+                    e.named(),
+                ]
+            }
+        "#,
+        // The padded var-data header, and the escaped char constants.
+        expect_src: &["let mut padded", r"b'\''", r"b'\\'", r"b'\n'"],
     },
     Variant {
         name: "domain_objects_and_conversions_only",
@@ -292,6 +327,14 @@ const VARIANTS: &[Variant] = &[
         build: |c| with_matrix_conversions(c.with_domain_objects(DomainVarData::Bytes)),
         module_suffix: "",
         expect_src: &[],
+    },
+    // The hook's accessor names and types follow the domain getters.
+    Variant {
+        name: "hook_accessor_echo_domain_types",
+        domain_impls: true,
+        build: |c| with_matrix_domain_types(c.with_try_hook(echo_hook)),
+        module_suffix: "",
+        expect_src: &["fn _echo_k_char_ref_dom("],
     },
     Variant {
         name: "hook_accessor_echo",

@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- One constant of each kind, for the JsonPrinter comparison (T2). Enum value
+     names differ from their values, so a name and a value cannot be mistaken
+     for each other. Left out because the two outputs differ by design (see
+     tests/outputs.rs): a uint64 above Long.MAX_VALUE, a float that a double
+     cannot hold in the same digits, and non-finite values. -->
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="constants" id="9" version="1"
+                   byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint8"/>
+        </composite>
+        <enum name="Model" encodingType="char">
+            <validValue name="Alpha">A</validValue>
+            <validValue name="Charlie">C</validValue>
+        </enum>
+        <enum name="Level" encodingType="uint8">
+            <validValue name="Low">1</validValue>
+            <validValue name="High">7</validValue>
+            <validValue name="Inf">9</validValue>
+        </enum>
+        <!-- No field has this type: only a valueRef names it. -->
+        <enum name="Unit" encodingType="uint8">
+            <validValue name="nano">9</validValue>
+        </enum>
+        <type name="OneChar" primitiveType="char" presence="constant">G</type>
+        <type name="Word" primitiveType="char" length="6" presence="constant">Petrol</type>
+        <type name="Dotted" primitiveType="char" presence="constant">S.x</type>
+        <type name="MaxI64" primitiveType="uint64" presence="constant">9223372036854775807</type>
+        <type name="Negative" primitiveType="int32" presence="constant">-5</type>
+        <type name="HalfF" primitiveType="float" presence="constant">1.5</type>
+        <type name="BigF" primitiveType="float" presence="constant">1e10</type>
+        <type name="TenthD" primitiveType="double" presence="constant">0.1</type>
+        <type name="Quote" primitiveType="char" presence="constant">"</type>
+        <type name="Backslash" primitiveType="char" presence="constant">\</type>
+        <type name="Quoted" primitiveType="char" presence="constant">a"b\c</type>
+        <!-- Not ASCII: a single char constant must be, so a longer one. -->
+        <type name="Accented" primitiveType="char" presence="constant"
+              characterEncoding="UTF-8">caf&#xE9;</type>
+        <type name="MinI64" primitiveType="int64" presence="constant">-9223372036854775808</type>
+        <composite name="Parts">
+            <type name="cNum" primitiveType="uint16" presence="constant">9000</type>
+            <type name="cChar" primitiveType="char" presence="constant">G</type>
+            <type name="cWord" primitiveType="char" presence="constant">Petrol</type>
+            <type name="cLevel" primitiveType="uint8" presence="constant" valueRef="Level.High"/>
+            <type name="cModel" primitiveType="char" presence="constant" valueRef="Model.Charlie"/>
+            <type name="real" primitiveType="uint8"/>
+        </composite>
+    </types>
+    <sbe:message name="Constants" id="1">
+        <field name="oneChar" id="1" type="OneChar"/>
+        <field name="word" id="2" type="Word"/>
+        <field name="dotted" id="3" type="Dotted"/>
+        <field name="maxI64" id="4" type="MaxI64"/>
+        <field name="negative" id="5" type="Negative"/>
+        <field name="halfF" id="6" type="HalfF"/>
+        <field name="bigF" id="7" type="BigF"/>
+        <field name="tenthD" id="8" type="TenthD"/>
+        <field name="model" id="9" type="Model" presence="constant" valueRef="Model.Charlie"/>
+        <field name="level" id="10" type="Level" presence="constant" valueRef="Level.High"/>
+        <field name="infName" id="11" type="Level" presence="constant" valueRef="Level.Inf"/>
+        <field name="rawLevel" id="12" type="uint8" presence="constant" valueRef="Level.High"/>
+        <field name="rawChar" id="13" type="char" presence="constant" valueRef="Model.Charlie"/>
+        <field name="unit" id="14" type="uint8" presence="constant" valueRef="Unit.nano"/>
+        <field name="parts" id="15" type="Parts"/>
+        <field name="quote" id="16" type="Quote"/>
+        <field name="backslash" id="17" type="Backslash"/>
+        <field name="quoted" id="18" type="Quoted"/>
+        <field name="accented" id="19" type="Accented"/>
+        <field name="minI64" id="20" type="MinI64"/>
+        <!-- Newer than the version constants.sbe is written at. -->
+        <field name="newer" id="21" type="Negative" sinceVersion="1"/>
+        <group name="legs" id="22" dimensionType="groupSizeEncoding">
+            <field name="fixed" id="23" type="Negative"/>
+            <field name="side" id="24" type="Model" presence="constant" valueRef="Model.Alpha"/>
+            <field name="qty" id="25" type="uint8"/>
+        </group>
+    </sbe:message>
+</sbe:messageSchema>

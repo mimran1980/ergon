@@ -150,12 +150,15 @@ SBE headers do not carry a complete message length. `try_decode` returns
 `UnknownTemplateLength` for an unknown template because its tail cannot be
 located without the schema. Use `AnyMessage::decode_frame` / `FrameCursor`
 with an external frame length when unknown templates must be preserved or
-skipped. The high-level Cluster client can ignore an unknown protocol message
+skipped. `FrameCursor`, and the `DecodedFrame` that `decode_frame` returns, are
+items of a generated codec module; `cluster_codec_types` does not re-export
+them. The high-level Cluster client can ignore an unknown protocol message
 because Aeron already supplies the fragment boundary.
 
 ## Metadata
 
-Every decoder exposes `get_metadata()` which returns a `Metadata` struct:
+Every message decoder exposes `get_metadata()`, which returns its
+`<Message>DecoderMetadata` view (`CarDecoderMetadata` for `Car`):
 
 | Method | Returns |
 |--------|---------|

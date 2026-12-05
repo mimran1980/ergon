@@ -50,6 +50,9 @@ A selector that cannot apply fails generation instead of being skipped:
 | two extension domain selectors tie on one field with different types | `InvalidConversion`: "ambiguous extension selectors for field …" |
 | `with_null_as_option` on anything but `named_type(<enum>)` | `InvalidConfiguration` |
 
+When the schema has names close to an unknown one, the reason ends
+`(did you mean …?)` with up to three of them.
+
 `generate_multi` resolves each selector against the union of its schemas. A
 later `with_enum_mapping` / `with_composite_mapping` for the same type still
 replaces an earlier one.

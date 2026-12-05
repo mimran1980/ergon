@@ -98,10 +98,13 @@ config:
     rtPrio: ""
     nice: ""
   # off or allow, or a YAML boolean (true = allow). Kept off.
+  # The grant needs containerd 2.3 or later (older runtimes are refused).
   seccomp:
     ioUring: "off"
   seccompProfilePath: /etc/ergon-shared-cpus/ergon-io-uring.json
-  # off, auto, or a /dev/ptp* path. Kept off. Quote off.
+  # off, auto, or a /dev/ptp* path. Kept off. Quote off. off refuses every
+  # ptp.ergon.io ask; a path allows only that device. Granted read-only, which
+  # needs containerd 2.2 or later (older runtimes are refused).
   ptp: "off"
   # Absolute AERON_DIR, or empty to omit a directory.
   hugepagesAeronDir: ""
@@ -174,6 +177,6 @@ extraHostPaths: []
 #    path: /opt/example
 #    type: DirectoryOrCreate
 #    mountPath: /host/example
-#    readOnly: true
+#    readOnly: true     # the default; false is honoured
 
 tolerationsRaw: []

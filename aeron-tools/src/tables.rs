@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthChar as _;
 
 use crate::health::{Built, judge};
 use crate::snapshot::Snapshot;
@@ -291,13 +292,26 @@ const STREAM_COLUMNS: [&str; 13] = [
 /// the driver can never move the cursor or retitle the window.
 #[must_use]
 pub fn clean(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\t' => ' ',
-            c if c.is_control() => '?',
-            c => c,
-        })
-        .collect()
+    s.chars().map(printable).collect()
+}
+
+/// One char as [`clean`] prints it.
+pub(crate) const fn printable(c: char) -> char {
+    match c {
+        '\t' => ' ',
+        c if c.is_control() => '?',
+        c => c,
+    }
+}
+
+/// The terminal columns `c` takes once [`printable`]. A char that takes none
+/// is never drawn: the terminal UI draws char by char.
+pub(crate) fn columns(c: char) -> usize {
+    match c {
+        // Zero in the Unicode tables; ratatui and terminals give them one.
+        '\u{ff9e}' | '\u{ff9f}' => 1,
+        c => c.width().unwrap_or(1),
+    }
 }
 
 /// What identifies a row of `tab` across reads, so a selection can follow it.
@@ -351,6 +365,16 @@ fn raw_table(tab: Tab, src: Source<'_>) -> Table {
     match tab {
         Tab::Counters => {
             let before = src.before();
+            // A counter whose owner named itself says so, so the filter finds it.
+            let names = crate::links::client_names(s);
+            let label = |c: &crate::snapshot::Counter| match crate::links::owner_id(s, c)
+                .and_then(|o| names.get(&o))
+            {
+                Some(name) if crate::links::client_name(&c.label).is_none() => {
+                    format!("{}  [owner {name}]", c.label)
+                }
+                _ => c.label.clone(),
+            };
             Table {
                 columns: vec!["id", "type", "value", "per s", "since mark", "label"],
                 numeric: vec![true, true, true, true, true, false],
@@ -364,7 +388,7 @@ fn raw_table(tab: Tab, src: Source<'_>) -> Table {
                             c.value.to_string(),
                             opt(src.rate(&before, c.id, c.value).map(|r| format!("{r:.0}"))),
                             opt(src.since_mark(c.id, c.value)),
-                            c.label.clone(),
+                            label(c),
                         ]
                     })
                     .collect(),

@@ -7,7 +7,7 @@
 use crate::ir::{ByteOrder, Presence, PrimitiveType};
 use crate::structured_ir::{
     FieldType, MessageGroup, SchemaElements, get_dimension_info, get_vardata_info, is_bool_enum,
-    rust_type,
+    rust_type, vardata_header_expr,
 };
 
 use super::conversion_helpers::{
@@ -1618,6 +1618,7 @@ pub(crate) fn generate_group_decoder(
         }
         let (type_pascal, prefix_size, len_field, _) = get_vardata_info(elements, &vd.type_name);
         let type_pascal_ident = syn::Ident::new(&type_pascal, proc_macro2::Span::call_site());
+        let header_expr = vardata_header_expr(elements, &vd.type_name, &type_pascal_ident);
         let len_field_ident = syn::Ident::new(&len_field, proc_macro2::Span::call_site());
         let prefix_size_lit =
             syn::LitInt::new(&prefix_size.to_string(), proc_macro2::Span::call_site());
@@ -1718,7 +1719,7 @@ pub(crate) fn generate_group_decoder(
                     let bytes: [u8; #prefix_size_lit] = unsafe {
                         read_bytes_unchecked::<#prefix_size_lit>(self.buf, offset)
                     };
-                    let header = #type_pascal_ident(bytes);
+                    let header = #header_expr;
                     let wire_length = header.#len_field_ident() as u64;
                     let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
                         stringify!(#vd_snake_ident),
@@ -1760,7 +1761,7 @@ pub(crate) fn generate_group_decoder(
                     let bytes: [u8; #prefix_size_lit] = unsafe {
                         read_bytes_unchecked::<#prefix_size_lit>(self.buf, offset)
                     };
-                    let header = #type_pascal_ident(bytes);
+                    let header = #header_expr;
                     let wire_length = header.#len_field_ident() as u64;
                     let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
                         stringify!(#vd_snake_ident),

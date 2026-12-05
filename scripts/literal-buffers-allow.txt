@@ -7,20 +7,20 @@ sbe/tests/encode_refusal_test.rs:542  encode-refusal fixture: fixed-size oversiz
 sbe/tests/extension_consts_test.rs:293  extension-consts fixture: fixed-size buffer
 sbe/tests/extension_recipes_test.rs:289  extension recipe source-string fixture: fixed-size buffer
 sbe/tests/hostile_input_replay_test.rs:94  hostile-input fixture: fixed-size frame header
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1244  multi-schema wire-parity fixture: fixed-size ergo buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1250  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1263  multi-schema wire-parity fixture: fixed-size overflow buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1353  multi-schema wire-parity fixture: fixed-size ergo buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1371  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:2873  multi-schema wire-parity fixture: fixed-size ergo buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:2891  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3742  multi-schema wire-parity fixture: fixed-size ergo buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3757  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3792  multi-schema wire-parity fixture: fixed-size ergo buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3807  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3855  multi-schema wire-parity fixture: fixed-size ergo buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3861  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
-sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3897  multi-schema wire-parity fixture: fixed-size malformed-input buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1246  multi-schema wire-parity fixture: fixed-size ergo buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1252  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1265  multi-schema wire-parity fixture: fixed-size overflow buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1355  multi-schema wire-parity fixture: fixed-size ergo buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:1373  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:2875  multi-schema wire-parity fixture: fixed-size ergo buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:2893  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3744  multi-schema wire-parity fixture: fixed-size ergo buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3759  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3794  multi-schema wire-parity fixture: fixed-size ergo buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3809  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3857  multi-schema wire-parity fixture: fixed-size ergo buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3863  multi-schema wire-parity fixture: fixed-size sbe-tool buffer
+sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:3899  multi-schema wire-parity fixture: fixed-size malformed-input buffer
 sbe/tests/sbe_tool_wire_parity_test.rs:463  wire-parity fixture: fixed-size ergo buffer
 sbe/tests/sbe_tool_wire_parity_test.rs:464  wire-parity fixture: fixed-size sbe-tool buffer
 sbe/tests/sbe_tool_wire_parity_test.rs:909  wire-parity fixture: fixed-size sbe-tool buffer

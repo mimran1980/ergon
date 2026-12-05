@@ -17,9 +17,13 @@
 #      holding the resource does not cover the others.
 #   4. required-plugins.noderesource.dev lists the exact token
 #      "ergon-shared-cpus". A substring (not-ergon-shared-cpus,
-#      ergon-shared-cpus-extra) does not count.
-#   5. a priorityClassName is set (preemption and eviction stop a hot pod
-#      mid-trade; a PriorityClass is the no-fork answer).
+#      ergon-shared-cpus-extra) does not count. So does every per-container
+#      or per-pod form of the key (NRI reads the most specific one), and each
+#      value is a plain list of quoted names with nothing after it (NRI
+#      parses it as YAML: a comment could hide the token).
+#   5. a priorityClassName is set and its value is above 100, ergon-helper's
+#      (preemption and eviction stop a hot pod mid-trade; a PriorityClass is
+#      the no-fork answer).
 #   6. each application container is Guaranteed with a whole-number cpu
 #      request equal to its limit (cpu: "2", not "500m" or "2.5").
 #   7. each application container sets resizePolicy RestartContainer for cpu,
@@ -128,13 +132,20 @@ spec:
     - expression: >-
         has(object.metadata.annotations) &&
         'required-plugins.noderesource.dev' in object.metadata.annotations &&
-        object.metadata.annotations['required-plugins.noderesource.dev'].matches('(^|\\[|,)\\s*"ergon-shared-cpus"\\s*(,|\\]|$)')
+        object.metadata.annotations.all(k,
+          !(k == 'required-plugins.noderesource.dev' ||
+            k.startsWith('required-plugins.noderesource.dev/')) ||
+          object.metadata.annotations[k].matches('^\\s*\\[\\s*("[^"\\\\]*"\\s*,\\s*)*"ergon-shared-cpus"(\\s*,\\s*"[^"\\\\]*")*\\s*\\]\\s*$'))
       message: >-
         a hot pod must carry required-plugins.noderesource.dev listing the
-        exact plugin "ergon-shared-cpus" (for example '["ergon-shared-cpus"]').
-        A substring such as not-ergon-shared-cpus or ergon-shared-cpus-extra
-        does not count. Without the exact token the kubelet creates the pod
-        with no plugin grants, which is a silent latency bug.
+        exact plugin "ergon-shared-cpus" (for example '["ergon-shared-cpus"]'),
+        and so must every per-container or per-pod form of the key
+        (required-plugins.noderesource.dev/container.<name>, /pod): NRI reads
+        the most specific one. The value is a plain list of quoted names with
+        nothing after it, not even a comment. A substring such as
+        not-ergon-shared-cpus or ergon-shared-cpus-extra does not count.
+        Without the exact token the kubelet creates the pod with no plugin
+        grants, which is a silent latency bug.
       reason: Forbidden
     - expression: >-
         has(object.spec.containers) &&
@@ -165,11 +176,15 @@ spec:
         create-time CPU environment stale. Recreate the container.
       reason: Forbidden
     - expression: >-
-        has(object.spec.priorityClassName) && object.spec.priorityClassName != ""
+        has(object.spec.priorityClassName) && object.spec.priorityClassName != "" &&
+        object.spec.priorityClassName != 'ergon-helper' &&
+        has(object.spec.priority) && object.spec.priority > 100
       message: >-
-        a hot pod must set priorityClassName. Eviction and preemption stop a hot
-        pod mid-trade. Point it at a dedicated high-priority class for hot pods
-        (helpers use a class with preemptionPolicy: Never).
+        a hot pod must set priorityClassName to a class whose value is above 100.
+        Eviction and preemption stop a hot pod mid-trade. Point it at a dedicated
+        high-priority class for hot pods, such as ergon-hot. ergon-helper (100)
+        is the low class for helper pods. A globalDefault class fills in an
+        omitted name, so the value is checked too.
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

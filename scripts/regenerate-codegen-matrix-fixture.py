@@ -83,6 +83,29 @@ def fields(start_id, indent):
     out.append(f"{indent}<!-- Rust keyword name -->")
     out.append(f'{indent}<field name="type" id="{fid}" type="uint8"/>')
     fid += 1
+    # Not a shape: composite members that are char constants needing escapes.
+    out.append(f"{indent}<!-- composite with escaped char constants -->")
+    out.append(f'{indent}<field name="escapes" id="{fid}" type="Escapes"/>')
+    fid += 1
+    # Not shapes either (constants have no DTO cell): char constants a byte
+    # literal must escape, from a type and from constantValue.
+    out.append(f"{indent}<!-- char constants that need escaping -->")
+    out.append(f'{indent}<field name="kQuote" id="{fid}" type="QuoteChar" presence="constant"/>')
+    fid += 1
+    out.append(f'{indent}<field name="kSlash" id="{fid}" type="char" presence="constant" constantValue="\\"/>')
+    fid += 1
+    out.append(f'{indent}<field name="kLineFeed" id="{fid}" type="char" presence="constant" constantValue="&#10;"/>')
+    fid += 1
+    # A valueRef on a char, and on a longer char type: both are the one char.
+    out.append(f"{indent}<!-- char constants set by valueRef -->")
+    # The mapped one matches a domain type of [u8; 4], so it gets no domain getter.
+    for name, ty, attrs in (
+        ("kCharRef", "char", ""),
+        ("kCharRefTag", "TagPlain", ""),
+        ("kCharRefDom", "Tag", ' semanticType="TagText"'),
+    ):
+        out.append(f'{indent}<field name="{name}" id="{fid}" type="{ty}"{attrs} presence="constant" valueRef="Model.B"/>')
+        fid += 1
     # Not shapes either (constants have no DTO cell): float constants no Rust
     # literal spells, at every location.
     out.append(f"{indent}<!-- float constants: Infinity, -Infinity, NaN -->")
@@ -186,7 +209,56 @@ HEADER = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <type name="InfF" primitiveType="float" presence="constant">Infinity</type>
         <type name="NegInfD" primitiveType="double" presence="constant">-Infinity</type>
         <type name="NanD" primitiveType="double" presence="constant">NaN</type>
+        <type name="QuoteChar" primitiveType="char" presence="constant">'</type>
+        <composite name="Escapes">
+            <type name="quote" primitiveType="char" presence="constant">'</type>
+            <type name="slash" primitiveType="char" presence="constant">\\</type>
+            <type name="named" primitiveType="char" presence="constant" valueRef="Model.B"/>
+            <type name="real" primitiveType="uint8"/>
+        </composite>
+        <!-- No length="0": SharedTail also has fixed uses, so it keeps its
+             varData member and var-data decoders zero-pad it. BareTail is
+             used by <data> alone. -->
+        <composite name="SharedTail">
+            <type name="length" primitiveType="uint8"/>
+            <type name="varData" primitiveType="uint8"/>
+        </composite>
+        <composite name="BareTail">
+            <type name="length" primitiveType="uint8"/>
+            <type name="varData" primitiveType="uint8"/>
+        </composite>
     </types>
+'''
+
+# A composite shared by <field> and <data> at all three locations. SharedFixed
+# comes before the first <data> of SharedTail, so its fields keep their bytes;
+# SharedData's fields of it take none.
+SHARED_TAILS = '''
+    <sbe:message name="SharedFixed" id="4">
+        <field name="head" id="1" type="SharedTail"/>
+        <group name="rows" id="2" dimensionType="groupSizeEncoding">
+            <field name="head" id="3" type="SharedTail"/>
+            <group name="cells" id="4" dimensionType="groupSizeEncoding">
+                <field name="head" id="5" type="SharedTail"/>
+            </group>
+        </group>
+    </sbe:message>
+    <sbe:message name="SharedData" id="5">
+        <field name="seq" id="1" type="uint32"/>
+        <field name="head" id="2" type="SharedTail"/>
+        <group name="rows" id="3" dimensionType="groupSizeEncoding">
+            <field name="seq" id="4" type="uint32"/>
+            <field name="head" id="5" type="SharedTail"/>
+            <group name="cells" id="6" dimensionType="groupSizeEncoding">
+                <field name="seq" id="7" type="uint32"/>
+                <field name="head" id="8" type="SharedTail"/>
+                <data name="deep" id="9" type="SharedTail"/>
+                <data name="bare" id="10" type="BareTail"/>
+            </group>
+            <data name="rowTail" id="11" type="SharedTail"/>
+        </group>
+        <data name="tail" id="12" type="SharedTail"/>
+    </sbe:message>
 '''
 
 FOOTER = "</sbe:messageSchema>\n"
@@ -243,6 +315,7 @@ def main():
     parts.append('    <sbe:message name="IteratorSurface" id="3">\n')
     parts.append("\n".join(iterator_tails(0, "        ")) + "\n")
     parts.append('    </sbe:message>\n')
+    parts.append(SHARED_TAILS)
     parts.append(FOOTER)
     return "".join(parts)
 

@@ -159,7 +159,8 @@ spec:
             {{- range .Values.extraHostPaths }}
             - name: {{ .name }}
               mountPath: {{ .mountPath }}
-              readOnly: {{ .readOnly | default true }}
+              {{- /* not `default true`: Helm's default treats false as empty */}}
+              readOnly: {{ ternary .readOnly true (hasKey . "readOnly") }}
             {{- end }}
       volumes:
         - name: nri

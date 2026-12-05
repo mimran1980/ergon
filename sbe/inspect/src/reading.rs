@@ -204,6 +204,10 @@ pub struct FieldSchema {
     pub type_name: Option<String>,
     /// The field's description, if it has one.
     pub description: Option<String>,
+    /// The attributes on the field that the SBE grammar does not define
+    /// (`x:exponent="pxExp"`), matched by their local name whatever the
+    /// prefix.
+    pub attributes: std::sync::Arc<[ergo_sbe::ExtensionAttr]>,
 }
 
 /// A value read from the wire, never lossy: an invalid enum keeps its raw
@@ -235,10 +239,15 @@ pub enum Value<'a> {
     Cut,
     /// A `presence="constant"` value from the schema (no wire bytes).
     Constant {
-        /// The value as the schema writes it.
+        /// The value as the schema writes it; a `valueRef` on a `char` is
+        /// already the char it names.
         value: String,
-        /// True for a `char` constant, printed as a string.
+        /// True for a `char` constant, printed as a string in text output.
         chars: bool,
+        /// The value read as the field's type, which `json` prints: a number
+        /// or characters, or the valid value of an enum field. A `valueRef`
+        /// on a primitive field is the value it refers to.
+        typed: Box<Self>,
     },
     /// An enum: the valid value's name, or `None` with the raw value when the
     /// raw value is not a valid value (`null` is [`Value::Null`]).
@@ -635,7 +644,15 @@ fn owned_value(value: Value<'_>) -> Value<'static> {
         Value::Null => Value::Null,
         Value::Absent => Value::Absent,
         Value::Cut => Value::Cut,
-        Value::Constant { value, chars } => Value::Constant { value, chars },
+        Value::Constant {
+            value,
+            chars,
+            typed,
+        } => Value::Constant {
+            value,
+            chars,
+            typed: Box::new(owned_value(*typed)),
+        },
         Value::Enum { name, raw } => Value::Enum { name, raw },
         Value::Set {
             choices,

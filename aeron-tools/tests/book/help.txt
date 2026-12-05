@@ -25,9 +25,10 @@ Options:
       --format <FORMAT>             Output format (default: table on a terminal, json in a pipe) [possible values: table, json, compact, pretty, raw]
       --watch <SECONDS>             Print again every this many seconds, with rates, until interrupted (not `health`)
       --schema <FILE|DIR|URL>       An SBE schema for the Messages tab: a file, a directory of `*.xml`, or an HTTPS URL (with the `http` feature). Repeat for more
-      --interpret                   Show what the decoded values mean, beside the raw value: a timestamp as a date, a price as a decimal. A guess is marked with a `?`
+      --interpret                   Show what the decoded values mean, beside the raw value: a timestamp as a date, a price as a decimal. A guess is marked with a `?`. The terminal UI shows them without it (`i` hides them)
       --converters <FILE>           A converters file: the rules that say what a value means (TOML). It asks for the interpretation too. The environment variable `ERGO_AERON_CONVERTERS` names one when this is not given
       --interval <MS>               Terminal UI: milliseconds between reads [default: 1000]
+      --no-mouse                    Terminal UI: start without capturing the mouse, so the terminal selects text (`M` turns capture on and off while running)
       --stream <STREAM_ID>          Terminal UI: open on this stream's messages
       --session <SESSION_ID>        Terminal UI: with --stream, this session of it
       --channel <URI>               Terminal UI, embedded mode: join --stream on this channel URI
