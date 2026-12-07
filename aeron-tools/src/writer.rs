@@ -318,6 +318,16 @@ impl Writer {
         self.result = Some(result_line(report));
     }
 
+    /// A finished result line is shown, so [`Self::dismiss`] clears it.
+    pub(crate) const fn has_result(&self) -> bool {
+        !self.running && self.result.is_some()
+    }
+
+    /// The write key opens a menu on `tab` now.
+    pub(crate) fn offers(&self, tab: Tab) -> bool {
+        self.enabled() && !self.running && !offered(tab).is_empty()
+    }
+
     /// Clear a finished result line; false when there is none.
     pub(crate) fn dismiss(&mut self) -> bool {
         !self.running && self.result.take().is_some()

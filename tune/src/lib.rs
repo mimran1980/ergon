@@ -66,8 +66,13 @@
 //! | T25 | [`t25_frequency`] | a node check (the CPU frequency governor) |
 //! | T26 | [`t26_family_layout`] | a caller that declares its instance family (`c7i`, `c7a`, `c8g`, `c9g`) |
 //! | T27 | [`t27_ephemeral_overlap`] | a caller whose app listens on ports that may fall in `net.ipv4.ip_local_port_range` |
+//! | T28 | [`t28_socket_buffers`] | md |
+//! | T29 | [`t29_udp_rcvbuf_errors`] (info) | io, md, rt |
+//! | T30 | [`t30_irqbalance`] | io, md |
+//! | T31 | [`t31_ena_allowance`] (info) | io, md |
+//! | T32 | [`t32_mtu`] | md |
 //! | K1-K6 | [`k8s_checks`] (with T7 and T9), inside a pod only | io |
-//! | K7 | [`k8s_checks`] with [`Needs::with_nic`] | a caller that names its NIC |
+//! | K7, K8 | [`k8s_checks`] with [`Needs::with_nic`] | a caller that names its NIC |
 //! | N1 (`nic`) | `n1_adaptive_rx` | io, md (kernel sockets) |
 //! | N2 (`nic`) | `n2_deferred_irqs` | io, md |
 //! | N3 (`nic`) | `n3_azure_vf` | io |
@@ -110,6 +115,7 @@ mod idle;
 mod k8s;
 mod mem;
 mod net;
+mod netstack;
 #[cfg(feature = "nic")]
 mod nic;
 mod noise;
@@ -141,6 +147,7 @@ pub use mem::{FsMagic, fs_magic, t3_thp, t4_aeron_dir, t4_from, t5_numa_balancin
 pub use net::{
     BusyPoll, Nic, NicIrq, busy_poll_sysctls, carrier_changes, nic_irqs, t2_nic_irqs, t6_nic_node,
 };
+pub use netstack::{t28_socket_buffers, t29_udp_rcvbuf_errors, t31_ena_allowance, t32_mtu};
 #[cfg(feature = "nic")]
 pub use nic::{
     Coalesce, Ethtool, EthtoolCache, EthtoolError, Netlink, Rings, n1_adaptive_rx,
@@ -148,7 +155,7 @@ pub use nic::{
 };
 pub use noise::{
     CpuSteal, cpu_steal, t13_workqueue_cpumask, t14_compaction, t15_host_tasks,
-    t16_instrumentation, t17_ksm, t18_steal,
+    t16_instrumentation, t17_ksm, t18_steal, t30_irqbalance,
 };
 pub use platform::{Arch, Cloud, Platform, Vendor};
 pub use ports::{ip_local_port_range, ip_local_reserved_ports, t27_ephemeral_overlap};

@@ -25,6 +25,7 @@ docs/superpowers/
 mutants.out*/
 .cargo-home/
 /release-assets/
+/dist/
 
 # libFuzzer corpus/artifacts: locally-regenerated fuzzing state, not source.
 # Grows unboundedly per run; already tracked entries predate this rule and

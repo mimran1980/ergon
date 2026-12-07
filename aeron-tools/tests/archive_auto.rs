@@ -64,14 +64,18 @@ fn type_text(m: &mut Monitor, text: &str) {
 }
 
 fn render(m: &Monitor) -> Result<String, Box<dyn std::error::Error>> {
-    let mut terminal = Terminal::new(TestBackend::new(160, 14))?;
+    render_at(m, 160)
+}
+
+fn render_at(m: &Monitor, width: u16) -> Result<String, Box<dyn std::error::Error>> {
+    let mut terminal = Terminal::new(TestBackend::new(width, 14))?;
     terminal.draw(|f| {
         draw(f, &m.screen());
     })?;
     let buffer = terminal.backend().buffer();
     Ok((0..14)
         .map(|y| {
-            (0..160)
+            (0..width)
                 .map(|x| buffer[(x, y)].symbol().to_owned())
                 .collect::<String>()
                 + "\n"
@@ -141,6 +145,9 @@ fn the_key_asks_once_for_the_local_control_channel() {
     for key in [Key::Char('c'), Key::F(12)] {
         let mut m = monitor(with_archive(10_000));
         m.key(key);
+        assert_eq!(m.take_connect_request(), None, "{key:?}");
+        assert_eq!(m.screen().prompt.as_deref(), Some("aeron:ipc"));
+        m.key(Key::Enter);
         assert_eq!(m.take_connect_request(), Some(ipc()), "{key:?}");
         assert_eq!(m.take_connect_request(), None);
         select(&mut m, Tab::Recordings);
@@ -152,10 +159,83 @@ fn the_key_asks_once_for_the_local_control_channel() {
     }
 }
 
+/// Connecting attaches a client to the live driver and archive, so the key
+/// only asks, naming that, and the top line marks it once it is done.
+#[test]
+fn the_key_confirms_first_and_the_top_line_marks_the_client() -> TestResult {
+    let mut m = monitor(with_archive(10_000));
+    for key in [Key::Char('c'), Key::F(12)] {
+        m.key(key);
+        assert_eq!(m.take_connect_request(), None, "attached unasked: {key:?}");
+        let asking = render(&m)?;
+        assert!(
+            asking.contains("attaches a client to the live driver and archive"),
+            "{asking}"
+        );
+        assert!(!asking.contains("CLIENT: connected"), "{asking}");
+        m.key(Key::Esc);
+        assert_eq!(m.take_connect_request(), None);
+        assert!(!render(&m)?.contains("CLIENT: connected"));
+    }
+    m.key(Key::Char('c'));
+    m.key(Key::Enter);
+    assert_eq!(m.take_connect_request(), Some(ipc()));
+    // The session is being made: the mark says so, not "connected".
+    let attached = render(&m)?;
+    assert_eq!(
+        attached.contains("CLIENT: connecting to aeron:ipc"),
+        cfg!(feature = "archive"),
+        "{attached}"
+    );
+    // A run given --control is attached from the start, on the channel it
+    // was given (not the local default).
+    let udp = Control {
+        channel: "aeron:udp?endpoint=10.0.0.5:8010".into(),
+        stream_id: 10,
+        response: None,
+    };
+    let given = Monitor::new(BUILT)
+        .with_archive_tabs(&[Tab::Recordings])
+        .with_control(udp);
+    let top = render(&given)?;
+    assert_eq!(
+        top.contains("CLIENT: connecting to aeron:udp?endpoint=10.0.0.5:8010"),
+        cfg!(feature = "archive"),
+        "{top}"
+    );
+    assert!(!top.contains("aeron:ipc"), "{top}");
+    // An archive directory is read from disk, with no client.
+    let offline = Monitor::new(BUILT).with_archive_tabs(&[Tab::ArchiveDir]);
+    assert!(!render(&offline)?.contains("CLIENT: connected"));
+    Ok(())
+}
+
+/// On an 80-column terminal the effect, the channel being typed and the keys
+/// are all still there.
+#[test]
+fn the_confirmation_fits_a_narrow_terminal() -> TestResult {
+    let mut m = monitor(with_archive(10_000));
+    m.key(Key::Char('c'));
+    for _ in 0.."ipc".len() {
+        m.key(Key::Backspace);
+    }
+    type_text(&mut m, "udp?endpoint=localhost:8010");
+    let narrow = render_at(&m, 80)?;
+    for wanted in [
+        "attaches a client to the live driver and archive",
+        "aeron:udp?endpoint=localhost:8010_",
+        "Esc",
+    ] {
+        assert!(narrow.contains(wanted), "no {wanted:?} in:\n{narrow}");
+    }
+    Ok(())
+}
+
 #[test]
 fn the_control_stream_and_response_of_the_run_are_used() {
     let mut m = monitor(with_archive(10_000)).with_connect_defaults(4242, Some("aeron:ipc".into()));
     m.key(Key::Char('c'));
+    m.key(Key::Enter);
     assert_eq!(
         m.take_connect_request(),
         Some(Control {
@@ -167,10 +247,27 @@ fn the_control_stream_and_response_of_the_run_are_used() {
 }
 
 #[test]
-fn the_key_again_asks_for_another_channel() {
+fn the_key_again_detaches_and_the_next_asks_for_another_channel() {
     let mut m = monitor(with_archive(10_000));
     m.key(Key::Char('c'));
+    m.key(Key::Enter);
     assert!(m.take_connect_request().is_some());
+    if !cfg!(feature = "archive") {
+        // No control reader exists, so no client is attached: nothing to
+        // detach, and the key asks for a channel again.
+        m.key(Key::Char('c'));
+        assert_eq!(m.screen().prompt.as_deref(), Some("aeron:ipc"));
+        return;
+    }
+    // With the client up the key asks to detach (Enter), never for a channel.
+    m.key(Key::Char('c'));
+    assert_eq!(m.screen().prompt, None);
+    m.key(Key::Enter);
+    assert!(m.take_disconnect_request());
+    // While its readers end the key asks for nothing; then it asks again.
+    m.key(Key::Char('c'));
+    assert_eq!(m.screen().prompt, None);
+    m.client_closed();
     m.key(Key::Char('c'));
     assert_eq!(m.take_connect_request(), None, "asked before typing");
     assert_eq!(m.screen().prompt.as_deref(), Some("aeron:ipc"));
@@ -224,8 +321,12 @@ fn a_run_given_control_keeps_its_own_session() {
     m.update(with_archive(10_000));
     let status = m.screen().status;
     assert!(!status.contains("detected"), "{status}");
+    // The key never starts a second session: with a client up it only asks
+    // whether to detach, and Esc keeps it.
     m.key(Key::Char('c'));
     assert_eq!(m.take_connect_request(), None);
+    m.key(Key::Esc);
+    assert!(!m.take_disconnect_request());
     select(&mut m, Tab::Recordings);
     assert!(m.screen().table.rows.is_empty(), "the session's rows only");
 }
@@ -234,6 +335,7 @@ fn a_run_given_control_keeps_its_own_session() {
 fn a_failed_session_leaves_the_counters_on_screen_with_its_reason() {
     let mut m = monitor(with_archive(10_000));
     m.key(Key::Char('c'));
+    m.key(Key::Enter);
     let _ = m.take_connect_request();
     let empty = ergo_aeron_tools::archive::recordings_table([]);
     m.take_archive(
@@ -258,6 +360,7 @@ fn without_the_archive_feature_the_key_says_there_is_no_control_reader() {
     use ergo_aeron_tools::archive::ArchiveFeed;
     let mut m = monitor(with_archive(10_000));
     m.key(Key::Char('c'));
+    m.key(Key::Enter);
     let control = m.take_connect_request();
     let feed = ArchiveFeed::start(
         std::path::Path::new("/nonexistent"),
@@ -302,7 +405,6 @@ fn the_terminal_draws_the_detection_the_counters_and_the_prompt() -> TestResult 
     let tab = render(&m)?;
     assert!(tab.contains("counters only"), "{tab}");
     assert!(tab.contains("4096"), "{tab}");
-    m.key(Key::Char('c'));
     m.key(Key::Char('c'));
     let prompt = render(&m)?;
     assert!(prompt.contains("control channel: aeron:ipc_"), "{prompt}");

@@ -50,9 +50,20 @@ fn the_screen_shows_status_health_tabs_and_rows() -> TestResult {
     let mut m = Monitor::new(BUILT);
     m.update(healthy(10_000));
     let (lines, _) = render(&mut m, 90, 12)?;
+    // The mark is one word at 90 columns, so the driver's pid and heartbeat
+    // (its liveness) stay on the line.
     assert_eq!(
         lines[0].trim_end(),
-        "ergo-aeron  [READ ONLY]  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms"
+        "ergo-aeron  [READ ONLY]  PASSIVE  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms"
+    );
+    // Wide enough, the mark says what it means.
+    let (wide, _) = render(&mut m, 140, 12)?;
+    assert!(
+        wide[0].starts_with(
+            "ergo-aeron  [READ ONLY]  PASSIVE: files only, no Aeron client  dir=/dev/shm/aeron-test"
+        ),
+        "{}",
+        wide[0]
     );
     assert_eq!(lines[1].trim_end(), "OK");
     assert_eq!(
@@ -304,12 +315,39 @@ fn help_lists_every_binding() -> TestResult {
     let (lines, _) = render(&mut m, 100, 30)?;
     let bottom = lines.join("\n");
     assert!(bottom.contains("--no-mouse"), "{bottom}");
-    for b in ergo_aeron_tools::KEYS {
+    // The page lists the keys of the shown tab; the others are on theirs.
+    let tab = m.screen().tab.unwrap_or(Tab::Counters);
+    for b in ergo_aeron_tools::help::keys(tab) {
         assert!(
             top.contains(b.help) || bottom.contains(b.help),
             "{:?} missing from help",
             b.help
         );
+    }
+    // Every binding of the key table is on the page of a tab that shows it,
+    // and each page has every key of its own tab.
+    let mut pages = String::new();
+    let mut seen = Monitor::new(BUILT);
+    seen.update(healthy(10_000));
+    for shown in seen.shown_tabs() {
+        let mut t = Monitor::new(BUILT);
+        t.update(healthy(10_000));
+        t.apply(Action::SelectTab(
+            TABS.iter().position(|i| i.tab == shown).unwrap_or(0),
+        ));
+        t.apply(Action::Help);
+        let (lines, regions) = render(&mut t, 100, 30)?;
+        let mut page = lines.join("\n");
+        t.set_help_max(regions.help_max);
+        t.apply(Action::Bottom);
+        page.push_str(&render(&mut t, 100, 30)?.0.join("\n"));
+        for b in ergo_aeron_tools::help::keys(shown) {
+            assert!(page.contains(b.help), "{:?} missing on {shown:?}", b.help);
+        }
+        pages.push_str(&page);
+    }
+    for b in ergo_aeron_tools::KEYS {
+        assert!(pages.contains(b.help), "{:?} on no tab's help", b.help);
     }
     // One step back up from the end is visible at once, and the wheel and
     // movement keys scroll the help, not the list under it.

@@ -353,13 +353,21 @@ fn a_count_that_cuts_the_list_says_how_many_more_there_are() -> TestResult {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         Ok((String::from_utf8(o.stdout)?, String::from_utf8(o.stderr)?))
     };
+    // Standard error opens with the one line saying a client attaches to this directory.
+    let notice = client_notice(&archive.aeron_dir());
     let (rows, note) = run("2")?;
     assert_eq!(rows.lines().count(), 2, "{rows}");
+    assert!(note.contains(&notice), "{note}");
     assert!(note.contains("1 more not shown"), "{note}");
     assert!(note.contains(&format!("--from {}", ids[2])), "{note}");
     let (rows, note) = run("3")?;
     assert_eq!(rows.lines().count(), 3, "{rows}");
-    assert!(note.is_empty(), "{note}");
+    assert!(note.contains(&notice), "{note}");
+    assert_eq!(
+        note.trim_end().lines().count(),
+        1,
+        "only the notice: {note}"
+    );
     drop(rec);
     archive.stop()?;
     Ok(())
@@ -462,7 +470,12 @@ fn the_archive_is_seen_in_a_real_drivers_counters_and_connected_only_on_the_key(
     let status = monitor.screen().status;
     assert!(status.contains("archive 42 detected"), "{status}");
     assert_eq!(clients(&dir)?, before, "a client before the key");
+    // The key only asks first: no request until Enter.
     monitor.key(Key::Char('c'));
+    assert!(monitor.screen().prompt.is_some(), "no prompt after the key");
+    assert_eq!(monitor.take_connect_request(), None, "attached unasked");
+    assert_eq!(clients(&dir)?, before, "a client before the confirmation");
+    monitor.key(Key::Enter);
     let rows = monitor.screen().table.rows;
     assert_eq!(rows.len(), 1, "the counters' one recording: {rows:?}");
     assert_eq!(rows[0][0], id.to_string());
@@ -511,6 +524,15 @@ fn replays(dir: &Path) -> Result<i64, Box<dyn Error>> {
         .find(|c| c.type_id == 112)
         .ok_or("no replay session counter")?
         .value)
+}
+
+/// The line a command prints on standard error before it attaches a client to
+/// the live driver and archive in `dir`.
+fn client_notice(dir: &Path) -> String {
+    format!(
+        "attaching a client to the live driver and archive in {}",
+        dir.display()
+    )
 }
 
 /// Wait for `done`, at most 30 s.
@@ -653,7 +675,10 @@ fn a_replay_reads_the_recording_as_dump_does_and_changes_nothing() -> TestResult
         let o = run(args)?;
         let err = String::from_utf8(o.stderr)?;
         assert_eq!(o.status.code(), Some(2), "{args:?}: {err}");
-        assert_eq!(err.trim_end().lines().count(), 1, "{args:?}: {err}");
+        // The client notice, then exactly one error line.
+        let lines: Vec<&str> = err.trim_end().lines().collect();
+        assert_eq!(lines.len(), 2, "{args:?}: {err}");
+        assert!(lines[0].contains(&client_notice(&dir)), "{args:?}: {err}");
         assert!(o.stdout.is_empty(), "{args:?}");
     }
 

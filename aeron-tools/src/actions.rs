@@ -444,6 +444,7 @@ fn request_unless(logged: Logged, stop: impl Fn() -> bool) -> (Record, Result<()
 }
 
 fn send_termination(approved: &Approved, stop: impl Fn() -> bool) -> Result<(), Refusal> {
+    crate::safe::allow("driver terminate").map_err(Refusal::Driver)?;
     still_there(&approved.dir, &approved.target)?;
     let path = CString::new(approved.dir.as_os_str().as_encoded_bytes())
         .map_err(|_| Refusal::Driver("the path holds a NUL byte".into()))?;
@@ -591,6 +592,14 @@ const fn running(p: &Pulse, age_ms: i64) -> bool {
 /// the request is written.
 #[must_use]
 pub fn terminate(t: &Terminate<'_>, stop: impl Fn() -> bool, sent: impl FnOnce()) -> Report {
+    // Before the intent line: a refused write leaves no trace of an attempt.
+    if let Err(why) = crate::safe::allow("driver terminate") {
+        return Report {
+            outcome: Outcome::Refused(Refusal::Driver(why)),
+            log: None,
+            log_failure: None,
+        };
+    }
     let logged = match approve(t) {
         Ok(logged) => logged,
         Err(why) => {

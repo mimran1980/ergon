@@ -2,13 +2,13 @@
 //! takes them from the driver's `CnC` file.
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusteron_client::{AeronCnc, AeronContext};
+use rusteron_client::AeronContext;
 use serde::Serialize;
 
+use crate::cnc::{self, Cnc};
 use crate::{Error, guard};
 
 /// Counter type ids whose key is Aeron's stream position layout
@@ -193,7 +193,8 @@ pub fn default_dir() -> Result<String, Error> {
 }
 
 /// Read a snapshot of the driver whose aeron directory is `dir`, stamped
-/// `now_ms`. The `CnC` file is mapped read-only and no client is started.
+/// `now_ms`. The `CnC` file is read by offset, never mapped, and no client is
+/// started.
 ///
 /// # Errors
 ///
@@ -208,33 +209,30 @@ pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
         dir: dir.display().to_string(),
         reason,
     };
-    let path = CString::new(dir.as_os_str().as_encoded_bytes())
-        .map_err(|_| open("the path holds a NUL byte".into()))?;
-    let cnc = AeronCnc::open(&path).map_err(|e| open(e.to_string()))?;
-    let field = |r: Result<i64, rusteron_client::AeronCError>| r.map_err(|e| open(e.to_string()));
-    let length = |r: Result<i32, rusteron_client::AeronCError>| r.map_err(|e| open(e.to_string()));
-    let to_driver_buffer = length(cnc.to_driver_buffer_length())?;
-    // Aeron answers -1 for a to-driver buffer that is not a valid ring
-    // buffer; check the buffer is a valid ring before reading the heartbeat.
-    // A driver that closed cleanly leaves -1 in a valid one, and that is a
-    // gone driver, which the health line says.
+    let cnc = Cnc::open(dir).map_err(open)?;
+    let to_driver_buffer = i32::try_from(cnc.to_driver_length()).unwrap_or(-1);
+    // A to-driver buffer that is not a valid ring buffer has no heartbeat
+    // to read. A driver that closed cleanly leaves -1 in a valid one, and
+    // that is a gone driver, which the health line says.
     if !guard::ring_buffer_valid(to_driver_buffer) {
         return Err(open("cannot read the driver heartbeat".into()));
     }
-    let heartbeat_ms = cnc.to_driver_heartbeat();
+    let heartbeat_ms = cnc.heartbeat_ms().map_err(open)?;
+    let [to_clients, metadata, values, errors_length] =
+        cnc.lengths().map(|n| i32::try_from(n).unwrap_or(-1));
     let mut driver = Driver {
         dir: dir.display().to_string(),
-        pid: field(cnc.pid())?,
-        cnc_version: cnc.cnc_version().map_err(|e| open(e.to_string()))?,
-        start_ms: field(cnc.start_timestamp())?,
+        pid: cnc.pid,
+        cnc_version: cnc.version,
+        start_ms: cnc.start_ms,
         heartbeat_ms,
-        client_liveness_timeout_ns: field(cnc.client_liveness_timeout())?,
+        client_liveness_timeout_ns: cnc.liveness_ns,
         aeron_version: None,
         to_driver_buffer,
-        to_clients_buffer: length(cnc.to_clients_buffer_length())?,
-        counter_metadata_buffer: length(cnc.counter_metadata_buffer_length())?,
-        counter_values_buffer: length(cnc.counter_values_buffer_length())?,
-        error_log_buffer: length(cnc.error_log_buffer_length())?,
+        to_clients_buffer: to_clients,
+        counter_metadata_buffer: metadata,
+        counter_values_buffer: values,
+        error_log_buffer: errors_length,
     };
     let mut notes = Vec::new();
     let bad_labels = guard::counters(dir).map_err(open)?;
@@ -245,38 +243,33 @@ pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
     );
     let mut counters = Vec::new();
     let mut details = BTreeMap::new();
-    let reader = cnc.counters_reader();
-    reader.foreach_counter_fn(|value, id, type_id, key: &[u8], label: &str| {
+    for r in cnc.counters().map_err(open)? {
+        let stream = STREAM_TYPES
+            .contains(&r.type_id)
+            .then(|| stream_key(&r.key))
+            .flatten();
+        counters.push(Counter {
+            id: r.id,
+            type_id: r.type_id,
+            value: r.value,
+            label: String::from_utf8_lossy(&r.label).into_owned(),
+            stream,
+        });
         details.insert(
-            id,
+            r.id,
             CounterDetail {
-                key: key.to_vec(),
-                registration_id: reader.counter_registration_id(id).unwrap_or(0),
-                owner_id: reader.counter_owner_id(id).unwrap_or(-1),
+                key: r.key,
+                registration_id: r.registration_id,
+                owner_id: r.owner_id,
             },
         );
-        // rusteron hands over "" for a label that is not UTF-8.
-        let label = bad_labels
-            .iter()
-            .find(|b| b.id == id)
-            .map_or_else(|| label.to_owned(), |b| b.text.clone());
-        counters.push(Counter {
-            id,
-            type_id,
-            value,
-            label,
-            stream: STREAM_TYPES
-                .contains(&type_id)
-                .then(|| stream_key(key))
-                .flatten(),
-        });
-    });
+    }
     driver.aeron_version = counters
         .iter()
         .find(|c| c.type_id == 0 && c.label.starts_with(AERON_VERSION_LABEL))
         .map(|c| c.value);
     let errors = read_errors(&cnc, dir, &mut notes);
-    let losses = read_losses(&cnc, dir, &mut notes);
+    let losses = read_losses(dir, &mut notes);
     Ok(Snapshot {
         taken_ms: now_ms,
         driver,
@@ -325,7 +318,7 @@ impl Pulse {
 }
 
 /// Read the [`Pulse`] of the driver whose aeron directory is `dir`. The
-/// `CnC` file is mapped read-only and no client is started.
+/// `CnC` file is read by offset, never mapped, and no client is started.
 ///
 /// # Errors
 ///
@@ -336,93 +329,67 @@ pub fn pulse(dir: &Path) -> Result<Pulse, Error> {
         dir: dir.display().to_string(),
         reason,
     };
-    let path = CString::new(dir.as_os_str().as_encoded_bytes())
-        .map_err(|_| open("the path holds a NUL byte".into()))?;
-    let cnc = AeronCnc::open(&path).map_err(|e| open(e.to_string()))?;
-    let field = |r: Result<i64, rusteron_client::AeronCError>| r.map_err(|e| open(e.to_string()));
-    let to_driver_buffer = cnc
-        .to_driver_buffer_length()
-        .map_err(|e| open(e.to_string()))?;
-    if !guard::ring_buffer_valid(to_driver_buffer) {
+    let cnc = Cnc::open(dir).map_err(open)?;
+    if !guard::ring_buffer_valid(i32::try_from(cnc.to_driver_length()).unwrap_or(-1)) {
         return Err(open("cannot read the driver heartbeat".into()));
     }
     Ok(Pulse {
-        pid: field(cnc.pid())?,
-        start_ms: field(cnc.start_timestamp())?,
-        heartbeat_ms: cnc.to_driver_heartbeat(),
-        client_liveness_timeout_ns: field(cnc.client_liveness_timeout())?,
+        pid: cnc.pid,
+        start_ms: cnc.start_ms,
+        heartbeat_ms: cnc.heartbeat_ms().map_err(open)?,
+        client_liveness_timeout_ns: cnc.liveness_ns,
     })
 }
 
+/// What a walk of a log says when it stopped before the log's end.
+fn cut_note(what: &str) -> String {
+    format!(
+        "the {what} is longer than the {} MiB read at most: the rest is left out",
+        cnc::WALK_MAX >> 20
+    )
+}
+
 /// The error log, or nothing and a note when its entries do not fit it.
-fn read_errors(cnc: &AeronCnc, dir: &Path, notes: &mut Vec<String>) -> Vec<ErrorEntry> {
-    let mut errors = Vec::new();
-    match guard::error_log(dir) {
-        Ok(()) => {
-            cnc.error_log_read_fn(
-                |count: i32, first_ms: i64, last_ms: i64, message: &str| {
-                    errors.push(ErrorEntry {
-                        count,
-                        first_ms,
-                        last_ms,
-                        message: message.to_owned(),
-                    });
-                },
-                0,
-            );
+fn read_errors(cnc: &Cnc, dir: &Path, notes: &mut Vec<String>) -> Vec<ErrorEntry> {
+    let read = guard::error_log(dir).and_then(|()| cnc.errors());
+    match read {
+        Ok((errors, cut)) => {
+            if cut {
+                notes.push(cut_note("error log"));
+            }
+            errors
         }
-        Err(why) => notes.push(format!("cannot read the error log: {why}")),
+        Err(why) => {
+            notes.push(format!("cannot read the error log: {why}"));
+            Vec::new()
+        }
     }
-    errors
 }
 
 /// The loss report alone (none of [`read`]'s counter and error-log walks), or
 /// `None` when it will not read.
 pub(crate) fn losses(dir: &Path) -> Option<Vec<LossEntry>> {
-    let path = CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
-    let cnc = AeronCnc::open(&path).ok()?;
+    Cnc::open(dir).ok()?;
     let mut notes = Vec::new();
-    let losses = read_losses(&cnc, dir, &mut notes);
+    let losses = read_losses(dir, &mut notes);
     notes.is_empty().then_some(losses)
 }
 
 /// The loss report, or nothing and a note when it will not read.
-fn read_losses(cnc: &AeronCnc, dir: &Path, notes: &mut Vec<String>) -> Vec<LossEntry> {
-    let mut losses = Vec::new();
+fn read_losses(dir: &Path, notes: &mut Vec<String>) -> Vec<LossEntry> {
     let report = dir.join(LOSS_REPORT_FILE);
-    match guard::loss_report(&report) {
-        Ok(()) => {
-            let loss = cnc.loss_reporter_read_fn(
-                |count: i64,
-                 bytes: i64,
-                 first_ms: i64,
-                 last_ms: i64,
-                 session_id: i32,
-                 stream_id: i32,
-                 channel: &str,
-                 source: &str| {
-                    losses.push(LossEntry {
-                        count,
-                        bytes,
-                        first_ms,
-                        last_ms,
-                        session_id,
-                        stream_id,
-                        channel: channel.to_owned(),
-                        source: source.to_owned(),
-                    });
-                },
-            );
-            // No loss report file is not a failure; a file that will not read is.
-            if let Err(e) = loss
-                && report.exists()
-            {
-                notes.push(format!("cannot read the loss report: {e}"));
+    match guard::loss_report(&report).and_then(|()| cnc::losses(&report)) {
+        Ok((losses, cut)) => {
+            if cut {
+                notes.push(cut_note("loss report"));
             }
+            losses
         }
-        Err(why) => notes.push(format!("cannot read the loss report: {why}")),
+        Err(why) => {
+            notes.push(format!("cannot read the loss report: {why}"));
+            Vec::new()
+        }
     }
-    losses
 }
 
 /// Label prefix of the system counter holding the driver's Aeron version

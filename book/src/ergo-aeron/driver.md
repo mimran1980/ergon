@@ -12,8 +12,13 @@ writes, both from tables in the code:
 {{#include ../../../aeron-tools/tests/book/tools.md}}
 
 All of them read `cnc.dat` in the driver's directory (and `loss-report.dat`
-for Loss), mapped read-only; Messages and `log` also read the stream's log
-file. No client is started (in embedded mode only the tool's own driver gets
+for Loss) by offset, never mapped: a file that is cut short, replaced or
+overwritten while it is read ends that read with an error the tool reports
+(`the file changed while it was read`), never with a signal. Messages and
+`log` also read the stream's log file the same way, and refuse a log that is
+a symbolic link. `cnc.dat` and `loss-report.dat` are refused too when they are
+a symbolic link or anything but a regular file (a FIFO is not waited for). The error log and the loss report are read up to 16 MiB each
+and the tool says when it left the rest out. No client is started (in embedded mode only the tool's own driver gets
 one, [Attached or embedded](modes.md)), and nothing is written to a driver
 unless the tool is given `--write` and `driver terminate` is confirmed
 ([below](#terminate)).
@@ -52,6 +57,14 @@ written the same channel differently (`aeron:ipc` against
 | `subscribers (id@pos)` | every subscriber on this driver: registration id and position |
 | `slowest`, `behind` | the subscriber furthest behind what it follows (the publisher for IPC and spies, the receiver's high-water mark for an image), and by how many bytes |
 | `headroom %` | how far the publisher is from back pressure, as a share of its window: `(limit - position) / (limit - base)`; 0 once it has reached the limit |
+| `alias` | the channel's `alias=` |
+| `writer`, `readers` | the client behind the publisher and each subscriber: its id, then its name when it gave one |
+| `channel` | the publisher's channel |
+
+A counter's key holds at most 92 characters of a channel and its label cuts a
+longer one too. The channel shown is the longest any counter of that
+registration holds; when all of them cut it, it is marked `(cut short)`, and
+the alias `.. (cut)` or `(channel cut short)`.
 
 The base is what moves the limit on. On IPC it is the lowest subscriber; on a
 network publication it is the lowest of the sender and any spy on this
@@ -63,11 +76,39 @@ subscriber read ahead of its head is 0 behind). When several tie, as when all
 have caught up, it is the one at the lowest position, then the lowest
 registration id, so the same read always names the same subscriber.
 
+In the terminal UI, `Enter` on a row opens its detail (`]` and `[` scroll it):
+
+| Detail line | Says |
+|---|---|
+| `publisher` | registration id, client id, client name and Aeron version, position, and the age of the client's heartbeat at that read |
+| `subscriber`, one each | the same, how far `behind`, and `SLOWEST` on the one furthest behind (not on a lone subscriber that has caught up) |
+| `last message` | position, time the driver was read, length, and the newest message decoded with the schemas (its bytes without one) |
+
+The client behind a position is the owner id of its counter, and its name and
+version come from that client's heartbeat counter; a shared publication is
+owned by the client that created it. The driver's files hold no process id.
+What they do not say is shown as `unknown` or `no name`.
+
+The last message is read from the stream's log file at each read, with no
+client and no subscription, looking back at most 1 MiB from the publisher
+position (the receiver position for an image). Paused, it is the one at the
+paused position. It can be missing: an IPC publication's driver zeroes what
+every subscriber has read, and the detail then says it is not in the log. A row
+is decoded from the first 16 KiB of the message, as on the Messages tab, and
+says so when the message is longer. In [production safe
+mode](modes.md) no message is read: the detail shows the clients and the log's
+header fields, and `last message` says it is not read.
+
 ## Errors and Loss
 
 Errors lists each distinct error the driver logged, with its count and its
 first and last time (UTC); a multi-line error is joined with ` | `. Loss
 lists, per stream and source, the gaps a receiver filled and the bytes lost.
+
+Both add what the counters say about the ids and channels they name: Errors a
+`context` column (the channel's alias, and the client behind a `clientId=` or
+`registrationId=` in the text), Loss the `alias` and `clients` of the stream.
+An id no counter knows adds nothing.
 
 ## Driver
 
@@ -100,7 +141,8 @@ position (or its slowest receiver's), so the active term's frames stay
 readable. `--scan-over-zeroes` skips empty slots
 and finds them, and does not print the slots (`LogInspector` prints each). `--dump
 BYTES` caps the payload per frame (default: 65536, an MTU; `--dump-all` shows
-every byte, however long a frame a damaged or hostile file claims) and
+every byte up to 8 MiB, and a longer frame a damaged or hostile file claims is
+cut there and says so) and
 `--ascii` prints it as text, every control character as `?`. Frames print one
 at a time, the table with fixed column widths, so memory stays flat however
 large the log. A file that is not a regular file (a FIFO, a device) is refused.
@@ -108,9 +150,9 @@ The metadata is checked before
 use (term length and page size powers of two in range, the file length they
 make, MTU and window in range), and a log that fails is refused with the
 reason. On the Streams tab,
-`Enter` shows the log's main fields (path, term length, MTU, initial term id,
-active index, end-of-stream position and each tail) above the row's own
-columns.
+the detail also shows the log's main fields (path, term length, MTU, initial
+term id, active index, end-of-stream position and each tail), between the
+last message and the row's own columns.
 
 ## Terminate
 
@@ -163,6 +205,11 @@ the driver. In a container with a read-only home, point `--action-log` at a
 writable volume.
 
 ### In the terminal UI
+
+To try it in a checkout of the repository, `just run-sample write` (or `just
+run-sample archive write`) opens the terminal UI in write mode on a throwaway
+driver that accepts the request; the sample ends cleanly when you terminate it
+([steps](https://github.com/mimran1980/ergon/blob/main/samples/README.md#write-mode-just-run-sample-write-just-run-sample-archive-write)).
 
 Start it with `--write` (the top line says `[WRITE]`), open the Driver tab and
 press `a` (or `F2`): the menu lists the tab's write actions. `Enter` shows the

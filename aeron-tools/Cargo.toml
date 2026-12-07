@@ -12,7 +12,7 @@ homepage.workspace = true
 authors.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/ergo-aeron-tools"
-include = ["src/**/*.rs", "README.md", "LICENSE", "Cargo.toml"]
+include = ["src/**/*.rs", "schemas/*.xml", "README.md", "LICENSE", "Cargo.toml"]
 
 [features]
 default = ["cli", "tui", "static", "archive"]
@@ -71,7 +71,8 @@ rusteron-archive = { workspace = true, optional = true }
 # with no-follow and non-blocking flags and reads the archive volume's free
 # space, without `unsafe` (already in the lock through ergon-tune). `process`
 # gives the effective user id the action log's owner is checked against.
-rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "process"] }
+# `system` gives the host name safe mode matches.
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "process", "system"] }
 # Decodes the Messages tab's payloads with the schemas given at start.
 ergo-sbe-inspect = { workspace = true }
 # The preview pane's search (spec 8.6: regex in the preview).
@@ -107,6 +108,12 @@ rusteron-media-driver = { workspace = true, features = ["static"] }
 features = ["http"]
 # The target rusteron documents itself on.
 default-target = "aarch64-apple-darwin"
+
+# The release's ready-built binaries (`cargo binstall`).
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/ergo-aeron-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
 
 [lints]
 workspace = true

@@ -15,7 +15,32 @@ may change the API. Written with heavy AI assistance
 
 ## Install
 
-Rust 1.99 or newer.
+Each [release](https://github.com/mimran1980/ergon/releases) has ready-built
+binaries for Linux (x86_64 and arm64) and macOS (arm64), with the `http`
+feature, so they take `https://` schema URLs. Copy and run:
+
+```sh
+t=$(uname -m | sed s/arm64/aarch64/)-$(uname -s | sed 's/Darwin/apple-darwin/;s/Linux/unknown-linux-gnu/')
+f=sbe-inspect-$t.tar.gz
+u=https://github.com/mimran1980/ergon/releases/latest/download/$f
+curl -fsSL --remote-name-all "$u" "$u.sha256" && { sha256sum -c "$f.sha256" || shasum -a 256 -c "$f.sha256"; } && tar -xzf "$f" sbe-inspect
+./sbe-inspect --help
+```
+
+On Linux the binary needs glibc 2.28 or newer, OpenSSL 3 (`libssl.so.3`) and
+the system's CA certificates: Debian 12, Ubuntu 22.04, RHEL 9 or newer, or
+RHEL 8 with EPEL.
+`cargo binstall ergo-sbe-inspect` fetches the same binary.
+
+The release also has a `.deb` and an `.rpm`, named like the archive, which
+install these with it:
+
+```sh
+sudo apt-get install ./sbe-inspect-x86_64-unknown-linux-gnu.deb   # Debian, Ubuntu
+sudo dnf install ./sbe-inspect-x86_64-unknown-linux-gnu.rpm       # Fedora, RHEL family
+```
+
+Or build it (Rust 1.99 or newer):
 
 ```sh
 cargo install ergo-sbe-inspect                   # schema files and directories

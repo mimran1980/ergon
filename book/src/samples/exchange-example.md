@@ -41,6 +41,7 @@ get a concrete `price() -> rust_decimal::Decimal`; that requires
 cargo test --manifest-path samples/exchange-example/Cargo.toml
 just run-sample           # its messages, live, in ergo-aeron
 just run-sample archive   # the same, recorded by a Java Aeron Archive
+just run-sample write     # write mode: the sample's driver can be terminated
 ```
 
 What `run-sample` starts, its keys and what each mode needs:

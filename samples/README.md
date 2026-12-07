@@ -45,21 +45,24 @@ Before the sample starts, the recipe runs `ergon-tune` and writes its report to
 and the warning count. It is advisory only and never stops the sample; on a
 host that is not Linux the log says the checks do not apply.
 
-| Stream | Channel | Publishers (sessions) | Consumers | Message |
+| Stream | Channel (`alias`) | Publishers (sessions) | Consumers | Message |
 |---|---|---|---|---|
-| 1001 | IPC | 2 | 2 | `AppMessage` holding a `Trade` |
-| 1002 | IPC | 1 | 1 | `AppMessage` holding an `L2Book` |
-| 1003 | UDP loopback, first free port from 40456 | 1 | 1 | `AppMessage` holding an `L2Book` |
+| 1001 | IPC (`trades`) | 2 | 2 | `AppMessage` holding a `Trade` (`BTCUSDT`) |
+| 1002 | IPC (`btc-book`) | 1 | 1 | `AppMessage` holding an `L2Book` (`BTCUSDT`, 2 levels a side) |
+| 1003 | UDP loopback (`eth-book`), first free port from 40456 | 1 | 1 | `AppMessage` holding an `L2Book` (`ETHUSDT`, 5 levels a side) |
+| 1004 | IPC (`cars`) | 1 | 1 | `Car`, of another schema (`sbe/tests/fixtures/schemas/car.xml`) |
 
 Each publisher and consumer is its own named Aeron client
-(`trade-publisher-a`, `book-consumer`, …); the names are in the
-`client-heartbeat` counters on the Counters tab.
+(`trade-publisher-a`, `book-consumer`, …); the tables and details show each
+client's id and name.
 
-`ergo-aeron` then opens on stream 1002's messages with
-`exchange-example/schemas/normalized-app.xml` loaded, in colour, with what
-the values mean beside them: the timestamps of the `AppMessage` and of the
-`Trade` or `L2Book` inside it as UTC times, and each `Decimal` price and size
-as one decimal. Quitting it stops the publishers, consumers and driver.
+`ergo-aeron` then opens on the Streams tab with both schemas loaded: `Enter`
+shows a stream's publisher and consumer clients and its last message, and `w`
+its messages, in colour, with what the values mean beside them: the timestamps
+of the `AppMessage` and of the `Trade` or `L2Book` inside it as UTC times, and
+each `Decimal` price and size as one decimal. The bottom line shows the keys
+that work where you are. Quitting it stops the publishers, consumers and
+driver.
 
 | Key | Does |
 |---|---|
@@ -69,7 +72,8 @@ as one decimal. Quitting it stops the publishers, consumers and driver.
 | `M` | mouse capture off, to select text with the terminal (again: on) |
 | `Tab`, `Shift-Tab` | next, previous tab (Streams shows sessions and subscriber positions) |
 | `j`, `k` or `Down`, `Up` | move |
-| `w` | on Streams, show the selected session's messages |
+| `w` | on Streams, show the selected session's messages; on Messages, pick a stream |
+| `]`, `[` | scroll the open Streams or Counters detail |
 | `/` | filter the list (a regular expression); in a preview, search it |
 | `Space` | pause, resume |
 | `i` | Messages: hide or show what the values mean |
@@ -85,10 +89,22 @@ exits non-zero unless every consumer decoded every message.
 
 The same publishers, consumers and streams, plus a Java Aeron Archive
 (`io.aeron.archive.Archive`, on the sample's driver) recording them: one
-recording per publisher, four in all. Needs CMake, a C compiler and JDK 17 or
+recording per publisher, five in all. Needs CMake, a C compiler and JDK 17 or
 newer (`$JAVA_HOME/bin/java`, else `java`); the recipe fetches the pinned
 Aeron jars. `ergo-aeron` opens as above, with `--control aeron:ipc` and
 `--archive-dir exchange-example/target/aeron-archive`.
+
+The archive adds its own internal streams, which `ergo-aeron` decodes by name
+with its built-in Aeron schemas:
+
+| Stream | Channel (`alias`) | Archive-internal traffic |
+|---|---|---|
+| 10 | IPC (`archive-request`) | control requests, among them one position request twice a second |
+| 20 | IPC (`archive-response`) | control responses |
+| 30 | IPC (`recording-events`) | recording started and progress events (the recipe enables them; an archive's default is off) |
+
+These show with or without `--write`: that flag only unlocks write actions, it
+does not change what is shown (see [write mode](#write-mode-just-run-sample-write-just-run-sample-archive-write)).
 
 | Key | Does |
 |---|---|
@@ -110,8 +126,29 @@ The recordings stay on disk until the next `archive` run replaces them
 (`target/debug/ergo-aeron --archive-dir samples/exchange-example/target/aeron-archive archive-dir`
 reads them with nothing running).
 
-Without a terminal (`just run-sample archive </dev/null`) it also lists the
-recordings, replays and decodes each one, and exits non-zero if any fails.
+Without a terminal (`just run-sample archive </dev/null`) it also decodes one
+archive request, response and recording event, lists the recordings, replays
+and decodes each one, and exits non-zero if any fails.
+
+### Write mode: `just run-sample write`, `just run-sample archive write`
+
+Without `write` the viewer only reads, and the sample's driver keeps Aeron's
+default of refusing to be told to stop. With it, the viewer opens with
+`--write` (the top line says `[WRITE]`) and the sample's driver accepts that
+request. It unlocks one action, `driver terminate`, on this sample's own
+throwaway driver:
+
+1. `Tab` to Driver, press `a`, then `Enter`: a preview, nothing sent yet.
+2. Type the `PID@START_MS` it shows and press `Enter`.
+
+The sample then stops cleanly (`exchange-example/target/live.log` says why and
+what each consumer received) and the viewer reports that it cannot read the
+driver. `q` dismisses the result line, `q` again quits and stops the rest. The
+action is logged to `exchange-example/target/actions.log`.
+
+Without a terminal (`just run-sample write </dev/null`) it runs the same checks,
+sends the terminate request itself and exits non-zero unless the sample then
+ends by itself, cleanly.
 
 ## `ergo-sbe`: build dependency vs application dependency
 

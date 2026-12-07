@@ -26,7 +26,6 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Mode, OFlags};
 use serde::{Serialize, Serializer};
 
 use crate::snapshot::ErrorEntry;
@@ -123,9 +122,7 @@ fn bad(path: &str, reason: impl std::fmt::Display) -> DirError {
 /// [`DirError::File`] naming the path and why.
 pub fn open_read_only(path: &Path) -> Result<(File, u64), DirError> {
     let shown = path.display().to_string();
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
-    let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|e| {
+    let fd = crate::tap::open_nofollow(path).map_err(|e| {
         if e == rustix::io::Errno::LOOP {
             bad(
                 &shown,
@@ -1073,7 +1070,9 @@ impl<'a> Frames<'a> {
             ));
         }
         let payload_length = usize::try_from(frame_length - 32).unwrap_or(0);
-        let take = payload_length.min(dump);
+        // Never more than the bound, whatever `dump` asks: the payload and its
+        // text are held together, and a frame may claim a term's length.
+        let take = payload_length.min(dump).min(crate::log::DUMP_MAX);
         let mut payload = vec![0_u8; take];
         file.read_exact_at(&mut payload, at + FRAME_HEADER)
             .map_err(|e| {
@@ -1410,7 +1409,7 @@ fn check_segment(
 ///
 /// [`DirError::File`] when the file system cannot be asked.
 pub fn free_space(dir: &Path) -> Result<(u64, u64), DirError> {
-    let s = rustix::fs::statvfs(dir)
+    let s = crate::tap::retry_bounded(|| rustix::fs::statvfs(dir))
         .map_err(|e| bad(&dir.display().to_string(), std::io::Error::from(e)))?;
     Ok((
         s.f_bavail.saturating_mul(s.f_frsize),

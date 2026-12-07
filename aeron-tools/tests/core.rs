@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::HashMap;
 
-use common::{BUILT, TestResult, VERSION, healthy, position, set};
+use common::{BUILT, TestResult, VERSION, healthy, position, set, three_streams};
 use ergo_aeron_tools::health::BUILT_CNC_VERSION;
 use ergo_aeron_tools::{
     Action, Counter, ErrorEntry, Key, KeyMap, LossEntry, Monitor, Snapshot, Source, TABS, Tab,
@@ -728,20 +728,20 @@ fn every_tab_as_a_table() {
     );
     assert_eq!(
         text[1],
-        "stream  session  pub pos  pub limit  snd pos  snd limit  rcv hwm  rcv pos  subscribers (id@pos)  slowest  behind  headroom %  channel
-  1001       77     3000       4000        -          -        -        -  7@1000 9@2500               7    2000        33.3  aeron:ipc
+        "stream  session  pub pos  pub limit  snd pos  snd limit  rcv hwm  rcv pos  subscribers (id@pos)  slowest  behind  headroom %  alias  writer   readers           channel
+  1001       77     3000       4000        -          -        -        -  7@1000 9@2500               7    2000        33.3  -      unknown  unknown, unknown  aeron:ipc
 "
     );
     assert_eq!(
         text[2],
-        "count  first (UTC)              last (UTC)               error
+        "count  first (UTC)              last (UTC)               error                    context
     3  1970-01-01 00:00:00.000  1970-01-01 00:00:01.000  timeout |  at conductor
 "
     );
     assert_eq!(
         text[3],
-        "gaps  bytes lost  first (UTC)              last (UTC)               session  stream  channel                 source
-   2         640  1970-01-02 00:00:00.000  1970-01-02 00:00:00.001       77    1001  aeron:udp?endpoint=h:1  10.0.0.2:5000
+        "gaps  bytes lost  first (UTC)              last (UTC)               session  stream  channel                 source         alias  clients
+   2         640  1970-01-02 00:00:00.000  1970-01-02 00:00:00.001       77    1001  aeron:udp?endpoint=h:1  10.0.0.2:5000  -      -
 "
     );
     assert!(text[4].starts_with("field                       value\naeron dir                   /dev/shm/aeron-test\npid                         4121\nAeron version               1.54.3\nCnC version                 0.2.0\n"), "{}", text[4]);
@@ -868,6 +868,61 @@ fn the_health_verdict_is_spelled_as_the_table_spells_it() -> TestResult {
         assert_eq!(serde_json::to_value(v)?, v.to_string());
     }
     Ok(())
+}
+
+/// Row 9: a new read builds the shown tab's table, not every tab's (twice,
+/// as it used to: once to remember each selection and once to find it).
+#[test]
+fn a_new_read_builds_only_the_shown_tab() {
+    let mut m = Monitor::new(BUILT);
+    m.set_page(10);
+    m.update(three_streams());
+    // Give every tab a selection to keep, as a user who has been through them.
+    for i in 0..TABS.len() {
+        m.apply(Action::SelectTab(i));
+        m.apply(Action::Down);
+    }
+    m.apply(Action::SelectTab(0));
+    let mut read = three_streams();
+    for round in 1..=5 {
+        read.taken_ms += 1000 * round;
+        let before = m.tables_built();
+        m.update(read.clone());
+        let built = m.tables_built() - before;
+        // The shown tab alone, three times (its selected key, finding it
+        // again, clamping the selection), not once or more for each of the
+        // tabs.
+        assert!(built <= 3, "{built} tables built by one read");
+    }
+}
+
+/// What the selection kept, for a tab that is not shown: the item, not the
+/// row, so it is found again when the tab is shown after rows moved.
+#[test]
+fn a_tab_that_is_not_shown_keeps_its_selection_on_the_same_item() {
+    let mut before = healthy(10_000);
+    let k = (5, 2002);
+    before
+        .counters
+        .push(position(50, 4, 7, k, "aeron:ipc", 1000));
+    let mut m = Monitor::new(BUILT);
+    m.set_page(10);
+    m.update(before.clone());
+    m.apply(Action::SelectTab(1));
+    m.apply(Action::Bottom);
+    // Away from Streams, while a stream that sorts above it appears.
+    m.apply(Action::SelectTab(0));
+    let mut after = before;
+    after.taken_ms += 1000;
+    after.counters.extend([
+        position(51, 1, 5, k, "aeron:ipc?term-length=65536", 4000),
+        position(53, 4, 3, (1, 1500), "aeron:ipc", 10),
+    ]);
+    m.update(after);
+    m.apply(Action::SelectTab(1));
+    let s = m.screen();
+    let at = s.selected.unwrap_or(usize::MAX);
+    assert_eq!(s.table.rows.get(at).map(|r| r[0].as_str()), Some("2002"));
 }
 
 #[test]

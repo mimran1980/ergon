@@ -38,6 +38,13 @@ spec:
           env:
             # The driver's aeron.dir as seen through the mount below.
             - {name: AERON_DIR, value: /aeron/driver}
+            # The schemas ConfigMap below: loaded when no --schema is given.
+            - {name: ERGON_SCHEMA_DIR, value: /schemas}
+            # For production detection by node name (ERGO_AERON_PROD_PATTERNS).
+            - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+            # On a production cluster, force safe mode for everyone, whatever
+            # their kubectl context is called: uncomment.
+            # - {name: ERGO_AERON_SAFE, value: "1"}
           # Burstable, never Guaranteed: it runs on the shared CPUs and takes
           # no exclusive CPU from a latency pod.
           resources:

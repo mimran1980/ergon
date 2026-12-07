@@ -155,6 +155,49 @@ fn a_nic_adds_its_interrupt_checks() -> R {
     Ok(())
 }
 
+/// The network checks run, a named interface adds its own, and under
+/// `--root` what only the running namespace can answer is said, never ok.
+#[test]
+fn the_network_checks_run_and_root_says_what_it_cannot_see() -> R {
+    let f = c9g_tuned("cli-net")?;
+    f.file("/sys/class/net/ens6/mtu", "1500\n")?;
+    f.file("/proc/net/snmp", "Udp: RcvbufErrors\nUdp: 0\n")?;
+    let o = run(f.root(), &["--nic", "ens6", "--all"])?;
+    let out = text(&o);
+    for id in ["T28", "T29", "T30", "T31", "T32"] {
+        assert!(
+            out.lines().any(|l| l.split_whitespace().nth(1) == Some(id)),
+            "{id} not run: {out}"
+        );
+    }
+    for id in ["T29", "T31"] {
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with(&format!("UNKNOWN {id} ")) && l.contains("--root")),
+            "{id}: {out}"
+        );
+    }
+    Ok(())
+}
+
+/// A tree may be a mounted node's or a captured one's: the reason given for
+/// not reading T29 and T31 holds for both, and T31 is unknown there for a
+/// NIC that is not ENA too, never ok.
+#[test]
+fn root_gives_a_reason_that_holds_for_a_captured_tree() -> R {
+    let f = common::azure("cli-net-captured")?;
+    let o = run(f.root(), &["--nic", "enP30832s1", "--all"])?;
+    let out = text(&o);
+    for id in ["T29", "T31"] {
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with(&format!("UNKNOWN {id} ")) && l.contains("captured")),
+            "{id}: {out}"
+        );
+    }
+    Ok(())
+}
+
 /// A bad argument is a usage error (exit 2), never a silent default.
 #[test]
 fn a_bad_argument_is_a_usage_error() -> R {

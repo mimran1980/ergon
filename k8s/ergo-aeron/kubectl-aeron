@@ -2,13 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # `kubectl aeron`: run ergo-aeron in the DaemonSet pod of a node. Copy onto PATH.
+# shellcheck disable=SC2013 # words, not lines: Kubernetes names hold no spaces
 set -uo pipefail
+# No pathname expansion: names from the cluster are words, never patterns.
+set -f
 
 ns=${ERGO_AERON_NAMESPACE:-ergo-aeron}
 
 usage() {
     cat >&2 <<'USAGE'
-usage: kubectl aeron nodes                       the ergo-aeron pod of each node
+usage: kubectl aeron                             pick a driver and open its terminal UI
+                                                 (with no terminal: overview)
+       kubectl aeron overview                    one line per driver of every node;
+                                                 exit status as health
+       kubectl aeron nodes                       the ergo-aeron pod of each node
        kubectl aeron health [NODE] [ARGS...]     driver health, of every node by default:
                                                  exit 0 OK or WARN, 1 ALARM (or kubectl
                                                  exec itself failed), 2 unreadable
@@ -16,25 +23,174 @@ usage: kubectl aeron nodes                       the ergo-aeron pod of each node
        kubectl aeron COMMAND NODE [ARGS...]      any ergo-aeron subcommand:
                                                  streams, counters, messages, ...
 ERGO_AERON_NAMESPACE (default ergo-aeron) names the DaemonSet's namespace.
-ERGO_AERON_TIMEOUT (default 600) bounds, in seconds, a run with no terminal.
+ERGO_AERON_TIMEOUT (default 600) bounds, in seconds, a run with no terminal;
+overview never gives a node more than 60 of them, nor one read more than 10.
+
+Production safe mode (no write, --embedded, --control or replay) is on when the
+context name, the node's name or the API server's host holds one of
+ERGO_AERON_PROD_PATTERNS (comma separated, any case, default "prod", empty:
+no name matching), when ERGO_AERON_SAFE=1, or when the context cannot be read.
+It prevents mistakes; it is not a security boundary.
 USAGE
     exit 2
 }
 
 limit=${ERGO_AERON_TIMEOUT:-600}
 # 0 would switch `timeout` off.
-[[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "kubectl aeron: ERGO_AERON_TIMEOUT must be whole seconds above 0, not '$limit'" >&2; exit 2; }
+# At most six digits: a longer number would wrap in the arithmetic below.
+[[ $limit =~ ^[1-9][0-9]{0,5}$ ]] || { echo "kubectl aeron: ERGO_AERON_TIMEOUT must be whole seconds from 1 to 999999, not '$limit'" >&2; exit 2; }
+
+# Production safe mode. `pin` names the context once and `kube` makes every
+# later call use it: switching context elsewhere changes nothing. `judge`
+# fills `safe_why` (the reasons that hold for every node) and `named` (a name
+# matched), and runs again at each refresh and before a driver is opened, so
+# that an address that changed under the same context name is seen.
+patterns=${ERGO_AERON_PROD_PATTERNS-prod}
+kube=(kubectl) safe_why=() named=0 quiet=0 context=unknown pinned=
+
+# The first production pattern $1 holds, ignoring case. A subshell, so that
+# `nocasematch` stays in it.
+prod_match() (
+    list=()
+    # A list may span lines.
+    IFS=, read -r -d '' -a list <<<"${patterns//$'\n'/,}"
+    shopt -s nocasematch
+    for p in ${list[@]+"${list[@]}"}; do
+        p=${p#"${p%%[![:space:]]*}"}
+        p=${p%"${p##*[![:space:]]}"}
+        if [ -n "$p" ] && [[ $1 == *"$p"* ]]; then
+            printf '%s' "$p"
+            exit 0
+        fi
+    done
+    exit 1
+)
+
+pin() {
+    local ctx
+    ctx=$(kubectl config current-context 2>/dev/null) || ctx=
+    [ -n "$ctx" ] || return 0
+    pinned=$ctx
+    context=${ctx//[[:cntrl:]]/?}
+    kube=(kubectl --context="$ctx")
+}
+
+# An empty pattern list turns name matching off and nothing else: an
+# unreadable context or address is safe mode whatever the list says.
+judge() {
+    local view used server host p
+    safe_why=() named=0
+    if [ -z "$pinned" ]; then
+        safe_why+=("the context cannot be read")
+    else
+        if p=$(prod_match "$pinned"); then
+            safe_why+=("context name matches \"$p\"")
+            named=1
+        fi
+        view=$("${kube[@]}" config view --minify -o 'jsonpath={.contexts[0].name}{"\t"}{.clusters[0].cluster.server}' 2>/dev/null) || view=
+        [[ $view == *$'\t'* ]] || view=$'\t'
+        used=${view%%$'\t'*}
+        # The host alone is matched, and it is never printed.
+        server=${view#*$'\t'}
+        host=${server#*://}
+        host=${host%%/*}
+        host=${host##*@}
+        [[ $host == *']' ]] || host=${host%:*}
+        if [ -z "$host" ]; then
+            safe_why+=("the context cannot be read: no API server")
+        elif [ "$used" != "$pinned" ]; then
+            safe_why+=("the context in use is not the one judged")
+        elif p=$(prod_match "$host"); then
+            safe_why+=("API server host matches \"$p\"")
+            named=1
+        fi
+    fi
+    case ${ERGO_AERON_SAFE:-} in
+    '' | 0) ;;
+    *) safe_why+=("ERGO_AERON_SAFE=1") ;;
+    esac
+}
+
+safe_for() { [ ${#safe_why[@]} -gt 0 ] || prod_match "$1" >/dev/null; }
+
+# Red, on descriptor $1: a terminal that takes colour.
+colour() { [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ] && [ -t "$1" ]; }
+
+# announce NODE...: say on stderr that safe mode is on, and why.
+announce() {
+    local node p line red=$named reasons=(${safe_why[@]+"${safe_why[@]}"})
+    for node; do
+        if p=$(prod_match "$node"); then
+            reasons+=("node $node matches \"$p\"")
+            red=1
+        fi
+    done
+    [ ${#reasons[@]} -gt 0 ] || return 0
+    line=$(printf '%s; ' "${reasons[@]}")
+    line="kubectl aeron: SAFE MODE (context $context): ${line%; }"
+    if [ "$red" = 1 ] && colour 2; then
+        printf '\033[31m%s\033[0m\n' "$line" >&2
+    else
+        printf '%s\n' "$line" >&2
+    fi
+}
+
+# The first argument safe mode refuses: it writes, or touches the live system.
+# `replay` is refused as a subcommand, not as the value of --tab (the tab that
+# lists recordings, which reads no client).
+forbidden() {
+    local arg prev=''
+    for arg; do
+        case $arg in
+        --write* | --embedded* | --control* | terminate)
+            printf '%s' "$arg"
+            return 0
+            ;;
+        replay)
+            if [ "$prev" != --tab ]; then
+                printf '%s' "$arg"
+                return 0
+            fi
+            ;;
+        esac
+        prev=$arg
+    done
+    return 1
+}
+
+# env_for NODE: fill `envs` with what ergo-aeron in the pod is to be told:
+# ERGO_AERON_PROD=why as well when it is production (a name matched, or the
+# context cannot be read), not when ERGO_AERON_SAFE=1 is the only reason.
+env_for() {
+    local r p prod=''
+    envs=()
+    [ -z "${ERGO_AERON_PROD_PATTERNS+set}" ] || envs+=("ERGO_AERON_PROD_PATTERNS=$ERGO_AERON_PROD_PATTERNS")
+    safe_for "$1" || return 0
+    envs+=(ERGO_AERON_SAFE=1)
+    for r in ${safe_why[@]+"${safe_why[@]}"}; do
+        [ "$r" = ERGO_AERON_SAFE=1 ] || prod+="$r; "
+    done
+    if p=$(prod_match "$1"); then prod+="node $1 matches \"$p\"; "; fi
+    [ -z "$prod" ] || envs+=("ERGO_AERON_PROD=${prod%; }")
+}
 
 # One line per pod: name,node,phase,deletionTimestamp.
 pods() {
-    kubectl -n "$ns" get pods -l app=ergo-aeron \
+    "${kube[@]}" -n "$ns" get pods -l app=ergo-aeron --request-timeout=30s \
         -o 'jsonpath={range .items[*]}{.metadata.name},{.spec.nodeName},{.status.phase},{.metadata.deletionTimestamp}{"\n"}{end}'
+}
+
+# The pods as listed for this refresh (`listing`), else listed now: a refresh
+# lists them once, not once per node.
+listing='' listing_set=0
+pod_list() {
+    if [ "$listing_set" = 1 ]; then printf '%s\n' "$listing"; else pods; fi
 }
 
 # The node's Running pod that is not terminating.
 pod_on() {
     local all pod
-    all=$(pods) || return 2
+    all=$(pod_list) || return 2
     pod=$(awk -F, -v node="$1" '$2 == node && $3 == "Running" && $4 == "" && !n++ { print $1 }' <<<"$all")
     [ -n "$pod" ] || { echo "kubectl aeron: no running ergo-aeron pod on node $1" >&2; return 2; }
     printf '%s\n' "$pod"
@@ -44,15 +200,25 @@ pod_on() {
 # stops it in the pod. Without one Kubernetes leaves it running there, holding
 # the stream's log file, so `timeout` bounds it.
 on() {
-    local node=$1 pod how
+    local node=$1 pod how bad envs=()
     shift
-    pod=$(pod_on "$node") || return 2
-    if [ -t 0 ] && [ -t 1 ]; then
-        how=(-it "$pod" -- env "TERM=${TERM:-xterm}")
-    else
-        how=("$pod" -- timeout "$limit")
+    [ "$quiet" = 1 ] || announce "$node"
+    if safe_for "$node" && bad=$(forbidden "$@"); then
+        echo "kubectl aeron: SAFE MODE refuses $bad" >&2
+        return 2
     fi
-    kubectl -n "$ns" exec -c ergo-aeron "${how[@]}" ergo-aeron --no-history "$@"
+    pod=$(pod_on "$node") || return 2
+    env_for "$node"
+    if [ -t 0 ] && [ -t 1 ]; then
+        how=(-it "$pod" -- env "TERM=${TERM:-xterm}" ${envs[@]+"${envs[@]}"})
+    else
+        # --foreground: the KILL goes to the command alone. Without it timeout
+        # kills its own group, itself too, and the dead command stays a zombie
+        # in the pod, whose PID 1 reaps nothing.
+        how=("$pod" -- timeout --foreground -k 5 "$limit")
+        [ ${#envs[@]} = 0 ] || how+=(env "${envs[@]}")
+    fi
+    "${kube[@]}" -n "$ns" exec -c ergo-aeron "${how[@]}" ergo-aeron --no-history "$@"
 }
 
 # `health` exits 0 or 1; anything else (a time limit's 124, a kill) is 2.
@@ -65,21 +231,277 @@ health_on() {
     return "$status"
 }
 
+# Runs in the pod, sent there with `declare -f`: every directory beside
+# AERON_DIR is a driver. Passive reads only, each ending after $1 seconds and
+# all of them after $2: this script keeps that deadline itself, since one
+# killed from outside leaves zombies (the pod's `sleep` reaps nothing). Prints
+# `DIR path` for each, then in the same order `ROW path health streams clients
+# errors loss behind why`, tab separated, `-` for nothing.
+in_pod() {
+    local each=$1 total=$2 base=${AERON_DIR:-} parent d name out status health why s streams behind clients errors loss
+    local end=$((SECONDS + $2)) odd
+    local dirs=()
+    export LC_ALL=C.UTF-8
+    set -o pipefail
+    shopt -s nullglob dotglob
+    base=${base%/}
+    [[ $base == /* ]] || { echo "AERON_DIR in the pod is not an absolute path"; return 2; }
+    parent=${base%/*}
+    if [ -z "$parent" ]; then
+        dirs=("$base")
+    else
+        [ -r "$parent" ] && [ -x "$parent" ] || { echo "cannot list $parent"; return 2; }
+        for d in "$parent"/*; do
+            if [ -d "$d" ] || [ -L "$d" ]; then dirs+=("$d"); fi
+        done
+    fi
+    # A name is someone else's text: only a plain one is read or printed as it is.
+    # `?` is no more plain than a newline: `odd` says it was not.
+    plain() {
+        local LC_ALL=C
+        odd=0
+        name=${1##*/}
+        [[ $name != *[!A-Za-z0-9._-]* ]] || odd=1
+        name=${name//[!A-Za-z0-9._-]/?}
+        name=${1%/*}/$name
+    }
+    for d in ${dirs[@]+"${dirs[@]}"}; do
+        plain "$d"
+        printf 'DIR\t%s\n' "$name"
+    done
+    ergo() {
+        local t=$((end - SECONDS))
+        [ "$t" -gt 0 ] || return 124
+        [ "$t" -lt "$each" ] || t=$each
+        timeout --foreground -k 2 "$t" ergo-aeron --no-history --aeron-dir "$d" --format json "$@"
+    }
+    for d in ${dirs[@]+"${dirs[@]}"}; do
+        plain "$d"
+        health='' why=''
+        if [ "$odd" = 1 ]; then
+            why="not read: its name has characters other than A-Z a-z 0-9 . _ -"
+        else
+            out=$(ergo health 2>&1)
+            status=$?
+            if [ "$status" -le 1 ] && [[ $out =~ \"verdict\":\"(OK|WARN|ALARM)\" ]]; then
+                health=${BASH_REMATCH[1]}
+            elif [ "$status" = 124 ]; then
+                why="no answer in $each seconds"
+                [ "$SECONDS" -lt "$end" ] || why="no answer in the node's $total seconds"
+            else
+                why=${out%%$'\n'*}
+                why=${why//[[:cntrl:]]/?}
+                why=${why:0:200}
+                why=${why:-"ergo-aeron health exit status $status"}
+            fi
+        fi
+        if [ -z "$health" ]; then
+            printf 'ROW\t%s\tUNREADABLE\t-\t-\t-\t-\t-\t%s\n' "$name" "$why"
+            continue
+        fi
+        streams='?' behind='?'
+        # One stream per line; the most any stream's slowest subscriber is behind.
+        if s=$(ergo streams 2>/dev/null | awk '
+            match($0, /"slowest_backlog":[0-9]+/) { v = substr($0, RSTART + 18, RLENGTH - 18) + 0; if (v > max) max = v }
+            END { printf "%d %.0f\n", NR, max }'); then
+            streams=${s% *} behind=${s#* }
+        fi
+        # One client heartbeat counter (type 11) per client.
+        clients=$(ergo counters --type 11 2>/dev/null | awk 'END { print NR }') || clients='?'
+        errors=$(ergo errors 2>/dev/null | awk 'END { print NR }') || errors='?'
+        loss=$(ergo loss 2>/dev/null | awk 'END { print NR }') || loss='?'
+        # An unreadable log or report reads as empty: `health` says so.
+        [[ $out != *"cannot read the error log"* ]] || errors='?'
+        [[ $out != *"cannot read the loss report"* ]] || loss='?'
+        printf 'ROW\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\n' "$d" "$health" "$streams" "$clients" "$errors" "$loss" "$behind"
+    done
+}
+
+# unreadable NODE DRIVER WHY: a row that opens nothing.
+unreadable() {
+    rows+=("$1"$'\t'"$2"$'\t'"UNREADABLE"$'\t-\t-\t-\t-\t-\t-')
+    notes+=("$1 $2: $3")
+    worst=2
+}
+
+# The rows of one node, from one exec into its pod.
+read_node() {
+    local node=$1 pod out status line tag name path health streams clients errors loss behind why
+    local fg=() dirs=() answered=0 other='' i node_limit=$((limit < 60 ? limit : 60)) bound=() envs=() set_env=()
+    pod=$(pod_on "$node" 2>/dev/null) || { unreadable "$node" - "no running ergo-aeron pod"; return; }
+    # shortcut: without a local `timeout` (stock macOS) a kubectl that hangs is
+    # not cut off here; the reads in the pod still are.
+    if command -v timeout >/dev/null; then
+        # --foreground is GNU's; BusyBox and old coreutils lack it.
+        if timeout --foreground 1 true 2>/dev/null; then fg=(--foreground); fi
+        bound=(timeout ${fg[@]+"${fg[@]}"} -k 5 "$((node_limit + 25))")
+    fi
+    env_for "$node"
+    [ ${#envs[@]} = 0 ] || set_env=(env "${envs[@]}")
+    out=$(${bound[@]+"${bound[@]}"} "${kube[@]}" -n "$ns" exec -c ergo-aeron "$pod" -- \
+        timeout -k 5 "$((node_limit + 15))" ${set_env[@]+"${set_env[@]}"} bash -c "$(declare -f in_pod); in_pod $((limit < 10 ? limit : 10)) $node_limit" </dev/null 2>&1)
+    status=$?
+    while IFS= read -r line; do
+        IFS=$'\t' read -r tag path health streams clients errors loss behind why <<<"$line"
+        case $tag in
+        DIR) dirs+=("$path") ;;
+        ROW)
+            answered=$((answered + 1))
+            name=${path##*/}
+            [ "$why" = - ] || notes+=("$node $name: $why")
+            [[ $path != *'?'* ]] || path=- # a cleaned name opens nothing
+            rows+=("$node"$'\t'"$name"$'\t'"$health"$'\t'"$streams"$'\t'"$clients"$'\t'"$errors"$'\t'"$loss"$'\t'"$behind"$'\t'"$path")
+            case $health in
+            UNREADABLE) worst=2 ;;
+            ALARM) [ "$worst" -ge 1 ] || worst=1 ;;
+            esac
+            ;;
+        ?*)
+            line=${line//$'\t'/ }
+            other=${other:-${line//[[:cntrl:]]/?}}
+            ;;
+        esac
+    done <<<"$out"
+    # A directory listed and never answered for, or an exec that failed.
+    for ((i = answered; i < ${#dirs[@]}; i++)); do
+        unreadable "$node" "${dirs[i]##*/}" "no answer: ${other:-time limit or kubectl exec cut off (status $status)}"
+    done
+    if [ "$answered" -ge "${#dirs[@]}" ]; then
+        if [ "$status" != 0 ]; then
+            unreadable "$node" - "${other:-kubectl exec failed with status $status}"
+        elif [ "${#dirs[@]}" = 0 ]; then
+            unreadable "$node" - "no driver directory beside AERON_DIR"
+        fi
+    fi
+}
+
+# Fill `rows` (the table's columns, then the driver's directory), `notes` and
+# `worst` (the exit status) from every node with a viewer pod.
+collect() {
+    local all pod node nodes
+    rows=() notes=() worst=0
+    judge
+    all=$(pods) || return 2
+    listing=$all listing_set=1
+    [ -n "$all" ] || { echo "kubectl aeron: no ergo-aeron pods in namespace $ns" >&2; return 2; }
+    for pod in $(awk -F, '$2 == "" && $4 == "" { print $1 }' <<<"$all"); do
+        unreadable - - "pod $pod is not scheduled"
+    done
+    nodes=$(awk -F, '$2 != "" && !seen[$2]++ { print $2 }' <<<"$all")
+    # shellcheck disable=SC2086 # one word per node
+    announce $nodes
+    for node in $nodes; do
+        read_node "$node"
+    done
+    # Only pods that are going and not scheduled leave nothing to read.
+    [ ${#rows[@]} -gt 0 ] || { echo "kubectl aeron: no ergo-aeron pod to read in namespace $ns" >&2; return 2; }
+}
+
+# render NUMBERED: the table of `rows`, then why any row is unreadable.
+render() {
+    local red=' ' i=0 row
+    if colour 1; then
+        for row in "${rows[@]}"; do
+            i=$((i + 1))
+            if [ "$named" = 1 ] || prod_match "${row%%$'\t'*}" >/dev/null; then red+="$i "; fi
+        done
+    fi
+    printf '%s\n' "${rows[@]}" | awk -F'\t' -v numbered="$1" -v red="$red" '
+        function bytes(b) {
+            if (b < 1024) return b " B"
+            if (b < 1048576) return int(b / 1024) " KB"
+            if (b < 1073741824) return int(b / 1048576) " MB"
+            return int(b / 1073741824) " GB"
+        }
+        BEGIN {
+            split("NODE DRIVER HEALTH STREAMS CLIENTS ERRORS LOSS BEHIND", head, " ")
+            for (i = 1; i <= 8; i++) { cell[0, i] = head[i]; width[i] = length(head[i]) }
+            width[1] = width[2] = 8
+        }
+        {
+            for (i = 1; i <= 8; i++) {
+                v = $i
+                if (i == 8 && v ~ /^[0-9]+$/) v = bytes(v + 0)
+                cell[NR, i] = v
+                if (length(v) > width[i]) width[i] = length(v)
+            }
+        }
+        END {
+            for (r = 0; r <= NR; r++) {
+                line = numbered ? sprintf("%-4s", r ? r : "#") : ""
+                for (i = 1; i <= 8; i++)
+                    line = line (i > 1 ? " " : "") sprintf("%" (i <= 3 ? "-" : "") width[i] "s", cell[r, i])
+                if (r && index(red, " " r " ")) line = "\033[31m" line "\033[0m"
+                print line
+            }
+        }'
+    [ ${#notes[@]} = 0 ] || printf 'kubectl aeron: %s\n' "${notes[@]}" >&2
+}
+
+overview() {
+    collect || exit 2
+    render 0
+    exit "$worst"
+}
+
+# The numbered table; a number opens that driver's terminal UI, and quitting it
+# reads the table again.
+pick() {
+    local choice node path n
+    while :; do
+        collect || exit 2
+        echo
+        render 1
+        n=${#rows[@]}
+        while :; do
+            printf '\npick a driver [1-%d], Enter opens, q quits\n' "$n"
+            read -r choice || return 0
+            case $choice in
+            q) return 0 ;;
+            '') break ;; # read the table again
+            *[!0-9]* | 0* | ???????*) echo "not a number from 1 to $n" ;;
+            *)
+                if [ "$choice" -gt "$n" ]; then
+                    echo "not a number from 1 to $n"
+                    continue
+                fi
+                IFS=$'\t' read -r node _ _ _ _ _ _ _ path <<<"${rows[choice - 1]}"
+                if [ "$path" = - ]; then
+                    echo "row $choice has no driver to open"
+                    continue
+                fi
+                judge # the address may have changed while the list was open
+                listing_set=0 # and the pod
+                on "$node" --aeron-dir "$path"
+                break
+                ;;
+            esac
+        done
+    done
+}
+
 cmd=${1:-}
 [ -n "$cmd" ] && shift
 case $cmd in
-nodes) kubectl -n "$ns" get pods -l app=ergo-aeron -o wide ;;
+-h | --help | help) usage ;;
+esac
+pin
+case $cmd in
+nodes) "${kube[@]}" -n "$ns" get pods -l app=ergo-aeron --request-timeout=30s -o wide ;;
 health)
     case ${1:-} in
     '' | -*) ;;
     *)
+        judge
         health_on "$@"
         exit
         ;;
     esac
     # Every node with a pod, in any state: one without a running viewer is
     # unreadable, not skipped. Worst status wins.
+    judge
     all=$(pods) || exit 2
+    listing=$all listing_set=1
     [ -n "$all" ] || { echo "kubectl aeron: no ergo-aeron pods in namespace $ns" >&2; exit 2; }
     worst=0
     unscheduled=$(awk -F, '$2 == "" && $4 == "" { print $1 }' <<<"$all")
@@ -87,7 +509,12 @@ health)
         echo "kubectl aeron: not scheduled: $unscheduled" >&2
         worst=2
     fi
-    for node in $(awk -F, '$2 != "" && !seen[$2]++ { print $2 }' <<<"$all"); do
+    nodes=$(awk -F, '$2 != "" && !seen[$2]++ { print $2 }' <<<"$all")
+    [ -n "$nodes" ] || [ -n "$unscheduled" ] || { echo "kubectl aeron: no ergo-aeron pod to read in namespace $ns" >&2; exit 2; }
+    # shellcheck disable=SC2086 # one word per node
+    announce $nodes
+    quiet=1
+    for node in $nodes; do
         echo "== $node"
         health_on "$node" "$@" </dev/null
         status=$?
@@ -95,9 +522,17 @@ health)
     done
     exit "$worst"
     ;;
-'' | -h | --help | help) usage ;;
+overview)
+    [ $# = 0 ] || usage
+    overview
+    ;;
+'')
+    # Without a terminal there is nothing to pick with, and stdin is not read.
+    if [ -t 0 ] && [ -t 1 ]; then pick; else overview; fi
+    ;;
 *)
     [ $# -ge 1 ] || usage
+    judge
     node=$1
     shift
     if [ "$cmd" = tui ]; then on "$node" "$@"; else on "$node" "$cmd" "$@"; fi

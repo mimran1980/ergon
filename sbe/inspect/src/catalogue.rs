@@ -115,12 +115,24 @@ impl CatalogueBuilder {
     ///
     /// [`CatalogueError::Schema`] or [`CatalogueError::Unsupported`].
     pub fn xml(mut self, name: &str, xml: &str) -> Result<Self, CatalogueError> {
+        self.add_xml(name, xml)?;
+        Ok(self)
+    }
+
+    /// [`Self::xml`] that keeps the builder when the schema does not load, so
+    /// the caller can skip it and go on with the schemas loaded so far, each
+    /// text parsed once.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogueError::Schema`] or [`CatalogueError::Unsupported`]; nothing
+    /// was added.
+    pub fn add_xml(&mut self, name: &str, xml: &str) -> Result<(), CatalogueError> {
         let ir = parse(SchemaSource::xml(xml)).map_err(|e| CatalogueError::Schema {
             name: name.to_string(),
             source: Box::new(e),
         })?;
-        self.push(name, &ir)?;
-        Ok(self)
+        self.push(name, &ir)
     }
 
     /// Finish loading.

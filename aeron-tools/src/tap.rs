@@ -24,11 +24,13 @@
 //! and offset against the position it expects. Every length in the files is
 //! checked before use.
 
+use std::collections::HashMap;
 use std::fs::File;
+#[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -61,14 +63,11 @@ const PAGE_MIN: i64 = 4 * 1024;
 const PAGE_MAX: i64 = 1024 * 1024 * 1024;
 /// A data frame header (`aeron_data_header_t`) and the frame alignment.
 const HEADER: usize = 32;
-const HEADER_BYTES: u64 = 32;
 const ALIGN: i64 = 32;
 const TYPE_PAD: u16 = 0;
 const TYPE_DATA: u16 = 1;
 const BEGIN: u8 = 0x80;
 const END: u8 = 0x40;
-/// The longest message reassembled; Aeron's own cap (`aeron_publication.c`).
-const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// Counter types (`aeron_counters.h`).
 const PUBLISHER_LIMIT: i32 = 1;
 pub(crate) const RECEIVER_POSITION: i32 = 5;
@@ -111,8 +110,13 @@ pub struct Batch {
     /// overwritten them before the tap read them. Embedded mode: bytes its
     /// driver never received and filled with padding.
     pub skipped: u64,
-    /// Fragmented messages lost because a skip cut their fragments.
+    /// Fragmented messages lost because a skip cut their fragments, or
+    /// because they were longer than [`crate::budget::MESSAGE`] or took the
+    /// room another's fragments needed.
     pub broken: u64,
+    /// Of [`Batch::broken`], the messages cut for being longer than
+    /// [`crate::budget::MESSAGE`] (not for a skip).
+    pub oversize: u64,
     /// Messages read but not handed on, because the reader thread's queue
     /// was full ([`Feed`]).
     pub dropped: u64,
@@ -217,9 +221,25 @@ pub struct Layout {
 pub(crate) struct Assembler {
     /// First fragment's position, where the next must start, the bytes so far.
     partial: Option<(i64, i64, Vec<u8>)>,
+    /// Messages cut for being longer than the budget since the last
+    /// [`Assembler::take_oversize`].
+    oversize: u64,
 }
 
 impl Assembler {
+    /// The count of messages cut for their length, which starts again.
+    pub(crate) fn take_oversize(&mut self) -> u64 {
+        std::mem::take(&mut self.oversize)
+    }
+
+    /// Bytes the message being reassembled takes (its buffer, not only what
+    /// is in it: a growing buffer holds up to twice its length).
+    pub(crate) fn held(&self) -> usize {
+        self.partial
+            .as_ref()
+            .map_or(0, |(_, _, bytes)| bytes.capacity())
+    }
+
     /// Drop a message being reassembled, counting it in `broken`.
     pub(crate) fn cut(&mut self, broken: &mut u64) {
         if self.partial.take().is_some() {
@@ -247,16 +267,105 @@ impl Assembler {
         }
         // A middle or last fragment with no first one: its start was skipped.
         let (first, expected, mut bytes) = self.partial.take()?;
-        if at != expected || bytes.len() + payload.len() > MAX_MESSAGE {
+        if at != expected {
             *broken += 1;
+            return None;
+        }
+        if bytes.len() + payload.len() > crate::budget::MESSAGE {
+            *broken += 1;
+            self.oversize += 1;
             return None;
         }
         bytes.extend_from_slice(&payload);
         if flags & END != 0 {
+            // What goes on to the queue and the list takes only its length.
+            bytes.shrink_to_fit();
             return Some((first, bytes));
         }
         self.partial = Some((first, next, bytes));
         None
+    }
+}
+
+/// The [`Assembler`]s of the sessions of one stream, which together hold at
+/// most [`crate::budget::ASSEMBLY`] bytes: a fragment that would take them
+/// past it cuts the message that has waited longest (a session that stopped
+/// mid-message must not keep the room from the ones still sending). A
+/// session with nothing half-done has no entry.
+#[derive(Debug, Default)]
+pub(crate) struct Assemblers {
+    /// Each session's half-done message, and the turn it was last added to.
+    by_session: HashMap<i32, (Assembler, u64)>,
+    held: usize,
+    turn: u64,
+    /// Messages cut for being longer than the budget since the last
+    /// [`Assemblers::take_oversize`].
+    oversize: u64,
+}
+
+impl Assemblers {
+    /// The count of messages cut for their length, which starts again.
+    pub(crate) fn take_oversize(&mut self) -> u64 {
+        std::mem::take(&mut self.oversize)
+    }
+
+    /// Bytes of the messages being reassembled, in all sessions.
+    #[cfg(test)]
+    pub(crate) const fn held(&self) -> usize {
+        self.held
+    }
+
+    /// Sessions with a message half-done.
+    #[cfg(test)]
+    pub(crate) fn sessions(&self) -> usize {
+        self.by_session.len()
+    }
+
+    /// [`Assembler::push`] for `session`.
+    pub(crate) fn push(
+        &mut self,
+        session: i32,
+        place: (i64, i64),
+        flags: u8,
+        payload: Vec<u8>,
+        broken: &mut u64,
+    ) -> Option<(i64, Vec<u8>)> {
+        self.turn += 1;
+        let (assembler, last) = self.by_session.entry(session).or_default();
+        let before = assembler.held();
+        let whole = assembler.push(place, flags, payload, broken);
+        self.oversize += assembler.take_oversize();
+        let after = assembler.held();
+        *last = self.turn;
+        self.held = self.held - before + after;
+        if after == 0 {
+            self.by_session.remove(&session);
+        }
+        while self.held > crate::budget::ASSEMBLY {
+            // The longest waiting; the one just added is the last to go.
+            let Some(oldest) = self
+                .by_session
+                .iter()
+                .min_by_key(|(_, (_, turn))| *turn)
+                .map(|(s, _)| *s)
+            else {
+                break;
+            };
+            if let Some((mut a, _)) = self.by_session.remove(&oldest) {
+                self.held -= a.held();
+                a.cut(broken);
+            }
+        }
+        whole
+    }
+
+    /// Cut every message half-done, counting each in `broken`.
+    pub(crate) fn cut(&mut self, broken: &mut u64) {
+        for (assembler, _) in self.by_session.values_mut() {
+            assembler.cut(broken);
+        }
+        self.by_session.clear();
+        self.held = 0;
     }
 }
 
@@ -277,6 +386,8 @@ const KEY_CHANNEL_LENGTH: usize = 32;
 const KEY_CHANNEL: usize = 36;
 /// Bytes a join scan reads at most, looking for a stream's first frame.
 const JOIN_SCAN: i64 = 16 << 20;
+/// Bytes of it held at a time ([`crate::budget::POLL`]).
+const SCAN_CHUNK: usize = crate::budget::POLL;
 
 /// A frame read from the log.
 enum Frame {
@@ -288,8 +399,29 @@ enum Frame {
     Bad,
     /// A padding frame of this aligned length.
     Pad(i64),
-    /// A data frame: aligned length, flags, payload.
-    Data(i64, u8, Vec<u8>),
+    /// A data frame: aligned length, flags, payload, and where its header
+    /// was copied from ([`Piece`] index, offset in it).
+    Data(i64, u8, Vec<u8>, (usize, usize)),
+}
+
+/// A data frame a poll has copied out: its position, the position after it,
+/// flags, payload, and the piece and offset it was taken from.
+type Taken = (i64, i64, u8, Vec<u8>, (usize, usize));
+/// Bytes one read of a term takes at most.
+const CHUNK: usize = 64 << 10;
+/// Bytes the first read of a poll takes at least: one page, so a poll with
+/// nothing new costs one small read.
+const CHUNK_MIN: usize = 4 << 10;
+
+/// A stretch of a term copied out of the log by one read, from which the
+/// frames in it are parsed; the headers parsed are read again after the poll
+/// to see that none changed under the copy.
+#[derive(Debug)]
+struct Piece {
+    file_at: u64,
+    bytes: Vec<u8>,
+    /// Offsets in `bytes` of the headers of the data frames taken from it.
+    headers: Vec<usize>,
 }
 
 /// A passive reader of one stream's log file.
@@ -297,8 +429,8 @@ enum Frame {
 pub struct Tap {
     label: String,
     log_path: PathBuf,
-    log: File,
-    cnc: File,
+    log: Held,
+    cnc: Held,
     kind: Kind,
     layout: Layout,
     bits: u32,
@@ -318,6 +450,10 @@ pub struct Tap {
     cnc_path: PathBuf,
     start_ms: i64,
     checked: Instant,
+    /// What this poll has copied out of the log.
+    pieces: Vec<Piece>,
+    /// The head as this poll read it: how far ahead of a frame to copy.
+    head_now: i64,
 }
 
 pub(crate) fn le_i32(b: &[u8], at: usize) -> i32 {
@@ -336,9 +472,202 @@ pub(crate) fn le_i64(b: &[u8], at: usize) -> i64 {
     i64::from_le_bytes(a)
 }
 
-pub(crate) fn read_at(file: &mut File, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+/// Fill `buf` from `file` at `at`: one `pread`, which moves no file offset.
+#[cfg(unix)]
+pub(crate) fn read_at(file: &File, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, at)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_at(mut file: &File, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(at))?;
     file.read_exact(buf)
+}
+
+/// How many times a call that a signal interrupts is made: a signal storm
+/// must not hold the reader in one call for ever.
+#[cfg(unix)]
+const INTR_ATTEMPTS: u32 = 100;
+
+/// Make `call` again while a signal interrupts it, at most
+/// [`INTR_ATTEMPTS`] times in all; then the interruption is the answer.
+#[cfg(unix)]
+pub(crate) fn retry_bounded<T>(
+    mut call: impl FnMut() -> rustix::io::Result<T>,
+) -> rustix::io::Result<T> {
+    let mut left = INTR_ATTEMPTS;
+    loop {
+        left -= 1;
+        match call() {
+            Err(rustix::io::Errno::INTR) if left > 0 => {}
+            done => return done,
+        }
+    }
+}
+
+/// Open `path` read-only without following a symbolic link and without
+/// waiting for a FIFO's writer.
+///
+/// An open that a signal interrupts is made again, as std's is, up to
+/// [`INTR_ATTEMPTS`] times.
+///
+/// # Errors
+///
+/// What the open said, as an errno.
+#[cfg(unix)]
+pub(crate) fn open_nofollow(path: &Path) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    open_nofollow_with(path, raw_open)
+}
+
+/// [`open_nofollow`] over `raw`, the open itself: a test makes it fail.
+#[cfg(unix)]
+fn open_nofollow_with(
+    path: &Path,
+    mut raw: impl FnMut(&Path, rustix::fs::OFlags) -> rustix::io::Result<std::os::fd::OwnedFd>,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::OFlags;
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    retry_bounded(|| raw(path, flags))
+}
+
+#[cfg(unix)]
+fn raw_open(path: &Path, flags: rustix::fs::OFlags) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    #[cfg(feature = "test-seams")]
+    if interrupted_by_the_test(path) {
+        return Err(rustix::io::Errno::INTR);
+    }
+    rustix::fs::open(path, flags, rustix::fs::Mode::empty())
+}
+
+/// Test seam (feature `test-seams`): every other open of a file whose name
+/// ends with the text in `ERGO_AERON_TEST_OPEN_INTR` is interrupted, as a
+/// signal that lands while the open sleeps in the kernel does.
+#[cfg(all(unix, feature = "test-seams"))]
+fn interrupted_by_the_test(path: &Path) -> bool {
+    static OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Ok(ends) = std::env::var("ERGO_AERON_TEST_OPEN_INTR") else {
+        return false;
+    };
+    path.to_string_lossy().ends_with(&ends)
+        && OPENS.fetch_add(1, Ordering::Relaxed).is_multiple_of(2)
+}
+
+/// Open the driver's file at `path` for reading, never through a symbolic
+/// link, never waiting for a FIFO's writer, and only if it is a regular file.
+///
+/// # Errors
+///
+/// The reason, as an I/O error: a link, a file that is not a regular one, or
+/// whatever the open said.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        match open_nofollow(path) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::LOOP) => {
+                return Err(std::io::Error::other(
+                    "a symbolic link (refused: a driver's files are read where they are)",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// What a file is, so one reopened by its path is known to be the same one.
+#[cfg(unix)]
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (m.dev(), m.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    (0, m.len())
+}
+
+/// A driver's file, open only while it is read.
+///
+/// [`Held::close`] it before any write that can block: a file the driver has
+/// deleted keeps its shared memory until the last reader closes it.
+#[derive(Debug)]
+pub(crate) struct Held {
+    path: PathBuf,
+    id: (u64, u64),
+    file: Option<File>,
+    /// Times the file was opened again after being closed.
+    reopened: u64,
+    /// Reads made through [`Held::read`]: one system call each.
+    reads: u64,
+}
+
+impl Held {
+    pub(crate) fn new(path: &Path, file: File) -> std::io::Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            id: file_id(&file.metadata()?),
+            file: Some(file),
+            reopened: 0,
+            reads: 0,
+        })
+    }
+
+    /// How many reads were made through [`Held::read`].
+    pub(crate) const fn reads(&self) -> u64 {
+        self.reads
+    }
+
+    /// How many times the file was opened again after being closed.
+    pub(crate) const fn reopened(&self) -> u64 {
+        self.reopened
+    }
+
+    /// The file, opened again if it was closed.
+    ///
+    /// `NotFound` when it has been deleted, or another file has its name.
+    pub(crate) fn get(&mut self) -> std::io::Result<&mut File> {
+        let file = if let Some(file) = self.file.take() {
+            file
+        } else {
+            let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+            // Opened without following a link or waiting on a FIFO.
+            let file = open_regular(&self.path)?;
+            if file_id(&file.metadata()?) != self.id {
+                return Err(gone());
+            }
+            self.reopened += 1;
+            file
+        };
+        Ok(self.file.insert(file))
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.file = None;
+    }
+
+    /// `len` bytes at `at`: [`TapError::Gone`] when the file has gone.
+    pub(crate) fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<(), TapError> {
+        self.reads += 1;
+        self.get()
+            .and_then(|file| read_at(file, at, buf))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    TapError::Gone
+                } else {
+                    TapError::File {
+                        path: self.path.display().to_string(),
+                        reason: e.to_string(),
+                    }
+                }
+            })
+    }
 }
 
 const fn power_of_two_in(v: i64, min: i64, max: i64) -> bool {
@@ -370,8 +699,8 @@ impl Tap {
             path: path.display().to_string(),
             reason,
         };
-        let mut log = File::open(&log_path).map_err(|e| file_error(&log_path, e.to_string()))?;
-        let layout = read_layout(&mut log).map_err(|r| file_error(&log_path, r))?;
+        let log = open_regular(&log_path).map_err(|e| file_error(&log_path, e.to_string()))?;
+        let layout = read_layout(&log).map_err(|r| file_error(&log_path, r))?;
         if layout.correlation_id != key.registration_id {
             return Err(file_error(
                 &log_path,
@@ -381,8 +710,11 @@ impl Tap {
                 ),
             ));
         }
+        let log = Held::new(&log_path, log).map_err(|e| file_error(&log_path, e.to_string()))?;
         let cnc_path = dir.join("cnc.dat");
-        let cnc = File::open(&cnc_path).map_err(|e| file_error(&cnc_path, e.to_string()))?;
+        let cnc = open_regular(&cnc_path)
+            .and_then(|f| Held::new(&cnc_path, f))
+            .map_err(|e| file_error(&cnc_path, e.to_string()))?;
         let d = &snapshot.driver;
         let len = |v: i32| u64::try_from(v).unwrap_or(0);
         let records_at = CNC_HEADER + len(d.to_driver_buffer) + len(d.to_clients_buffer);
@@ -423,6 +755,8 @@ impl Tap {
             cnc_path,
             start_ms: d.start_ms,
             checked: Instant::now(),
+            pieces: Vec::new(),
+            head_now: 0,
         };
         if kind == Kind::Ipc {
             tap.subscribers = tap.ipc_subscribers()?;
@@ -454,21 +788,32 @@ impl Tap {
         let count = from >> self.bits;
         let offset = from & (term - 1);
         let file_at = u64::try_from((count % PARTITIONS) * term + offset).unwrap_or(0);
-        let mut chunk = vec![0_u8; usize::try_from(end - from).unwrap_or(0)];
-        read_at(&mut self.log, file_at, &mut chunk).map_err(|e| TapError::File {
-            path: self.log_path.display().to_string(),
-            reason: e.to_string(),
-        })?;
         #[allow(clippy::cast_possible_truncation)]
         let term_id = self.layout.initial_term_id.wrapping_add(count as i32);
         let step = usize::try_from(ALIGN).unwrap_or(32);
-        let found = (0..chunk.len()).step_by(step).find(|&i| {
-            let o = offset + i64::try_from(i).unwrap_or(0);
-            le_i32(&chunk, i) > 0
-                && i64::from(le_i32(&chunk, i + 8)) == o
-                && le_i32(&chunk, i + 20) == term_id
-        });
-        Ok(found.map_or(head, |i| from + i64::try_from(i).unwrap_or(0)))
+        let total = usize::try_from(end - from).unwrap_or(0);
+        // One chunk of the scan at a time (a header may begin in the last
+        // aligned place of a chunk, so each read goes on past it), so that
+        // the scan never holds more than a poll's worth.
+        let mut chunk = vec![0_u8; SCAN_CHUNK + HEADER];
+        let mut at = 0;
+        while at < total {
+            let n = (total - at).min(SCAN_CHUNK);
+            let buf = &mut chunk[..n + HEADER];
+            self.log
+                .read(file_at + u64::try_from(at).unwrap_or(0), buf)?;
+            let found = (0..n).step_by(step).find(|&i| {
+                let o = offset + i64::try_from(at + i).unwrap_or(0);
+                le_i32(buf, i) > 0
+                    && i64::from(le_i32(buf, i + 8)) == o
+                    && le_i32(buf, i + 20) == term_id
+            });
+            if let Some(i) = found {
+                return Ok(from + i64::try_from(at + i).unwrap_or(0));
+            }
+            at += n;
+        }
+        Ok(head)
     }
 
     /// The live subscriber position counters of this IPC stream, read from
@@ -478,7 +823,7 @@ impl Tap {
         let mut record = vec![0_u8; usize::try_from(RECORD).unwrap_or(512)];
         for id in 0..self.slots {
             let at = self.records_at + u64::try_from(id).unwrap_or(0) * RECORD;
-            read_at(&mut self.cnc, at, &mut record).map_err(|e| self.cnc_error(&e))?;
+            self.cnc.read(at, &mut record)?;
             match le_i32(&record, 0) {
                 0 => break,
                 ALLOCATED => {}
@@ -510,8 +855,8 @@ impl Tap {
         }
         self.checked = Instant::now();
         let mut start = [0_u8; 8];
-        let same = File::open(&self.cnc_path)
-            .and_then(|mut f| read_at(&mut f, CNC_START_TIMESTAMP, &mut start))
+        let same = open_regular(&self.cnc_path)
+            .and_then(|f| read_at(&f, CNC_START_TIMESTAMP, &mut start))
             .is_ok_and(|()| i64::from_le_bytes(start) == self.start_ms);
         if !same {
             return Err(TapError::Gone);
@@ -522,10 +867,23 @@ impl Tap {
         Ok(())
     }
 
+    /// How many reads of the log and `cnc.dat` this tap has made, each one
+    /// system call: what a poll costs the machine, for tests and diagnostics.
+    #[must_use]
+    pub const fn file_reads(&self) -> u64 {
+        self.log.reads() + self.cnc.reads()
+    }
+
     /// What is tapped: stream, session, channel, publication or image.
     #[must_use]
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// The stream id and session id tapped.
+    #[must_use]
+    pub const fn ids(&self) -> (i32, i32) {
+        (self.stream_id, self.session_id)
     }
 
     /// The log file read.
@@ -561,11 +919,14 @@ impl Tap {
         self.counter(self.head)
     }
 
-    fn cnc_error(&self, e: &std::io::Error) -> TapError {
-        TapError::File {
-            path: "cnc.dat".into(),
-            reason: format!("{e} (tapping {})", self.label),
-        }
+    /// Close the driver's files until the next read.
+    ///
+    /// Call it before writing out what a poll returned: a write can block for
+    /// as long as its reader likes, and a log the driver has meanwhile
+    /// deleted keeps its shared memory while this holds it open.
+    pub fn release(&mut self) {
+        self.log.close();
+        self.cnc.close();
     }
 
     /// A counter's value, after checking its record still names it.
@@ -576,8 +937,7 @@ impl Tap {
         }
         let id = u64::try_from(id).unwrap_or(0);
         let mut record = [0_u8; 24];
-        read_at(&mut self.cnc, self.records_at + id * RECORD, &mut record)
-            .map_err(|e| self.cnc_error(&e))?;
+        self.cnc.read(self.records_at + id * RECORD, &mut record)?;
         // state, type id, free-for-reuse deadline, then the key, whose first
         // 8 bytes are the registration id for stream position counters.
         if le_i32(&record, 0) != ALLOCATED
@@ -587,8 +947,7 @@ impl Tap {
             return Err(TapError::Gone);
         }
         let mut value = [0_u8; 8];
-        read_at(&mut self.cnc, self.values_at + id * VALUE, &mut value)
-            .map_err(|e| self.cnc_error(&e))?;
+        self.cnc.read(self.values_at + id * VALUE, &mut value)?;
         let value = i64::from_le_bytes(value);
         if value < 0 {
             return Err(TapError::File {
@@ -666,13 +1025,9 @@ impl Tap {
         let offset = at & (term - 1);
         let partition = count % PARTITIONS;
         let file_at = u64::try_from(partition * term + offset).unwrap_or(0);
-        let path = self.log_path.display().to_string();
-        let io = |e: &std::io::Error| TapError::File {
-            path: path.clone(),
-            reason: e.to_string(),
-        };
+        let (piece, rel) = self.piece(at, file_at, HEADER, term - offset)?;
         let mut header = [0_u8; HEADER];
-        read_at(&mut self.log, file_at, &mut header).map_err(|e| io(&e))?;
+        header.copy_from_slice(&self.pieces[piece].bytes[rel..rel + HEADER]);
         let length = le_i32(&header, 0);
         if length == 0 {
             return Ok(Frame::Empty);
@@ -702,16 +1057,74 @@ impl Tap {
         if length > self.layout.mtu {
             return Ok(Frame::Bad);
         }
-        let mut payload = vec![0; usize::try_from(length).unwrap_or(HEADER) - HEADER];
-        read_at(&mut self.log, file_at + HEADER_BYTES, &mut payload).map_err(|e| io(&e))?;
-        // The header again: a frame cleaned or overwritten while its body was
-        // read no longer has it.
-        let mut again = [0_u8; HEADER];
-        read_at(&mut self.log, file_at, &mut again).map_err(|e| io(&e))?;
-        if again != header {
-            return Ok(Frame::Bad);
+        let size = usize::try_from(length).unwrap_or(HEADER);
+        // The frame's whole length, in the piece (read again when it ran past
+        // the end of the one the header came from).
+        let (piece, rel) = self.piece(at, file_at, size, term - offset)?;
+        let held = &mut self.pieces[piece];
+        let payload = held.bytes[rel + HEADER..rel + size].to_vec();
+        held.headers.push(rel);
+        Ok(Frame::Data(aligned, header[5], payload, (piece, rel)))
+    }
+
+    /// The piece that holds `need` bytes of the log at `file_at` (the term's
+    /// room is `room` from there), copied with one read when no piece of this
+    /// poll holds them; and where in it they start. The copy reaches as far
+    /// ahead as the head says there is data, at least [`CHUNK_MIN`] and at
+    /// most [`CHUNK`], never past the end of the term.
+    fn piece(
+        &mut self,
+        at: i64,
+        file_at: u64,
+        need: usize,
+        room: i64,
+    ) -> Result<(usize, usize), TapError> {
+        let end = file_at + u64::try_from(need).unwrap_or(0);
+        if let Some((i, p)) = self.pieces.iter().enumerate().next_back()
+            && p.file_at <= file_at
+            && end <= p.file_at + u64::try_from(p.bytes.len()).unwrap_or(0)
+        {
+            return Ok((i, usize::try_from(file_at - p.file_at).unwrap_or(0)));
         }
-        Ok(Frame::Data(aligned, header[5], payload))
+        let ahead = usize::try_from(self.head_now.saturating_sub(at))
+            .unwrap_or(0)
+            .clamp(CHUNK_MIN, CHUNK);
+        let len = ahead
+            .max(need)
+            .min(usize::try_from(room).unwrap_or(need).max(need));
+        let mut bytes = vec![0; len];
+        self.log.read(file_at, &mut bytes)?;
+        self.pieces.push(Piece {
+            file_at,
+            bytes,
+            headers: Vec::new(),
+        });
+        Ok((self.pieces.len() - 1, 0))
+    }
+
+    /// Read again each piece that a data frame was taken from, and find the
+    /// first of `frames` whose header has changed since it was copied: a frame
+    /// cleaned or overwritten while the poll read.
+    fn changed(&mut self, frames: &[Taken]) -> Result<Option<usize>, TapError> {
+        let mut changed: Vec<(usize, usize)> = Vec::new();
+        let mut again = Vec::new();
+        for (i, p) in self.pieces.iter().enumerate() {
+            let (Some(&first), Some(&last)) = (p.headers.iter().min(), p.headers.iter().max())
+            else {
+                continue;
+            };
+            // The span of the headers, not the whole piece.
+            again.resize(last + HEADER - first, 0);
+            self.log
+                .read(p.file_at + u64::try_from(first).unwrap_or(0), &mut again)?;
+            changed.extend(
+                p.headers
+                    .iter()
+                    .filter(|&&h| again[h - first..h - first + HEADER] != p.bytes[h..h + HEADER])
+                    .map(|&h| (i, h)),
+            );
+        }
+        Ok(frames.iter().position(|f| changed.contains(&f.4)))
     }
 
     /// Read what has arrived since the last poll, up to about `max_bytes`
@@ -733,7 +1146,9 @@ impl Tap {
         }
         let budget = i64::try_from(max_bytes).unwrap_or(i64::MAX);
         let start = self.position;
-        let mut frames: Vec<(i64, i64, u8, Vec<u8>)> = Vec::new();
+        self.pieces.clear();
+        self.head_now = head;
+        let mut frames: Vec<Taken> = Vec::new();
         while self.position.saturating_sub(start) < budget {
             match self.frame(self.position)? {
                 Frame::Pending => break,
@@ -761,11 +1176,20 @@ impl Tap {
                     break;
                 }
                 Frame::Pad(aligned) => self.position = self.position.saturating_add(aligned),
-                Frame::Data(aligned, flags, payload) => {
+                Frame::Data(aligned, flags, payload, from) => {
                     let next = self.position.saturating_add(aligned);
-                    frames.push((self.position, next, flags, payload));
+                    frames.push((self.position, next, flags, payload, from));
                     self.position = next;
                 }
+            }
+        }
+        // A frame whose header changed while the poll copied it was cleaned
+        // or overwritten: it and what follows it are not trusted.
+        if let Some(bad) = self.changed(&frames)? {
+            self.position = frames[bad].0;
+            frames.truncate(bad);
+            if head > self.position {
+                self.jump(head, &mut batch);
             }
         }
         if !frames.is_empty() {
@@ -774,7 +1198,7 @@ impl Tap {
         // Frames the driver may have cleaned while they were copied are not
         // trusted: the floor read after the copy decides.
         let (_, floor_after) = self.bounds()?;
-        for (at, next, flags, payload) in frames {
+        for (at, next, flags, payload, _) in frames {
             if at < floor_after {
                 batch.skipped = batch
                     .skipped
@@ -794,6 +1218,7 @@ impl Tap {
                 });
             }
         }
+        batch.oversize += self.assembler.take_oversize();
         Ok(batch)
     }
 }
@@ -903,14 +1328,14 @@ fn find(
 }
 
 /// Read and check the log metadata (as `aeron_raw_log_map_existing` does).
-pub(crate) fn read_layout(log: &mut File) -> Result<Layout, String> {
+pub(crate) fn read_layout(log: &File) -> Result<Layout, String> {
     read_layout_meta(log).map(|(layout, _)| layout)
 }
 
 /// [`read_layout`], and the metadata bytes it checked, so a caller that
 /// needs more fields reads the file once and never sees bytes the checks did
 /// not.
-pub(crate) fn read_layout_meta(log: &mut File) -> Result<(Layout, [u8; META_READ]), String> {
+pub(crate) fn read_layout_meta(log: &File) -> Result<(Layout, [u8; META_READ]), String> {
     let length = log.metadata().map_err(|e| e.to_string())?.len();
     let min = u64::try_from(PARTITIONS * TERM_MIN).unwrap_or(u64::MAX) + META_LENGTH;
     if length < min {
@@ -960,7 +1385,55 @@ pub(crate) fn read_layout_meta(log: &mut File) -> Result<(Layout, [u8; META_READ
     Ok((layout, meta))
 }
 
-/// A tap read every millisecond on a thread of its own, into a bounded queue.
+/// Reader threads that were told to stop and may still be running: a replay
+/// or a listing that was still connecting finishes its connect (and ends
+/// without using the session) before it sees the stop.
+///
+/// A front end that detaches a client keeps these until [`Closing::done`],
+/// and says the client is closing until then, instead of waiting for the
+/// threads on the screen's own thread.
+#[derive(Debug, Default)]
+pub struct Closing {
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Closing {
+    /// The threads of readers just told to stop.
+    pub(crate) const fn new(threads: Vec<JoinHandle<()>>) -> Self {
+        Self { threads }
+    }
+
+    /// Whether every thread has ended; those that have are joined.
+    pub fn done(&mut self) -> bool {
+        let (ended, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.threads)
+            .into_iter()
+            .partition(JoinHandle::is_finished);
+        for thread in ended {
+            let _ = thread.join();
+        }
+        self.threads = running;
+        self.threads.is_empty()
+    }
+
+    /// Add the threads of `other`.
+    pub fn absorb(&mut self, mut other: Self) {
+        self.threads.append(&mut other.threads);
+    }
+}
+
+impl Drop for Closing {
+    /// Waits for the threads, at most 2 seconds: a process that quits
+    /// with a reader still running would leave its session open.
+    fn drop(&mut self) {
+        let until = Instant::now() + REPLAY_JOIN;
+        while !self.done() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A tap read every millisecond on a thread of its own, into a queue bounded
+/// in batches and in bytes.
 ///
 /// A front end that draws slowly loses messages (counted in
 /// [`Batch::dropped`]), never the publisher; a replay's feed
@@ -976,6 +1449,22 @@ pub struct Feed {
     thread: Option<JoinHandle<()>>,
     /// Batches one [`Feed::drain`] takes at most.
     most: usize,
+    /// What the queued batches weigh ([`weight`]).
+    queued: Arc<AtomicUsize>,
+    /// How long dropping the feed waits for its thread, or for ever.
+    join_within: Option<Duration>,
+}
+
+/// How long dropping a replay's feed waits for its reader thread.
+const REPLAY_JOIN: Duration = Duration::from_secs(2);
+
+/// Bytes the queue holds at most, but for the first batch ([`crate::budget`]).
+const QUEUE_BYTES: usize = crate::budget::QUEUE;
+
+/// What a batch costs queued: its messages' bytes, and a little each.
+fn weight(item: &Result<Batch, TapError>) -> usize {
+    item.as_ref()
+        .map_or(0, |b| b.messages.iter().map(|m| m.bytes.len() + 64).sum())
 }
 
 /// Sets its flag when the thread that holds it is unwinding from a panic.
@@ -994,16 +1483,24 @@ const QUEUE: usize = 64;
 /// Batches one drain of a waiting feed takes: about 4 MiB of stream.
 const WAITING_DRAIN: usize = 4;
 /// Stream bytes one poll reads at most.
-const POLL_BYTES: usize = 1 << 20;
+const POLL_BYTES: usize = crate::budget::POLL;
+/// The longest a reader thread rests after a poll that found data.
+const REST_MAX: Duration = Duration::from_millis(100);
 
 /// What the reader thread does when the front end's queue is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Full {
     /// Count the batch as dropped: a live stream does not wait.
     Drop,
-    /// Wait for room: a replay's publisher is the tool's own.
-    Wait,
+    /// Wait for room, for at most this long: a replay's publisher is the
+    /// tool's own, but a front end that takes nothing for that long has
+    /// stalled, and the replay it holds on the archive ends.
+    Wait(Duration),
 }
+
+/// How long a replay's reader waits for a front end that takes nothing
+/// before it gives the replay up.
+const REPLAY_STALL: Duration = Duration::from_secs(30);
 
 /// Queue `item`; with [`Full::Wait`], wait for room until the feed is dropped
 /// (which sets `stopped`, so a wait never blocks the drop).
@@ -1012,11 +1509,25 @@ fn send(
     mut item: Result<Batch, TapError>,
     full: Full,
     stopped: &AtomicBool,
+    queued: &AtomicUsize,
 ) -> Result<(), TrySendError<Result<Batch, TapError>>> {
+    let size = weight(&item);
+    let started = Instant::now();
     loop {
-        match tx.try_send(item) {
+        let held = queued.load(Ordering::Relaxed);
+        let sent = if held > 0 && held.saturating_add(size) > QUEUE_BYTES {
+            Err(TrySendError::Full(item))
+        } else {
+            // Counted before the send, so a drain never takes more than is there.
+            queued.fetch_add(size, Ordering::Relaxed);
+            tx.try_send(item).inspect_err(|_| {
+                queued.fetch_sub(size, Ordering::Relaxed);
+            })
+        };
+        match sent {
             Err(TrySendError::Full(again))
-                if full == Full::Wait && !stopped.load(Ordering::Relaxed) =>
+                if matches!(full, Full::Wait(limit) if started.elapsed() < limit)
+                    && !stopped.load(Ordering::Relaxed) =>
             {
                 item = again;
                 std::thread::sleep(Duration::from_millis(1));
@@ -1049,19 +1560,29 @@ impl Feed {
         #[cfg(feature = "archive")]
         {
             let dir = dir.to_path_buf();
-            Self::run(label, Full::Wait, move || {
+            Self::run_until_stopped(label, Full::Wait(REPLAY_STALL), move |stop| {
                 let failed = |e: crate::archive::ArchiveError| TapError::Replay(e.to_string());
-                let mut replay =
-                    crate::archive::Online::connect(&dir, &control, Duration::from_secs(10))
-                        .and_then(|session| session.replay(id, wanted))
-                        .map_err(failed)?;
+                let session = crate::archive::Online::connect_until(
+                    &dir,
+                    &control,
+                    Duration::from_secs(10),
+                    stop,
+                )
+                .map_err(failed)?;
+                // Closed while it connected: no replay is asked of the archive.
+                if stop.load(Ordering::Relaxed) {
+                    return Err(TapError::Replay(
+                        "the client was closed before the replay started".into(),
+                    ));
+                }
+                let mut replay = session.replay(id, wanted).map_err(failed)?;
                 Ok(move |n| replay.poll(n))
             })
         }
         #[cfg(not(feature = "archive"))]
         {
             let _ = (dir, control, wanted);
-            Self::run(label, Full::Wait, || {
+            Self::run(label, Full::Wait(REPLAY_STALL), || {
                 Err::<fn(usize) -> Result<Batch, TapError>, _>(TapError::Replay(
                     crate::archive::NO_READER.into(),
                 ))
@@ -1076,48 +1597,111 @@ impl Feed {
     #[must_use]
     pub fn viewer(dir: &Path, uri: &str, stream: i32, session: Option<i32>) -> Self {
         let (dir, uri) = (dir.to_path_buf(), uri.to_owned());
-        let label = clean(&format!("stream {stream} {uri} (embedded receiver)"));
-        Self::run(label, Full::Drop, move || {
+        let label = clean(&format!(
+            "stream {stream} {uri} (embedded receiver: can slow a publisher that waits for it)"
+        ));
+        Self::start(label, Full::Drop, false, move || {
             let mut viewer = crate::embedded::Viewer::open(&dir, &uri, stream, session)?;
             Ok(move |n| viewer.poll(n))
         })
     }
 
-    /// Run `open`, then poll what it returns on a thread of its own.
+    /// Run `open`, then poll what it returns on a thread of its own, resting
+    /// after a poll that found data.
     fn run<P, O>(label: String, full: Full, open: O) -> Self
     where
         P: FnMut(usize) -> Result<Batch, TapError>,
         O: FnOnce() -> Result<P, TapError> + Send + 'static,
+    {
+        Self::start(label, full, true, open)
+    }
+
+    /// [`Feed::run`] where `open` is given the stop flag, which it looks at
+    /// between the steps that make a client on the live driver.
+    #[cfg(feature = "archive")]
+    fn run_until_stopped<P, O>(label: String, full: Full, open: O) -> Self
+    where
+        P: FnMut(usize) -> Result<Batch, TapError>,
+        O: FnOnce(&AtomicBool) -> Result<P, TapError> + Send + 'static,
+    {
+        Self::start_until_stopped(label, full, true, open)
+    }
+
+    /// [`Feed::run`], resting after a poll that found data only when `rest`.
+    fn start<P, O>(label: String, full: Full, rest: bool, open: O) -> Self
+    where
+        P: FnMut(usize) -> Result<Batch, TapError>,
+        O: FnOnce() -> Result<P, TapError> + Send + 'static,
+    {
+        Self::start_until_stopped(label, full, rest, move |_| open())
+    }
+
+    /// [`Feed::start`] where `open` is given the stop flag.
+    fn start_until_stopped<P, O>(label: String, full: Full, rest: bool, open: O) -> Self
+    where
+        P: FnMut(usize) -> Result<Batch, TapError>,
+        O: FnOnce(&AtomicBool) -> Result<P, TapError> + Send + 'static,
     {
         let (tx, rx) = sync_channel(QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let died = Arc::new(AtomicBool::new(false));
         let unwinding = Unwinding(Arc::clone(&died));
+        let queued = Arc::new(AtomicUsize::new(0));
+        let sending = Arc::clone(&queued);
         let thread = std::thread::spawn(move || {
             let _unwinding = unwinding;
             let mut lost = Batch::default();
-            let mut poll = match open() {
+            let mut poll = match open(&stopped) {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(Err(e));
+                    #[cfg(feature = "test-seams")]
+                    crate::archive::hold_readers();
                     return;
                 }
             };
+            let mut ended = None;
             while !stopped.load(Ordering::Relaxed) {
-                match poll(POLL_BYTES) {
+                let began = Instant::now();
+                let polled = poll(POLL_BYTES);
+                let worked = began.elapsed();
+                match polled {
                     Ok(b) if b.is_empty() => std::thread::sleep(Duration::from_millis(1)),
                     Ok(mut b) => {
+                        // Rest as long as the poll took (at least a
+                        // millisecond, at most a tenth of a second): a stream
+                        // that never stops arriving gets about half a core,
+                        // and what is not read in time is counted as skipped.
+                        // A subscription (the embedded viewer) does not rest:
+                        // its position is what a publisher waits for.
+                        if rest {
+                            std::thread::sleep(worked.clamp(Duration::from_millis(1), REST_MAX));
+                        }
                         b.skipped += lost.skipped;
                         b.broken += lost.broken;
+                        b.oversize += lost.oversize;
                         b.dropped += lost.dropped;
                         lost.left.append(&mut b.left);
                         b.left = std::mem::take(&mut lost.left);
-                        match send(&tx, Ok(b), full, &stopped) {
+                        match send(&tx, Ok(b), full, &stopped, &sending) {
                             Ok(()) => lost = Batch::default(),
+                            Err(TrySendError::Full(Ok(_))) if let Full::Wait(limit) = full => {
+                                // Nothing took a batch for the whole wait: a
+                                // stalled screen must not hold the replay (and
+                                // the client and archive session) for ever.
+                                if !stopped.load(Ordering::Relaxed) {
+                                    ended = Some(TapError::Replay(format!(
+                                        "stalled: the screen took nothing for {} s, so the replay was closed",
+                                        limit.as_secs()
+                                    )));
+                                }
+                                break;
+                            }
                             Err(TrySendError::Full(Ok(b))) => {
                                 lost.skipped = b.skipped;
                                 lost.broken = b.broken;
+                                lost.oversize = b.oversize;
                                 lost.left = b.left;
                                 lost.dropped = b.dropped.saturating_add(
                                     u64::try_from(b.messages.len()).unwrap_or(u64::MAX),
@@ -1127,11 +1711,18 @@ impl Feed {
                         }
                     }
                     Err(e) => {
-                        // The last word always waits for room.
-                        let _ = send(&tx, Err(e), Full::Wait, &stopped);
-                        return;
+                        ended = Some(e);
+                        break;
                     }
                 }
+            }
+            // The reader, and the files it holds, go before the last word
+            // waits for room: a front end that stalls keeps nothing open.
+            drop(poll);
+            #[cfg(feature = "test-seams")]
+            crate::archive::hold_readers();
+            if let Some(e) = ended {
+                let _ = send(&tx, Err(e), Full::Wait(Duration::MAX), &stopped, &sending);
             }
         });
         Self {
@@ -1144,9 +1735,14 @@ impl Feed {
             // caller does bounded work each time. One that drops is emptied:
             // what stayed queued would be lost.
             most: match full {
-                Full::Wait => WAITING_DRAIN,
+                Full::Wait(_) => WAITING_DRAIN,
                 Full::Drop => usize::MAX,
             },
+            queued,
+            // A replay's reader may be connecting, which never looks at the
+            // stop flag (up to about 30 s): the screen thread waits only so
+            // long, and the thread ends on its own timeouts.
+            join_within: matches!(full, Full::Wait(_)).then_some(REPLAY_JOIN),
         }
     }
 
@@ -1156,6 +1752,15 @@ impl Feed {
         &self.label
     }
 
+    /// Tell the reader to stop and hand back its thread without waiting for
+    /// it, so the screen's thread never waits on a reader that is still
+    /// connecting ([`Closing`]).
+    #[must_use]
+    pub fn close(mut self) -> Closing {
+        self.stop.store(true, Ordering::Relaxed);
+        Closing::new(self.thread.take().into_iter().collect())
+    }
+
     /// What the thread has read since the last call (a [`Feed::replay`] hands
     /// over a few batches a call and holds its replay back for the rest),
     /// and, once, an error if the thread died of a panic (it would otherwise
@@ -1163,6 +1768,10 @@ impl Feed {
     #[must_use]
     pub fn drain(&self) -> Vec<Result<Batch, TapError>> {
         let mut all: Vec<_> = self.rx.try_iter().take(self.most).collect();
+        // Freed only once all are taken, so the reader cannot refill the
+        // queue under this drain and make it hand over more than the bound.
+        let taken = all.iter().map(weight).sum();
+        self.queued.fetch_sub(taken, Ordering::Relaxed);
         if self.died.swap(false, Ordering::Relaxed) {
             all.push(Err(TapError::Viewer(
                 "the reader thread stopped after a panic; nothing more will be read".to_owned(),
@@ -1175,16 +1784,110 @@ impl Feed {
 impl Drop for Feed {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else {
+            return;
+        };
+        // Test seam (feature `test-seams`): a reader that is slow to stop, as
+        // a replay still connecting is, for a test that the screen is given
+        // back before the feeds are waited for.
+        #[cfg(feature = "test-seams")]
+        if let Some(ms) = std::env::var("ERGO_AERON_TEST_FEED_STOP_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
         }
+        if let Some(within) = self.join_within {
+            let until = Instant::now() + within;
+            while !t.is_finished() && Instant::now() < until {
+                // A reader blocked on a full queue needs room to see the stop.
+                self.rx.try_iter().for_each(drop);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !t.is_finished() {
+                return;
+            }
+        }
+        let _ = t.join();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Assembler, BEGIN, Batch, END, Feed, TapError};
+    use super::{Assembler, Assemblers, BEGIN, Batch, END, Feed, TapError};
     use std::time::{Duration, Instant};
+
+    /// A signal that interrupts the open is not an error: std's open is made
+    /// again, and so is this one. A real error is not made again.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_a_signal_interrupts_is_made_again_and_a_real_error_is_not() -> Result<(), String> {
+        use rustix::io::Errno;
+        let path = std::path::Path::new("Cargo.toml");
+        let mut calls = 0_u32;
+        let fd = super::open_nofollow_with(path, |p, flags| {
+            calls += 1;
+            if calls == 1 {
+                return Err(Errno::INTR);
+            }
+            rustix::fs::open(p, flags, rustix::fs::Mode::empty())
+        })
+        .map_err(|e| format!("{e}"))?;
+        assert_eq!(calls, 2);
+        drop(fd);
+        let mut calls = 0_u32;
+        let denied = super::open_nofollow_with(path, |_, _| {
+            calls += 1;
+            Err(Errno::ACCESS)
+        });
+        assert_eq!((denied.err(), calls), (Some(Errno::ACCESS), 1));
+        Ok(())
+    }
+
+    /// A call that every signal interrupts is not made again for ever: after
+    /// 100 tries the interruption is the answer.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_that_is_always_interrupted_is_given_up_after_a_bound() {
+        use rustix::io::Errno;
+        let path = std::path::Path::new("Cargo.toml");
+        let mut calls = 0_u32;
+        // Without a bound the test would never end: the closure gives up
+        // itself, far past the bound, with a different error.
+        let got = super::open_nofollow_with(path, |_, _| {
+            calls += 1;
+            Err(if calls > 10_000 {
+                Errno::ACCESS
+            } else {
+                Errno::INTR
+            })
+        });
+        assert_eq!((got.err(), calls), (Some(Errno::INTR), 100));
+    }
+
+    /// The helper the file-system queries share has the same bound, and
+    /// passes a value or another error through at once.
+    #[cfg(unix)]
+    #[test]
+    fn the_retry_helper_is_bounded_and_passes_other_results_through() {
+        use rustix::io::Errno;
+        let mut calls = 0_u32;
+        let got: rustix::io::Result<()> = super::retry_bounded(|| {
+            calls += 1;
+            Err(Errno::INTR)
+        });
+        assert_eq!((got, calls), (Err(Errno::INTR), super::INTR_ATTEMPTS));
+        let mut calls = 0_u32;
+        let got = super::retry_bounded(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(Errno::INTR)
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(got, Ok(3));
+    }
 
     /// A reader thread that dies without a last word (a panic) is reported
     /// once by the next drain: a screen or a command must not go on, silent,
@@ -1213,11 +1916,147 @@ mod tests {
         assert!(feed.drain().is_empty());
     }
 
+    /// Row 8: a stream that never stops arriving does not make the reader
+    /// thread a busy loop: it rests as long as it worked, so it uses at most
+    /// about half of a core, and takes the rest as skipped data, never waits.
+    #[test]
+    fn a_reader_that_always_has_data_uses_at_most_about_half_a_core() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let busy = std::sync::Arc::new(AtomicU64::new(0));
+        let counted = std::sync::Arc::clone(&busy);
+        let feed = Feed::run("endless".to_owned(), super::Full::Drop, move || {
+            Ok(move |_: usize| {
+                let began = Instant::now();
+                // Work: copying and parsing what arrived.
+                while began.elapsed() < Duration::from_millis(2) {
+                    std::hint::spin_loop();
+                }
+                counted.fetch_add(
+                    u64::try_from(began.elapsed().as_micros()).unwrap_or(0),
+                    Ordering::Relaxed,
+                );
+                Ok(Batch {
+                    skipped: 1,
+                    ..Batch::default()
+                })
+            })
+        });
+        let began = Instant::now();
+        std::thread::sleep(Duration::from_millis(1000));
+        let used = Duration::from_micros(busy.load(Ordering::Relaxed));
+        let spent = began.elapsed();
+        drop(feed);
+        assert!(
+            used.as_secs_f64() <= 0.6 * spent.as_secs_f64(),
+            "{used:?} of work in {spent:?}"
+        );
+    }
+
+    /// The embedded viewer is a real subscription: its position is what a
+    /// publisher that waits for its receivers sees, so its reader never rests
+    /// after a poll that found data. The passive tap does rest, so the same
+    /// stream gets far fewer polls from it.
+    #[test]
+    fn a_subscription_reader_does_not_rest_but_the_passive_tap_does() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let polls = |rest: bool| {
+            let count = std::sync::Arc::new(AtomicU64::new(0));
+            let counted = std::sync::Arc::clone(&count);
+            let feed = Feed::start("polls".to_owned(), super::Full::Drop, rest, move || {
+                Ok(move |_: usize| {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    Ok(Batch {
+                        skipped: 1,
+                        ..Batch::default()
+                    })
+                })
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            drop(feed);
+            count.load(Ordering::Relaxed)
+        };
+        let resting = polls(true);
+        let flat_out = polls(false);
+        // A rest is at least a millisecond, so at most about 500 polls.
+        assert!(resting <= 600, "{resting} polls with the rest");
+        assert!(flat_out > 5_000, "{flat_out} polls without it");
+    }
+
+    /// A replay's reader that is still connecting does not look at the stop
+    /// flag, so dropping its feed (a replay swapped for another on the screen
+    /// thread) waits only a couple of seconds, then leaves the thread to end
+    /// on its own timeouts.
+    #[test]
+    fn dropping_a_replay_feed_does_not_wait_for_a_reader_still_connecting() {
+        let feed = Feed::run(
+            "connecting".to_owned(),
+            super::Full::Wait(Duration::MAX),
+            || {
+                std::thread::sleep(Duration::from_secs(6));
+                Ok(|_: usize| Ok(Batch::default()))
+            },
+        );
+        let began = Instant::now();
+        drop(feed);
+        let waited = began.elapsed();
+        assert!(waited < Duration::from_secs(4), "waited {waited:?}");
+    }
+
+    /// A replay's reader that waits for a front end that takes nothing gives
+    /// the replay up, and with it the client and subscription it holds, so
+    /// the archive's replay session ends; the front end is told why.
+    #[test]
+    fn a_stalled_front_end_does_not_hold_a_replay_for_ever() {
+        struct Dropped(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let gone = std::sync::Arc::default();
+        let reader = Dropped(std::sync::Arc::clone(&gone));
+        let feed = Feed::run(
+            "stalled".to_owned(),
+            super::Full::Wait(Duration::from_millis(300)),
+            move || {
+                Ok(move |_: usize| {
+                    let _held = &reader;
+                    Ok(Batch {
+                        skipped: 1,
+                        ..Batch::default()
+                    })
+                })
+            },
+        );
+        // Nothing drains. The queue fills (64 batches), then the wait runs out.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !gone.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            gone.load(std::sync::atomic::Ordering::Relaxed),
+            "the replay is still held"
+        );
+        // The front end is told, after the batches that were queued.
+        let mut all = Vec::new();
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && !all.iter().any(Result::is_err) {
+            all.extend(feed.drain());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let why = all
+            .into_iter()
+            .find_map(Result::err)
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(why.contains("stalled"), "{why:?}");
+    }
+
     /// A replay waits for the front end, so one drain takes a few batches:
     /// the screen decodes a bounded amount per frame however fast it refills.
     #[test]
     fn one_drain_of_a_waiting_feed_is_bounded() {
-        let feed = Feed::run("fast".to_owned(), super::Full::Wait, || {
+        let feed = Feed::run("fast".to_owned(), super::Full::Wait(Duration::MAX), || {
             Ok(|_: usize| -> Result<Batch, TapError> {
                 Ok(Batch {
                     skipped: 1,
@@ -1228,6 +2067,146 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let n = feed.drain().len();
         assert!((1..=4).contains(&n), "{n} batches in one drain");
+    }
+
+    /// A front end that does not drain holds a bounded number of bytes, not
+    /// 64 batches of whatever the stream carries.
+    #[test]
+    fn the_queue_to_the_front_end_is_bounded_in_bytes() {
+        let feed = Feed::run("large".to_owned(), super::Full::Drop, || {
+            Ok(|_: usize| -> Result<Batch, TapError> {
+                Ok(Batch {
+                    messages: vec![super::Captured {
+                        position: 0,
+                        session_id: 1,
+                        stream_id: 1,
+                        bytes: vec![0; 1 << 20],
+                    }],
+                    ..Batch::default()
+                })
+            })
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let held: usize = feed
+            .drain()
+            .into_iter()
+            .flatten()
+            .flat_map(|b| b.messages)
+            .map(|m| m.bytes.len())
+            .sum();
+        let most = crate::budget::QUEUE + crate::budget::BATCH;
+        assert!((1..=most).contains(&held), "{held} bytes queued");
+    }
+
+    /// A message over the budget is cut, not held to its end.
+    #[test]
+    fn a_message_over_the_budget_is_cut_while_it_is_reassembled() {
+        let most = crate::budget::MESSAGE;
+        let mut a = Assembler::default();
+        let mut broken = 0;
+        assert_eq!(a.push((0, 64), BEGIN, vec![0; most / 2], &mut broken), None);
+        assert_eq!(a.push((64, 128), 0, vec![0; most / 2], &mut broken), None);
+        // At the limit it is still whole.
+        assert_eq!(a.held(), most);
+        // One byte more and the whole message is dropped, counted once.
+        assert_eq!(a.push((128, 192), END, vec![1], &mut broken), None);
+        assert_eq!((broken, a.held()), (1, 0));
+        // Counted as a length cut, once, and then it starts again.
+        assert_eq!((a.take_oversize(), a.take_oversize()), (1, 0));
+    }
+
+    /// The fragments of many sessions together stay inside the budget, the
+    /// newest session is the one kept (sessions that stopped mid-message do
+    /// not starve later ones), and a session that finished leaves nothing.
+    #[test]
+    fn the_fragments_of_many_sessions_hold_no_more_than_the_budget() {
+        let part = crate::budget::MESSAGE / 2;
+        let fit = crate::budget::ASSEMBLY / part;
+        let mut all = Assemblers::default();
+        let mut broken = 0;
+        for session in 0..64 {
+            assert_eq!(
+                all.push(session, (0, 64), BEGIN, vec![0; part], &mut broken),
+                None
+            );
+            assert!(
+                all.held() <= crate::budget::ASSEMBLY,
+                "{} bytes held after session {session}",
+                all.held()
+            );
+        }
+        // The oldest were cut and counted; the newest are still being joined.
+        assert_eq!(all.sessions(), fit);
+        assert_eq!(broken, 64 - u64::try_from(fit).unwrap_or(0));
+        // Cut for the room others need, not for being long.
+        assert_eq!(all.take_oversize(), 0);
+        let (oldest_kept, newest) = (64 - i32::try_from(fit).unwrap_or(0), 63);
+        assert_eq!(
+            all.push(oldest_kept - 1, (64, 128), END, vec![7], &mut broken),
+            None,
+            "an evicted session's message is not joined"
+        );
+        // Finishing one frees its share and its place.
+        let done = all.push(newest, (64, 128), END, vec![7], &mut broken);
+        assert_eq!(done.map(|(_, bytes)| bytes.len()), Some(part + 1));
+        assert_eq!(all.sessions(), fit - 1);
+        // A whole frame is whole, and cuts what its session held half-done.
+        assert!(
+            all.push(oldest_kept, (64, 128), BEGIN | END, vec![9], &mut broken)
+                .is_some()
+        );
+        assert_eq!(all.sessions(), fit - 2);
+    }
+
+    /// A message handed on holds what it needs, not the room it grew in: it
+    /// is counted by its length where it waits next.
+    #[test]
+    fn a_whole_message_has_no_spare_room() {
+        let mut a = Assembler::default();
+        let mut broken = 0;
+        assert_eq!(a.push((0, 64), BEGIN, vec![1; 1000], &mut broken), None);
+        assert_eq!(a.push((64, 128), 0, vec![2; 1000], &mut broken), None);
+        assert_eq!(a.push((128, 192), 0, vec![3; 1000], &mut broken), None);
+        assert_eq!(a.push((192, 256), 0, vec![4; 1000], &mut broken), None);
+        let whole = a.push((256, 320), END, vec![5; 1000], &mut broken);
+        let (_, bytes) = whole.unwrap_or_default();
+        assert_eq!((bytes.len(), bytes.capacity()), (5000, 5000));
+    }
+
+    /// The reader (and so the files it holds) goes when the stream does,
+    /// even while its last word waits behind a full queue.
+    #[test]
+    fn a_stream_that_ends_drops_its_reader_before_the_queue_has_room() {
+        struct Dropped(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let gone = std::sync::Arc::default();
+        let reader = Dropped(std::sync::Arc::clone(&gone));
+        let mut polls = 0;
+        let feed = Feed::run("ending".to_owned(), super::Full::Drop, move || {
+            Ok(move |_: usize| {
+                let _held = &reader;
+                polls += 1;
+                // Fill the queue's 64 places, then end.
+                if polls <= 64 {
+                    Ok(Batch {
+                        skipped: 1,
+                        ..Batch::default()
+                    })
+                } else {
+                    Err(TapError::Gone)
+                }
+            })
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !gone.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gone.load(std::sync::atomic::Ordering::Relaxed));
+        drop(feed);
     }
 
     #[test]

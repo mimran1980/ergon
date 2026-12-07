@@ -17,10 +17,10 @@ use crate::health::{Built, Verdict, judge};
 use crate::history::{Entry, History, Kind};
 use crate::interpret::{self, Interpreter};
 use crate::log::{DEFAULT_DUMP, Log, Options};
-use crate::messages::{Decoded, Messages};
+use crate::messages::{Decoded, Messages, Schemas};
 use crate::snapshot::{Snapshot, default_dir, now_ms, pulse, read};
 use crate::style::{ColorWhen, IconChoice, Look, health_text, render_table};
-use crate::tables::{Source, Tab, clean, json, snapshot_json, table};
+use crate::tables::{Source, TABS, Tab, clean, json, snapshot_json, table};
 use crate::tap::{Start, Tap, TapError};
 
 /// `ergo-aeron`: Aeron driver counters, streams, errors and loss, read from
@@ -40,9 +40,16 @@ pub struct Args {
     #[arg(long, global = true, value_name = "SECONDS")]
     pub watch: Option<f64>,
     /// An SBE schema for the Messages tab: a file, a directory of `*.xml`,
-    /// or an HTTPS URL (with the `http` feature). Repeat for more.
+    /// or an HTTPS URL (with the `http` feature). Repeat for more. With none
+    /// given, the `*.xml` files in the directory `ERGON_SCHEMA_DIR` names (and
+    /// in its `aeron/`) are loaded, and the screen says so.
     #[arg(long, global = true, value_name = "FILE|DIR|URL")]
     pub schema: Vec<String>,
+    /// Do not name Aeron Archive and Cluster messages with the built-in
+    /// schemas. They are used only for their own schema ids, and a --schema
+    /// file with the same id wins.
+    #[arg(long, global = true)]
+    pub no_builtin_schemas: bool,
     /// Show what the decoded values mean, beside the raw value: a timestamp
     /// as a date, a price as a decimal. A guess is marked with a `?`. The
     /// terminal UI shows them without it (`i` hides them).
@@ -60,6 +67,15 @@ pub struct Args {
     /// selects text (`M` turns capture on and off while running).
     #[arg(long)]
     pub no_mouse: bool,
+    /// Terminal UI: open on this tab (a tab this run does not show is
+    /// ignored).
+    #[arg(
+        long,
+        value_name = "TAB",
+        conflicts_with = "stream",
+        value_parser = clap::builder::PossibleValuesParser::new(TABS.iter().map(|t| t.subcommand))
+    )]
+    pub tab: Option<String>,
     /// Terminal UI: open on this stream's messages.
     #[arg(long, value_name = "STREAM_ID")]
     pub stream: Option<i32>,
@@ -98,6 +114,16 @@ pub struct Args {
     /// (in the terminal UI, the token typed). Without it ergo-aeron only reads.
     #[arg(long, global = true)]
     pub write: bool,
+    /// Safe mode: refuse `driver terminate`, --write, --embedded, --control
+    /// (so `recordings` and `recording`), `replay` and the terminal UI's
+    /// `c`, whatever else is given; reads, `messages` and `recording-lag`
+    /// included, stay on. It is also on with `ERGO_AERON_SAFE` (any value
+    /// but empty or 0), with `ERGO_AERON_PROD=REASON`, and when the host name
+    /// or `NODE_NAME` holds a part of `ERGO_AERON_PROD_PATTERNS` (comma
+    /// separated, default `prod`, empty: no name matching). Nothing here
+    /// turns it off. It prevents mistakes; it is not a security boundary.
+    #[arg(long, global = true)]
+    pub safe: bool,
     /// Where each write's intent and result are logged (default:
     /// `ergo-aeron/actions.log` under `XDG_STATE_HOME`, else
     /// `~/.local/state`). A write that cannot be logged is refused.
@@ -156,6 +182,7 @@ pub enum Format {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Every counter: value, change per second (with --watch) and label (`AeronStat`).
+    /// Mode: PASSIVE.
     Counters {
         /// Only counters of this type id (0: the driver's system counters).
         #[arg(long = "type", value_name = "TYPE_ID")]
@@ -174,19 +201,22 @@ pub enum Command {
         explain: bool,
     },
     /// One row per stream: positions, backlog, slowest subscriber, headroom.
+    /// Mode: PASSIVE.
     Streams,
-    /// The driver's distinct errors (`ErrorStat`).
+    /// The driver's distinct errors (`ErrorStat`). Mode: PASSIVE.
     Errors,
-    /// The driver's loss report (`LossStat`).
+    /// The driver's loss report (`LossStat`). Mode: PASSIVE.
     Loss,
     /// Pid, versions, buffer lengths and heartbeat age (`DriverTool`).
+    /// Mode: PASSIVE; an action with --write changes the driver (see the
+    /// action's help).
     Driver {
         /// An action on the driver (needs --write and --confirm).
         #[command(subcommand)]
         action: Option<DriverAction>,
     },
     /// A stream's log file as it lies: metadata, term tails and every frame
-    /// header (`LogInspector`).
+    /// header (`LogInspector`). Mode: PASSIVE.
     Log {
         /// The stream id (default: the only stream on the driver).
         #[arg(long, conflicts_with = "file")]
@@ -214,7 +244,8 @@ pub enum Command {
     /// One stream's messages, read from its log file with no subscription
     /// (the publisher cannot notice), decoded with --schema. Starts with what
     /// the driver still keeps. With --embedded --channel: joined as a guarded
-    /// receiver through the tool's own driver instead.
+    /// receiver through the tool's own driver instead. Mode: PASSIVE;
+    /// EMBEDDED with --embedded --channel (it can slow a publisher).
     Messages {
         /// The stream id (default: the only stream on the driver).
         #[arg(long)]
@@ -240,6 +271,8 @@ pub enum Command {
     },
     /// The recordings an archive lists on its control session (needs
     /// --control): positions, start and stop, stream, session, channel.
+    /// Mode: CLIENT (an Aeron client on the live driver and archive; read
+    /// requests only).
     Recordings {
         /// Only recordings whose original channel contains this text (needs --stream).
         #[arg(long, requires = "stream")]
@@ -255,17 +288,20 @@ pub enum Command {
         count: i32,
     },
     /// One recording's descriptor and its four positions (needs --control).
+    /// Mode: CLIENT.
     Recording {
         /// The recording id.
         id: i64,
     },
     /// Each active recording's lag behind its stream (C4), from the
     /// archive's driver's counters only: no archive session, no client.
+    /// Mode: PASSIVE.
     RecordingLag,
     /// One recording's messages, replayed to this tool through the control
     /// session (needs --control) and decoded with --schema: what it holds
     /// now, or with --follow also what is recorded next. The archive sends it
     /// on the control response channel; nothing it holds changes.
+    /// Mode: CLIENT (the replay is a stream the archive publishes to this tool).
     Replay {
         /// The recording id.
         id: i64,
@@ -283,26 +319,28 @@ pub enum Command {
     },
     /// An archive directory read as files, never written (needs
     /// --archive-dir): `ArchiveTool`'s read commands. With no action, the
-    /// catalogue header, the mark file and every entry.
+    /// catalogue header, the mark file and every entry. Mode: PASSIVE.
     ArchiveDir {
         /// What to read.
         #[command(subcommand)]
         action: Option<ArchiveDirAction>,
     },
     /// The directories, streams, channels and schema sources used before,
-    /// newest first; `history clear` forgets them.
+    /// newest first; `history clear` forgets them. Mode: PASSIVE (the tool's
+    /// own file, not Aeron's).
     History {
         /// What to do with the history.
         #[command(subcommand)]
         action: Option<HistoryAction>,
     },
     /// One verdict from two reads; exit status 1 when it is ALARM.
+    /// Mode: PASSIVE.
     Health {
         /// Milliseconds between the two reads.
         #[arg(long, default_value_t = 1000, value_name = "MS")]
         between: u64,
     },
-    /// Everything as one JSON document, for a support bundle.
+    /// Everything as one JSON document, for a support bundle. Mode: PASSIVE.
     Snapshot,
 }
 
@@ -456,10 +494,17 @@ fn explained_read(command: &Command, read: &Snapshot) -> Option<Snapshot> {
 }
 
 /// `tab` as JSON, each counter explained when `whole` is given.
+/// Past [`crate::explain::MAX_EXPLAINED`] counters it says on standard error
+/// that it explained only the first ones.
 fn explained_json(tab: Tab, src: Source<'_>, whole: Option<&Snapshot>) -> Vec<serde_json::Value> {
     whole.map_or_else(
         || json(tab, src),
-        |w| crate::explain::explained(json(tab, src), w),
+        |w| {
+            if src.now.counters.len() > crate::explain::MAX_EXPLAINED {
+                report(crate::explain::cut_note(src.now.counters.len()));
+            }
+            crate::explain::explained(json(tab, src), w)
+        },
     )
 }
 
@@ -501,18 +546,56 @@ pub fn run<W: Write>(
     run_remembering(args, command, out, terminal, &mut History::off())
 }
 
+/// What `args` ask for that safe mode turns off, by the name the refusal
+/// uses. The calls themselves refuse too ([`crate::safe::allow`]); this is
+/// the early, clear answer.
+#[must_use]
+pub const fn off_in_safe_mode(args: &Args, command: Option<&Command>) -> Option<&'static str> {
+    match command {
+        Some(Command::Driver { action: Some(_) }) => Some("driver terminate"),
+        Some(Command::Replay { .. }) => Some("replay"),
+        Some(Command::Recordings { .. } | Command::Recording { .. }) => {
+            Some("recordings (they need a client on the live archive)")
+        }
+        _ if args.write => Some("--write"),
+        _ if args.embedded => Some("--embedded"),
+        _ if args.control.is_some() => Some("--control"),
+        _ => None,
+    }
+}
+
+/// Engage safe mode when `--safe` asks for it, and say what in `args` it
+/// turns off: the refusal to report, if there is one.
+#[must_use]
+pub fn safe_mode_refusal(args: &Args, command: Option<&Command>) -> Option<String> {
+    if args.safe {
+        crate::safe::engage(crate::safe::Safe::forced());
+    }
+    let safe = crate::safe::engaged()?;
+    off_in_safe_mode(args, command).map(|what| safe.refusal(what))
+}
+
 /// Start the embedded driver `--embedded` asks for, telling the user where
 /// it runs and that it may be a live receiver; `None` when it did not start
 /// (the reason is reported on standard error).
 #[must_use]
 pub fn start_embedded(args: &Args) -> Option<Embedded> {
-    let dir = match &args.embedded_dir {
-        Some(d) => d.clone(),
-        None => crate::embedded::fresh_dir(None).map_err(report).ok()?,
+    let dir = if let Some(d) = &args.embedded_dir {
+        d.clone()
+    } else {
+        let dir = crate::embedded::fresh_dir(None).map_err(report).ok()?;
+        // Only where this tool names the directories itself.
+        for left in dir.parent().map(crate::embedded::sweep).unwrap_or_default() {
+            report(format_args!(
+                "removed {}, left by an embedded driver whose process is gone",
+                left.display()
+            ));
+        }
+        dir
     };
     let embedded = Embedded::start(&dir).map_err(report).ok()?;
     report(format_args!(
-        "embedded driver in {} (the tool's own, removed on exit) [LIVE RECEIVER]: a stream joined with --channel has this tool as a receiver",
+        "EMBEDDED: embedded driver in {} (the tool's own, removed on exit): a stream joined with --channel has this tool as a receiver, which can slow a publisher that waits for it (one with no other receiver, or one set to fc=min)",
         dir.display()
     ));
     Some(embedded)
@@ -549,6 +632,10 @@ pub fn run_remembering<W: Write>(
     terminal: bool,
     history: &mut History,
 ) -> io::Result<i32> {
+    if let Some(why) = safe_mode_refusal(args, Some(command)) {
+        report(why);
+        return Ok(2);
+    }
     if let Command::History { action } = command {
         return show_history(args, action.as_ref(), out, terminal, history);
     }
@@ -952,14 +1039,119 @@ fn terminate<W: Write>(
     Ok(status)
 }
 
-/// The schemas `--schema` names, or `None` when it names none. Files that a
-/// directory holds but that do not load are reported on standard error.
+/// The schemas a run loads and where they came from.
+#[derive(Clone, Debug, Default)]
+pub struct SchemaSet {
+    /// The schemas, or `None` when there are none.
+    pub catalogue: Option<Arc<Catalogue>>,
+    /// The sources they were loaded from: the `--schema` values, or the files
+    /// found under `ERGON_SCHEMA_DIR`.
+    pub sources: Vec<String>,
+    /// What to tell the user: `schemas: DIR from ERGON_SCHEMA_DIR, N files`,
+    /// or, when `ERGON_SCHEMA_DIR` could not be used, why. `None` when the
+    /// schemas are the flags' or there are none.
+    pub note: Option<String>,
+}
+
+/// The schemas `--schema` names; with none given, those in the directory
+/// `ERGON_SCHEMA_DIR` names ([`crate::schema_env`]).
+///
+/// Files that a directory holds but that do not load are reported on
+/// standard error. A directory `ERGON_SCHEMA_DIR` names that cannot be used,
+/// or a file in it that does not load, is a warning on standard error and in
+/// [`SchemaSet::note`], never an error: the run goes on with what loaded.
 ///
 /// # Errors
 ///
-/// Why a schema did not load.
+/// Why a schema named by `--schema` did not load.
+pub fn schema_set(args: &Args) -> Result<SchemaSet, String> {
+    let found = crate::schema_env::resolve(
+        &args.schema,
+        std::env::var_os(crate::schema_env::ENV).as_deref(),
+    );
+    let mut warnings = found.warnings;
+    let mut sources = found.sources;
+    let catalogue = if args.schema.is_empty() {
+        env_catalogue(&mut sources, &mut warnings)
+    } else {
+        catalogue(&sources)?
+    };
+    let label = found
+        .dir
+        .as_deref()
+        .map(|dir| crate::schema_env::label(dir, sources.len()));
+    let note = match (&label, catalogue.is_some()) {
+        (Some(label), true) => Some(label.clone()),
+        _ => warnings.first().cloned(),
+    };
+    Ok(SchemaSet {
+        catalogue,
+        sources,
+        note,
+    })
+}
+
+/// The schemas of the files `ERGON_SCHEMA_DIR` held, each read and parsed
+/// once, as files and never as URLs. A file that does not load, or that would
+/// take the text past [`crate::schema_env::MAX_TOTAL_BYTES`], is left out of
+/// `sources`, with a warning in `warnings`; every warning is reported on
+/// standard error. `None` when none loaded.
+fn env_catalogue(sources: &mut Vec<String>, warnings: &mut Vec<String>) -> Option<Arc<Catalogue>> {
+    let mut builder = Catalogue::builder();
+    let mut room = crate::schema_env::MAX_TOTAL_BYTES;
+    sources.retain(|file| {
+        let loaded = crate::schema_env::read(std::path::Path::new(file), room).and_then(|text| {
+            builder
+                .add_xml(file, &text)
+                .map(|()| text.len())
+                .map_err(|e| e.to_string())
+        });
+        match loaded {
+            Ok(len) => {
+                room = room.saturating_sub(u64::try_from(len).unwrap_or(u64::MAX));
+                true
+            }
+            Err(why) => {
+                warnings.push(format!("{file}: {why}; skipped"));
+                false
+            }
+        }
+    });
+    for why in warnings.iter() {
+        report(format_args!("warning: {why}"));
+    }
+    builder.build().ok().map(Arc::new)
+}
+
+/// The schemas a command reads with: [`schema_set`], with where they came from
+/// said on standard error when the directory `ERGON_SCHEMA_DIR` named them.
+///
+/// # Errors
+///
+/// Why a schema named by `--schema` did not load.
 pub fn schemas(args: &Args) -> Result<Option<Arc<Catalogue>>, String> {
-    catalogue(&args.schema)
+    let set = schema_set(args)?;
+    if args.schema.is_empty()
+        && let Some(note) = set.note.as_deref().filter(|_| set.catalogue.is_some())
+    {
+        report(note);
+    }
+    Ok(set.catalogue)
+}
+
+/// The built-in Aeron schemas, loaded once; `None` with
+/// `--no-builtin-schemas`.
+///
+/// # Errors
+///
+/// Why a carried schema did not load.
+pub fn builtin(args: &Args) -> Result<Option<Arc<Catalogue>>, String> {
+    if args.no_builtin_schemas {
+        return Ok(None);
+    }
+    crate::builtin::catalogue()
+        .map(|c| Some(Arc::new(c)))
+        .map_err(|e| e.to_string())
 }
 
 /// The rules that say what the values mean: `None` when nothing asks for
@@ -1045,11 +1237,22 @@ struct Query<'a> {
     counts: bool,
 }
 
+/// What is said of `n` messages cut for being longer than the budget.
+pub(crate) fn over_budget(n: u64) -> String {
+    format!(
+        "{n} message{} over {} MiB cut",
+        if n == 1 { "" } else { "s" },
+        crate::budget::MESSAGE >> 20
+    )
+}
+
 /// What `messages` lost, said on standard error at most once a second.
 struct Losses {
     /// Bytes skipped (see [`crate::tap::Batch::skipped`]) and fragmented
     /// messages cut.
     lost: (u64, u64),
+    /// Messages cut for being longer than the budget (not for a skip).
+    oversize: u64,
     /// Messages the reader thread's queue dropped (the output was slow).
     dropped: u64,
     told: Instant,
@@ -1062,6 +1265,7 @@ impl Default for Losses {
     fn default() -> Self {
         Self {
             lost: (0, 0),
+            oversize: 0,
             dropped: 0,
             told: Instant::now(),
             receiver: false,
@@ -1074,7 +1278,8 @@ impl Losses {
     /// run that does not follow); every leave of a viewer is said at once.
     fn take(&mut self, batch: &crate::tap::Batch, follow: bool) {
         self.lost.0 += batch.skipped;
-        self.lost.1 += batch.broken;
+        self.lost.1 += batch.broken.saturating_sub(batch.oversize);
+        self.oversize += batch.oversize;
         self.dropped += batch.dropped;
         for why in &batch.left {
             report(why);
@@ -1086,6 +1291,11 @@ impl Losses {
         if due || !follow {
             self.say_lost();
         }
+    }
+
+    /// Whether something counted has not been said yet.
+    const fn pending(&self) -> bool {
+        self.dropped > 0 || self.lost.0 > 0 || self.lost.1 > 0 || self.oversize > 0
     }
 
     fn say_dropped(&mut self) {
@@ -1100,6 +1310,11 @@ impl Losses {
     }
 
     fn say_lost(&mut self) {
+        if self.oversize > 0 {
+            report(over_budget(self.oversize));
+            self.oversize = 0;
+            self.told = Instant::now();
+        }
         if self.lost != (0, 0) {
             let (what, why) = if self.receiver {
                 ("lost", "its driver never received and filled with padding")
@@ -1136,6 +1351,14 @@ enum Reader {
 }
 
 impl Reader {
+    /// Close the attached driver's files ([`Tap::release`]); the viewer's
+    /// are the tool's own driver's.
+    fn release(&mut self) {
+        if let Self::Tap(tap) = self {
+            tap.release();
+        }
+    }
+
     fn poll(&mut self, max: usize) -> Result<crate::tap::Batch, TapError> {
         match self {
             Self::Tap(t) => t.poll(max),
@@ -1146,6 +1369,7 @@ impl Reader {
                     all.messages.append(&mut b.messages);
                     all.skipped += b.skipped;
                     all.broken += b.broken;
+                    all.oversize += b.oversize;
                     all.dropped += b.dropped;
                     all.left.append(&mut b.left);
                 }
@@ -1220,7 +1444,12 @@ fn open_reader(
             stream,
         )
     };
-    if args.schema.is_empty() {
+    // The variable hides the history's schemas only when its directory gave some.
+    if args.schema.is_empty()
+        && crate::schema_env::resolve(&[], std::env::var_os(crate::schema_env::ENV).as_deref())
+            .sources
+            .is_empty()
+    {
         let last = history.schemas_for(kind, &value, stream);
         let (gone, there): (Vec<&String>, Vec<&String>) =
             last.iter().partition(|s| crate::history::missing(s));
@@ -1260,6 +1489,16 @@ fn open_reader(
     Ok(reader)
 }
 
+/// The rules that say what messages mean: a converters file or a schema that
+/// cannot be read is an error, never a shrug.
+fn message_rules(args: &Args) -> Result<Messages, String> {
+    let interpreter = interpreter(args).map_err(|e| e.to_string())?;
+    let mut held = Messages::new(schemas(args)?);
+    held.set_builtin(builtin(args)?);
+    held.set_interpreter(interpreter);
+    Ok(held)
+}
+
 fn messages<W: Write>(
     args: &Args,
     q: &Query<'_>,
@@ -1280,17 +1519,8 @@ fn messages<W: Write>(
         report("messages has --follow, not --watch");
         return Ok(2);
     }
-    // The rules that say what the values mean: a converters file that cannot
-    // be read is an error, never a shrug.
-    let interpreter = match interpreter(args) {
-        Ok(i) => i,
-        Err(e) => {
-            report(e);
-            return Ok(2);
-        }
-    };
-    let catalogue = match schemas(args) {
-        Ok(c) => c,
+    let mut held = match message_rules(args) {
+        Ok(held) => held,
         Err(e) => {
             report(e);
             return Ok(2);
@@ -1301,8 +1531,6 @@ fn messages<W: Write>(
     };
     // Remembered now: a --follow run ends by interrupt or a closed pipe.
     history.save();
-    let mut held = Messages::new(catalogue);
-    held.set_interpreter(interpreter);
     held.rate(now_ms());
     let mut header = true;
     let mut losses = Losses {
@@ -1316,6 +1544,7 @@ fn messages<W: Write>(
         Reader::Tap(tap) => match tap.head() {
             Ok(h) => h,
             Err(e) => {
+                tap.release();
                 report(e);
                 return Ok(2);
             }
@@ -1331,11 +1560,15 @@ fn messages<W: Write>(
         let before = position(&reader);
         let batch = match reader.poll(1 << 20) {
             Ok(b) => b,
+            // A report may block on a stalled standard error: the driver's
+            // files are closed first.
             Err(TapError::Gone) => {
+                reader.release();
                 report("the stream has closed");
                 break;
             }
             Err(e) => {
+                reader.release();
                 report(e);
                 return Ok(2);
             }
@@ -1346,19 +1579,16 @@ fn messages<W: Write>(
         } else {
             0
         };
+        // Nothing is held open across a write that may block.
+        if !idle || losses.pending() {
+            reader.release();
+        }
         losses.take(&batch, q.follow);
         if q.counts {
-            held.take(batch, now_ms());
+            held.tally(batch);
         } else {
-            let seen = now_ms();
-            let decoded: Vec<Decoded> = batch
-                .messages
-                .into_iter()
-                .map(|m| {
-                    crate::messages::decode_with(held.catalogue(), held.interpreter(), m, seen)
-                })
-                .collect();
-            print_messages(held.catalogue(), &decoded, format, &mut header, out)?;
+            let what = (held.schemas(), held.interpreter());
+            print_batch(what, batch.messages, format, &mut header, out)?;
         }
         out.flush()?;
         if !q.follow && (position(&reader) >= end || still >= STALL_POLLS) {
@@ -1368,6 +1598,8 @@ fn messages<W: Write>(
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+    // The totals are written with nothing of the driver's held open.
+    reader.release();
     if q.counts {
         held.rate(now_ms());
         print_counts(&held, format, args.look(), out)?;
@@ -1399,8 +1631,23 @@ fn print_counts<W: Write>(
     out.flush()
 }
 
+/// Decode and print `messages` a few at a time, so a batch is never all
+/// decoded at once ([`crate::messages::decode_chunks`]).
+pub(crate) fn print_batch<W: Write>(
+    (schemas, interpreter): (Schemas<'_>, Option<&Interpreter>),
+    messages: Vec<crate::tap::Captured>,
+    format: Format,
+    header: &mut bool,
+    out: &mut W,
+) -> io::Result<()> {
+    for decoded in crate::messages::decode_chunks(schemas, interpreter, messages, now_ms()) {
+        print_messages(schemas, &decoded, format, header, out)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn print_messages<W: Write>(
-    catalogue: Option<&Catalogue>,
+    schemas: Schemas<'_>,
     decoded: &[Decoded],
     format: Format,
     header: &mut bool,
@@ -1420,7 +1667,7 @@ pub(crate) fn print_messages<W: Write>(
         }
         Format::Json => {
             for d in decoded {
-                writeln!(out, "{}", crate::messages::json(catalogue, d))?;
+                writeln!(out, "{}", crate::messages::json(schemas, d))?;
             }
         }
         Format::Compact => {
@@ -1430,7 +1677,7 @@ pub(crate) fn print_messages<W: Write>(
         }
         Format::Pretty => {
             for d in decoded {
-                for line in crate::messages::preview(catalogue, d) {
+                for line in crate::messages::preview(schemas, d) {
                     writeln!(out, "{line}")?;
                 }
                 writeln!(out)?;

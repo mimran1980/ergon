@@ -20,10 +20,10 @@ use crate::archive_dir::{
 };
 use crate::cli::{ArchiveDirAction, Args, Command, Format, report};
 #[cfg(feature = "archive")]
-use crate::cli::{interpreter, print_messages, schemas};
+use crate::cli::{builtin, interpreter, print_batch, schemas};
 use crate::log::DEFAULT_DUMP;
 #[cfg(feature = "archive")]
-use crate::messages::Decoded;
+use crate::messages::Schemas;
 use crate::snapshot::{now_ms, read};
 use crate::style::{Look, fixed_row, render_table};
 use crate::tables::{Tab, Table, clean};
@@ -438,13 +438,31 @@ fn recording_lag<W: Write>(
     Ok(0)
 }
 
+/// Say, before connecting, that the command attaches a client: to the live
+/// driver (`via` is `dir`), or to the tool's own, which the live one never
+/// sees.
+#[cfg(feature = "archive")]
+fn say_client(dir: &Path, via: &Path) {
+    if via == dir {
+        report(format_args!(
+            "CLIENT: attaching a client to the live driver and archive in {}",
+            via.display()
+        ));
+    } else {
+        report(format_args!(
+            "CLIENT: attaching a client to the tool's own driver in {}, not to the live driver",
+            via.display()
+        ));
+    }
+}
+
 /// `replay ID`: print the messages as they arrive, until the replay ends or an
 /// interrupt. A slow output slows the replay, which loses nothing.
 #[cfg(feature = "archive")]
 fn replay<W: Write>(
     args: &Args,
     (id, wanted): (i64, Wanted),
-    via: &Path,
+    (dir, via): (&Path, &Path),
     out: &mut W,
     terminal: bool,
 ) -> io::Result<i32> {
@@ -468,16 +486,21 @@ fn replay<W: Write>(
             return Ok(2);
         }
     };
-    let catalogue = match schemas(args) {
-        Ok(c) => c,
+    let (catalogue, builtin) = match schemas(args).and_then(|c| Ok((c, builtin(args)?))) {
+        Ok(both) => both,
         Err(e) => {
             report(e);
             return Ok(2);
         }
     };
+    let named = Schemas {
+        user: catalogue.as_deref(),
+        builtin: builtin.as_deref(),
+    };
     let Some(control) = control(args) else {
         return Ok(2);
     };
+    say_client(dir, via);
     let started = Online::connect(via, &control, CONNECT_TIMEOUT)
         .and_then(|session| session.replay(id, wanted));
     let mut replay = match started {
@@ -489,6 +512,7 @@ fn replay<W: Write>(
     };
     let mut header = true;
     let mut broken = 0;
+    let mut oversize = 0;
     while !crate::embedded::interrupted() {
         let batch = match replay.poll(1 << 20) {
             Ok(b) => b,
@@ -498,21 +522,18 @@ fn replay<W: Write>(
                 return Ok(2);
             }
         };
-        broken += batch.broken;
+        broken += batch.broken.saturating_sub(batch.oversize);
+        oversize += batch.oversize;
         if batch.messages.is_empty() {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        let seen = now_ms();
-        let decoded: Vec<Decoded> = batch
-            .messages
-            .into_iter()
-            .map(|m| {
-                crate::messages::decode_with(catalogue.as_deref(), interpreter.as_deref(), m, seen)
-            })
-            .collect();
-        print_messages(catalogue.as_deref(), &decoded, format, &mut header, out)?;
+        let what = (named, interpreter.as_deref());
+        print_batch(what, batch.messages, format, &mut header, out)?;
         out.flush()?;
+    }
+    if oversize > 0 {
+        report(crate::cli::over_budget(oversize));
     }
     if broken > 0 {
         report(format_args!("{broken} fragmented messages were cut"));
@@ -546,7 +567,7 @@ pub fn online<W: Write>(
                 length,
                 follow,
             };
-            return replay(args, (id, wanted), via, out, terminal);
+            return replay(args, (id, wanted), (dir, via), out, terminal);
         }
         #[cfg(not(feature = "archive"))]
         {
@@ -593,6 +614,7 @@ fn control_commands<W: Write>(
     let Some(control) = control(args) else {
         return Ok(2);
     };
+    say_client(dir, via);
     let session = match Online::connect(via, &control, CONNECT_TIMEOUT) {
         Ok(s) => s,
         Err(e) => {

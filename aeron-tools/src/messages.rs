@@ -1,14 +1,14 @@
 //! The Messages tab's data.
 //!
-//! Tapped messages decoded with the schemas given at start
-//! (`ergo-sbe-inspect`), kept in a bounded ring, counted per message type
-//! (C6), and each as a table row, a JSON object, or raw bytes.
+//! Tapped messages decoded with the schemas given at start and the built-in
+//! Aeron ones (`ergo-sbe-inspect`), kept in a bounded ring, counted per
+//! message type (C6), and each as a table row, a JSON object, or raw bytes.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use ergo_sbe_inspect::{Catalogue, Field, Framing, Inspector, Reading};
+use ergo_sbe_inspect::{Catalogue, Field, Framing, Inspector, MatchClass, Reading};
 use serde_json::{Value, json};
 
 use crate::interpret::{self, Interpreter};
@@ -17,6 +17,49 @@ use crate::tap::{Batch, Captured};
 
 /// Messages the ring keeps; older ones drop off (counted).
 pub const RING: usize = 5000;
+
+/// Bytes the ring keeps (messages and their text); older ones drop off
+/// (counted), though the newest is always kept, however large (at most
+/// [`crate::budget::MESSAGE`]).
+pub const RING_BYTES: usize = crate::budget::LIST;
+
+/// Bytes of text, and of interpretations, kept for one listed message.
+const KEPT_TEXT: usize = 64 << 10;
+
+/// What a listed message costs in memory, near enough.
+fn size(d: &Decoded) -> usize {
+    size_of::<Decoded>()
+        + d.bytes.len()
+        + d.line.len()
+        + d.name.len()
+        + meanings_size(&d.interpreted)
+}
+
+fn meanings_size(meanings: &interpret::Interpretations) -> usize {
+    meanings
+        .iter()
+        .map(|(path, i)| 128 + path.len() + i.interpreted.value.len())
+        .sum()
+}
+
+/// `d` as it is kept: no spare capacity, long text cut (the preview reads
+/// the bytes again), and no interpretations larger than the text.
+fn slim(mut d: Decoded) -> Decoded {
+    if d.line.len() > KEPT_TEXT {
+        let mut end = KEPT_TEXT;
+        while !d.line.is_char_boundary(end) {
+            end -= 1;
+        }
+        d.line.truncate(end);
+        d.line.push_str(" ..");
+    }
+    if meanings_size(&d.interpreted) > KEPT_TEXT {
+        d.interpreted.clear();
+    }
+    d.line.shrink_to_fit();
+    d.bytes.shrink_to_fit();
+    d
+}
 
 /// The most text one copy puts on the clipboard, in bytes. In base64 it
 /// stays under the 75 KB that terminals and multiplexers commonly accept in
@@ -83,12 +126,336 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
+#[cfg(feature = "test-seams")]
+thread_local! {
+    static LARGEST_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test seam (feature `test-seams`): the most bytes any one reading by the
+/// inspector took on this thread since the last call, which resets it. The
+/// inspector's memory grows with what it is given, so this is what bounds it.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+#[must_use]
+pub fn take_largest_read() -> usize {
+    LARGEST_READ.with(|c| c.replace(0))
+}
+
 fn read<'a>(catalogue: &Catalogue, bytes: &'a [u8]) -> Reading<'a> {
+    #[cfg(feature = "test-seams")]
+    LARGEST_READ.with(|c| c.set(c.get().max(bytes.len())));
     // One Aeron message is one payload; messages after it are still read
     // (the inspector retries trailing bytes).
     Inspector::new(catalogue)
         .with_framing(Framing::Single)
         .inspect(bytes)
+}
+
+/// The schemas messages are read with: the user's and the tool's own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Schemas<'a> {
+    /// The schemas the user gave. Where an id clashes, these win.
+    pub user: Option<&'a Catalogue>,
+    /// The built-in Aeron schemas ([`crate::builtin::catalogue`]); `None`
+    /// when they are off. They name only a message whose header carries one
+    /// of their schema ids and a template they have.
+    pub builtin: Option<&'a Catalogue>,
+}
+
+impl<'a> From<Option<&'a Catalogue>> for Schemas<'a> {
+    fn from(user: Option<&'a Catalogue>) -> Self {
+        Self {
+            user,
+            builtin: None,
+        }
+    }
+}
+
+/// The SBE message header's length.
+const SBE_HEADER: usize = 8;
+/// The Cluster schema's `SessionMessageHeader`: what a cluster client's own
+/// message travels behind.
+const SESSION_HEADER: (u16, u16) = (111, 1);
+
+fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    bytes
+        .get(at..at.checked_add(2)?)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_le_bytes)
+}
+
+/// The built-in schemas, when `bytes` start with a header of one of their
+/// ids that no schema of the user's has.
+fn claimed<'a>(schemas: Schemas<'a>, bytes: &[u8]) -> Option<&'a Catalogue> {
+    let id = u16_at(bytes, 4)?;
+    let has = |c: &Catalogue| c.schemas().any(|s| s.id == id);
+    schemas
+        .builtin
+        .filter(|b| has(b) && !schemas.user.is_some_and(has))
+}
+
+/// One message as read: by the user's schemas, or the built-in one that
+/// named it.
+struct Read<'a> {
+    reading: Reading<'a>,
+    builtin: bool,
+    /// A message reading that does not decode `bytes` (see [`decodes`]): kept
+    /// for the detail pane as a marked guess, never used to name the row.
+    guess: bool,
+}
+
+/// Whether `reading` decodes a message of `len` bytes: the header's schema id
+/// and template id both match a loaded schema (`Exact`), nothing was cut, and
+/// the reading uses every byte. A `TemplateOnly` or `Inferred` reading, or one
+/// with bytes left over, is a guess: fields read from it would be invented.
+///
+/// `len` is what was read and `whole` the message's length. A message longer
+/// than the start a row is read from (`len < whole`) is named by its header
+/// alone, because its end is not read; the row says so.
+///
+/// A header whose `version` is above the loaded schema's comes from a newer
+/// writer, which SBE lets append groups and var data after the ones this
+/// version knows: bytes left over are then expected ([`appended`]), not a
+/// sign of another message.
+fn decodes(reading: &Reading<'_>, len: usize, whole: usize) -> bool {
+    matches!(
+        reading,
+        Reading::Message(m)
+            if m.class == MatchClass::Exact
+                && (len < whole
+                    || (m.truncated.is_none() && (m.consumed == len || appended(m, len) > 0)))
+    )
+}
+
+/// The bytes a newer writer appended after the fields the loaded schema's
+/// version knows: those of `len` past what the reading used, when the header's
+/// version is above the schema's and nothing was cut.
+fn appended(m: &ergo_sbe_inspect::Message<'_>, len: usize) -> usize {
+    if m.truncated.is_none() && m.acting_version > u64::from(m.schema.version) {
+        len.saturating_sub(m.consumed)
+    } else {
+        0
+    }
+}
+
+fn read_one<'a>(schemas: Schemas<'_>, bytes: &'a [u8], whole: usize) -> Option<Read<'a>> {
+    // What the built-in schemas made of bytes they do not decode: a guess,
+    // shown only when no schema of the user's reads them.
+    let mut rejected = None;
+    if let Some(builtin) = claimed(schemas, bytes) {
+        let reading = read(builtin, bytes);
+        // Whole as well as headed so: any bytes whose schema id is an Aeron
+        // one and whose template matches would otherwise take its name.
+        if decodes(&reading, bytes.len(), whole) {
+            return Some(Read {
+                reading,
+                builtin: true,
+                guess: false,
+            });
+        }
+        if matches!(reading, Reading::Message(_) | Reading::Ambiguous(_)) {
+            rejected = Some(Read {
+                reading,
+                builtin: true,
+                guess: true,
+            });
+        }
+    }
+    let user = schemas.user.map(|user| {
+        let reading = read(user, bytes);
+        let guess = matches!(reading, Reading::Message(_) | Reading::Ambiguous(_))
+            && !decodes(&reading, bytes.len(), whole);
+        Read {
+            reading,
+            builtin: false,
+            guess,
+        }
+    });
+    user.or(rejected)
+}
+
+/// A payload as read, behind its cluster session header if it has one.
+struct Payload<'a> {
+    session: Option<Read<'a>>,
+    /// `None` with no schema to read it with.
+    body: Option<Read<'a>>,
+    bytes: &'a [u8],
+    /// The schemas it was read with: the unknown message names their ids,
+    /// worked out only then.
+    schemas: Schemas<'a>,
+}
+
+/// The ids of the schemas that were loaded, sorted, each once.
+fn loaded_ids(schemas: Schemas<'_>) -> Vec<u16> {
+    let mut ids: Vec<u16> = schemas
+        .user
+        .into_iter()
+        .chain(schemas.builtin)
+        .flat_map(Catalogue::schemas)
+        .map(|s| s.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+impl<'a> Payload<'a> {
+    fn read(schemas: Schemas<'a>, bytes: &'a [u8], whole: usize) -> Self {
+        let ids = u16_at(bytes, 4).zip(u16_at(bytes, 2));
+        let (session, body, bytes) = if ids == Some(SESSION_HEADER)
+            && claimed(schemas, bytes).is_some()
+            && let Some(block) = u16_at(bytes, 0)
+            && let Some((head, rest)) = bytes.split_at_checked(SBE_HEADER + usize::from(block))
+            && !rest.is_empty()
+            && let Some(session) =
+                read_one(schemas, head, head.len()).filter(|r| r.builtin && !r.guess)
+        {
+            (
+                Some(session),
+                read_one(schemas, rest, whole.saturating_sub(head.len())),
+                rest,
+            )
+        } else {
+            (None, read_one(schemas, bytes, whole), bytes)
+        };
+        Self {
+            session,
+            body,
+            bytes,
+            schemas,
+        }
+    }
+
+    /// The reading that names the row: the body's when it is a message, else
+    /// the session header's, else whatever the body read as. A guess names
+    /// nothing.
+    fn naming(&self) -> Option<&Read<'a>> {
+        let message = |r: &&Read<'a>| matches!(r.reading, Reading::Message(_));
+        let body = self.body.as_ref().filter(|r| !r.guess);
+        body.filter(message).or(self.session.as_ref()).or(body)
+    }
+
+    /// What the wire says about a body no loaded schema decodes: its header's
+    /// schema id and template id, its length, and why it is not read.
+    fn unknown(&self) -> String {
+        let len = self.bytes.len();
+        let Some((schema, template)) = u16_at(self.bytes, 4).zip(u16_at(self.bytes, 2)) else {
+            return format!("unknown message ({len} bytes)");
+        };
+        let loaded_ids = loaded_ids(self.schemas);
+        let why = if loaded_ids.contains(&schema) {
+            format!(
+                "schema id {schema} is loaded but does not read these bytes exactly as template {template}"
+            )
+        } else {
+            format!("no loaded schema has id {schema}")
+        };
+        let loaded = loaded_ids
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "unknown message (schema id {schema} template {template}, {len} bytes): {why}; loaded schema ids: {loaded}"
+        )
+    }
+
+    /// The match class and message name.
+    fn classify(&self) -> (&'static str, String) {
+        self.naming()
+            .map_or_else(|| ("Unknown", "?".to_owned()), |r| classify(&r.reading))
+    }
+
+    /// The package of the schema, id and version that named the row, and
+    /// whether it is a built-in one.
+    fn schema(&self) -> Option<(&ergo_sbe_inspect::SchemaRef, bool)> {
+        match self.naming()? {
+            Read {
+                reading: Reading::Message(m),
+                builtin,
+                ..
+            } => Some((&m.schema, *builtin)),
+            _ => None,
+        }
+    }
+
+    /// What a newer writer appended to the body `r` read: how many bytes lie
+    /// after the fields the loaded schema's version knows.
+    fn after(&self, r: &Read<'_>) -> Option<String> {
+        let Reading::Message(m) = &r.reading else {
+            return None;
+        };
+        let n = appended(m, self.bytes.len());
+        (!r.guess && n > 0).then(|| {
+            format!(
+                "{n} bytes after the fields version {} knows (the writer's is {})",
+                m.schema.version, m.acting_version
+            )
+        })
+    }
+
+    /// The compact reading on one line; `hook` says what a field means.
+    fn line(&self, hook: &dyn Fn(&str, &Field<'_>) -> Option<String>) -> String {
+        // The interpreter's meanings belong to the naming reading alone.
+        let one = |r: &Read<'_>| {
+            let named = self.naming().is_some_and(|n| std::ptr::eq(n, r));
+            r.reading
+                .compact_with(&|path: &str, field: &Field<'_>| {
+                    named.then(|| hook(path, field)).flatten()
+                })
+                .to_string()
+                .lines()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let with_after = |r: &Read<'_>| {
+            let mut line = one(r);
+            if let Some(note) = self.after(r) {
+                let _ = write!(line, " [{note}]");
+            }
+            line
+        };
+        let body = match &self.body {
+            Some(r) if r.guess => format!("{} | {}", self.unknown(), hex(self.bytes)),
+            Some(r) if self.session.is_none() => with_after(r),
+            Some(r) if matches!(r.reading, Reading::Message(_)) => with_after(r),
+            _ => hex(self.bytes),
+        };
+        let line = match &self.session {
+            Some(session) => format!("{} > {body}", one(session)),
+            None => body,
+        };
+        // Which schema named it, when it is not one the user gave.
+        match self.schema() {
+            Some((schema, true)) => format!("[built-in {}] {line}", schema.package),
+            _ if self.session.is_some() => format!("[built-in cluster session] {line}"),
+            _ => line,
+        }
+    }
+
+    /// The reading whose fields the interpreter explains.
+    fn message(&self) -> Option<&ergo_sbe_inspect::Message<'a>> {
+        match &self.naming()?.reading {
+            Reading::Message(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// The line that marks a guess as one, with what the guess would have been.
+fn guess_note(reading: &Reading<'_>, len: usize) -> String {
+    match reading {
+        Reading::Message(m) => format!(
+            "GUESS ONLY, not a decode: schema id {} version {} would read these bytes as {} ({}), using {} of {} bytes",
+            m.schema.id,
+            m.schema.version,
+            m.name,
+            m.class.as_str(),
+            m.consumed,
+            len
+        ),
+        _ => "GUESS ONLY, not a decode: several schemas would read these bytes".to_owned(),
+    }
 }
 
 /// A reading's match class and message name.
@@ -102,49 +469,72 @@ fn classify(r: &Reading<'_>) -> (&'static str, String) {
     }
 }
 
-/// Decode `m`, read at `seen_ms`, with `catalogue` (none: shown as bytes).
+/// Decode `messages`, read at `seen_ms`, a few at a time.
 ///
-/// The values stay as they are: nothing is interpreted.
-#[must_use]
-pub fn decode(catalogue: Option<&Catalogue>, m: Captured, seen_ms: i64) -> Decoded {
-    decode_with(catalogue, None, m, seen_ms)
+/// Each item is the next messages decoded: at most
+/// [`crate::budget::CHUNK_MESSAGES`] of them and about
+/// [`crate::budget::CHUNK_INPUT`] bytes of input (a message longer than that
+/// is a chunk of its own), so what a command prints from one batch is never
+/// all decoded at once.
+pub fn decode_chunks<'a>(
+    schemas: Schemas<'a>,
+    interpreter: Option<&'a Interpreter>,
+    messages: Vec<Captured>,
+    seen_ms: i64,
+) -> impl Iterator<Item = Vec<Decoded>> + 'a {
+    let mut rest = messages.into_iter();
+    std::iter::from_fn(move || {
+        let mut chunk = Vec::new();
+        let mut input = 0_usize;
+        while chunk.len() < crate::budget::CHUNK_MESSAGES && input < crate::budget::CHUNK_INPUT {
+            let Some(m) = rest.next() else { break };
+            input += m.bytes.len();
+            chunk.push(decode_with(schemas, interpreter, m, seen_ms));
+        }
+        (!chunk.is_empty()).then_some(chunk)
+    })
 }
 
-/// Decode `m`, read at `seen_ms`, with `catalogue` and an `interpreter`.
+/// Decode `m`, read at `seen_ms`, with `schemas` (none: shown as bytes).
+///
+/// `schemas` is a [`Schemas`], or the user's catalogue alone. The values stay
+/// as they are: nothing is interpreted.
+#[must_use]
+pub fn decode<'a>(schemas: impl Into<Schemas<'a>>, m: Captured, seen_ms: i64) -> Decoded {
+    decode_with(schemas, None, m, seen_ms)
+}
+
+/// Decode `m`, read at `seen_ms`, with `schemas` and an `interpreter`.
 ///
 /// With no interpreter the values stay as they are, and the reading is the
 /// same as [`decode`] gives. With one, every value it can make sense of is
 /// shown beside the raw value.
 #[must_use]
-pub fn decode_with(
-    catalogue: Option<&Catalogue>,
+pub fn decode_with<'a>(
+    schemas: impl Into<Schemas<'a>>,
     interpreter: Option<&Interpreter>,
     m: Captured,
     seen_ms: i64,
 ) -> Decoded {
-    let (class, name, line, meanings) = catalogue.map_or_else(
-        || ("Unknown", "?".to_owned(), hex(&m.bytes), BTreeMap::new()),
-        |c| {
-            let r = read(c, &m.bytes);
-            let (class, name) = classify(&r);
-            let meanings = match (&r, interpreter) {
-                (Reading::Message(msg), Some(interpreter)) => interpreter.interpret(msg),
-                _ => BTreeMap::new(),
-            };
-            // Each field that was interpreted shows what it means beside its
-            // raw value.
-            let hook = |path: &str, _field: &Field<'_>| {
-                meanings.get(path).map(interpret::Interpretation::text)
-            };
-            let line = r
-                .compact_with(&hook)
-                .to_string()
-                .lines()
-                .collect::<Vec<_>>()
-                .join(" | ");
-            (class, name, line, meanings)
-        },
-    );
+    // The row is read from the start of a large message (and says so): what
+    // reading makes (text, meanings) is bounded by the budget, whatever the
+    // message holds.
+    let start = &m.bytes[..m.bytes.len().min(crate::budget::DECODE_INPUT)];
+    let payload = Payload::read(schemas.into(), start, m.bytes.len());
+    let (class, name) = payload.classify();
+    let meanings = match (payload.message(), interpreter) {
+        (Some(msg), Some(interpreter)) => interpreter.interpret(msg),
+        _ => BTreeMap::new(),
+    };
+    // Each field that was interpreted shows what it means beside its raw
+    // value.
+    let hook =
+        |path: &str, _field: &Field<'_>| meanings.get(path).map(interpret::Interpretation::text);
+    let mut line = payload.line(&hook);
+    if start.len() < m.bytes.len() {
+        // Wherever the row is printed, it says what it was read from.
+        let _ = write!(line, " [first {} bytes read]", start.len());
+    }
     Decoded {
         position: m.position,
         seen_ms,
@@ -180,13 +570,30 @@ pub fn table<'a>(messages: impl Iterator<Item = &'a Decoded>) -> Table {
     }
 }
 
+/// Keep the whole lines of `lines` that fit `most` bytes in all, and end with
+/// a line that says the rest was left out.
+pub fn cap_text(lines: &mut Vec<String>, most: usize) {
+    let mut size = 0;
+    let fit = lines
+        .iter()
+        .take_while(|l| {
+            size += l.len();
+            size <= most
+        })
+        .count();
+    if fit < lines.len() {
+        lines.truncate(fit);
+        lines.push(format!("only the first {most} bytes of text are shown"));
+    }
+}
+
 /// The preview pane's text: where the message sits, then the `pretty`
 /// reading, one line each.
 ///
 /// A field that was interpreted shows its raw value and what it means, and
 /// how that was worked out.
 #[must_use]
-pub fn preview(catalogue: Option<&Catalogue>, d: &Decoded) -> Vec<String> {
+pub fn preview<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Vec<String> {
     let mut lines = vec![format!(
         "stream {} session {} position {} seen {} UTC, {} bytes",
         d.stream_id,
@@ -195,21 +602,76 @@ pub fn preview(catalogue: Option<&Catalogue>, d: &Decoded) -> Vec<String> {
         utc(d.seen_ms),
         d.bytes.len()
     )];
-    if let Some(c) = catalogue {
+    // Only the start of a large message is read: what the preview weighs is
+    // bounded by the budget, whatever the message holds.
+    let shown = &d.bytes[..d.bytes.len().min(crate::budget::PREVIEW_INPUT)];
+    if shown.len() < d.bytes.len() {
+        lines.push(format!(
+            "only the first {} bytes are shown",
+            crate::budget::PREVIEW_INPUT
+        ));
+    }
+    // What names the message is read from the same start as its row (the
+    // bound of the row's input), so the two never disagree on a large one.
+    let start = &shown[..shown.len().min(crate::budget::DECODE_INPUT)];
+    let payload = Payload::read(schemas.into(), start, d.bytes.len());
+    match payload.schema() {
+        Some((schema, true)) => lines.push(format!(
+            "named by the built-in schema {} (id {} version {})",
+            schema.package, schema.id, schema.version
+        )),
+        Some((schema, false)) => lines.push(format!(
+            "named by schema id {} version {} ({})",
+            schema.id, schema.version, schema.package
+        )),
+        None => {}
+    }
+    // The session header's own schema, when the message behind it is the
+    // user's.
+    if let Some(Read {
+        reading: Reading::Message(header),
+        ..
+    }) = &payload.session
+        && !matches!(payload.schema(), Some((_, true)))
+    {
+        lines.push(format!(
+            "behind a session header named by the built-in schema {} (id {} version {})",
+            header.schema.package, header.schema.id, header.schema.version
+        ));
+    }
+    // The interpreter's meanings belong to the naming reading alone.
+    let named = payload.naming();
+    let pretty = |r: &Read<'_>| -> Vec<String> {
+        let mine = named.is_some_and(|n| std::ptr::eq(n, r));
         let hook = |path: &str, _field: &Field<'_>| {
-            d.interpreted.get(path).map(interpret::Interpretation::text)
+            mine.then(|| d.interpreted.get(path).map(interpret::Interpretation::text))
+                .flatten()
         };
-        lines.extend(
-            read(c, &d.bytes)
-                .pretty_with(&hook)
-                .to_string()
-                .lines()
-                .map(clean),
-        );
+        r.reading
+            .pretty_with(&hook)
+            .to_string()
+            .lines()
+            .map(clean)
+            .collect()
+    };
+    if let Some(session) = &payload.session {
+        lines.extend(pretty(session));
+    }
+    if let Some(body) = &payload.body {
+        if body.guess {
+            lines.push(payload.unknown());
+            lines.push(guess_note(&body.reading, payload.bytes.len()));
+            lines.extend(pretty(body).into_iter().map(|l| format!("  guess | {l}")));
+        } else {
+            lines.extend(pretty(body));
+            lines.extend(payload.after(body));
+        }
+        cap_text(&mut lines, crate::budget::PREVIEW);
         return lines;
     }
     lines.push("no schema loaded (--schema FILE|DIR): the bytes".into());
-    for chunk in d.bytes.chunks(16) {
+    // No schema, so no header to strip: the bytes are what was shown.
+    for chunk in shown.chunks(16) {
         let mut s = String::new();
         for b in chunk {
             let _ = write!(s, "{b:02x} ");
@@ -220,14 +682,40 @@ pub fn preview(catalogue: Option<&Catalogue>, d: &Decoded) -> Vec<String> {
 }
 
 /// The message as one JSON object: where it sits, its class and name, the
-/// `compact` line, and the inspector's own JSON reading when a schema is loaded.
+/// `compact` line, and the inspector's own JSON reading when a schema is
+/// loaded.
+///
+/// `schema` is the one that named the message; `cluster_session` is the
+/// session header's reading when the message travelled behind one. A message
+/// longer than [`crate::budget::DECODE_INPUT`] is read from its start, and
+/// `read_bytes` says how many bytes that was.
 #[must_use]
-pub fn json(catalogue: Option<&Catalogue>, d: &Decoded) -> Value {
-    let reading = catalogue
-        .map(|c| read(c, &d.bytes).json().to_string())
-        .and_then(|text| serde_json::from_str::<Value>(text.trim()).ok())
-        .unwrap_or(Value::Null);
-    json!({
+pub fn json<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Value {
+    let value = |r: &Read<'_>| {
+        serde_json::from_str::<Value>(r.reading.json().to_string().trim()).unwrap_or(Value::Null)
+    };
+    // The same start of the message as its row is read from, so what this
+    // makes is bounded by the budget too.
+    let start = &d.bytes[..d.bytes.len().min(crate::budget::DECODE_INPUT)];
+    let payload = Payload::read(schemas.into(), start, d.bytes.len());
+    let (guess, body) = match payload.body.as_ref() {
+        Some(r) if r.guess => (Some(r), None),
+        other => (None, other),
+    };
+    let reading = body.map_or(Value::Null, value);
+    let guess = guess.map_or(Value::Null, value);
+    let session = payload.session.as_ref().map_or(Value::Null, value);
+    let schema = payload.schema().map_or(Value::Null, |(s, builtin)| {
+        json!({
+            "package": s.package,
+            "id": s.id,
+            "version": s.version,
+            "builtin": builtin,
+        })
+    });
+    let mut object = json!({
+        "schema": schema,
+        "cluster_session": session,
         "position": d.position,
         "seen_ms": d.seen_ms,
         "session_id": d.session_id,
@@ -237,8 +725,13 @@ pub fn json(catalogue: Option<&Catalogue>, d: &Decoded) -> Value {
         "message": d.name,
         "decoded": d.line,
         "reading": reading,
+        "guess": guess,
         "interpreted": interpreted_json(d),
-    })
+    });
+    if start.len() < d.bytes.len() {
+        object["read_bytes"] = json!(start.len());
+    }
+    object
 }
 
 /// What the fields mean, as JSON: the raw value and what it means, by the
@@ -301,10 +794,14 @@ struct Kind {
 #[derive(Clone, Debug, Default)]
 pub struct Messages {
     catalogue: Option<Arc<Catalogue>>,
+    /// The tool's own schemas (none: off).
+    builtin: Option<Arc<Catalogue>>,
     /// The rules that say what the values mean (none: they stay raw).
     interpreter: Option<Arc<Interpreter>>,
-    /// The ring, oldest first.
-    pub ring: VecDeque<Decoded>,
+    /// The ring, oldest first. Shared, so that a pause copies no message.
+    pub ring: VecDeque<Arc<Decoded>>,
+    /// What the ring costs, in bytes.
+    held: usize,
     /// What is tapped, once a tap is open.
     pub label: Option<String>,
     /// Why the tap stopped, if it did.
@@ -336,10 +833,19 @@ impl Messages {
         }
     }
 
-    /// The schemas messages are decoded with.
+    /// The user's schemas messages are decoded with.
     #[must_use]
     pub fn catalogue(&self) -> Option<&Catalogue> {
         self.catalogue.as_deref()
+    }
+
+    /// Every schema messages are decoded with: the user's and the built-in.
+    #[must_use]
+    pub fn schemas(&self) -> Schemas<'_> {
+        Schemas {
+            user: self.catalogue.as_deref(),
+            builtin: self.builtin.as_deref(),
+        }
     }
 
     /// Decode new messages with `catalogue` (those already read keep their
@@ -348,13 +854,22 @@ impl Messages {
         self.catalogue = Some(catalogue);
     }
 
+    /// Name new messages with the built-in schemas too (`None`: off).
+    pub fn set_builtin(&mut self, builtin: Option<Arc<Catalogue>>) {
+        self.builtin = builtin;
+    }
+
     /// Say what the values mean with `interpreter` (none: they stay raw).
     ///
     /// The messages already in the ring are read again, so the list shows
     /// their meanings too.
     pub fn set_interpreter(&mut self, interpreter: Option<Arc<Interpreter>>) {
         self.interpreter = interpreter;
-        let catalogue = self.catalogue.clone();
+        let (catalogue, builtin) = (self.catalogue.clone(), self.builtin.clone());
+        let schemas = Schemas {
+            user: catalogue.as_deref(),
+            builtin: builtin.as_deref(),
+        };
         let interpreter = self.interpreter.clone();
         for d in &mut self.ring {
             let captured = Captured {
@@ -363,13 +878,60 @@ impl Messages {
                 stream_id: d.stream_id,
                 bytes: d.bytes.clone(),
             };
-            *d = decode_with(
-                catalogue.as_deref(),
+            *d = Arc::new(slim(decode_with(
+                schemas,
                 interpreter.as_deref(),
                 captured,
                 d.seen_ms,
-            );
+            )));
         }
+        self.held = self.ring.iter().map(|d| size(d)).sum();
+        self.trim();
+    }
+
+    /// What the list costs, and the copy a pause took of it (`frozen`): a
+    /// message in both is counted once.
+    #[must_use]
+    pub fn held_with(&self, frozen: Option<&VecDeque<Arc<Decoded>>>) -> usize {
+        let live: std::collections::HashSet<*const Decoded> =
+            self.ring.iter().map(Arc::as_ptr).collect();
+        self.held
+            + frozen.map_or(0, |f| {
+                f.iter()
+                    .filter(|d| !live.contains(&Arc::as_ptr(d)))
+                    .map(|d| size(d))
+                    .sum()
+            })
+    }
+
+    /// Drop the oldest messages past [`RING`] or [`RING_BYTES`].
+    fn trim(&mut self) {
+        while self.ring.len() > RING || (self.held > RING_BYTES && self.ring.len() > 1) {
+            let Some(old) = self.ring.pop_front() else {
+                return;
+            };
+            self.held = self.held.saturating_sub(size(&old));
+            self.dropped += 1;
+        }
+    }
+
+    /// Count `batch` by type (C6) and list none of it.
+    pub fn tally(&mut self, batch: Batch) {
+        self.total += u64::try_from(batch.messages.len()).unwrap_or(u64::MAX);
+        for m in batch.messages {
+            self.count_unlisted(&m.bytes);
+        }
+    }
+
+    /// Count a message by its name alone, read from its start as a row is.
+    fn count_unlisted(&mut self, bytes: &[u8]) {
+        // The name comes from the header, so the start is enough, and what the
+        // inspector makes stays inside the budget whatever the message holds.
+        let start = &bytes[..bytes.len().min(crate::budget::DECODE_INPUT)];
+        let name = Payload::read(self.schemas(), start, bytes.len())
+            .classify()
+            .1;
+        self.count(name, bytes.len());
     }
 
     /// The rules that say what the values mean.
@@ -382,8 +944,10 @@ impl Messages {
     pub fn open(&mut self, label: String) {
         let note = self.note.take();
         let interpreter = self.interpreter.take();
+        let builtin = self.builtin.take();
         *self = Self::new(self.catalogue.take());
         self.interpreter = interpreter;
+        self.builtin = builtin;
         self.label = Some(label);
         self.note = note;
     }
@@ -405,26 +969,16 @@ impl Messages {
         let older = n.saturating_sub(RING);
         for (i, m) in batch.messages.into_iter().enumerate() {
             if i < older {
-                let name = self
-                    .catalogue
-                    .as_deref()
-                    .map_or_else(|| "?".to_owned(), |c| classify(&read(c, &m.bytes)).1);
-                self.count(name, m.bytes.len());
+                self.count_unlisted(&m.bytes);
                 self.dropped += 1;
                 continue;
             }
-            let d = decode_with(
-                self.catalogue.as_deref(),
-                self.interpreter.as_deref(),
-                m,
-                seen_ms,
-            );
+            let d = decode_with(self.schemas(), self.interpreter.as_deref(), m, seen_ms);
             self.count(d.name.clone(), d.bytes.len());
-            if self.ring.len() == RING {
-                self.ring.pop_front();
-                self.dropped += 1;
-            }
-            self.ring.push_back(d);
+            let d = slim(d);
+            self.held += size(&d);
+            self.ring.push_back(Arc::new(d));
+            self.trim();
         }
     }
 

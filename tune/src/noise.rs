@@ -1,7 +1,8 @@
 //! T13-T18: the node's background work that can take a busy-spinning CPU or
 //! move a hot thread's pages: unbound workqueues (T13), memory compaction
 //! (T14), other processes' tasks (T15), kernel instrumentation (T16), KSM
-//! (T17) and hypervisor steal (T18).
+//! (T17) and hypervisor steal (T18); and `irqbalance` (T30), which moves
+//! interrupts while the host runs.
 //!
 //! Each reads `/sys` and `/proc` only, so it runs unprivileged and from a
 //! pod; every fix is on the node.
@@ -784,6 +785,118 @@ pub fn t18_steal(host: &Host, cpus: &HotSet) -> Finding {
              count is since boot: read `cpu_steal` twice to see it now. Fix (outside the guest): \
              an instance whose vCPUs are not shared (not a burstable type), or bare metal",
             stolen.join("; ")
+        ),
+    )
+}
+
+// ---------------------------------------------------------------- T30
+
+const T30_EVIDENCE: &str = "irqbalance(1) (a daemon that redistributes interrupts across CPUs, \
+     writing their affinity); not measured here";
+
+/// The pids of live `irqbalance` processes. An error says why none being
+/// found proves nothing.
+fn irqbalance_pids(host: &Host) -> Result<Vec<u32>, String> {
+    let (mut running, mut kernel, mut unreadable) = (Vec::new(), false, 0usize);
+    let pids = host.list("/proc").map_err(|e| e.to_string())?;
+    for pid in pids.iter().filter_map(|p| p.parse::<u32>().ok()) {
+        let stat = match host.read(&format!("/proc/{pid}/stat")) {
+            Ok(s) => s,
+            Err(e) if gone(&e) => continue,
+            Err(_) => {
+                unreadable += 1;
+                continue;
+            }
+        };
+        let Some((state, flags)) = state_and_flags(&stat) else {
+            unreadable += 1;
+            continue;
+        };
+        kernel |= flags & PF_KTHREAD != 0;
+        let comm = stat
+            .split_once('(')
+            .and_then(|(_, s)| s.rsplit_once(')'))
+            .map(|(c, _)| c);
+        if comm == Some("irqbalance") && !matches!(state, 'Z' | 'X') {
+            running.push(pid);
+        }
+    }
+    if !running.is_empty() {
+        Ok(running)
+    } else if !kernel {
+        Err(
+            "only this PID namespace's tasks are visible (no kernel thread in /proc): the \
+             node's processes cannot be seen"
+                .to_owned(),
+        )
+    } else if unreadable > 0 {
+        Err(format!(
+            "{} could not be read (hidepid, or permission)",
+            count(unreadable, "process", "processes")
+        ))
+    } else {
+        Ok(running)
+    }
+}
+
+/// T30: `irqbalance` is not running.
+///
+/// It rewrites interrupt affinity while the host runs, so what T2 found can
+/// stop being true. With every busy-spinning CPU of `cpus` in the boot's
+/// isolated list, which it leaves alone by default, a running one is
+/// information, not a warning; a cgroup isolated partition is not in that
+/// list. From a pod with its own PID namespace the node's processes cannot be
+/// seen: unknown.
+#[must_use]
+pub fn t30_irqbalance(host: &Host, cpus: &HotSet) -> Finding {
+    let (id, sev) = ("T30", Severity::Warn);
+    let running = match irqbalance_pids(host) {
+        Ok(p) => p,
+        Err(e) => {
+            return Finding::unknown(
+                id,
+                sev,
+                T30_EVIDENCE,
+                "cannot tell whether irqbalance is running".to_owned(),
+                e,
+            );
+        }
+    };
+    let Some(pid) = running.first() else {
+        return Finding::ok(
+            id,
+            sev,
+            T30_EVIDENCE,
+            "irqbalance is not running".to_owned(),
+        );
+    };
+    let spinning = cpus.spinning();
+    // The list irqbalance itself reads; unreadable proves nothing.
+    let isolated = host
+        .read_cpu_list("/sys/devices/system/cpu/isolated")
+        .unwrap_or_default();
+    if !spinning.is_empty() && spinning.difference(&isolated).is_empty() {
+        return Finding::found(
+            id,
+            Severity::Info,
+            T30_EVIDENCE,
+            format!(
+                "irqbalance is running (pid {pid}): every busy-spinning CPU ({spinning}) is in \
+                 the boot's isolated list, which irqbalance leaves alone by default (unless its \
+                 service configuration overrides the CPUs it bans), so this is not a warning"
+            ),
+        );
+    }
+    Finding::found(
+        id,
+        sev,
+        T30_EVIDENCE,
+        format!(
+            "irqbalance is running (pid {pid}): it rewrites interrupt affinity while the host \
+             runs, so an interrupt T2 found off the busy-spinning CPUs may be moved later (by \
+             default it leaves isolated and adaptive-ticks CPUs alone, no others). Fix \
+             (node, root): `systemctl disable --now irqbalance`, then set the affinities (T2). On \
+             Kubernetes a node setting"
         ),
     )
 }

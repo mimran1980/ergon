@@ -97,6 +97,45 @@ fn the_tail_starts_at_a_term_boundary_not_before_the_recording() {
     assert_eq!(tail(TERM + 640, TERM + 4096, 100), Ok(TERM + 640));
 }
 
+/// Row 6: a recording with big terms must not make the screen replay a whole
+/// term. When the term holding the tail is over the cap, the replay starts at
+/// the end (always where a frame starts) and goes on live.
+#[test]
+fn a_tail_in_a_big_term_starts_at_the_end_not_at_the_start_of_the_term() {
+    let big = |start, end| Descriptor {
+        term_buffer_length: 1 << 30,
+        ..recording(start, end)
+    };
+    let end = (3 << 30) + 4096;
+    let w = wanted(ReplayFrom::Tail(1 << 20), None, true);
+    // An active recording (stop position -1) recorded up to `end`.
+    assert_eq!(asked(&big(0, -1), end, w), Ok((end, i64::MAX)));
+}
+
+/// A stopped recording with big terms still shows something: the replay starts
+/// at the term's start (where a frame starts) and is cut to the cap, so a
+/// reader sees the first bytes of the tail's term, never nothing.
+#[test]
+fn a_stopped_recording_in_a_big_term_replays_a_capped_piece_not_nothing() {
+    let end = (5_i64 << 30) + (100 << 20);
+    let w = wanted(ReplayFrom::Tail(1 << 20), None, true);
+    for term in [1_i32 << 16, 1 << 20, 1 << 24, 1 << 30] {
+        let d = Descriptor {
+            term_buffer_length: term,
+            ..recording(0, end)
+        };
+        let got = asked(&d, 0, w);
+        assert!(
+            got.clone().is_ok_and(|(position, length)| {
+                (1..=4 << 20).contains(&length)
+                    && position % i64::from(term) == 0
+                    && position + length <= end
+            }),
+            "term {term}: {got:?}"
+        );
+    }
+}
+
 fn at(tab: Tab) -> usize {
     TABS.iter().position(|t| t.tab == tab).unwrap_or(0)
 }
@@ -176,6 +215,8 @@ fn counters_alone_replay_nothing_and_say_how_to_connect() {
     // The key that connects also brings the Payload tab.
     assert!(!m.screen().tabs.contains(&Tab::Payload));
     m.key(Key::Char('c'));
+    assert!(!m.screen().tabs.contains(&Tab::Payload), "asks first");
+    m.key(Key::Enter);
     assert!(m.screen().tabs.contains(&Tab::Payload));
 }
 

@@ -26,7 +26,9 @@ check-aeron-tools-dynamic`, part of `just test`), and the one without the archiv
 check-aeron-tools-no-archive`, part of `just test`). Each is clippy with `-D
 warnings` and `cargo test -p ergo-aeron-tools -- --test-threads=1`, the second
 with `--no-default-features --features cli,tui,archive`, the third with
-`--no-default-features --features cli,tui,static`. The workspace-wide
+`--no-default-features --features cli,tui,static`. A fourth, the library with no
+feature at all (`just check-aeron-tools-core`, part of `just test`), runs clippy
+and the library's own tests with `--lib --no-default-features`. The workspace-wide
 `--all-features` runs exclude the crate, because they would turn `static` on and
 leave the other two builds untested. All three compile Aeron's C sources, so all
 need CMake and a C compiler; the first two need a JDK 17 or newer for rusteron's
@@ -83,7 +85,9 @@ the code, update the diagram, then run
 check and fails on any diagram left stale.
 
 `just release` and `just release-verified` run each gate once on the
-release commit:
+release commit. They refuse to start unless HEAD is the local `main` branch and
+at most one commit (the squash) ahead of `origin/main`, and `just _tag` checks
+it again before it tags:
 
 | Step | What runs once |
 |---|---|

@@ -42,6 +42,6 @@ The rest:
 | every pod labelled `ergon.io/latency: hot` is refused | the plugin's log; `curl <plugin-pod-ip>:9466/readyz` | the kubelet config mounted (`hostContract.kubeletConfig`); on EKS AL2023 also `hostContract.kubeletConfigDir.enabled=true` ([shared CPUs](shared-cpus.md)) |
 | a hot pod is refused after the node ran fine (`reason node-contract`) | the plugin's log names the drift: IRQs, the reserved set, a quota, isolation | fix the node; on EKS a NIC attached after boot puts its IRQs on the shared CPU: move them to the IRQ CPU |
 | the container exits with `SIGILL` at start | the image's CPU tag against the node's CPU | build for a baseline CPU (`x86-64-v2`, `armv8.2-a`), or select nodes by instance family for a CPU-specific image ([build for the CPU](hosts.md#build-for-the-cpu)) |
-| a K check warns (K1–K7) | the finding says pod spec or node | as the finding says ([what it checks](../tune/overview.md#what-it-checks)) |
+| a K check warns (K1–K8) | the finding says pod spec or node | as the finding says ([what it checks](../tune/overview.md#what-it-checks)) |
 | a DPDK process starts without its NIC | T24 | the NIC device plugin (not shipped here) must inject the three `RUSTERON_DPDK_SENDER_*` keys |
 | latency good after boot, worse later (AWS) | T2, N1 | an ENA reset undid them: re-apply from a link-event hook ([interrupts and the NIC](hosts.md#interrupts-and-the-nic)) |

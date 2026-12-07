@@ -79,6 +79,10 @@ pub const READ_REQUESTS: [&str; 8] = [
 /// needs the control reader.
 pub const NO_READER: &str = "built without the archive control reader (rebuild with the `archive` cargo feature, which needs a JDK 17 or newer to build)";
 
+/// Why a connect that was told to close ended.
+#[cfg(feature = "archive")]
+const CLOSED: &str = "the client was closed before it connected";
+
 /// The control stream id Aeron's archive listens on by default.
 pub const DEFAULT_CONTROL_STREAM: i32 = 10;
 
@@ -325,7 +329,30 @@ impl Online {
         control: &Control,
         timeout: Duration,
     ) -> Result<Self, ArchiveError> {
+        Self::connect_until(aeron_dir, control, timeout, &AtomicBool::new(false))
+    }
+
+    /// [`Self::connect`] that gives up, with no session made, once `stop` is
+    /// set: it is looked at before the client is made and on every poll of
+    /// the session's connect, so a reader that is told to close does not go
+    /// on to make a client or a session on the live driver.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`]; [`ArchiveError::Refused`] when `stop` was set.
+    pub fn connect_until(
+        aeron_dir: &Path,
+        control: &Control,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> Result<Self, ArchiveError> {
+        crate::safe::allow("--control (a client on the live driver and archive)")
+            .map_err(ArchiveError::Refused)?;
         control.check()?;
+        let stopped = || ArchiveError::Refused(CLOSED.into());
+        if stop.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
         let (channel, hidden) = control.shown();
         let fail = |e: &dyn std::fmt::Display| ArchiveError::Aeron {
             channel: channel.clone(),
@@ -367,12 +394,34 @@ impl Online {
             kept.record(code, message);
         }))
         .map_err(|e| fail(&e))?;
-        let archive = AeronArchiveAsyncConnect::new_with_aeron(&ctx, &aeron)
-            .and_then(|c| c.poll_blocking(timeout))
-            .map_err(|e| {
+        if stop.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
+        let connecting =
+            AeronArchiveAsyncConnect::new_with_aeron(&ctx, &aeron).map_err(|e| fail(&e))?;
+        // Polled here, not with `poll_blocking`, so the stop is seen between
+        // polls (the client's own conductor thread does the work).
+        let until = Instant::now() + timeout;
+        let archive = loop {
+            let polled = connecting.poll().map_err(|e| {
                 let why = last_error.summary();
                 fail(&why.map_or_else(|| e.to_string(), |w| format!("{e}: {w}")))
             })?;
+            if let Some(archive) = polled {
+                break archive;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
+            if Instant::now() >= until {
+                let why = last_error.summary();
+                return Err(fail(&why.map_or_else(
+                    || "timed out".to_owned(),
+                    |w| format!("timed out: {w}"),
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
         Ok(Self {
             archive,
             aeron,
@@ -525,16 +574,30 @@ pub const MIN_REFRESH: Duration = Duration::from_secs(1);
 /// The first [`refresh`](Self::refresh) and one every [`FULL_RELIST`] list from
 /// recording 0 (at most [`MAX_LIST`] descriptors: the archive's conductor
 /// answers each one). The refreshes between ask for the recordings after the
-/// highest id known and for each recording that has not stopped (one request
-/// each), so an idle archive costs one empty listing and one request per
-/// active recording.
+/// highest id known and for the recordings that have not stopped, one request
+/// each, so an idle archive costs one empty listing a second and a bounded
+/// number of requests for the active recordings: each is asked about at most
+/// every [`OPEN_REFRESH`], and no more than [`OPEN_BATCH`] in any second, the
+/// longest unasked first, however many there are and however often the screen
+/// refreshes.
 #[derive(Clone, Debug, Default)]
 pub struct Listing {
     known: BTreeMap<i64, Descriptor>,
     next: i64,
     full_at: Option<Instant>,
+    /// When the incremental step last ran.
+    stepped_at: Option<Instant>,
+    /// When each recording that had not stopped was last asked about.
+    asked: BTreeMap<i64, Instant>,
     cut: bool,
 }
+
+/// The least time between two requests about one recording that has not
+/// stopped.
+pub const OPEN_REFRESH: Duration = Duration::from_secs(5);
+
+/// The most recordings asked about at once, and so in any [`MIN_REFRESH`].
+pub const OPEN_BATCH: usize = 16;
 
 impl Listing {
     /// Bring the listing up to date at `now`.
@@ -555,32 +618,59 @@ impl Listing {
             self.cut = list.len() >= usize::try_from(MAX_LIST).unwrap_or(usize::MAX);
             self.known = list.into_iter().map(|d| (d.recording_id, d)).collect();
             self.full_at = Some(now);
-        } else {
+            self.stepped_at = Some(now);
+            let known = &self.known;
+            self.asked.retain(|id, _| known.contains_key(id));
+        } else if self
+            .stepped_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= MIN_REFRESH)
+        {
+            self.stepped_at = Some(now);
             // Past a cut listing nothing is added: the note says where it ends.
             if !self.cut {
                 for d in source.list(self.next, MAX_LIST)? {
                     self.known.insert(d.recording_id, d);
                 }
             }
-            let open: Vec<i64> = self
-                .known
-                .values()
-                .filter(|d| d.stop_position == NULL_POSITION)
-                .map(|d| d.recording_id)
-                .collect();
-            for id in open {
-                match source.recording(id)? {
-                    Some(d) => {
-                        self.known.insert(id, d);
-                    }
-                    None => {
-                        self.known.remove(&id);
-                    }
+            for id in self.due() {
+                self.asked.insert(id, now);
+                if let Some(d) = source.recording(id)? {
+                    self.known.insert(id, d);
+                } else {
+                    self.known.remove(&id);
+                    self.asked.remove(&id);
                 }
             }
         }
         self.next = self.known.keys().next_back().map_or(0, |id| id + 1);
         Ok(())
+    }
+
+    /// The recordings that have not stopped and are due a request: at most
+    /// [`OPEN_BATCH`], the ones asked about longest ago first.
+    fn due(&mut self) -> Vec<i64> {
+        self.asked.retain(|id, _| {
+            self.known
+                .get(id)
+                .is_some_and(|d| d.stop_position == NULL_POSITION)
+        });
+        let now = self.stepped_at;
+        let mut open: Vec<(Option<Instant>, i64)> = self
+            .known
+            .values()
+            .filter(|d| d.stop_position == NULL_POSITION)
+            .map(|d| (self.asked.get(&d.recording_id).copied(), d.recording_id))
+            .filter(|(at, _)| {
+                at.zip(now)
+                    .is_none_or(|(at, now)| now.saturating_duration_since(at) >= OPEN_REFRESH)
+            })
+            .collect();
+        // Never asked first, then the oldest; the id breaks ties.
+        open.sort_unstable();
+        open.into_iter()
+            .take(OPEN_BATCH)
+            .map(|(_, id)| id)
+            .collect()
     }
 
     /// The recordings, by id.
@@ -987,12 +1077,19 @@ pub type TabRead = (Tab, Table, String);
 ///
 /// A slow or dead archive never stalls the screen. Each sends its tab's rows every `interval`; a
 /// read that fails sends its reason as the status line and is tried again.
-/// Dropping the feed stops the threads (the online one closes its session).
+/// Dropping the feed stops the threads and waits for them, at most
+/// [`JOIN_WITHIN`] (the online one closes its session first).
 #[derive(Debug)]
 pub struct ArchiveFeed {
     rx: Receiver<TabRead>,
     stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
+
+/// How long dropping an [`ArchiveFeed`] waits for its threads: one that is
+/// still connecting (a connect waits up to ten seconds) is left to finish
+/// by itself rather than hold the screen's exit.
+pub const JOIN_WITHIN: Duration = Duration::from_secs(2);
 
 impl ArchiveFeed {
     /// Start reading `control`'s archive through the driver in `aeron_dir`
@@ -1006,10 +1103,15 @@ impl ArchiveFeed {
     ) -> Self {
         let (tx, rx) = sync_channel(4);
         let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
         #[cfg(feature = "archive")]
         if let Some(control) = control {
             let (tx, stop, dir) = (tx.clone(), Arc::clone(&stop), aeron_dir.to_path_buf());
-            std::thread::spawn(move || online_reader(&dir, &control, interval, &tx, &stop));
+            threads.push(std::thread::spawn(move || {
+                online_reader(&dir, &control, interval, &tx, &stop);
+                #[cfg(feature = "test-seams")]
+                hold_readers();
+            }));
         }
         #[cfg(not(feature = "archive"))]
         if let Some(_control) = control {
@@ -1020,7 +1122,7 @@ impl ArchiveFeed {
         let _ = aeron_dir;
         if let Some(dir) = archive_dir {
             let (stop, dir) = (Arc::clone(&stop), dir.to_path_buf());
-            std::thread::spawn(move || {
+            threads.push(std::thread::spawn(move || {
                 let mut before = None;
                 while !stop.load(Ordering::Relaxed) {
                     let (table, status, disk) = crate::archive_dir::dir_tab(
@@ -1034,9 +1136,9 @@ impl ArchiveFeed {
                     }
                     nap(interval, &stop);
                 }
-            });
+            }));
         }
-        Self { rx, stop }
+        Self { rx, stop, threads }
     }
 
     /// What the readers sent since the last call.
@@ -1044,11 +1146,52 @@ impl ArchiveFeed {
     pub fn drain(&self) -> Vec<TabRead> {
         self.rx.try_iter().collect()
     }
+
+    /// Tell the readers to stop and hand back their threads without waiting
+    /// for them. A reader that is still connecting finishes its connect and
+    /// ends without listing; until it has, the client is still being closed
+    /// ([`crate::tap::Closing`]).
+    #[must_use]
+    pub fn close(mut self) -> crate::tap::Closing {
+        self.stop.store(true, Ordering::Relaxed);
+        crate::tap::Closing::new(std::mem::take(&mut self.threads))
+    }
+}
+
+#[cfg(feature = "test-seams")]
+static HOLD_READERS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test seam (feature `test-seams`): every reader thread, on ending, waits
+/// `ms` first, as one still connecting to a slow driver does.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn hold_readers_for(ms: u64) {
+    HOLD_READERS_MS.store(ms, Ordering::Relaxed);
+}
+
+/// Wait as long as [`hold_readers_for`] says.
+#[cfg(feature = "test-seams")]
+pub(crate) fn hold_readers() {
+    let ms = HOLD_READERS_MS.load(Ordering::Relaxed);
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
 }
 
 impl Drop for ArchiveFeed {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let until = Instant::now() + JOIN_WITHIN;
+        while self.threads.iter().any(|t| !t.is_finished()) && Instant::now() < until {
+            // A reader blocked on a full queue needs room to see the stop.
+            self.rx.try_iter().for_each(drop);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for t in std::mem::take(&mut self.threads) {
+            if t.is_finished() {
+                let _ = t.join();
+            }
+        }
     }
 }
 
@@ -1076,10 +1219,12 @@ fn online_reader(
 ) {
     let empty = || recordings_table(&[]);
     while !stop.load(Ordering::Relaxed) {
-        let session = match Online::connect(dir, control, Duration::from_secs(10)) {
+        let session = match Online::connect_until(dir, control, Duration::from_secs(10), stop) {
             Ok(s) => s,
             Err(e) => {
-                if tx.send((Tab::Recordings, empty(), e.to_string())).is_err() {
+                if stop.load(Ordering::Relaxed)
+                    || tx.send((Tab::Recordings, empty(), e.to_string())).is_err()
+                {
                     return;
                 }
                 nap(interval, stop);
@@ -1113,5 +1258,30 @@ fn online_reader(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+
+    /// Dropping the feed ends its reader threads before it returns: a
+    /// process that quits with a reader still running leaves its session
+    /// open on the archive.
+    #[test]
+    fn dropping_the_feed_joins_its_reader_threads() {
+        let dir = std::env::temp_dir().join(format!("ergo-feed-join-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let feed = ArchiveFeed::start(&dir, None, Some(&dir), Duration::from_millis(50));
+        let stop = Arc::clone(&feed.stop);
+        // The reader has started: it has sent its first rows.
+        let until = Instant::now() + Duration::from_secs(5);
+        while feed.drain().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(feed);
+        // Only this handle is left: the thread's clone went with the thread.
+        assert_eq!(Arc::strong_count(&stop), 1);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

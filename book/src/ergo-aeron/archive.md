@@ -24,15 +24,42 @@ recording position, the stream's position and the lag. Only recordings being
 written have a counter, so stopped ones are not listed. No client is added to
 the driver.
 
-`c` (or `F12`) opens the control session, on `aeron:ipc` and the
-`--control-stream` id (10 by default): the counters are on this driver, so the
-archive records through it. `c` again asks for another control channel, typed
-and then `Enter` (`Esc` cancels). The tool never connects by itself. A session
-that fails keeps the counter rows on screen and shows the reason.
+`c` (or `F12`) asks before it connects (mode PASSIVE until you confirm), because connecting attaches a client
+to the live driver and the archive: the prompt says so and holds the control
+channel, `aeron:ipc` at first (the counters are on this driver, so the archive
+records through it), on the `--control-stream` id (10 by default). `Enter`
+connects, `Esc` cancels, and typing first changes the channel; `c` again asks
+for another one once detached. The tool never connects by itself. A session
+that fails keeps the counter rows on screen and shows the reason; `Enter` on an
+empty channel then detaches it.
+
+From a confirmed session, or a start with `--control`, the top line says
+`CLIENT: <state> <channel> as an Aeron client` beside `[READ ONLY]`, in place of
+`PASSIVE: files only, no Aeron client`. The channel is the one the session is
+really on (the one `--control` gave, or the one you confirmed), and the state is
+`connecting to` until the archive has answered, `connected to` after that, and
+`cannot connect to ... trying again` while the session fails (each try makes a
+client on the live driver). On a narrow terminal the mark is `CLIENT <channel>`,
+so the driver's pid and heartbeat stay on the line.
+
+`c` while it is connecting or up asks `Detach the Aeron client?`, naming the
+channel; so does a failing session of a `--control` run (it has no archive in
+the counters to ask another channel of), while a failing one that was confirmed
+here asks for another channel, and `Enter` on an empty channel detaches it.
+`Enter` closes the control session and any replay through it, without holding
+the screen (the Archive dir tab keeps reading its files); `Esc` keeps the
+client. A reader that was still connecting makes its client before it sees the
+stop, so the top line says `CLIENT: detaching from <channel>` until every
+reader has ended and only then PASSIVE; `c` asks nothing in between, and no
+replay is started from a client that was closed. After that `c` asks for a
+channel again, for a `--control` run starting with the one it was given. With
+`--embedded`, the top line carries both marks, `EMBEDDED: ... + CLIENT: ...`,
+and detaching leaves EMBEDDED alone. The command line prints
+`CLIENT: attaching a client to ...` on standard error before it connects.
 
 With `--aeron-dir` and `--embedded` together the session goes through the
-tool's own driver, which an `aeron:ipc` channel cannot reach, so `c` asks for
-the channel at once. `--control` keeps its meaning: the session is opened at
+tool's own driver, which an `aeron:ipc` channel cannot reach, so the prompt
+starts at `aeron:`. `--control` keeps its meaning: the session is opened at
 start and the counters-only view is not used.
 
 ## Online: the control session
@@ -93,8 +120,10 @@ The Recordings tab does not list the archive on every refresh. Each listing
 shared threading is also its recorder, so the tab lists everything once when it
 opens and once a minute after that. Between those it asks only for the
 recordings after the highest id it knows and, one request each, for the
-recordings that have not stopped yet. It waits at least one second between
-refreshes whatever `--interval` says. A recording deleted from the archive
+recordings that have not stopped yet: each such recording is asked about at
+most every 5 seconds, and at most 16 of them in any refresh, the longest
+unasked first. It waits at least one second between refreshes whatever
+`--interval` says. A recording deleted from the archive
 stays in the tab for up to a minute. Past 10000 recordings the tab shows the
 first 10000 and says so in its status line; `recordings --from ID` lists the
 rest.
@@ -139,10 +168,14 @@ recording goes on. Ctrl-C or SIGTERM ends `--follow` cleanly.
 In the terminal UI, `w` (or `F4`) on a recording of the Recordings tab replays
 it onto the Payload tab: from the start of the term that holds the byte 1 MiB
 before the end (only a term's start is known to be a frame), then live while it
-records. The tab has what the Messages tab has: the list filter (`/`), the
+records. When that term would put more than 4 MiB between its start and the
+end, a recording that is still active starts at the end and shows what is
+recorded next, and a stopped one shows the first 4 MiB from the term's start; a
+replay whose screen takes nothing for 30 seconds is given up, and the status
+line says so. The tab has what the Messages tab has: the list filter (`/`), the
 preview with its regular expression search (`Enter`, then `/`), the counts per
-message type, `i` and `Space`. It keeps the newest 5000 messages, and the
-filter searches those. `w` on another recording starts again.
+message type, `i` and `Space`. It keeps what the Messages tab keeps (the
+newest 5000 messages, in at most 3 MiB), and the filter searches those. `w` on another recording starts again.
 
 A replay is a read: the archive reads its files and sends them, and no
 recording changes. It does cost the archive that work. What it touches:

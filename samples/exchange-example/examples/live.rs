@@ -1,18 +1,21 @@
 //! `just run-sample`: an embedded media driver in the directory given, SBE
-//! `AppMessage`s published and consumed until SIGINT, SIGTERM or SIGHUP:
+//! messages published and consumed until SIGINT, SIGTERM or SIGHUP:
 //!
-//! | stream | channel | publishers | consumers | payload |
+//! | stream | channel `alias` | publishers | consumers | payload |
 //! |---|---|---|---|---|
-//! | 1001 | IPC | 2 | 2 | `Trade` |
-//! | 1002 | IPC | 1 | 1 | `L2Book` |
-//! | 1003 | UDP loopback | 1 | 1 | `L2Book` |
+//! | 1001 | `trades` (IPC) | 2 | 2 | `Trade` in an `AppMessage` |
+//! | 1002 | `btc-book` (IPC) | 1 | 1 | `L2Book`, `BTCUSDT`, 2 levels a side |
+//! | 1003 | `eth-book` (UDP loopback) | 1 | 1 | `L2Book`, `ETHUSDT`, 5 levels a side |
+//! | 1004 | `cars` (IPC) | 1 | 1 | `Car`, of another schema |
 //!
 //! Each publisher sends 10 per second. Exits non-zero unless every consumer
 //! decoded everything published on its stream.
 //!
 //! Built with `--features archive` (`just run-sample archive`), it also waits
-//! for an Aeron Archive on the same driver (IPC control channels) and has it
-//! record all three streams before publishing.
+//! for an Aeron Archive on the same driver and has it record every stream
+//! before publishing. The archive's own streams are then busy too: control
+//! requests on 10 (`archive-request`), responses on 20 (`archive-response`)
+//! and recording events on 30 (`recording-events`).
 
 use std::error::Error;
 use std::ffi::CStr;
@@ -20,22 +23,33 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use exchange_example::config::{CHANNEL, SYMBOL};
+use exchange_example::config::SYMBOL;
 use exchange_example::market::{Level, NormalizedEventRef, WireDec};
 use exchange_example::normalized_app::{AnyMessage, AppMessageDecoder};
 use exchange_example::publication::{AeronPublication, ClaimPublisher, derive_ipc_mtu};
 use rusteron_client::cformat;
 
 const PERIOD: Duration = Duration::from_millis(100);
+const TRADES: &CStr = c"aeron:ipc?alias=trades";
+const BTC_BOOK: &CStr = c"aeron:ipc?alias=btc-book";
+const CARS: &CStr = c"aeron:ipc?alias=cars";
+/// One `Car`, as the inspector's own example encodes it.
+const CAR: &[u8] = include_bytes!("../../../sbe/inspect/tests/book/car.bin");
+
 #[derive(Default)]
 struct Received {
     trades: u64,
     books: u64,
+    cars: u64,
     errors: u64,
 }
 
 impl Received {
     fn on_message(&mut self, buf: &[u8]) {
+        if buf == CAR {
+            self.cars += 1;
+            return;
+        }
         match decode(buf) {
             Some(true) => self.trades += 1,
             Some(false) => self.books += 1,
@@ -44,7 +58,7 @@ impl Received {
     }
 
     const fn total(&self) -> u64 {
-        self.trades + self.books
+        self.trades + self.books + self.cars
     }
 }
 
@@ -61,7 +75,19 @@ fn decode(buf: &[u8]) -> Option<bool> {
 }
 
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let dir = std::env::args().nth(1).ok_or("usage: live <aeron-dir>")?;
+    const USAGE: &str = "usage: live <aeron-dir> [--allow-terminate]";
+    let mut args = std::env::args().skip(1);
+    let dir = args.next().ok_or(USAGE)?;
+    // Aeron's default termination validator denies every request.
+    let allow_terminate = match args.next().as_deref() {
+        None => false,
+        Some("--allow-terminate") => true,
+        Some(_) => return Err(USAGE.into()),
+    };
+    if args.next().is_some() {
+        return Err(USAGE.into());
+    }
+    let terminated = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     let stop = running.clone();
     ctrlc::set_handler(move || stop.store(false, Ordering::SeqCst))?;
@@ -69,6 +95,16 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mtu = derive_ipc_mtu();
     let driver_dir = cformat!("{dir}");
     let driver = rusteron_media_driver::testing::EmbeddedDriver::launch_with(|ctx| {
+        if allow_terminate {
+            ctx.set_driver_termination_validator(Some(|_: &mut [u8]| true))?;
+            // The request only calls this: the sample winds down, then drops
+            // the driver, as on a signal.
+            let (running, terminated) = (running.clone(), terminated.clone());
+            ctx.set_driver_termination_hook(Some(move || {
+                terminated.store(true, Ordering::SeqCst);
+                running.store(false, Ordering::SeqCst);
+            }))?;
+        }
         ctx.set_dir(&driver_dir)?;
         // Refuse a directory another live driver owns instead of deleting it.
         ctx.set_dir_delete_on_start(false)?;
@@ -89,20 +125,21 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // A free port, so a second sample (another checkout) does not collide.
     let port =
         rusteron_media_driver::testing::find_unused_udp_port(40456).ok_or("no free UDP port")?;
-    let udp = cformat!("aeron:udp?endpoint=127.0.0.1:{port}");
+    let udp = cformat!("aeron:udp?endpoint=localhost:{port}|alias=eth-book");
     // One entry per publisher: client name, channel, stream, whether it sends books.
     let publisher_specs: [(&CStr, &CStr, i32, bool); 4] = [
-        (c"trade-publisher-a", CHANNEL, 1001, false),
-        (c"trade-publisher-b", CHANNEL, 1001, false),
-        (c"book-publisher", CHANNEL, 1002, true),
+        (c"trade-publisher-a", TRADES, 1001, false),
+        (c"trade-publisher-b", TRADES, 1001, false),
+        (c"book-publisher", BTC_BOOK, 1002, true),
         (c"udp-book-publisher", &udp, 1003, true),
     ];
     // One entry per consumer: client name, channel, stream.
-    let consumer_specs: [(&CStr, &CStr, i32); 4] = [
-        (c"trade-consumer-a", CHANNEL, 1001),
-        (c"trade-consumer-b", CHANNEL, 1001),
-        (c"book-consumer", CHANNEL, 1002),
+    let consumer_specs: [(&CStr, &CStr, i32); 5] = [
+        (c"trade-consumer-a", TRADES, 1001),
+        (c"trade-consumer-b", TRADES, 1001),
+        (c"book-consumer", BTC_BOOK, 1002),
         (c"udp-book-consumer", &udp, 1003),
+        (c"car-consumer", CARS, 1004),
     ];
     // Consumers first, so every publication has them from its first message.
     let mut consumers = Vec::new();
@@ -128,12 +165,28 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         let publisher = ClaimPublisher::new(AeronPublication(publication));
         publishers.push((stream, books, publisher));
     }
+    let cars = client(c"car-publisher")?
+        .async_add_exclusive_publication(CARS, 1004)?
+        .poll_blocking(Duration::from_secs(5))?;
+    #[cfg(feature = "archive")]
+    sessions.push(cars.get_constants()?.session_id());
+    let mut cars_sent = 0_u64;
     println!("driver {}", driver.dir());
+    // The archive publishes recording events only while someone subscribes.
+    #[cfg(feature = "archive")]
+    let events = client(c"events-watcher")?
+        .async_add_subscription::<
+            rusteron_client::AeronAvailableImageLogger,
+            rusteron_client::AeronUnavailableImageLogger,
+        >(c"aeron:ipc?alias=recording-events", 30, None, None)?
+        .poll_blocking(Duration::from_secs(5))?;
+    #[cfg(feature = "archive")]
+    let mut events_assembler = rusteron_client::AeronFragmentClosureAssembler::new()?;
     // Held to the end: the archive client records while it is open.
     #[cfg(feature = "archive")]
     let recording = record(
         &driver_dir,
-        &[(CHANNEL, 1001), (CHANNEL, 1002), (&udp, 1003)],
+        &[(TRADES, 1001), (BTC_BOOK, 1002), (&udp, 1003), (CARS, 1004)],
         &running,
     )?;
     // Whether the archive has written data from every publisher.
@@ -153,19 +206,35 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut next = Instant::now();
     let mut drain_until = None;
     let mut ready = false;
+    // Set once the periodic archive request has had its first answer.
+    let asked = Arc::new(AtomicBool::new(!cfg!(feature = "archive")));
+    #[cfg(feature = "archive")]
+    let mut querying = false;
     loop {
         let stopping = !running.load(Ordering::SeqCst);
         if !stopping && Instant::now() >= next {
             next += PERIOD;
             sequence += 1;
-            for (_, books, publisher) in &mut publishers {
-                publish(publisher, sequence, *books)?;
+            for (stream, books, publisher) in &mut publishers {
+                publish(publisher, sequence, *books, *stream == 1003)?;
             }
+            cars_sent += u64::from(cars.offer(CAR).is_ok());
         }
         for (_, subscription, assembler, received) in &mut consumers {
             assembler.poll(subscription, |buf, _| received.on_message(buf), 16)?;
         }
-        if !ready && consumers.iter().all(|c| c.3.total() >= 20) && recorded() {
+        #[cfg(feature = "archive")]
+        events_assembler.poll(&events, |_, _| {}, 16)?;
+        #[cfg(feature = "archive")]
+        if !querying && recorded() {
+            querying = true;
+            query(driver.dir().to_owned(), running.clone(), asked.clone());
+        }
+        if !ready
+            && consumers.iter().all(|c| c.3.total() >= 20)
+            && recorded()
+            && asked.load(Ordering::SeqCst)
+        {
             ready = true;
             println!("ready: every consumer has 20 messages");
         }
@@ -174,7 +243,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 *drain_until.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
             let drained = consumers
                 .iter()
-                .all(|c| c.3.total() >= published(&publishers, c.0));
+                .all(|c| c.3.total() >= published(&publishers, cars_sent, c.0));
             if drained || Instant::now() >= deadline {
                 break;
             }
@@ -182,14 +251,18 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         std::thread::sleep(Duration::from_millis(1));
     }
 
+    if terminated.load(Ordering::SeqCst) {
+        println!("stopping on a driver terminate request");
+    }
     let mut complete = true;
     for (index, (stream, _, _, received)) in consumers.iter().enumerate() {
-        let sent = published(&publishers, *stream);
+        let sent = published(&publishers, cars_sent, *stream);
         println!(
-            "consumer {index} stream {stream}: published={sent} received={} trades={} books={} decode_errors={}",
+            "consumer {index} stream {stream}: published={sent} received={} trades={} books={} cars={} decode_errors={}",
             received.total(),
             received.trades,
             received.books,
+            received.cars,
             received.errors
         );
         complete &= sent > 0 && received.total() == sent && received.errors == 0;
@@ -200,68 +273,107 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
-/// Connect to the archive on the driver in `dir`, waiting for it to start, and
-/// record each `(channel, stream)` as the local publications send it. Fails as
-/// soon as `running` is cleared, so a signal still drops the driver.
+/// An archive control session and the client it runs on, which it needs open.
 #[cfg(feature = "archive")]
-fn record(
+type Session = (
+    rusteron_archive::AeronArchive,
+    rusteron_archive::Aeron,
+    rusteron_archive::AeronContext,
+);
+
+/// Connect to the archive on the driver in `dir`, waiting for it to start, as
+/// the client `name`. Fails as soon as `running` is cleared, so a signal
+/// still drops the driver.
+#[cfg(feature = "archive")]
+fn connect(
     dir: &CStr,
-    streams: &[(&CStr, i32)],
+    name: &CStr,
     running: &AtomicBool,
-) -> Result<
-    (
-        rusteron_archive::AeronArchive,
-        rusteron_archive::Aeron,
-        rusteron_archive::AeronContext,
-    ),
-    Box<dyn Error + Send + Sync>,
-> {
-    use rusteron_archive::{
-        Aeron, AeronArchiveAsyncConnect, AeronArchiveContext, AeronContext, SOURCE_LOCATION_LOCAL,
-    };
+) -> Result<Session, Box<dyn Error + Send + Sync>> {
+    use rusteron_archive::{Aeron, AeronArchiveAsyncConnect, AeronArchiveContext, AeronContext};
 
     let context = AeronContext::new()?;
     context.set_dir(dir)?;
-    context.set_client_name(c"recorder")?;
+    context.set_client_name(name)?;
     let aeron = Aeron::new(&context)?;
     aeron.start()?;
     let archive_context = AeronArchiveContext::new()?;
     archive_context.set_aeron(&aeron)?;
-    archive_context.set_control_request_channel(CHANNEL)?;
-    archive_context.set_control_response_channel(CHANNEL)?;
+    archive_context.set_control_request_channel(c"aeron:ipc?alias=archive-request")?;
+    archive_context.set_control_response_channel(c"aeron:ipc?alias=archive-response")?;
     // The JVM may still be starting; Aeron's default gives it only 10 s.
     archive_context.set_message_timeout_ns(30_000_000_000)?;
-    let stopped = || {
-        if running.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
-            Err("stopped while starting to record")
-        }
-    };
     // Not `poll_blocking`, which cannot be stopped. `poll` fails at the
     // message timeout.
     let connecting = AeronArchiveAsyncConnect::new_with_aeron(&archive_context, &aeron)?;
     let archive = loop {
-        stopped()?;
+        if !running.load(Ordering::SeqCst) {
+            return Err("stopped while connecting to the archive".into());
+        }
         if let Some(archive) = connecting.poll()? {
             break archive;
         }
         std::thread::sleep(Duration::from_millis(1));
     };
+    Ok((archive, aeron, context))
+}
+
+/// Record each `(channel, stream)` as the local publications send it.
+#[cfg(feature = "archive")]
+fn record(
+    dir: &CStr,
+    streams: &[(&CStr, i32)],
+    running: &AtomicBool,
+) -> Result<Session, Box<dyn Error + Send + Sync>> {
+    let session = connect(dir, c"recorder", running)?;
     for &(channel, stream) in streams {
         // shortcut: a call already waiting on a dead archive still takes the
         // message timeout; use the async recording requests if that matters.
-        stopped()?;
-        archive.start_recording(channel, stream, SOURCE_LOCATION_LOCAL, false)?;
+        if !running.load(Ordering::SeqCst) {
+            return Err("stopped while starting to record".into());
+        }
+        session.0.start_recording(
+            channel,
+            stream,
+            rusteron_archive::SOURCE_LOCATION_LOCAL,
+            false,
+        )?;
         println!("recording stream {stream}");
     }
-    Ok((archive, aeron, context))
+    Ok(session)
+}
+
+/// Ask the archive for a position twice a second, so its control streams
+/// have something to show. A thread of its own, never joined: a request to an
+/// archive that has stopped waits out the message timeout.
+#[cfg(feature = "archive")]
+fn query(dir: String, running: Arc<AtomicBool>, asked: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let ask = || -> Result<(), Box<dyn Error + Send + Sync>> {
+            let session = connect(&cformat!("{dir}"), c"archive-query", &running)?;
+            while running.load(Ordering::SeqCst) {
+                session.0.get_max_recorded_position(0)?;
+                asked.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Ok(())
+        };
+        if let Err(e) = ask()
+            && running.load(Ordering::SeqCst)
+        {
+            eprintln!("archive queries stopped: {e}");
+        }
+    });
 }
 
 type Publisher = (i32, bool, ClaimPublisher<AeronPublication>);
 
-/// Messages committed on `stream`, by all its publishers.
-fn published(publishers: &[Publisher], stream: i32) -> u64 {
+/// Messages committed on `stream`, by all its publishers; `cars` are
+/// stream 1004's.
+fn published(publishers: &[Publisher], cars: u64, stream: i32) -> u64 {
+    if stream == 1004 {
+        return cars;
+    }
     publishers
         .iter()
         .filter(|p| p.0 == stream)
@@ -269,23 +381,30 @@ fn published(publishers: &[Publisher], stream: i32) -> u64 {
         .sum()
 }
 
-/// One made-up `L2Book` or `Trade`.
+/// One made-up `L2Book` or `Trade`. A `deep` book is another instrument at
+/// other prices and depth, so no two streams read alike.
 fn publish(
     publisher: &mut ClaimPublisher<AeronPublication>,
     sequence: u64,
     book: bool,
+    deep: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
-    let mid = 5_000_000 + i64::try_from(sequence * 37 % 101)?;
+    let (symbol, base, depth) = if deep {
+        ("ETHUSDT", 250_000, 5)
+    } else {
+        (SYMBOL, 5_000_000, 2)
+    };
+    let mid = base + i64::try_from(sequence * 37 % 101)?;
     let level = |price, size| Level {
         price: WireDec::new(price, -2),
         size: WireDec::new(size, -3),
     };
-    let bids = [level(mid - 1, 250), level(mid - 2, 1_500)];
-    let asks = [level(mid + 1, 100), level(mid + 2, 900)];
+    let bids: Vec<_> = (1..=depth).map(|i| level(mid - i, 250 * i)).collect();
+    let asks: Vec<_> = (1..=depth).map(|i| level(mid + i, 100 * i)).collect();
     publisher.publish(&if !book {
         NormalizedEventRef::Trade {
-            symbol: SYMBOL,
+            symbol,
             exchange_ts_ns: now,
             receive_ts_ns: now,
             sequence,
@@ -295,7 +414,7 @@ fn publish(
         }
     } else {
         NormalizedEventRef::L2Book {
-            symbol: SYMBOL,
+            symbol,
             exchange_ts_ns: now,
             receive_ts_ns: now,
             sequence,

@@ -57,20 +57,39 @@
 //! # }
 //! ```
 
+// The test seams read environment variables that change what the tool does
+// (a stuck output lock, a panic, interrupted opens). A release build, which
+// `--all-features` or `--all-targets` would give them through the crate's own
+// dev-dependency, must never carry them. This also rules out
+// `cargo test --release` for this crate: its tests run with debug assertions.
+#[cfg(all(feature = "test-seams", not(debug_assertions)))]
+compile_error!(
+    "feature `test-seams` is for the crate's own tests and may not be in a release build. \
+     `--all-targets`, `--example` and `cargo test --release` turn it on through the \
+     crate's dev-dependencies: build the product with \
+     `cargo build --release -p ergo-aeron-tools --bin ergo-aeron` (no examples, tests or \
+     benches), and run the examples and the tests in the debug profile"
+);
+
 pub mod action_log;
 pub mod actions;
 pub mod archive;
 #[cfg(feature = "cli")]
 mod archive_cli;
 pub mod archive_dir;
+pub mod budget;
+pub mod builtin;
 #[cfg(feature = "cli")]
 pub mod cli;
+mod clients;
+pub(crate) mod cnc;
 pub mod counter_docs;
 pub mod embedded;
 pub mod explain;
 pub mod filter;
 pub(crate) mod guard;
 pub mod health;
+pub mod help;
 pub mod history;
 pub mod interpret;
 pub mod keys;
@@ -78,6 +97,8 @@ pub mod links;
 pub mod log;
 pub mod messages;
 pub mod monitor;
+pub mod safe;
+pub mod schema_env;
 pub mod snapshot;
 pub mod streams;
 #[cfg(feature = "cli")]
@@ -92,8 +113,8 @@ pub mod writer;
 
 pub use actions::{ACTIONS, Access, ActionInfo, Approved, Refusal, gate, require_write};
 pub use health::{Built, Health, Verdict, judge, version_guard};
-pub use keys::{Binding, KEYS, Key, KeyMap};
-pub use monitor::{Action, Monitor, Preview, Screen};
+pub use keys::{Binding, Hint, KEYS, Key, KeyMap};
+pub use monitor::{Action, Monitor, PickKind, Picker, Preview, Screen};
 pub use snapshot::{Counter, Driver, ErrorEntry, LossEntry, Snapshot, default_dir, now_ms, read};
 pub use streams::{Stream, streams};
 pub use tables::{Source, TABS, Tab, TabInfo, Table, json, snapshot_json, table};

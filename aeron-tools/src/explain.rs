@@ -111,11 +111,30 @@ pub fn text(s: &Snapshot, id: i32) -> String {
 #[must_use]
 pub fn blocks(shown: &Snapshot, whole: &Snapshot) -> String {
     let mut out = String::new();
-    for c in &shown.counters {
+    for c in shown.counters.iter().take(MAX_EXPLAINED) {
         let _ = writeln!(out, "\ncounter {}: {}", c.id, clean(&c.label));
         out.push_str(&text(whole, c.id));
     }
+    if shown.counters.len() > MAX_EXPLAINED {
+        let _ = writeln!(out, "\n{}", cut_note(shown.counters.len()));
+    }
     out
+}
+
+/// The most counters `--explain` explains in one read.
+///
+/// Each explanation looks through the other counters for its links and weighs
+/// about a kilobyte, so a driver with tens of thousands of counters would
+/// otherwise cost a quadratic amount of work and a hundred megabytes of text.
+/// `--type`, `--stream` and `--channel` narrow what is shown.
+pub const MAX_EXPLAINED: usize = 1000;
+
+/// What to say when `shown` counters were more than [`MAX_EXPLAINED`].
+#[must_use]
+pub fn cut_note(shown: usize) -> String {
+    format!(
+        "explained the first {MAX_EXPLAINED} of {shown} counters: narrow the read with --type, --stream or --channel"
+    )
 }
 
 /// The fields `--explain --json` adds to a counter's JSON object:
@@ -151,7 +170,11 @@ pub fn json_fields(s: &Snapshot, id: i32) -> Map<String, Value> {
 pub fn explained(values: Vec<Value>, full: &Snapshot) -> Vec<Value> {
     values
         .into_iter()
-        .map(|mut v| {
+        .enumerate()
+        .map(|(n, mut v)| {
+            if n >= MAX_EXPLAINED {
+                return v;
+            }
             let id = v
                 .get("id")
                 .and_then(Value::as_i64)

@@ -1,7 +1,7 @@
-ergo-aeron  [READ ONLY]  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms
+ergo-aeron  [READ ONLY]  PASSIVE: files only, no Aeron client  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms
 OK
  Counters   Streams   Errors   Loss   Driver   Messages
-? help   / filter   Space pause   m mark   s sort   q quit
+/ search  n next  N prev  z full  y copy  j down  k up  Esc close  ? keys  Space pause  i meanings
 stream 1001 session 77 aeron:ipc?term-length=65536 (publication)  4 read  skipped 0 bytes  dropped 0  interpret
 position   seen (UTC)             bytes   class   message   decoded                │ preview: match 1 of 2 (n, N)
 0          2025-11-29 07:06:40.25 108     Exact   Car       Exact Car { serialNumbe│      speed: 30

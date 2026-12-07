@@ -585,7 +585,11 @@ fn one_file_sends_the_request_and_few_open_a_file_for_writing() -> TestResult {
     let sends = scan(&src, |text| text.contains("request_driver_termination("))?;
     let writes = scan(&src, writes_a_file)?;
     assert_eq!(sends, ["actions.rs"]);
-    // The history file, the action log and the icon cache: the tool's own.
-    assert_eq!(writes, ["action_log.rs", "history.rs", "style.rs"]);
+    // The history file, the action log, the icon cache and the owner mark in
+    // an embedded driver's own directory: the tool's own.
+    assert_eq!(
+        writes,
+        ["action_log.rs", "embedded.rs", "history.rs", "style.rs"]
+    );
     Ok(())
 }

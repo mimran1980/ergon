@@ -25,8 +25,8 @@ ergo-aeron --embedded messages --stream 2002 --follow \
 ```
 
 or open the screen on it with `ergo-aeron --embedded --channel URI --stream N`.
-Standard error names the driver's directory and says `[LIVE RECEIVER]`; the
-screen keeps `[LIVE RECEIVER]` on its top line. A receiver has nothing
+Standard error names the driver's directory and starts `EMBEDDED:`; the
+screen keeps `EMBEDDED: own driver, can slow a publisher` on its top line. A receiver has nothing
 retained, so `messages --channel` needs `--follow`. The subscription is
 polled on a thread of its own into a bounded queue: a slow or stalled pipe
 loses messages (`dropped N messages` on standard error), never the
@@ -47,9 +47,27 @@ default directory. It is created here and nowhere else:
   `AERON_DIR` or `AERON_DIR_DELETE_ON_START` in the environment can aim it at
   another driver;
 - it is removed on exit, on SIGINT, SIGTERM and SIGHUP, on a closed pipe and
-  after a failed start, but never while a live driver is in it. A process
-  killed with SIGKILL leaves it behind, as can one ended because it was still
-  running 5 seconds after a signal, stuck or not.
+  after a failed start, but never while a live driver is in it. A run still
+  going 5 seconds after a signal removes its own directory as it is ended.
+  A process killed with SIGKILL (an out-of-memory kill, say) leaves it
+  behind; the next run that names its own directory removes it, and says so.
+  It removes only one it named itself, owned by the same user, more than a
+  minute old, whose `owner-pid-namespace` file names the PID namespace of the
+  process that sweeps (a directory with no such file, or another namespace's,
+  stays: a process id means the same process only inside one namespace),
+  whose process is gone and whose driver has no heartbeat. On Linux a stamp
+  of `none` (no `/proc`) is no proof, so then only the heartbeat guards the
+  directory. The stamp does not name the host: a directory on a network file
+  system several hosts share is guarded by the heartbeat alone, so give each
+  host its own base. A directory under `--embedded-dir` is never swept;
+- it does not start with less than 64 MiB free there. A stream joined later
+  takes up to three of its publisher's terms more (the publisher chooses the
+  term, from 64 KiB to 1 GiB), so a running viewer ends the stream, saying why,
+  when less than 32 MiB plus three terms of its newest image is free. It reads
+  the term from the image's log, so it checks as soon as it sees an image and
+  then once a second. Not guarded: the moments before the viewer first sees an
+  image (a lag check, 10 ms apart), and anything else that fills the same file
+  system between two checks.
 
 The driver runs in shared threading mode with the `sleep-ns` idle strategy
 (1 ms), so it sleeps when idle and needs no CPU of its own; its own logs use
@@ -104,12 +122,22 @@ it leaves the stream when:
   heartbeats too, and the stream stays silent until the image times out
   (10 s) while the viewer's lag reads 0, so the counter is the only sign.
   The status message trails the viewer's reads, so a burst arriving just
-  after the viewer catches up can be dropped: it then leaves and rejoins 1 s
-  later, even if it was inside its lag bound.
+  after the viewer catches up can be dropped: it then leaves and rejoins,
+  even if it was inside its lag bound.
 
 It leaves without reading the backlog, says why (on standard error, and on
-the Messages tab's status line), and rejoins at the live position a second
-later. If its driver is still closing the endpoint it left and says to retry,
+the Messages tab's status line), and rejoins at the live position 1 s later.
+Each further leave doubles that wait, up to 32 s, because every join holds a
+publisher that waits for this receiver until the viewer leaves again; a
+viewer that stayed joined for 30 s starts again at 1 s.
+
+That is the effect to plan for: joined, the viewer is a receiver with a
+window of at most 128 KiB. A publisher whose only receiver it is, or one set
+to `fc=min` (which a URI typed here does not show), goes no faster than it
+reads, and stops for as long as it is stalled before it can leave. While it is away its only receiver is gone.
+Standard error and the Messages tab say so.
+
+If its driver is still closing the endpoint it left and says to retry,
 it tries again 100 ms later, at most 20 times; after that the error, with the
 driver's words, ends the stream.
 
@@ -152,11 +180,67 @@ cannot hold such a publisher (it sends no tag, even with
 `fc=min`**: then every receiver counts, and one that leaves is still counted
 until the strategy's receiver timeout (5 s by default). The viewer cannot see
 the publisher's setting, so a typed URI with `fc=min` is refused and the
-screen shows `LIVE RECEIVER` throughout; a `fc=min` publisher the URI does not
+screen shows `EMBEDDED` throughout; a `fc=min` publisher the URI does not
 mention is not detected.
 
 An IPC stream and a spy belong to the driver they run on, so they are
 refused here: read them attached, which is passive.
+
+## Safe mode
+
+Safe mode keeps `ergo-aeron` to reading. It refuses, by what the call does and
+whatever else is given:
+
+| Off | Because it |
+|---|---|
+| `driver terminate` and `--write` | writes to the driver |
+| `--embedded` | starts a driver and joins streams as a real receiver |
+| `--control`, `recordings`, `recording`, `replay` and `c` / `F12` | attaches an Aeron client to the live driver and archive |
+
+Reads stay on, `messages`, `log` and `recording-lag` included: they read files
+and counters and attach nothing ([why](passive-tap.md)). A refusal exits with status 2 and says that
+safe mode is on, why, and how to override it.
+
+It is on when any of these holds, and nothing in the tool turns it off:
+
+| Trigger | Mark |
+|---|---|
+| `--safe` | `[SAFE]` |
+| `ERGO_AERON_SAFE` set to anything but empty or `0` (`false` and `no` count as on) | `[SAFE]` |
+| `ERGO_AERON_PROD=REASON` (non-empty) | `[PROD SAFE: REASON]` |
+| the host name or `NODE_NAME` holds one of `ERGO_AERON_PROD_PATTERNS` | `[PROD SAFE: host name matched 'prod']` |
+
+`ERGO_AERON_PROD_PATTERNS` is a comma-separated list of case-insensitive
+parts of a name, matched as substrings: `prod` also matches `preprod` and
+`product-feed`, so name a test machine so that no pattern is part of its name.
+Unset, it is `prod`; set but empty, names are not matched; set to text that is
+not valid UTF-8 (or a `NODE_NAME` that is not), safe mode stays on, because a
+name that cannot be read cannot be ruled out. To override a match, restart with `ERGO_AERON_PROD_PATTERNS=` (empty), with
+`ERGO_AERON_PROD` and `ERGO_AERON_SAFE` unset. Both variables can only be
+changed where they are set, never from inside the tool.
+
+In production safe mode (`[PROD SAFE: ...]`):
+
+- The terminal UI's top line starts with the mark in white on red (bold and
+  reversed with colour off), and the help (`?`) says what is off, why safe mode
+  is on and how to override it.
+- Before each tap of a stream's messages, from the start, the `w` picker, the
+  Streams tab or the history, a box says what will be read and what it costs:
+  passive (no client and no subscription), it reads the live log files, uses
+  memory here and shows production data. `Enter` reads, `Esc` cancels, and
+  nothing is read before `Enter`. It asks every time and remembers nothing. The
+  Streams detail asks nothing: it reads the header of one log file (352 bytes),
+  no message, and closes the file again; its `last message` line says `not read
+  in production (w reads it after asking)`.
+- A command prints one line with the mark on standard error, red on a terminal
+  that takes colour, never on standard output or in JSON. `messages` and `log`
+  add the same warning to it, and ask nothing, so they still pipe.
+
+Safe mode guards against mistakes. It is not a security boundary: whoever can
+run the binary or unset the variables can do what the tool refuses. Control
+who may do that with RBAC on `kubectl exec`
+([In Kubernetes](kubernetes.md)). A pod that sets `ERGO_AERON_SAFE=1` in its
+environment starts every run in safe mode.
 
 ## History
 

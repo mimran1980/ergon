@@ -116,6 +116,21 @@ pub struct Stream {
     pub headroom_pct: Option<f64>,
 }
 
+impl Stream {
+    /// How far `s` is behind its head: the publisher position for an IPC
+    /// subscriber and a spy, the receiver's high-water mark for a network
+    /// image's. A subscriber read ahead of its head is 0 behind, never
+    /// negative.
+    pub(crate) fn behind(&self, s: &Subscriber) -> Option<i64> {
+        let head = if s.spy || (self.receiver.is_none() && self.sender.is_none()) {
+            self.publisher.and_then(|p| p.position)
+        } else {
+            self.receiver.and_then(|r| r.hwm)
+        };
+        head.map(|h| h.saturating_sub(s.position).max(0))
+    }
+}
+
 /// Group the position counters into streams, sorted by stream id and session id.
 ///
 /// One stream per session, stream id and channel. Each counter carries the
@@ -182,27 +197,19 @@ fn derive(st: &mut Stream) {
     let send_pos = st.sender.and_then(|s| s.position);
     // Saturating throughout: the positions come from a file we do not trust.
     st.sender_backlog = pub_pos.zip(send_pos).map(|(p, s)| p.saturating_sub(s));
-    let hwm = st.receiver.and_then(|r| r.hwm);
-    // A spy and an IPC subscriber follow the publisher; any other
-    // subscriber reads a network image and follows the receiver.
-    let head = |s: &Subscriber| {
-        if s.spy || (st.receiver.is_none() && st.sender.is_none()) {
-            pub_pos
-        } else {
-            hwm
-        }
-    };
     // Furthest behind its head; on a tie the lowest position, then the lowest
     // registration id (the subscribers are sorted by it, and `min_by_key`
     // keeps the first), so the same read always names the same subscriber.
-    // A subscriber read ahead of its head is 0 behind, never negative.
-    let behind = |s: &Subscriber| head(s).map(|h| h.saturating_sub(s.position).max(0));
     let slowest = st
         .subscribers
         .iter()
-        .min_by_key(|s| (std::cmp::Reverse(behind(s)), s.position));
-    st.slowest = slowest.map(|s| s.registration_id);
-    st.slowest_backlog = slowest.and_then(behind);
+        .min_by_key(|s| (std::cmp::Reverse(st.behind(s)), s.position));
+    let (slowest, backlog) = (
+        slowest.map(|s| s.registration_id),
+        slowest.and_then(|s| st.behind(s)),
+    );
+    st.slowest = slowest;
+    st.slowest_backlog = backlog;
     let lowest = |spies_only: bool| {
         st.subscribers
             .iter()

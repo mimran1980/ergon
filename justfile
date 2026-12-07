@@ -60,7 +60,10 @@ policy:
         'bash scripts/tests/test-fetch-aeron-jars.sh' \
         'bash scripts/tests/test-rusteron-static.sh' \
         'bash scripts/tests/test-publish-set.sh' \
+        'bash scripts/tests/test-release-on-main.sh' \
         'bash scripts/tests/test-workflow-paths.sh' \
+        'bash scripts/tests/test-homebrew-formulae.sh' \
+        'bash scripts/tests/test-ergo-aeron-release-pins.sh' \
         'bash scripts/tests/test-fix-sbe-conformance-pin.sh' \
         'bash scripts/tests/test-fuzz-replay.sh' \
         'bash scripts/tests/test-no-secrets.sh' \
@@ -141,7 +144,10 @@ preflight:
         'bash scripts/tests/test-fetch-aeron-jars.sh' \
         'bash scripts/tests/test-rusteron-static.sh' \
         'bash scripts/tests/test-publish-set.sh' \
+        'bash scripts/tests/test-release-on-main.sh' \
         'bash scripts/tests/test-workflow-paths.sh' \
+        'bash scripts/tests/test-homebrew-formulae.sh' \
+        'bash scripts/tests/test-ergo-aeron-release-pins.sh' \
         'bash scripts/tests/test-fix-sbe-conformance-pin.sh' \
         'bash scripts/test-package-bench-artifacts.sh' \
         'bash scripts/tests/test-no-secrets.sh' \
@@ -191,6 +197,13 @@ check-aeron-tools-dynamic:
 check-aeron-tools-no-archive:
     cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,static -- -D warnings
     cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,static -- --test-threads=1
+
+# ergo-aeron-tools as a library with no feature at all (`--no-default-features`:
+# no `cli`, `tui`, `static` or `archive`). The integration tests drive the
+# command line, so only the library's own tests run.
+check-aeron-tools-core:
+    cargo clippy -p ergo-aeron-tools --lib --no-default-features -- -D warnings
+    cargo test -p ergo-aeron-tools --lib --no-default-features -- --test-threads=1
 
 # ergo-aeron-tools against a real Java Aeron Archive (`java-tests/`): the
 # online reader sends read requests only and changes no file, and the stored
@@ -348,6 +361,8 @@ release: _check-release-notes
 
 # Gates 1-4. Shared by `release` and `release-verified`.
 _release-pre:
+    # First, so a release started on a feature branch stops before hours of gates.
+    bash {{justfile_directory()}}/scripts/check-release-on-main.sh
     @echo "=== 1/8 supply-chain audit ==="
     # No `-` prefix: these must BLOCK the release. They previously ignored their
     # exit codes, so a live RUSTSEC advisory printed "error: 1 vulnerability
@@ -405,9 +420,16 @@ _release-post:
     gh release create --repo mimran1980/ergon v$(cargo metadata --format-version 1 --no-deps 2>/dev/null | jq -r '.packages[] | select(.name == "ergo-sbe") | .version') --title "ergon v$(cargo metadata --format-version 1 --no-deps 2>/dev/null | jq -r '.packages[] | select(.name == "ergo-sbe") | .version')" --notes-file /tmp/ergon-release-notes.md release-assets/*.tar.gz
     @echo "=== release v$(cargo metadata --format-version 1 --no-deps 2>/dev/null | jq -r '.packages[] | select(.name == "ergo-sbe") | .version') complete ==="
 
+# Never tags a commit that is not on main (v0.1.45 was tagged on a branch commit).
 _tag:
+    bash {{justfile_directory()}}/scripts/check-release-on-main.sh
     git tag v$(cargo metadata --format-version 1 --no-deps 2>/dev/null | jq -r '.packages[] | select(.name == "ergo-sbe") | .version')
     git push origin v$(cargo metadata --format-version 1 --no-deps 2>/dev/null | jq -r '.packages[] | select(.name == "ergo-sbe") | .version')
+
+# After the Binaries workflow has attached a release's archives: download them
+# and write the Homebrew formulae to tmp/homebrew-tap/. Publishes nothing.
+homebrew-formulae version:
+    dir=$(mktemp -d) && gh release download v{{version}} --repo mimran1980/ergon --pattern 'ergo-aeron-*' --pattern 'sbe-inspect-*' --dir "$dir" && bash scripts/fill-homebrew-formulae.sh "$dir" {{version}} tmp/homebrew-tap/Formula
 
 _check-release-notes:
     @test -f /tmp/ergon-release-notes.md || (echo "ERROR: write release notes to /tmp/ergon-release-notes.md first" >&2 && exit 1)
@@ -441,11 +463,12 @@ test: policy
     cargo test -p ergo-sbe -p ergo-sbe-benchmarks --all-features
     cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- --test-threads=1
     cargo test -p ergo-aeron-cluster -- --test-threads=1
-    # ergo-aeron-tools in its three forms (clippy + tests each): default (static),
-    # dynamic, then without the archive control reader
+    # ergo-aeron-tools in its four forms (clippy + tests each): default (static),
+    # dynamic, without the archive control reader, then the library with no feature
     just check-aeron-tools
     just check-aeron-tools-dynamic
     just check-aeron-tools-no-archive
+    just check-aeron-tools-core
     @echo "=== 4/7 product rustdoc (-D warnings) ==="
     # ergo-sbe's doctests and docs_validation_test already ran in 3/7 via
     # `cargo test -p ergo-sbe --all-features`
@@ -458,6 +481,7 @@ test: policy
     cd samples/sbe-codegen-examples && cargo run --example flyweight >/dev/null && cargo run --example domain_objects >/dev/null
     cd samples/exchange-example && cargo test -- --test-threads=1
     just run-sample </dev/null
+    just run-sample write </dev/null
     cd samples/cluster-rfq && cargo build --examples
     @echo "=== 6/7 Aeron Cluster Java lifecycle + HA sample, ergo-aeron archive tabs ==="
     just fetch-aeron-jars

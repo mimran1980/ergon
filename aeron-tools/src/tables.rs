@@ -8,9 +8,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthChar as _;
 
+use crate::clients::{Channel, Names};
 use crate::health::{Built, judge};
-use crate::snapshot::Snapshot;
-use crate::streams::{IPC_PREFIX, streams};
+use crate::snapshot::{Counter, LossEntry, Snapshot};
+use crate::streams::{IPC_PREFIX, Stream, streams};
 
 /// A tab of the driver view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -271,7 +272,7 @@ fn one_line(s: &str) -> String {
 /// The Streams column listing every subscriber's position (C3).
 const SUBSCRIBERS_COLUMN: usize = 8;
 
-const STREAM_COLUMNS: [&str; 13] = [
+const STREAM_COLUMNS: [&str; 16] = [
     "stream",
     "session",
     "pub pos",
@@ -284,8 +285,14 @@ const STREAM_COLUMNS: [&str; 13] = [
     "slowest",
     "behind",
     "headroom %",
+    "alias",
+    "writer",
+    "readers",
     "channel",
 ];
+
+/// The first of the Streams columns that hold text, not numbers, from here on.
+const TEXT_FROM: usize = 12;
 
 /// `s` safe to print on a terminal: a tab becomes a space and any other
 /// control character a `?`, so labels, channels and error text read from
@@ -360,20 +367,61 @@ pub fn table(tab: Tab, src: Source<'_>) -> Table {
     t
 }
 
+fn stream_table(s: &Snapshot, who: &Names<'_>) -> Table {
+    Table {
+        columns: STREAM_COLUMNS.to_vec(),
+        numeric: (0..STREAM_COLUMNS.len())
+            .map(|i| i != SUBSCRIBERS_COLUMN && i < TEXT_FROM)
+            .collect(),
+        rows: streams(s)
+            .iter()
+            .map(|st| {
+                vec![
+                    st.stream_id.to_string(),
+                    st.session_id.to_string(),
+                    opt(st.publisher.and_then(|p| p.position)),
+                    opt(st.publisher.and_then(|p| p.limit)),
+                    opt(st.sender.and_then(|p| p.position)),
+                    opt(st.sender.and_then(|p| p.limit)),
+                    opt(st.receiver.and_then(|r| r.hwm)),
+                    opt(st.receiver.and_then(|r| r.position)),
+                    st.subscribers
+                        .iter()
+                        .map(|s| format!("{}@{}", s.registration_id, s.position))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    opt(st.slowest),
+                    opt(st.slowest_backlog),
+                    opt(st.headroom_pct.map(|h| format!("{h:.1}"))),
+                    opt(who.channel_of(st).alias()),
+                    opt(st.publisher.map(|_| who.client(who.publisher(st)))),
+                    if st.subscribers.is_empty() {
+                        "-".into()
+                    } else {
+                        who.subscribers(st)
+                    },
+                    st.channel.clone(),
+                ]
+            })
+            .collect(),
+    }
+}
+
 fn raw_table(tab: Tab, src: Source<'_>) -> Table {
     let s = src.now;
+    let names = Names::new(s);
     match tab {
         Tab::Counters => {
             let before = src.before();
-            // A counter whose owner named itself says so, so the filter finds it.
-            let names = crate::links::client_names(s);
-            let label = |c: &crate::snapshot::Counter| match crate::links::owner_id(s, c)
-                .and_then(|o| names.get(&o))
-            {
-                Some(name) if crate::links::client_name(&c.label).is_none() => {
-                    format!("{}  [owner {name}]", c.label)
+            // What the counter's ids stand for leads its label, so a narrow
+            // screen shows it and the filter finds it.
+            let label = |c: &crate::snapshot::Counter| {
+                let context = names.context(c);
+                if context.is_empty() {
+                    c.label.clone()
+                } else {
+                    format!("{context} | {}", c.label)
                 }
-                _ => c.label.clone(),
             };
             Table {
                 columns: vec!["id", "type", "value", "per s", "since mark", "label"],
@@ -394,39 +442,10 @@ fn raw_table(tab: Tab, src: Source<'_>) -> Table {
                     .collect(),
             }
         }
-        Tab::Streams => Table {
-            columns: STREAM_COLUMNS.to_vec(),
-            numeric: (0..STREAM_COLUMNS.len())
-                .map(|i| i != SUBSCRIBERS_COLUMN && i + 1 != STREAM_COLUMNS.len())
-                .collect(),
-            rows: streams(s)
-                .iter()
-                .map(|st| {
-                    vec![
-                        st.stream_id.to_string(),
-                        st.session_id.to_string(),
-                        opt(st.publisher.and_then(|p| p.position)),
-                        opt(st.publisher.and_then(|p| p.limit)),
-                        opt(st.sender.and_then(|p| p.position)),
-                        opt(st.sender.and_then(|p| p.limit)),
-                        opt(st.receiver.and_then(|r| r.hwm)),
-                        opt(st.receiver.and_then(|r| r.position)),
-                        st.subscribers
-                            .iter()
-                            .map(|s| format!("{}@{}", s.registration_id, s.position))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        opt(st.slowest),
-                        opt(st.slowest_backlog),
-                        opt(st.headroom_pct.map(|h| format!("{h:.1}"))),
-                        st.channel.clone(),
-                    ]
-                })
-                .collect(),
-        },
+        Tab::Streams => stream_table(s, &names),
         Tab::Errors => Table {
-            columns: vec!["count", "first (UTC)", "last (UTC)", "error"],
-            numeric: vec![true, false, false, false],
+            columns: vec!["count", "first (UTC)", "last (UTC)", "error", "context"],
+            numeric: vec![true, false, false, false, false],
             rows: s
                 .errors
                 .iter()
@@ -436,11 +455,12 @@ fn raw_table(tab: Tab, src: Source<'_>) -> Table {
                         utc(e.first_ms),
                         utc(e.last_ms),
                         one_line(&e.message),
+                        names.mentioned(&e.message),
                     ]
                 })
                 .collect(),
         },
-        Tab::Loss => loss_table(s),
+        Tab::Loss => loss_table(s, &names),
         Tab::Driver => driver_table(s),
         // Its rows come from the tap, not from a read of the driver
         // (`Monitor` fills them; the command line prints them itself).
@@ -461,7 +481,36 @@ fn raw_table(tab: Tab, src: Source<'_>) -> Table {
     }
 }
 
-fn loss_table(s: &Snapshot) -> Table {
+/// A loss row's alias, and the publisher and subscriber clients of its stream
+/// here: each client as its id and name.
+fn loss_context(
+    names: &Names<'_>,
+    all: &[Stream],
+    l: &LossEntry,
+) -> (Option<String>, Vec<i64>, Option<i64>) {
+    let stream = Names::lost(all, l);
+    // The report's channel may have no alias where the stream's counters do.
+    let alias = Channel {
+        text: l.channel.clone(),
+        cut: false,
+    }
+    .alias()
+    .or_else(|| stream.and_then(|st| names.channel_of(st).alias()));
+    let subscribers = stream.map_or_else(Vec::new, |st| {
+        st.subscribers
+            .iter()
+            .filter_map(|s| names.subscriber(st, s.registration_id))
+            .collect()
+    });
+    (
+        alias,
+        subscribers,
+        stream.and_then(|st| names.publisher(st)),
+    )
+}
+
+fn loss_table(s: &Snapshot, names: &Names<'_>) -> Table {
+    let all = streams(s);
     Table {
         columns: vec![
             "gaps",
@@ -472,12 +521,26 @@ fn loss_table(s: &Snapshot) -> Table {
             "stream",
             "channel",
             "source",
+            "alias",
+            "clients",
         ],
-        numeric: vec![true, true, false, false, true, true, false, false],
+        numeric: vec![
+            true, true, false, false, true, true, false, false, false, false,
+        ],
         rows: s
             .losses
             .iter()
             .map(|l| {
+                let (alias, subscribers, publisher) = loss_context(names, &all, l);
+                let mut clients = Vec::new();
+                if let Some(p) = publisher {
+                    clients.push(format!("pub {}", names.client(Some(p))));
+                }
+                if !subscribers.is_empty() {
+                    let list: Vec<String> =
+                        subscribers.iter().map(|&c| names.client(Some(c))).collect();
+                    clients.push(format!("subs {}", list.join(", ")));
+                }
                 vec![
                     l.count.to_string(),
                     l.bytes.to_string(),
@@ -487,6 +550,12 @@ fn loss_table(s: &Snapshot) -> Table {
                     l.stream_id.to_string(),
                     l.channel.clone(),
                     l.source.clone(),
+                    alias.unwrap_or_else(|| "-".into()),
+                    if clients.is_empty() {
+                        "-".into()
+                    } else {
+                        clients.join(" | ")
+                    },
                 ]
             })
             .collect(),
@@ -536,33 +605,129 @@ fn driver_table(s: &Snapshot) -> Table {
 #[must_use]
 pub fn snapshot_json(now: &Snapshot, previous: Option<&Snapshot>, built: Built) -> Value {
     let health = judge(previous, now, None::<&HashMap<i32, i64>>, built);
+    let names = Names::new(now);
+    let counters: Vec<Value> = now
+        .counters
+        .iter()
+        .map(|c| counter_json(&names, c, json!(c)))
+        .collect();
     json!({
         "taken_ms": now.taken_ms,
         "driver": now.driver,
         "health": health,
-        "streams": streams(now),
-        "counters": now.counters,
-        "errors": now.errors,
-        "losses": now.losses,
+        "streams": streams_json(now, &names),
+        "counters": counters,
+        "errors": errors_json(now, &names),
+        "losses": losses_json(now, &names),
         "notes": now.notes,
     })
+}
+
+/// `object` with `fields` added; anything else is left as it is.
+fn with(mut object: Value, fields: Value) -> Value {
+    if let (Some(into), Value::Object(from)) = (object.as_object_mut(), fields) {
+        into.extend(from);
+    }
+    object
+}
+
+/// A client's id and name, as the fields `client_id` and `client_name`.
+fn client_json(names: &Names<'_>, client: Option<i64>) -> Value {
+    json!({
+        "client_id": client,
+        "client_name": client.and_then(|c| names.name(c)),
+    })
+}
+
+fn counter_json(names: &Names<'_>, c: &Counter, plain: Value) -> Value {
+    let context = names.context(c);
+    let fields = with(
+        client_json(names, names.client_of(c)),
+        json!({
+            "alias": names.channel_for(c).and_then(|ch| ch.alias()),
+            "context": (!context.is_empty()).then_some(context),
+        }),
+    );
+    with(plain, fields)
+}
+
+fn streams_json(s: &Snapshot, names: &Names<'_>) -> Vec<Value> {
+    streams(s)
+        .iter()
+        .map(|st| {
+            let channel = names.channel_of(st);
+            let mut v = with(
+                json!(st),
+                // The channel as completed from the counters of its
+                // registration, so `alias` can be read in it.
+                json!({
+                    "channel": channel.text,
+                    "alias": channel.alias(),
+                    "channel_cut": channel.cut,
+                }),
+            );
+            if let Some(publisher) = v.get_mut("publisher").filter(|p| p.is_object()) {
+                let fields = client_json(names, names.publisher(st));
+                *publisher = with(publisher.take(), fields);
+            }
+            if let Some(subscribers) = v.get_mut("subscribers").and_then(Value::as_array_mut) {
+                for (value, sub) in subscribers.iter_mut().zip(&st.subscribers) {
+                    let client = names.subscriber(st, sub.registration_id);
+                    *value = with(value.take(), client_json(names, client));
+                }
+            }
+            v
+        })
+        .collect()
+}
+
+fn errors_json(s: &Snapshot, names: &Names<'_>) -> Vec<Value> {
+    s.errors
+        .iter()
+        .map(|e| {
+            let context = names.mentioned(&e.message);
+            with(
+                json!(e),
+                json!({ "context": (!context.is_empty()).then_some(context) }),
+            )
+        })
+        .collect()
+}
+
+fn losses_json(s: &Snapshot, names: &Names<'_>) -> Vec<Value> {
+    let all = streams(s);
+    s.losses
+        .iter()
+        .map(|l| {
+            let (alias, subscribers, publisher) = loss_context(names, &all, l);
+            let subscribers: Vec<Value> = subscribers
+                .iter()
+                .map(|&c| client_json(names, Some(c)))
+                .collect();
+            with(
+                json!(l),
+                json!({
+                    "alias": alias,
+                    "publisher_client": publisher.map(|p| client_json(names, Some(p))),
+                    "subscriber_clients": subscribers,
+                }),
+            )
+        })
+        .collect()
 }
 
 /// `tab` as JSON values, one per row (the driver tab is one object).
 #[must_use]
 pub fn json(tab: Tab, src: Source<'_>) -> Vec<Value> {
     let s = src.now;
-    let all = |v: Value| match v {
-        Value::Array(a) => a,
-        other => vec![other],
-    };
     let before = src.before();
+    let names = Names::new(s);
     match tab {
         Tab::Counters => s
             .counters
             .iter()
             .map(|c| {
-                json!({
+                let plain = json!({
                     "id": c.id,
                     "type_id": c.type_id,
                     "value": c.value,
@@ -570,12 +735,13 @@ pub fn json(tab: Tab, src: Source<'_>) -> Vec<Value> {
                     "since_mark": src.since_mark(c.id, c.value),
                     "label": c.label,
                     "stream": c.stream,
-                })
+                });
+                counter_json(&names, c, plain)
             })
             .collect(),
-        Tab::Streams => all(json!(streams(s))),
-        Tab::Errors => all(json!(s.errors)),
-        Tab::Loss => all(json!(s.losses)),
+        Tab::Streams => streams_json(s, &names),
+        Tab::Errors => errors_json(s, &names),
+        Tab::Loss => losses_json(s, &names),
         Tab::Driver => vec![json!({
             "driver": s.driver,
             "heartbeat_age_ms": s.heartbeat_age_ms(),

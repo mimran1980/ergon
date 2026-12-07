@@ -24,11 +24,12 @@
 //! 128 KiB, at most half the term) on three checks in a row, 10 ms apart,
 //! when it is past three quarters of the window, or when its driver counts
 //! frames dropped beyond the receiver's accept limit (its last status
-//! message plus half the term), and rejoins at the live position; a lag it
-//! catches up from in between is not a reason to leave. A URI that says
+//! message plus half the term), and rejoins at the live position, waiting
+//! longer after each further leave ([`REJOIN_AFTER`]); a lag it catches up
+//! from in between is not a reason to leave. A URI that says
 //! `fc=min` is refused: under min flow
 //! control any receiver can hold the publisher, and the viewer cannot see
-//! the publisher's setting, so the screen shows `LIVE RECEIVER` throughout.
+//! the publisher's setting, so the screen shows `EMBEDDED` throughout.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
@@ -43,7 +44,7 @@ use rusteron_media_driver::{AeronDriver, AeronDriverContext, AeronThreadingMode}
 
 use crate::snapshot::{default_dir, now_ms, read, stream_key};
 use crate::tables::clean;
-use crate::tap::{Assembler, Batch, Captured, TapError};
+use crate::tap::{Assemblers, Batch, Captured, TapError};
 
 /// The embedded driver's idle strategy (`aeron_agent.c`): it sleeps when
 /// there is no work, so it never needs a CPU of its own.
@@ -98,8 +99,59 @@ pub fn receiver_window(term: i64) -> i64 {
 /// three quarters of a window behind the furthest one of its image) never
 /// applies to a sole subscriber, so this leave is the only guard.
 pub const BEHIND_WINDOW_SHARE: i64 = 2;
-/// How long a viewer that left waits before it joins again.
+/// How long a viewer that left waits before it joins again, the first time.
+///
+/// It doubles with each further leave, up to [`REJOIN_AFTER_MOST`]: every
+/// join holds a publisher that waits for this receiver (its only one, or
+/// any under `fc=min`) until the viewer leaves again.
 pub const REJOIN_AFTER: Duration = Duration::from_secs(1);
+/// The longest a viewer waits before it joins again.
+pub const REJOIN_AFTER_MOST: Duration = Duration::from_secs(32);
+/// A viewer that stayed joined this long starts again at [`REJOIN_AFTER`].
+const SETTLED: Duration = Duration::from_secs(30);
+/// How long the viewer waits before it joins again, on a clock the caller
+/// hands in (so a test needs no sleeps): [`REJOIN_AFTER`] first, doubling
+/// with each further leave up to [`REJOIN_AFTER_MOST`], and the first wait
+/// again once the viewer stayed joined [`SETTLED`].
+#[derive(Clone, Copy, Debug)]
+struct Backoff {
+    wait: Duration,
+    joined_at: Instant,
+}
+
+impl Backoff {
+    const fn new(now: Instant) -> Self {
+        Self {
+            wait: REJOIN_AFTER,
+            joined_at: now,
+        }
+    }
+
+    /// The wait the next leave will make.
+    const fn wait(&self) -> Duration {
+        self.wait
+    }
+
+    /// The viewer leaves at `now`: when to join again. The next wait doubles.
+    fn left(&mut self, now: Instant) -> Instant {
+        let at = now + self.wait;
+        self.wait = (self.wait * 2).min(REJOIN_AFTER_MOST);
+        at
+    }
+
+    /// The viewer joined at `now`.
+    const fn joined(&mut self, now: Instant) {
+        self.joined_at = now;
+    }
+
+    /// At `now`, forget the leaves if the viewer has stayed joined long enough.
+    fn settle(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.joined_at) >= SETTLED {
+            self.wait = REJOIN_AFTER;
+        }
+    }
+}
+
 /// How long a viewer waits before trying again when its driver asked it to
 /// retry joining.
 const RETRY_AFTER: Duration = Duration::from_millis(100);
@@ -281,6 +333,171 @@ fn remove(dir: &Path) {
     }
 }
 
+/// The directories of the embedded drivers running in this process: what
+/// [`abandon`] removes when the process is ended with them still open.
+static OWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn forget(dir: &Path) {
+    OWN.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|d| d != dir);
+}
+
+/// Remove the directories of this process's embedded drivers, running or
+/// not. Only for a process about to end without closing them.
+pub fn abandon() {
+    for dir in OWN.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        // A driver still running may add a file during the removal.
+        for _ in 0..3 {
+            if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+                break;
+            }
+        }
+    }
+}
+
+/// The name of a directory [`fresh_dir`] makes, up to the process id.
+const PREFIX: &str = "ergo-aeron-embedded-";
+/// How old a directory must be before [`sweep`] takes it for left behind: a
+/// driver just starting has no heartbeat yet.
+const SWEEP_AGE_MS: i64 = 60_000;
+/// Free space the embedded driver's own files (`CnC`, loss report) and a
+/// small stream need before it starts.
+const MIN_FREE: u64 = 64 << 20;
+/// Free space a running viewer leaves in the driver's shared memory: an image
+/// of a large term fills it as the stream is read, and a full file system
+/// takes every driver on it down. Below this the stream ends.
+const RUN_FREE: u64 = 32 << 20;
+/// The terms an image of a joined stream can take of the driver's shared
+/// memory (Aeron's log has three), on top of [`RUN_FREE`].
+const IMAGE_TERMS: u64 = 3;
+/// How often a running viewer checks the free space.
+const SPACE_CHECK: Duration = Duration::from_secs(1);
+
+/// The file [`Embedded::start`] writes in its directory: [`owner_stamp`] of
+/// the process that made it.
+pub const OWNER_FILE: &str = "owner-pid-namespace";
+
+/// Which PID namespace this process is in: `pid:[N]` on Linux, `none` where
+/// there are none to tell apart.
+///
+/// A process id means the same process only inside one namespace, so a
+/// directory's name says its owner is gone only to a sweep in the same one.
+#[must_use]
+pub fn owner_stamp() -> String {
+    std::fs::read_link("/proc/self/ns/pid").map_or_else(
+        |_| "none".to_owned(),
+        |link| link.to_string_lossy().into_owned(),
+    )
+}
+
+/// The process id and start time in the name of an embedded driver's
+/// directory, if `name` is one [`fresh_dir`] makes.
+#[cfg(unix)]
+fn named(name: &str) -> Option<(i32, i64)> {
+    let (pid, ms) = name.strip_prefix(PREFIX)?.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(pid) && digits(ms)).then_some((pid.parse().ok()?, ms.parse().ok()?))
+}
+
+/// Whether `dir`'s [`OWNER_FILE`] says its owner ran in this PID namespace:
+/// only then does "no such process" mean the owner is gone. No file (a
+/// directory of an earlier version, or one made by hand) or another stamp
+/// is not proof, so it stays.
+#[cfg(unix)]
+fn owned_here(dir: &Path) -> bool {
+    use std::io::Read as _;
+    let file = dir.join(OWNER_FILE);
+    let is_file = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
+    let mut said = String::new();
+    is_file
+        && std::fs::File::open(&file)
+            .and_then(|f| f.take(256).read_to_string(&mut said))
+            .is_ok()
+        && same_namespace(&said, &owner_stamp(), cfg!(target_os = "linux"))
+}
+
+/// Whether the stamp `said` in a directory proves its owner ran in the PID
+/// namespace of stamp `mine`.
+fn same_namespace(said: &str, mine: &str, linux: bool) -> bool {
+    // On Linux `none` means /proc could not be read, not that there are no
+    // namespaces: every such process says it, so it tells nothing apart.
+    said == mine && !(linux && said == "none")
+}
+
+/// Remove from `base` the directories that embedded drivers of processes now
+/// gone left there (a kill leaves one, holding shared memory), and say which.
+///
+/// One is removed only when it is named as [`fresh_dir`] names it, is a
+/// directory of this user, is more than a minute old, `owned_here` says
+/// its owner was in this PID namespace, that process is gone and no
+/// driver's heartbeat is in it. An owner of another namespace looks gone
+/// from here, and a driver that is stopped does not beat, so neither is
+/// taken for gone.
+#[cfg(unix)]
+#[must_use]
+pub fn sweep(base: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    // Removing a directory is an action: safe mode leaves them all.
+    if crate::safe::engaged().is_some() {
+        return Vec::new();
+    }
+    let me = rustix::process::geteuid().as_raw();
+    let gone = |pid: i32| {
+        rustix::process::Pid::from_raw(pid).is_some_and(|pid| {
+            rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+        })
+    };
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let (pid, ms) = named(entry.file_name().to_str()?)?;
+            let path = entry.path();
+            // Not followed: a link is never a directory a driver made.
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            let left = meta.is_dir()
+                && meta.uid() == me
+                && now_ms().saturating_sub(ms) > SWEEP_AGE_MS
+                && owned_here(&path)
+                && gone(pid)
+                && !live_driver(&path);
+            (left && std::fs::remove_dir_all(&path).is_ok()).then_some(path)
+        })
+        .collect()
+}
+
+/// Elsewhere there is no shared memory to free.
+#[cfg(not(unix))]
+#[must_use]
+pub fn sweep(_base: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Why `dir`'s file system has less than `need` bytes free; `None` when it
+/// has them, or cannot say.
+#[cfg(unix)]
+fn short_of_space(dir: &Path, need: u64) -> Option<String> {
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
+    let at = parent.unwrap_or_else(|| Path::new("."));
+    let fs = crate::tap::retry_bounded(|| rustix::fs::statvfs(at)).ok()?;
+    let free = fs.f_bavail.saturating_mul(fs.f_frsize);
+    (free < need).then(|| {
+        format!(
+            "{} MiB free there, and it needs {} MiB: a driver that fills shared memory takes the other drivers on it down",
+            free >> 20,
+            need >> 20
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn short_of_space(_dir: &Path, _need: u64) -> Option<String> {
+    None
+}
+
 /// A media driver of the tool's own (spec 8.7). Dropping it closes the
 /// driver and removes its directory.
 pub struct Embedded {
@@ -313,6 +530,14 @@ impl Embedded {
     /// after removing what it made.
     pub fn start(dir: &Path) -> Result<Self, EmbeddedError> {
         let shown = dir.display().to_string();
+        if let Err(reason) = crate::safe::allow("--embedded (a driver of the tool's own)") {
+            return Err(EmbeddedError::Create { dir: shown, reason });
+        }
+        if !dir.exists()
+            && let Some(reason) = short_of_space(dir, MIN_FREE)
+        {
+            return Err(EmbeddedError::Create { dir: shown, reason });
+        }
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -328,8 +553,12 @@ impl Embedded {
                 });
             }
         }
+        OWN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(dir.to_path_buf());
         let failed = |reason: String| {
             remove(dir);
+            forget(dir);
             EmbeddedError::Start {
                 dir: shown.clone(),
                 reason,
@@ -362,6 +591,13 @@ impl Embedded {
         if let Err(e) = driver.start(false) {
             drop(driver);
             return Err(failed(e.to_string()));
+        }
+        // After the start: the driver makes its directory anew and drops
+        // what was put there before. A run killed before this line leaves a
+        // directory no sweep takes, which is the safe way to be wrong.
+        if let Err(e) = std::fs::write(dir.join(OWNER_FILE), owner_stamp()) {
+            drop(driver);
+            return Err(failed(format!("cannot write {OWNER_FILE}: {e}")));
         }
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -449,6 +685,21 @@ impl Drop for Embedded {
         // Closing the driver joins its thread and deletes its directory.
         drop(self.driver.take());
         remove(&self.dir);
+        forget(&self.dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod space_tests {
+    use super::short_of_space;
+    use std::path::Path;
+
+    #[test]
+    fn a_file_system_without_the_room_is_refused() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("new");
+        assert_eq!(short_of_space(&here, 1), None);
+        let why = short_of_space(&here, u64::MAX).unwrap_or_default();
+        assert!(why.contains("MiB free"), "{why}");
     }
 }
 
@@ -555,16 +806,27 @@ pub struct Viewer {
     /// What Aeron's client conductor reported, recorded by the handler on
     /// the conductor's thread; the next poll returns a fatal one.
     failure: Arc<ClientErrors>,
-    assemblers: HashMap<i32, Assembler>,
+    assemblers: Assemblers,
     checked: Option<Instant>,
     /// How long between lag checks ([`LAG_CHECK`]; the test seam of
     /// [`Viewer::check_every`]).
     check_every: Duration,
+    /// The free space the shared memory must keep while the viewer runs
+    /// ([`RUN_FREE`]; the test seam of [`Viewer::keep_free`]), and how often
+    /// it is checked (the test seam of [`Viewer::check_space_every`]).
+    keep_free: u64,
+    space_every: Duration,
+    space_checked: Option<Instant>,
+    /// How many images' terms were known at the last check.
+    space_terms: usize,
     /// The test seam of `Viewer::pretend_channel_status` (feature
     /// `test-seams`; not in a normal build).
     #[cfg(feature = "test-seams")]
     channel_status_seam: Option<i64>,
     rejoin_at: Option<Instant>,
+    /// How long the next leave waits before it joins again, and since when
+    /// the subscription it has now was made.
+    backoff: Backoff,
     /// Joins in a row the driver has asked to retry; reset by a join.
     rejoin_tries: u32,
     /// Checks in a row that found the lag past its bound.
@@ -777,6 +1039,8 @@ impl Viewer {
         stream: i32,
         session: Option<i32>,
     ) -> Result<Self, TapError> {
+        crate::safe::allow("joining a channel (a client and a subscription)")
+            .map_err(TapError::Viewer)?;
         let channel = viewer_channel(uri, session).map_err(TapError::Viewer)?;
         let claim = Claim::take(dir)?;
         let label = clean(&format!("stream {stream} {channel} (embedded receiver)"));
@@ -809,12 +1073,17 @@ impl Viewer {
             aeron,
             _context: context,
             failure,
-            assemblers: HashMap::new(),
+            assemblers: Assemblers::default(),
             checked: None,
             check_every: LAG_CHECK,
+            keep_free: RUN_FREE,
+            space_every: SPACE_CHECK,
+            space_checked: None,
+            space_terms: 0,
             #[cfg(feature = "test-seams")]
             channel_status_seam: None,
             rejoin_at: None,
+            backoff: Backoff::new(Instant::now()),
             rejoin_tries: 0,
             over_bound: 0,
             overruns_seen: 0,
@@ -852,6 +1121,19 @@ impl Viewer {
     #[doc(hidden)]
     pub const fn check_every(&mut self, every: Duration) {
         self.check_every = every;
+    }
+
+    /// Test seam: stop the stream when less than `bytes` are free in the
+    /// driver's shared memory (a test cannot fill a real file system).
+    #[doc(hidden)]
+    pub const fn keep_free(&mut self, bytes: u64) {
+        self.keep_free = bytes;
+    }
+
+    /// Test seam: check the free space every `every` instead of every second.
+    #[doc(hidden)]
+    pub const fn check_space_every(&mut self, every: Duration) {
+        self.space_every = every;
     }
 
     /// Test seam (feature `test-seams`): read the subscription's channel
@@ -974,8 +1256,8 @@ impl Viewer {
             return Some(t);
         }
         let path = self.dir.join("images").join(format!("{id}.logbuffer"));
-        let mut file = std::fs::File::open(path).ok()?;
-        let term = crate::tap::read_layout(&mut file).ok()?.term_length;
+        let file = crate::tap::open_regular(&path).ok()?;
+        let term = crate::tap::read_layout(&file).ok()?.term_length;
         self.terms.insert(id, term);
         Some(term)
     }
@@ -1109,7 +1391,7 @@ impl Viewer {
             .filter(|n| *n > 0)?;
         Some(format!(
             "its driver dropped {dropped} frames beyond its receiver window (it took too long to read, and a stream its driver stops taking is silent): left the stream, rejoining at the live position in {} s",
-            REJOIN_AFTER.as_secs()
+            self.backoff.wait().as_secs()
         ))
     }
 
@@ -1140,7 +1422,7 @@ impl Viewer {
         };
         Some(format!(
             "behind by {bytes} bytes (more than {bound}, half the receiver window of {window}) {when}: left the stream, rejoining at the live position in {} s",
-            REJOIN_AFTER.as_secs()
+            self.backoff.wait().as_secs()
         ))
     }
 
@@ -1162,9 +1444,62 @@ impl Viewer {
         Ok(batch)
     }
 
+    /// Leave the stream for `why`, cutting what was being reassembled, and
+    /// join again after a wait that doubles each time.
+    fn leave(&mut self, why: String, batch: &mut Batch) -> Result<(), TapError> {
+        if let Some(s) = self.subscription.take() {
+            s.close().map_err(aeron_error)?;
+        }
+        self.assemblers.cut(&mut batch.broken);
+        batch.left.push(why);
+        self.rejoin_at = Some(self.backoff.left(Instant::now()));
+        Ok(())
+    }
+
+    /// Why the stream must end for lack of shared memory, if it must: the
+    /// free space, checked at most once in `space_every`.
+    fn space_failure(&mut self) -> Option<String> {
+        // An image seen for the first time is checked at once: its term is the
+        // publisher's to choose, and it can take three of them.
+        let new_image = self.terms.len() != self.space_terms;
+        if !new_image
+            && self
+                .space_checked
+                .is_some_and(|c| c.elapsed() < self.space_every)
+        {
+            return None;
+        }
+        self.space_checked = Some(Instant::now());
+        self.space_terms = self.terms.len();
+        // The newest image's term (registration ids only grow).
+        let term = self
+            .terms
+            .iter()
+            .max_by_key(|(id, _)| **id)
+            .map_or(0, |(_, t)| u64::try_from(*t).unwrap_or(0));
+        let need = self
+            .keep_free
+            .saturating_add(IMAGE_TERMS.saturating_mul(term));
+        short_of_space(&self.dir, need).map(|why| {
+            let terms = if term > 0 {
+                format!(
+                    ", the margin of {} MiB and {IMAGE_TERMS} terms of {} MiB",
+                    self.keep_free >> 20,
+                    term >> 20
+                )
+            } else {
+                String::new()
+            };
+            format!("stopped to keep the driver's shared memory from filling: {why}{terms}")
+        })
+    }
+
     /// [`Viewer::poll`] without the count of filled gaps.
     fn receive(&mut self, max_bytes: usize) -> Result<Batch, TapError> {
         if let Some(why) = self.failure.fatal() {
+            return Err(TapError::Viewer(why));
+        }
+        if let Some(why) = self.space_failure() {
             return Err(TapError::Viewer(why));
         }
         let mut batch = Batch::default();
@@ -1176,6 +1511,7 @@ impl Viewer {
                 Ok(s) => {
                     self.rejoin_at = None;
                     self.rejoin_tries = 0;
+                    self.backoff.joined(Instant::now());
                     self.subscription = Some(s);
                 }
                 // Its driver is still closing the endpoint the viewer left
@@ -1205,15 +1541,9 @@ impl Viewer {
             if let Some(why) = self.channel_failure() {
                 return Err(TapError::Viewer(why));
             }
+            self.backoff.settle(Instant::now());
             if let Some(why) = self.lagging() {
-                if let Some(s) = self.subscription.take() {
-                    s.close().map_err(aeron_error)?;
-                }
-                for mut a in std::mem::take(&mut self.assemblers).into_values() {
-                    a.cut(&mut batch.broken);
-                }
-                batch.left.push(why);
-                self.rejoin_at = Some(Instant::now() + REJOIN_AFTER);
+                self.leave(why, &mut batch)?;
                 return Ok(batch);
             }
         }
@@ -1239,11 +1569,13 @@ impl Viewer {
                         let at = next - ((length + ALIGN - 1) & !(ALIGN - 1));
                         read = read.saturating_add(bytes.len());
                         let session = frame.session_id();
-                        if let Some((position, whole)) = assemblers
-                            .entry(session)
-                            .or_default()
-                            .push((at, next), frame.flags(), bytes.to_vec(), &mut broken)
-                        {
+                        if let Some((position, whole)) = assemblers.push(
+                            session,
+                            (at, next),
+                            frame.flags(),
+                            bytes.to_vec(),
+                            &mut broken,
+                        ) {
                             out.push(Captured {
                                 position,
                                 session_id: session,
@@ -1269,13 +1601,68 @@ impl Viewer {
         }
         batch.messages = out;
         batch.broken = batch.broken.saturating_add(broken);
+        batch.oversize += self.assemblers.take_oversize();
         Ok(batch)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientErrors, errored_channel};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        Backoff, ClientErrors, REJOIN_AFTER, REJOIN_AFTER_MOST, SETTLED, errored_channel,
+        same_namespace,
+    };
+
+    /// On Linux a process that cannot read its namespace (no `/proc`) stamps
+    /// `none`, the same for every process, so `none` proves nothing there; a
+    /// namespace stamp proves only itself. Where there are no namespaces
+    /// `none` is all there is.
+    #[test]
+    fn a_stamp_of_none_proves_a_namespace_only_where_there_are_none() {
+        assert!(!same_namespace("none", "none", true));
+        assert!(same_namespace("none", "none", false));
+        assert!(same_namespace("pid:[4026531836]", "pid:[4026531836]", true));
+        assert!(!same_namespace("pid:[1]", "pid:[2]", true));
+        assert!(!same_namespace("none", "pid:[2]", true));
+    }
+
+    /// Each further leave doubles the wait up to the cap, and a viewer that
+    /// stayed joined [`SETTLED`] starts again at the first wait: all on a
+    /// clock the test hands in, so nothing sleeps.
+    #[test]
+    fn the_wait_doubles_to_its_cap_and_starts_again_after_a_settled_join() {
+        let t0 = Instant::now();
+        let mut backoff = Backoff::new(t0);
+        let mut now = t0;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let at = backoff.left(now);
+            waits.push(at.duration_since(now).as_secs());
+            now = at;
+            backoff.joined(now);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 32, 32]);
+        assert_eq!(Duration::from_secs(waits[0]), REJOIN_AFTER);
+        assert_eq!(Duration::from_secs(waits[7]), REJOIN_AFTER_MOST);
+
+        // One tick short of settled: still the cap.
+        let one_short = Duration::from_millis(29_999);
+        assert!(one_short < SETTLED);
+        let almost = now + one_short;
+        backoff.settle(almost);
+        assert_eq!(backoff.left(almost).duration_since(almost).as_secs(), 32);
+        backoff.joined(almost);
+
+        // Settled exactly: back to the first wait, then doubling again.
+        let settled = almost + SETTLED;
+        backoff.settle(settled);
+        let at = backoff.left(settled);
+        assert_eq!(at.duration_since(settled), REJOIN_AFTER);
+        backoff.joined(at);
+        assert_eq!(backoff.left(at).duration_since(at).as_secs(), 2);
+    }
 
     /// Aeron raises non-fatal errors too (its buffer to the driver was full
     /// once); one that came earlier must not hide the fatal one after it.

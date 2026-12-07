@@ -22,7 +22,7 @@ In brackets: the check (T1–N4). Times are in µs.
 
 | term | what it is | pros / cons, or when it matters |
 |---|---|---|
-| [check](#what-it-checks), [finding](#read-a-finding) | A check tests one host (T1–T27, K1–K7) or NIC (N1–N5) setting. A finding is a check that fired, with its fix. | Data it cannot read gives *unknown*, never a warning. |
+| [check](#what-it-checks), [finding](#read-a-finding) | A check tests one host (T1–T32, K1–K8) or NIC (N1–N5) setting. A finding is a check that fired, with its fix. | Data it cannot read gives *unknown*, never a warning. |
 | busy-spinning thread | A thread that loops on one CPU and never sleeps. | Never waits to wake up, but takes a whole CPU. Anything else that runs there pauses it. |
 | [hot, housekeeping CPU](../deploy/hosts.md#cpu-layout) | Hot: a CPU a thread busy-spins on. Housekeeping: any other CPU. | Move the kernel's work and interrupts to housekeeping CPUs. |
 | p50, p99, p99.9, p99.99, max | The median; the slowest 1 in 100, 1,000 or 10,000; the slowest of all. The high ones are the *tail*. | Host noise shows in the tail and max; the p50 often hardly moves. |
@@ -111,6 +111,12 @@ In brackets: the check (T1–N4). Times are in µs.
 | T25 | the CPU frequency governor | `cpufreq/scaling_governor` on every online CPU that has one. Another governor than `performance` drops the frequency between bursts, so a hot core's next busy-spin pays the ramp. Warn. Fix (node): `cpupower frequency-set -g performance` or `cpufreq.default_governor=performance`. No cpufreq on arm64 (Graviton): ok; on x86: unknown. |
 | T26 | the instance family's CPU layout | With `--family` (`c7i`, `c7a`, `c8g`, `c9g`): the host's vendor and threads per core match the family, the pinning map's CPUs are online, and no two of its busy threads share a physical core. A map built for another family measures slow instead of failing, so a mismatch warns and an unreadable vendor or layout is unknown; both stop `require`. Fix: one CPU per physical core (named in the finding), `ThreadsPerCore: 1` on c7i; on Kubernetes the kubelet's `full-pcpus-only` (node) and whole-core requests (pod spec). |
 | T27 | the listen ports vs the kernel's ephemeral port range | A caller whose application listens on ports declares them (`t27_ephemeral_overlap(host, listen)`). A listen range that overlaps `net.ipv4.ip_local_port_range` and is not covered by `net.ipv4.ip_local_reserved_ports` warns: the kernel can hand a listen port to an outgoing connection, so the listening app then fails with `Address already in use`. Fix: move the listen range below the ephemeral range, or reserve the overlap (`sysctl -w net.ipv4.ip_local_reserved_ports=<reserved-line>`). Like T24, the caller feeds it and the `ergon-tune` command does not run it. A listen range that ends before it starts, or a sysctl it cannot read, is unknown, never a warning. |
+| T28 | `net.core.rmem_max`, `wmem_max` against Aeron's socket buffers | The kernel cuts a larger `SO_RCVBUF` or `SO_SNDBUF` down without an error; the driver warns only when less than half is granted. Reads `AERON_SOCKET_SO_RCVBUF` and `AERON_SOCKET_SO_SNDBUF` from the environment it is given, else Aeron's defaults; a channel's `so-rcvbuf`/`so-sndbuf`, sizes set in code and a driver properties file are not seen. An ok line says when a default was assumed. Also warns where the driver would refuse to start: its initial window (`AERON_RCV_INITIAL_WINDOW_LENGTH`, default 128 KiB) above the `SO_RCVBUF` it reads back (the kernel doubles what it grants), or `AERON_MTU_LENGTH` above `SO_SNDBUF`; a buffer of 0 is not checked this way. Warn. A sysctl that cannot be read is unknown. Fix (node): raise the sysctl. |
+| T29 | UDP receive-buffer errors | `RcvbufErrors` in `/proc/net/snmp` and `snmp6`: datagrams dropped on a full socket buffer, for every socket of the network namespace since it was made. Info: a total, not a rate. A pod without `hostNetwork` sees only its own sockets. |
+| T30 | `irqbalance` running | It rewrites interrupt affinity while the host runs, so what T2 found can change (by default it leaves isolated and adaptive-ticks CPUs alone). Warn; only info when every busy-spinning CPU is in the boot's isolated list (`/sys/devices/system/cpu/isolated`, not a cgroup partition). From a pod's own PID namespace the node's processes cannot be seen: unknown. Fix (node): stop it. |
+| T31 | ENA exceeded allowances | The `*_allowance_exceeded` counters of `ethtool -S`: packets queued or dropped because the instance went over a bandwidth, packet-rate, connection-tracking or link-local allowance. The caller passes the output (`t31_ena_allowance(host, interface, stats)`); the `ergon-tune` command runs `ethtool`. On a bond or VLAN the ENA interfaces below it are asked. Info: totals since the driver started counting. No such counter, no `ethtool`, or a pod's veth is unknown. |
+| T32 | the interface's MTU | `AERON_MTU_LENGTH` (default 1408) plus 28 bytes of IPv4 and UDP headers above the MTU warns: each full datagram is sent as IP fragments. So does a length the driver refuses to start with (32, or not a multiple of 32; it holds the value to 32..65504). ENA below 9001 is info, a bond or VLAN over ENA included. Only the interface's own MTU is read, not the path's, nor a channel's `mtu` or a driver properties file. |
+| K8 | the pod's data NIC is virtual | The NIC the caller names (`Needs::with_nic`) has no device, on it or below it: a CNI's veth, an ipvlan or macvlan, or a tunnel. Its packets pass through the kernel's virtual device, and the NIC's settings cannot be seen or set through it. Warn. Fix (pod spec): `hostNetwork: true`, or a NIC or VF of the pod's own; where the pod already sees an interface with a device, send on that one and name it. |
 | K1 | the pod's `QoS` class | Anything but Guaranteed gets a CPU limit and shares CPUs; the loop runs at the cap or with a neighbour. Fix (pod spec): `resources.requests` = `resources.limits`. |
 | K2 | exclusive CPUs | The shared pool means other pods land on the loop's CPU. Fix (node): kubelet `cpuManagerPolicy: static` (with `full-pcpus-only` on x86); fix (pod spec): whole-CPU requests in a Guaranteed pod. |
 | K3 | the loop's SMT sibling | A sibling in another pod is a busy neighbour (the T10 numbers). Fix (node): turn SMT off; fix (pod spec): ask for whole cores so both siblings come together. |
@@ -155,6 +161,11 @@ Not checked: the idle depth of CPUs other than the IRQ CPUs and a hot CPU that s
 | small TCP sends late though `TCP_NODELAY` is set; nstat `TcpExt TCPAutoCorking` grows | T21 | `sysctl -w net.ipv4.tcp_autocorking=0` in the sender's network namespace: a pod's `securityContext.sysctls` (an unsafe sysctl: kubelet `--allowed-unsafe-sysctls`), the node for `hostNetwork` |
 | a DPDK process starts without the NIC pair, or with an unparsable one | T24 | the NIC device plugin (not shipped here) must inject the three `RUSTERON_DPDK_SENDER_*` keys; the finding prints the copy lines built from them |
 | a listening app fails to bind with `Address already in use` though the port is not in use | T27 | move the listen range below `net.ipv4.ip_local_port_range`, or reserve the overlap: `sysctl -w net.ipv4.ip_local_reserved_ports=<reserved-line>` |
+| UDP loss and NAKs; `RcvbufErrors` in `/proc/net/snmp` grows | T28, T29 | on the node: `sysctl -w net.core.rmem_max=<bytes>`, then `AERON_SOCKET_SO_RCVBUF=<bytes>` on the driver |
+| an interrupt moved back onto a hot CPU while the host runs | T30 | on the node: `systemctl disable --now irqbalance` |
+| AWS: loss or latency under load with an `*_allowance_exceeded` counter growing | T31 | send less or smaller bursts, spread the flows, or use an instance size with a higher allowance |
+| full-size datagrams lost more often than small ones | T32 | `AERON_MTU_LENGTH` at most the interface's MTU less 28, on the whole path |
+| a pod's NIC checks all unknown; packets go through a veth | K8 | pod spec: `hostNetwork: true`, or a NIC or VF of the pod's own; if it has one, send on it |
 | stalls no host setting explains | T16, T18 | `bpftool prog show` and `/sys/kernel/debug/kprobes/list` (root) for the owners of instrumentation; for steal, an instance whose vCPUs are not shared, or bare metal |
 
 Each finding carries the fix for that host, with its real CPU lists and IRQ
@@ -180,6 +191,12 @@ the nri-shared-cpus lab saw `khugepaged`'s kworker on an isolated CPU.
 | T27 | `Documentation/networking/ip-sysctl.rst` (`ip_local_port_range`, `ip_local_reserved_ports`); the kernel's outgoing-connection port selection | not measured here |
 | T21 | `net/ipv4/tcp.c` `tcp_should_autocork` | not measured here |
 | T3 | [nri-shared-cpus lab](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix) | traced |
+| T28 | `socket(7)`; Aeron's C driver source (`aeron_udp_channel_transport.c`, `aeron_driver.c`) | not measured here |
+| T29 | `net/ipv4/udp.c`, `net/ipv6/udp.c` (`RcvbufErrors`) | not measured here |
+| T30 | `irqbalance(1)` | not measured here |
+| T31 | AWS EC2 documentation, network performance metrics of ENA | not measured here |
+| T32 | RFC 791, RFC 768; Aeron's `aeronmd.h` and `aeron_driver_context.c`; AWS EC2 network MTU documentation | not measured here |
+| K8 | Kubernetes cluster-networking documentation; `veth(4)` | not measured here |
 | N3 | Hyper-V/Azure accelerated-networking documentation (the check applies to any Hyper-V `hv_netvsc` host) | not measured here |
 | T4, T5, T6, T9, T11–T19, T22–T24, K1, K2, K4–K7, N2, N4 | kernel, Kubernetes, Aeron, chrony, AWS documentation | not measured here |
 
@@ -191,8 +208,8 @@ caller should run.
 | caller | checks | when |
 |---|---|---|
 | a network I/O loop (`Component::Io`) | T1 and T8 on the loop's CPU (and an SQPOLL CPU); T7 on the calling thread; T9, T10; T3 as info; T24 on DPDK; K1–K6 inside a pod; T2, N1, N2, N3, N5 on each connection's egress NIC; T19 on the polling thread | at start; the NIC checks again after a NIC reset; T19 every few seconds from housekeeping |
-| a media driver (`Component::Md`) | T1, T3, T4, T5, T7, T8, T9, T10, T22, T23; T24 on a DPDK port; T2 and T6 on the data NICs; on the socket transport also N1, N2, N5, and N4 with busy polling | before the driver starts; N1 and T2 again after a NIC reset |
-| your own busy loop (`Component::Rt`) | any of them: T1, T3, T4 (the directory it connects to), T5, T7, T8, T9, T10, T11, T12, T13–T18, T21, T22, T25, T26 (with its instance family), T27 (with its listen port ranges); K1–K7 inside a pod; on a kernel NIC also T2, T20, N1, N2, N3, N5; `ThrottleWatch`, `ClockWatch`, `FaultWatch` | before the loop; the NIC checks again when the NIC's `carrier_changes` moves; `ThrottleWatch::check`, `ClockWatch::check` and `FaultWatch::check` every few seconds from housekeeping |
+| a media driver (`Component::Md`) | T1, T3, T4, T5, T7, T8, T9, T10, T22, T23, T28, T29, T30; T24 on a DPDK port; T2, T6, T31 and T32 on the data NICs; on the socket transport also N1, N2, N5, and N4 with busy polling | before the driver starts; N1 and T2 again after a NIC reset |
+| your own busy loop (`Component::Rt`) | any of them: T1, T3, T4 (the directory it connects to), T5, T7, T8, T9, T10, T11, T12, T13–T18, T21, T22, T25, T26 (with its instance family), T27 (with its listen port ranges), T29, T30; K1–K8 inside a pod; on a kernel NIC also T2, T20, T31, T32, N1, N2, N3, N5; `ThrottleWatch`, `ClockWatch`, `FaultWatch` | before the loop; the NIC checks again when the NIC's `carrier_changes` moves; `ThrottleWatch::check`, `ClockWatch::check` and `FaultWatch::check` every few seconds from housekeeping |
 
 {{#include ../diagrams/host-checks.html}}
 
@@ -213,8 +230,8 @@ pass those checks exist to stop. An unknown of a check whose subsystem the
 node may not have (`memory.high`, a NUMA node, a NIC knob, THP) is
 printed and allowed through: that is a real host, and refusing there would
 stop every start on it. `unknown_stops_require(id)` says which: T3, T4, T5,
-T6, T11, T13-T21, T25, K6, K7, N1-N5 and M4 do not block; every other id does, a
-caller's own included.
+T6, T11, T13-T21, T25, T28-T32, K6, K7, N1-N5 and M4 do not block; every other
+id does, a caller's own included.
 
 Two consequences under `require`:
 
@@ -233,8 +250,12 @@ Limits:
 - **A media driver** knows its data NICs only if its configuration names
   them; pass them to T2, T6 and the N checks.
 - Print each finding once on stderr, never from a busy thread.
-- **In a pod** the NIC checks report unknown: run them on the node
-  ([Kubernetes](../deploy/kubernetes.md)). T9 reads the container's own
+- **In a pod** on a veth the checks of the NIC itself report unknown: run them
+  on the node ([Kubernetes](../deploy/kubernetes.md)). K8 warns of the veth,
+  T32 reads the veth's own MTU, and T29 answers for the pod's network
+  namespace. T28's `rmem_max` and `wmem_max` are one value for the whole
+  kernel, read-only outside its first network namespace (Linux 7.2). T9 reads
+  the container's own
   cgroup; the pod's quota shows only in `cpu.stat.local` (Linux 6.6+), which
   `ThrottleWatch` reads.
 - **In CI**, run them on a captured `/sys` and `/proc` tree: `Host::at(dir)`.
@@ -253,12 +274,12 @@ ergon-tune --root /host --hot 2-7 --require     # a pod with the node's / at /ho
 | Option | Meaning |
 |---|---|
 | `--hot CPUS` | the busy-spinning CPUs; default the node's isolated ones |
-| `--nic NAME\|PCI` | a data NIC (`ens6`) or DPDK port (`0000:00:06.0`): adds T2, T6, T20; repeatable |
+| `--nic NAME\|PCI` | a data NIC (`ens6`) or DPDK port (`0000:00:06.0`): adds T2, T6, T20, and for an interface T31 and T32; the first one is also K7's and K8's; repeatable |
 | `--family NAME` | the instance family (`c7i`, `c7a`, `c8g`, `c9g`): adds T26, which checks the layout and the `--hot` map against it |
 | `--tcp` | the app sends latency-sensitive TCP: T21 warns |
 | `--busy-poll` | sockets busy-poll: K5 asks for `CAP_NET_ADMIN` |
 | `--component io\|md\|rt` | who spins, for T3's severity (default `md`) |
-| `--root DIR` | check a mounted tree instead of `/`; T9 (CPU quota) is not checked there, since `/proc/self` is ergon-tune itself: the app checks its own quota at start |
+| `--root DIR` | check a mounted tree instead of `/`; T9 (CPU quota) is not checked there, since `/proc/self` is ergon-tune itself: the app checks its own quota at start. T21, T29 and T31 are not checked either: a mounted tree's `/proc/sys/net` and `/proc/net` answer for ergon-tune's own network namespace, a captured tree's for the one it was captured in, and `ethtool` never reads a tree. T28 is checked: its two limits are one value for the whole kernel (Linux 7.2), unlike T21's |
 | `--all` | print the checks that passed too |
 | `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start, or when there are no hot CPUs to check |
 
@@ -316,6 +337,11 @@ on: `cargo test -p ergon-tune --all-features`.)*
 | `t16_instrumentation(&host)` | one finding | debugfs, tracefs and `/proc/kallsyms` (a few MB) |
 | `t17_ksm(&host)` | one finding | one or two sysfs reads |
 | `t18_steal(&host, &hot)` | one finding | one read of `/proc/stat`; `cpu_steal(&host)` gives each CPU's counts, to diff two readings |
+| `t28_socket_buffers(&host, env)` | one finding per buffer | two `/proc/sys` reads; `env` looks up the driver's variables |
+| `t29_udp_rcvbuf_errors(&host)` | one finding | two `/proc/net` reads |
+| `t30_irqbalance(&host, &hot)` | one finding | a `/proc` scan (one file per process), then the isolated list when irqbalance runs |
+| `t31_ena_allowance(&host, ifname, stats)` | one finding | sysfs, then your `stats(name)` for each ENA interface at or below `ifname`: the output of `ethtool -S` |
+| `t32_mtu(&host, ifname, env)` | one finding | sysfs |
 | `FaultWatch::open(&host, thread, role)` (or `open_task(&host, pid, tid, role)`), then `.check()` | `open`: the watch, before the loop; `check`: a warning when the thread faulted since the last check | `check`: one `pread` of the thread's `stat`, which `open` opened; no allocation unless it reports. Open it with `Thread::Current` on the hot thread itself, or by thread id from anywhere |
 
 A `Nic` is `Nic::Interface("ens5")` or a DPDK port, `Nic::Pci("0000:00:06.0")`.

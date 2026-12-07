@@ -89,16 +89,16 @@ agent session. A useful comparison must ask:
 - Is the advertised context size actually available at the standard rate?
 - How much output or hidden reasoning does the model generate for equal work?
 
-The last question is why the counterfactual table later in this document holds
-token usage constant. It isolates pricing, but it cannot prove what another
-model would actually consume.
+The last question matters because token counts differ between models for the
+same work, so a price comparison at equal token volume cannot prove what
+another model would actually consume.
 
 ## Why the cache price changed the project
 
 I originally compared models mainly through benchmark rank and ordinary
 input/output price. That missed the largest category in this workload:
-repeated context. The selected dashboard samples later in this page show that
-approximately 98.66% of token volume was served as input cache hits.
+repeated context. In the [cumulative token table](cumulative-token-usage-since-2026-06-28.md#cumulative-token-usage-since-2026-06-28)
+about 96.8% of all tokens (116,000,090,411 of 119,884,861,874) are cache reads.
 
 DeepSeek's cache-hit rate was so low that keeping a large and useful context
 alive became affordable. This mattered more to my workflow than a modest
@@ -107,8 +107,8 @@ keep giving feedback, retain design history, run another test, inspect another
 generated file, and try again.
 
 That does not mean cheap cache hits make the entire bill negligible. One
-correction is essential: roughly 99% of token volume being cache hits does
-not mean 99% of dollar cost came from cache hits. Hits are heavily
+correction is essential: roughly 97% of token volume being cache hits does
+not mean 97% of dollar cost came from cache hits. Hits are heavily
 discounted. The much smaller quantities of misses and output can contribute a
 large portion of the final dollars. The correct calculation prices all three
 categories independently.

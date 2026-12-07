@@ -20,6 +20,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::tap::open_regular;
+
 /// Bytes before the first buffer of `cnc.dat` (`AERON_CNC_VERSION_AND_META_DATA_LENGTH`).
 const HEADER: u64 = 128;
 /// One counter metadata record (`aeron_counter_metadata_descriptor_t`).
@@ -46,8 +48,6 @@ const LOSS_ALIGN: u64 = 64;
 pub struct BadLabel {
     /// Counter id.
     pub id: i32,
-    /// The label with each bad byte replaced by U+FFFD.
-    pub text: String,
 }
 
 /// The ring buffer trailer (`aeron_rb_descriptor_t`) and its smallest
@@ -104,7 +104,7 @@ fn lengths(file: &mut File) -> Result<Lengths, String> {
 /// The reason, when a label length is outside `0..=380`, a counter's value
 /// runs past the values buffer, or the file cannot be read.
 pub fn counters(dir: &Path) -> Result<Vec<BadLabel>, String> {
-    let mut file = File::open(dir.join("cnc.dat")).map_err(|e| io(&e))?;
+    let mut file = open_regular(&dir.join("cnc.dat")).map_err(|e| io(&e))?;
     let l = lengths(&mut file)?;
     if l.metadata % RECORD as u64 != 0 {
         return Err("the counter metadata is not a whole number of records".into());
@@ -151,10 +151,7 @@ pub fn counters(dir: &Path) -> Result<Vec<BadLabel>, String> {
             })?;
         let label = &record[LABEL_AT..LABEL_AT + length];
         if std::str::from_utf8(label).is_err() {
-            bad.push(BadLabel {
-                id,
-                text: String::from_utf8_lossy(label).into_owned(),
-            });
+            bad.push(BadLabel { id });
         }
     }
     Ok(bad)
@@ -200,7 +197,7 @@ const fn align(n: u64, to: u64) -> u64 {
 /// The reason, when an entry's length is shorter than its header or runs
 /// past the log, or the file cannot be read.
 pub fn error_log(dir: &Path) -> Result<(), String> {
-    let mut file = File::open(dir.join("cnc.dat")).map_err(|e| io(&e))?;
+    let mut file = open_regular(&dir.join("cnc.dat")).map_err(|e| io(&e))?;
     let l = lengths(&mut file)?;
     let start = HEADER + l.to_driver + l.to_clients + l.metadata + l.values;
     let len = file.metadata().map_err(|e| io(&e))?.len();
@@ -228,7 +225,7 @@ pub fn error_log(dir: &Path) -> Result<(), String> {
 /// The reason, when an entry's channel or source length is negative or runs
 /// past the report, or the file cannot be read.
 pub fn loss_report(path: &Path) -> Result<(), String> {
-    let file = match File::open(path) {
+    let file = match open_regular(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io(&e)),

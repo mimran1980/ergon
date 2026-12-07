@@ -5,6 +5,29 @@ number alone says little, so `ergo-aeron` explains the one you select: what
 it counts, what its value means, which values are normal and which are
 worrying, what to check next, the ids it carries, and what it links to.
 
+## Resolved ids
+
+A counter's label starts with what its ids lead to, when an alias or a client
+can be read for them, so `/` finds it by either:
+
+```text
+stream 1002/-88 (orders) by 9 md-writer | pub-pos (sampled): 1 -88 1002 aeron:ipc?alias=orders
+```
+
+| Counter | Shown before the label |
+|---|---|
+| publisher, sender and receiver positions and limits, subscriber positions | `stream S/SESSION (alias) by ID name` |
+| channel status, local socket address | `(alias) by ID name` |
+| recording position | the stream, plus `recording R archive A` |
+| archive control session and other archive counters | `archive A control session S` and the client |
+| cluster and service counters | `cluster C`, `service V`, `cluster session N` |
+| client heartbeat | `client ID name` |
+| system counters | nothing: they carry no id |
+
+A client is always its id, with its name after it when its heartbeat label has
+one. Nothing extra is read for this: it all comes from the counters of the
+same read. The JSON gains `client_id`, `client_name`, `alias` and `context`.
+
 ## In the terminal
 
 Select a counter and press `Enter`. Below the row's own columns the detail
@@ -34,6 +57,9 @@ and stays where it is. A filter that hides the target is cleared for the jump.
 `ergo-aeron counters --explain` prints the table, then one block per counter
 with the same lines. The filters (`--type`, `--stream`, `--channel`) cut the
 list, not the links: an owner or a sibling counter is found in the whole read.
+At most 1000 counters are explained in one read, as each explanation looks
+through the others for its links; past that the output says how many it left
+out and the filters narrow the read.
 With `--format json` each counter's object keeps its fields and gains:
 
 | Field | Holds |

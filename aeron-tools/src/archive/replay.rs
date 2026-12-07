@@ -36,6 +36,13 @@ pub const REPLAY_STREAM: i32 = 0x4552_4701;
 /// follows: from the start of the term that holds that byte.
 pub const REPLAY_TAIL: i64 = 1 << 20;
 
+/// The most a [`ReplayFrom::Tail`] replays before it follows.
+///
+/// When the term that holds the tail would put more than this between its
+/// start and the end of the recording, an active recording's replay starts at
+/// the end, and a stopped one's replays this many bytes from that term's start.
+pub const MAX_TAIL: i64 = 4 << 20;
+
 /// Where a replay starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReplayFrom {
@@ -78,12 +85,27 @@ pub fn range(d: &Descriptor, recorded: i64, wanted: Wanted) -> Result<Range, Str
     let active = d.stop_position == NULL_POSITION;
     let end = if active { recorded } else { d.stop_position };
     let start = d.start_position;
+    let mut cap = i64::MAX;
     let position = match wanted.from {
         ReplayFrom::Start => start,
         ReplayFrom::Position(p) => p,
         ReplayFrom::Tail(bytes) => {
             let term = i64::from(d.term_buffer_length).max(1);
-            (end.saturating_sub(bytes).max(0) / term * term).max(start)
+            let at = (end.saturating_sub(bytes).max(0) / term * term).max(start);
+            // When the term that holds the tail is bigger than the cap, do
+            // not make the archive read, send and the screen decode most of a
+            // term (up to a gigabyte). An active recording starts at the end,
+            // where a frame starts too, and follows. A stopped one has no
+            // live part, so it replays the first `MAX_TAIL` bytes from the
+            // term's start instead of nothing.
+            if end.saturating_sub(at) <= MAX_TAIL {
+                at
+            } else if active {
+                end
+            } else {
+                cap = MAX_TAIL;
+                at
+            }
         }
     };
     if position < start || position > end {
@@ -98,7 +120,11 @@ pub fn range(d: &Descriptor, recorded: i64, wanted: Wanted) -> Result<Range, Str
     let length = if wanted.follow && active {
         i64::MAX
     } else {
-        wanted.length.unwrap_or(i64::MAX).min(end - position)
+        wanted
+            .length
+            .unwrap_or(i64::MAX)
+            .min(cap)
+            .min(end - position)
     };
     Ok(Range { position, length })
 }
@@ -395,6 +421,7 @@ impl Replay {
             }
         }
         batch.broken = broken;
+        batch.oversize = self.assembler.take_oversize();
         // Test seam: lose the race with the driver removing the image.
         #[cfg(feature = "test-seams")]
         if self.let_image_leave {

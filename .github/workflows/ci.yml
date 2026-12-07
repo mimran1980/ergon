@@ -47,6 +47,8 @@ jobs:
           bash scripts/tests/test-rerun-if-changed.sh
           bash scripts/tests/test-aeron-version.sh
           bash scripts/tests/test-workflow-paths.sh
+          bash scripts/tests/test-homebrew-formulae.sh
+          bash scripts/tests/test-ergo-aeron-release-pins.sh
           bash scripts/tests/test-fix-sbe-conformance-pin.sh
           ./scripts/check-test-policy.sh
           ./scripts/check-ci-network-and-coverage.sh
@@ -96,6 +98,7 @@ jobs:
       - run: cargo clippy -p ergo-aeron-tools --all-targets -- -D warnings
       - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,archive -- -D warnings
       - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,static -- -D warnings
+      - run: cargo clippy -p ergo-aeron-tools --lib --no-default-features -- -D warnings
       - run: cargo clippy -p ergo-aeron-cluster --all-targets -- -D warnings
       # rusteron's bundled Aeron and the .upstream-pins release are one.
       # The check runs cargo metadata offline, which needs every platform's

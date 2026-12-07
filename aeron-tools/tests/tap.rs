@@ -150,6 +150,44 @@ fn retained_then_live_messages_are_read_whole_and_in_order() -> TestResult {
     Ok(())
 }
 
+/// Row 8 of the safety spec: the tap reads a log in chunks, not three reads
+/// (six system calls, before) for every frame.
+#[test]
+fn a_poll_reads_the_log_in_chunks_not_per_frame() -> TestResult {
+    let fx = Fixture::start("tap-chunks")?;
+    let (_ctx, aeron) = fx.client()?;
+    let _sub = subscribe(&aeron, IPC, 2010)?;
+    let p = aeron.add_publication(IPC, 2010, Duration::from_secs(5))?;
+    // 400 messages of 32 bytes: 64-byte frames, 25.6 KB.
+    for seq in 0..400 {
+        assert!(offer(&p, &message(seq, 32), None, Duration::from_secs(2))?);
+    }
+    let s = fx.wait_for(|s| {
+        s.counters
+            .iter()
+            .any(|c| c.type_id == 12 && c.value >= 400 * 64)
+    })?;
+    let mut tap = Tap::open(&fx.dir, &s, 2010, None, Start::Retained)?;
+    let before = tap.file_reads();
+    let batch = tap.poll(1 << 20)?;
+    let used = tap.file_reads() - before;
+    let seqs: Vec<_> = batch
+        .messages
+        .iter()
+        .filter_map(|m| intact(&m.bytes))
+        .collect();
+    assert_eq!(seqs, (0..400).collect::<Vec<_>>());
+    assert_eq!((batch.skipped, batch.broken), (0, 0));
+    assert!(used <= 40, "{used} reads for 400 frames");
+    // An idle poll costs a few reads, and none of the log's frames.
+    let before = tap.file_reads();
+    let polled = tap.poll(1 << 20)?;
+    assert_eq!(polled.messages.len(), 0);
+    let idle = tap.file_reads() - before;
+    assert!(idle <= 20, "{idle} reads for an idle poll");
+    Ok(())
+}
+
 #[test]
 fn a_fragmented_message_is_reassembled() -> TestResult {
     let fx = Fixture::start("tap-fragments")?;
@@ -558,6 +596,70 @@ fn a_stream_joined_mid_term_is_read_from_its_first_frame_with_nothing_skipped() 
         got.skipped, 0,
         "nothing was cleaned, so nothing is reported skipped"
     );
+    Ok(())
+}
+
+/// The join scan reads a megabyte at a time, so a first frame in the second
+/// chunk, on a chunk's edge, or with its header cut by the edge is found.
+#[test]
+fn a_first_frame_beyond_the_first_scan_chunk_is_still_found() -> TestResult {
+    const TERM_LEN: usize = 4 << 20;
+    const FRAME: usize = 352;
+    const CHUNK: usize = 1 << 20;
+    let fx = Fixture::start("tap-join-far")?;
+    let (_ctx, aeron) = fx.client()?;
+    let uri = c"aeron:udp?endpoint=localhost:40523|term-length=4194304";
+    let consumer = subscribe(&aeron, uri, 2012)?;
+    let p = aeron.add_publication(uri, 2012, Duration::from_secs(5))?;
+    for seq in 0..4 {
+        assert!(offer(
+            &p,
+            &message(seq, 300),
+            Some(&consumer),
+            Duration::from_secs(2)
+        )?);
+    }
+    fx.wait_for(|s| {
+        s.counters
+            .iter()
+            .any(|c| c.type_id == 12 && c.value >= 4 * 352)
+    })?;
+    let (copy, log) = frozen_log(&fx, "tap-join-far-copy", p.registration_id()?)?;
+    let original = std::fs::read(&log)?;
+    let head = read(&copy, now_ms())?;
+    let counter = head
+        .counters
+        .iter()
+        .find(|c| c.type_id == 12 && c.stream.as_ref().is_some_and(|k| k.stream_id == 2012))
+        .ok_or("no publisher position")?;
+    for base in [CHUNK - 32, CHUNK, CHUNK + 4096, 2 * CHUNK + FRAME] {
+        // The four frames, moved to `base` with their term offsets made right,
+        // and nothing before them: what a log joined that far in looks like.
+        let mut bytes = vec![0_u8; original.len()];
+        for k in 0..4 {
+            let at = base + k * FRAME;
+            bytes[at..at + FRAME].copy_from_slice(&original[k * FRAME..(k + 1) * FRAME]);
+            bytes[at + 8..at + 12].copy_from_slice(&i32::try_from(at)?.to_le_bytes());
+        }
+        let meta = 3 * TERM_LEN;
+        bytes[meta..].copy_from_slice(&original[meta..]);
+        let end = base + 4 * FRAME;
+        let tail = i64::from_le_bytes(bytes[meta..meta + 8].try_into()?);
+        let tail = (tail & !0xFFFF_FFFF) | i64::try_from(end)?;
+        bytes[meta..meta + 8].copy_from_slice(&tail.to_le_bytes());
+        std::fs::write(&log, &bytes)?;
+        set_counter(&copy, &head, counter.id, i64::try_from(end)?)?;
+        let frozen = read(&copy, now_ms())?;
+        let mut tap = Tap::open(&copy, &frozen, 2012, None, Start::Retained)?;
+        let got = collect(&mut tap, 4)?;
+        let seqs: Vec<_> = got
+            .messages
+            .iter()
+            .filter_map(|m| intact(&m.bytes))
+            .collect();
+        assert_eq!(seqs, (0..4).collect::<Vec<_>>(), "first frame at {base}");
+        assert_eq!(got.skipped, 0, "first frame at {base}");
+    }
     Ok(())
 }
 

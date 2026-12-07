@@ -11,6 +11,7 @@ use ergon_tune::{
     t1_isolation, t2_nic_irqs, t3_thp, t4_aeron_dir, t5_numa_balancing, t6_nic_node,
     t7_sched_policy, t8_smt_siblings, t9_cpu_quota, t10_smt_on, t13_workqueue_cpumask,
     t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm, t18_steal, t25_frequency,
+    t28_socket_buffers, t29_udp_rcvbuf_errors, t30_irqbalance, t31_ena_allowance, t32_mtu,
     thread_affinity, thread_policy,
 };
 
@@ -43,10 +44,20 @@ fn run_all(host: &Host, cpus: &HotSet, interfaces: &[String]) -> Vec<Finding> {
         cpus,
         &Needs::new(Thread::Current, Role::Loop),
     ));
+    // A media driver passes its own environment. Sizes are given here, so
+    // that both socket limits are read.
+    all.extend(t28_socket_buffers(host, |_| Some("1m".to_owned())));
+    all.push(t29_udp_rcvbuf_errors(host));
+    all.push(t30_irqbalance(host, cpus));
     for i in interfaces {
         let nic = Nic::Interface(i.clone());
         all.extend(t2_nic_irqs(host, &nic, cpus));
         all.extend(t6_nic_node(host, &nic, cpus));
+        // The output of `ethtool -S <i>`, however the caller gets it.
+        all.push(t31_ena_allowance(host, i, |_| {
+            Err("ethtool is not run here".to_owned())
+        }));
+        all.push(t32_mtu(host, i, |_| None));
     }
     all
 }

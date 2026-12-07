@@ -877,7 +877,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "ergo-aeron-cluster"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "criterion",
  "ergo-sbe",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-cluster-test-harness"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "ergo-aeron-cluster",
  "rusteron-client",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-tools"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "clap",
  "ctrlc",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-cpus"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "rustix",
  "thiserror 2.0.21",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "bytes",
  "chrono",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-benchmarks"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "bytes",
  "chrono",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-inspect"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "ergo-sbe",
  "ergo-sbe-inspect-oracle",
@@ -984,14 +984,14 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-inspect-oracle"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "ergo-sbe",
 ]
 
 [[package]]
 name = "ergon-tune"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "rustix",
 ]
@@ -2742,9 +2742,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

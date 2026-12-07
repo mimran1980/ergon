@@ -30,6 +30,8 @@ install -m 755 k8s/ergo-aeron/kubectl-aeron ~/.local/bin/   # any directory on P
 ## Use
 
 ```sh
+kubectl aeron                            # pick a driver, open its terminal UI
+kubectl aeron overview                   # one line per driver of every node
 kubectl aeron nodes                      # the ergo-aeron pod of each node
 kubectl aeron health                     # every node, or `health NODE`
 kubectl aeron tui NODE                   # the terminal UI
@@ -44,17 +46,105 @@ the node goes to `ergo-aeron` ([subcommands](cli.md)).
 
 From a terminal, Ctrl-C stops a `--follow`. With no terminal (a pipe, a
 script) Kubernetes leaves the process running in the pod after `kubectl` has
-gone, and it keeps `cnc.dat` and the stream's log file open: after a driver restart that is
-`/dev/shm` space the node does not get back until it ends. The plugin ends such
-a run after `ERGO_AERON_TIMEOUT` seconds (default 600). A bare `kubectl exec`
-has no such bound; `kubectl -n ergo-aeron delete pod POD` clears what is left.
+gone. `messages` and `log` close the driver's files before they write, so one
+stalled on a pipe nobody reads holds no `/dev/shm` space, but it still runs.
+The plugin ends such a run after `ERGO_AERON_TIMEOUT` seconds (default 600), or 5
+seconds later if it is stuck writing. A bare `kubectl exec` has no such bound;
+`kubectl -n ergo-aeron delete pod POD` clears what is left.
+Listing the pods gives up after 30 seconds.
 
 Schemas reach the pod either way:
 
 | Way | `--schema` |
 |---|---|
-| the `ergo-aeron-schemas` ConfigMap (at most 1 MiB, optional) | `/schemas`, or one file in it |
+| the `ergo-aeron-schemas` ConfigMap (at most 1 MiB, optional) | none needed: the DaemonSet sets `ERGON_SCHEMA_DIR=/schemas`, which is read when no `--schema` is given ([Live messages](messages.md#schemas-without-a-flag)); or `/schemas`, or one file in it |
 | `kubectl cp trade.xml ergo-aeron/POD:/tmp/trade.xml` (gone with the pod) | `/tmp/trade.xml` |
+
+### Overview and picker
+
+```text
+NODE     DRIVER   HEALTH STREAMS CLIENTS ERRORS LOSS BEHIND
+node-a   driver   OK          12       5      0    0    0 B
+node-b   driver   WARN         8       3      2    0   4 MB
+node-b   driver2  OK           1       1      0    0    0 B
+```
+
+Every node with a viewer pod, and on it every directory beside `AERON_DIR`
+(under the mounted parent): each is taken to be a driver's.
+
+| Column | Is | From |
+|---|---|---|
+| `HEALTH` | `OK`, `WARN`, `ALARM` or `UNREADABLE`; `health NODE --aeron-dir /aeron/DRIVER` gives the reasons | `health` |
+| `STREAMS` | stream rows (stream, session and channel) | `streams` |
+| `CLIENTS` | client heartbeat counters, one per client | `counters --type 11` |
+| `ERRORS` | distinct errors in the error log, not how often each happened | `errors` |
+| `LOSS` | rows of the loss report, not gaps or bytes | `loss` |
+| `BEHIND` | the most bytes any stream's slowest subscriber is behind (KB is 1024 bytes, rounded down) | `streams` |
+
+- The exit status is as `health`'s: 0, 1 if any driver is `ALARM`, 2 if any
+  row is `UNREADABLE`; a `?` cell does not change it.
+- A node or driver that cannot be read is a row, with the reason under the
+  table: no running viewer pod, an unscheduled pod, no driver directory, files
+  the viewer may not read, or a read that ran out of time. A directory whose
+  name has characters other than `A-Za-z0-9._-` is listed (those shown as `?`)
+  and not read. A `?` in one cell: that one read failed.
+- It only reads: the five subcommands above, with `--no-history` and no Aeron
+  client, one `kubectl exec` per node, one node and one driver at a time. In the
+  pod each read ends after 10 seconds and a node's reads together after 60
+  (both less if `ERGO_AERON_TIMEOUT` is smaller), so a `kubectl` that dies
+  leaves nothing running for longer. A node with too many or too slow drivers for
+  that shows the rest as `UNREADABLE`. On your machine the `kubectl exec` is
+  cut off too where there is a `timeout` command (stock macOS has none).
+- `kubectl aeron` alone numbers the rows. A number and Enter opens that
+  driver's terminal UI, quitting it reads the table again, Enter alone does too,
+  and `q` quits. With no terminal it prints the overview instead.
+
+## Production safe mode
+
+`kubectl aeron` runs `ergo-aeron` with `ERGO_AERON_SAFE=1` in the pod, and
+refuses `--write`, `driver terminate`, `--embedded`, `--control` (and
+`--control-*`) and `replay` before any `kubectl exec`, when any of these holds:
+
+| Safe mode is on when | Notes |
+|---|---|
+| the current context's name holds a production pattern | for every node |
+| the name of the node addressed holds one | for that node only |
+| the host of the context's API server holds one | for every node; the host only, never printed |
+| `ERGO_AERON_SAFE=1` in your environment | `0` or unset does not turn a match off |
+| the context or its API server cannot be read, or `kubectl` uses another context than the one judged | always, whatever the pattern list says; includes in-cluster credentials with no current context |
+
+- `ERGO_AERON_PROD_PATTERNS` is a comma- or newline-separated list of
+  substrings, matched ignoring case and surrounding space. The default is
+  `prod`. Set and empty (or only separators) turns name matching off, and,
+  because it is passed on, in the pod for that run too, node name included. It
+  turns nothing else off: an unreadable context or address and
+  `ERGO_AERON_SAFE=1` still mean safe mode.
+  A name only has to hold a pattern: `non-prod` holds `prod`, so it is in safe
+  mode too. That is deliberate; give your own list if it is wrong for you.
+- Passive reads stay on, `messages` included.
+- It says `SAFE MODE (context NAME): why` on stderr, in red on a terminal when a
+  name matched (not with `NO_COLOR`); `overview` and the picker also show the
+  production rows in red.
+- Every `kubectl` call names the context that was judged (`--context=NAME`),
+  so switching context elsewhere does not move a picker that is already open.
+  The API server's address is read again at each refresh and before a driver is
+  opened, so an address changed under the same context name is judged too.
+- When a name matched, or the context cannot be read, it also passes
+  `ERGO_AERON_PROD=why`, so that `ergo-aeron` can tell production from a run
+  with only `ERGO_AERON_SAFE=1`.
+- The plugin refuses arguments. What is done inside the terminal UI is for
+  `ergo-aeron` itself to refuse, which is what `ERGO_AERON_SAFE=1` tells it.
+- A refusal goes by the argument itself: a value that is exactly `replay` or
+  `terminate` is refused too.
+- `ERGO_AERON_PROD_PATTERNS`, when set, is passed to `ergo-aeron` in the pod,
+  and replaces the pod's own for that run. The DaemonSet gives it `NODE_NAME`.
+- To force it for everyone, set `ERGO_AERON_SAFE: "1"` in the DaemonSet's `env`
+  ([`daemonset.yaml`](https://github.com/mimran1980/ergon/blob/main/k8s/ergo-aeron/daemonset.yaml)
+  has the line, commented out): `ergo-aeron` itself then enforces it.
+
+**It prevents mistakes; it is not a security boundary.** A bare `kubectl exec`
+goes round the plugin, and can set the variables it likes. Control who may
+`exec` into the viewer with Kubernetes RBAC.
 
 ## From another machine
 
@@ -96,6 +186,13 @@ the viewer can read everything under the mounted parent.
 
 The namespace must allow `hostPath` volumes: the Pod Security `baseline` and
 `restricted` levels refuse them.
+
+Set `ERGO_AERON_SAFE=1` in the container to make every run refuse what could
+touch the live driver (`driver terminate`, `--write`, `--embedded`, `--control`,
+`replay` and the `c` key), and `ERGO_AERON_PROD=REASON` to mark it production
+too ([safe mode](modes.md#safe-mode)). The container's own user can unset
+them, so this guards against mistakes only; restrict `kubectl exec` with RBAC
+to restrict who can run it.
 
 ## File permissions
 
@@ -221,7 +318,8 @@ directory's path inside it, if any. Copy schemas in with `kubectl cp`.
 ## Check it
 
 `k8s/ergo-aeron/e2e.sh` builds the image and, on a throwaway kind cluster,
-checks the `health` exit codes, reading and decoding, the three umasks, a driver
+checks the `health` exit codes, the overview and picker, what safe mode matches
+and passes to the pod, reading and decoding, the three umasks, a driver
 restart, the time limit and Ctrl-C, refused writes and `kubectl debug node/`.
 It needs Linux with docker (and buildx), kind, kubectl and `script`, and has
 run on x86-64 with kind 0.33.0. The sidecar, driver-pod `kubectl debug` and

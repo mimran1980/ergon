@@ -721,6 +721,35 @@ fn a_dump_that_ends_before_the_stop_position_says_so() -> TestResult {
     Ok(())
 }
 
+/// Row 9: a frame the segment claims as 10 MiB long is shown at most 8 MiB,
+/// however large a `--dump` is asked for.
+#[test]
+fn dump_never_holds_more_of_a_frame_than_the_bound_whatever_dump_asks() -> TestResult {
+    let mut e = entry(0, "aeron:ipc", None, None);
+    let term = 16_i32 << 20;
+    e[32 + 48..32 + 56].copy_from_slice(&(10_i64 << 20).to_le_bytes());
+    e[32 + 60..32 + 64].copy_from_slice(&term.to_le_bytes());
+    e[32 + 64..32 + 68].copy_from_slice(&term.to_le_bytes());
+    let dir = hostile("dump-big-frame", &catalogue(&[e]))?;
+    let mut seg = vec![0_u8; usize::try_from(term)?];
+    seg[0..4].copy_from_slice(&(10_i32 << 20).to_le_bytes());
+    seg[16..20].copy_from_slice(&7_i32.to_le_bytes());
+    std::fs::write(dir.join("0-0.rec"), &seg)?;
+    let o = run(&dir, &["dump", "--format", "json", "--dump", "100000000"])?;
+    let frame = json_lines(&o)?
+        .into_iter()
+        .find_map(|v| v.get("frame").cloned())
+        .ok_or("no frame")?;
+    let text = frame.to_string();
+    assert!(
+        text.len() < 2 * (8 << 20) + 4096,
+        "{} bytes of one frame",
+        text.len()
+    );
+    assert_eq!(frame["payload_length"], (10 << 20) - 32);
+    Ok(())
+}
+
 #[test]
 fn the_error_log_is_read_from_the_file_the_mark_was_opened_from_not_from_its_shown_name()
 -> TestResult {

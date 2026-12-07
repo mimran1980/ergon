@@ -50,5 +50,11 @@ serde_json = "1"
 [package.metadata.docs.rs]
 features = ["http"]
 
+# The release's ready-built binaries (`cargo binstall`).
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/sbe-inspect-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+
 [lints]
 workspace = true

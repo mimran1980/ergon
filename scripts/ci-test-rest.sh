@@ -22,5 +22,7 @@ cargo test --workspace --all-features \
 cargo test -p ergo-aeron-tools -- --test-threads=1
 cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,archive -- --test-threads=1
 cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,static -- --test-threads=1
+# The library with no feature at all (`just check-aeron-tools-core`).
+cargo test -p ergo-aeron-tools --lib --no-default-features -- --test-threads=1
 cargo test -p ergo-aeron-cluster -- --test-threads=1
 cargo test --doc --workspace --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness

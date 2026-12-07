@@ -1,23 +1,36 @@
 //! `ergo-aeron`: a subcommand prints and exits; none opens the terminal UI.
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
 use ergo_aeron_tools::cli::{Args, Command, report, run_remembering};
 use ergo_aeron_tools::history::{self, History};
-use ergo_aeron_tools::style;
+use ergo_aeron_tools::{safe, style};
 
 fn main() -> ExitCode {
     let mut args = Args::parse();
+    // Safe mode is decided once, before anything else, and has no way back.
+    if let Some(safe) = safe::detect(args.safe, |name| std::env::var_os(name), &safe::host_name()) {
+        safe::engage(safe);
+    }
+    if let Some(safe) = safe::engaged() {
+        banner(&args, safe);
+        if args.command.is_none()
+            && let Some(why) = ergo_aeron_tools::cli::safe_mode_refusal(&args, None)
+        {
+            report(why);
+            return ExitCode::from(2);
+        }
+    }
     // An embedded driver must be closed (and its directory removed), a
-    // followed replay's subscription closed, and what a followed stream lost
-    // said, on SIGINT, SIGTERM and SIGHUP too: the handler asks the loops to
-    // stop.
+    // replay's subscription closed, the terminal UI's screen given back, and
+    // what a followed stream lost said, on SIGINT, SIGTERM and SIGHUP too:
+    // the handler asks the loops to stop.
     if (args.embedded
         || matches!(
             args.command,
-            Some(Command::Replay { follow: true, .. } | Command::Messages { follow: true, .. })
+            None | Some(Command::Replay { .. } | Command::Messages { follow: true, .. })
         ))
         && let Err(e) = ctrlc::set_handler(interrupt)
     {
@@ -60,6 +73,36 @@ fn main() -> ExitCode {
     ExitCode::from(u8::try_from(status).unwrap_or(2))
 }
 
+/// One line on standard error, never on standard output, when production
+/// marked this run: red on a terminal that takes colour. A command that reads
+/// the live log files says so as well; it asks nothing, so it still pipes.
+fn banner(args: &Args, safe: &safe::Safe) {
+    if safe.production().is_none() {
+        return;
+    }
+    let mut line = format!(
+        "ergo-aeron: {} safe mode is on; off: {}.",
+        safe.mark(),
+        safe::OFF
+    );
+    if matches!(
+        args.command,
+        Some(Command::Messages { .. } | Command::Log { file: None, .. })
+    ) {
+        line.push_str(
+            " This command reads the live log files: passive (no client, no subscription), it uses memory and shows production data.",
+        );
+    }
+    let tty = io::stderr().is_terminal();
+    let red = style::color_enabled(args.color, tty, &|k| std::env::var(k).ok());
+    let line = ergo_aeron_tools::tables::clean(&line);
+    let _ = if red {
+        writeln!(io::stderr(), "\x1b[1;31m{line}\x1b[0m")
+    } else {
+        writeln!(io::stderr(), "{line}")
+    };
+}
+
 /// How long an interrupted run has to stop by itself.
 const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -69,10 +112,20 @@ const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 fn interrupt() {
     ergo_aeron_tools::embedded::interrupt();
     std::thread::sleep(STOP_WITHIN);
-    // shortcut: a stuck run says nothing more and leaves an embedded driver's
-    // directory; make the output writes interruptible if that ever matters.
+    // shortcut: a stuck run says nothing more; make the output writes
+    // interruptible if that ever matters. Its embedded driver's directory
+    // goes first, so it holds no shared memory afterwards.
+    ergo_aeron_tools::embedded::abandon();
+    // The terminal UI, if it holds the terminal, gives it back first; the
+    // exit does not wait for it for long.
+    #[cfg(feature = "tui")]
+    ergo_aeron_tools::tui::give_back_within(RESTORE_WITHIN);
     std::process::exit(130);
 }
+
+/// How long the forced exit waits for the terminal to be given back.
+#[cfg(feature = "tui")]
+const RESTORE_WITHIN: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The terminal UI, only on a terminal: never screen codes into a pipe.
 fn screen(args: &Args, terminal: bool, history: &mut History) -> i32 {
@@ -120,7 +173,7 @@ fn tui(args: &Args, history: &mut History) -> i32 {
     }
     // Schemas load (and URLs fetch) before the screen takes the terminal, and
     // so do the rules that say what the values mean.
-    let (catalogue, interpreter) = match readings(args) {
+    let (set, builtin, interpreter) = match readings(args) {
         Ok(v) => v,
         Err(e) => {
             report(e);
@@ -162,12 +215,16 @@ fn tui(args: &Args, history: &mut History) -> i32 {
         .with_mouse(!args.no_mouse)
         .with_history(history.entries().to_vec())
         .with_archive_tabs(&archive_tabs)
+        .with_safe(safe::engaged().cloned())
         .with_connect_defaults(args.control_stream, args.control_response.clone());
-    if let Some(c) = catalogue {
-        monitor = monitor.with_schemas(c);
+    // The mark and the detach box name the channel `--control` gave.
+    if let Some(given) = &control {
+        monitor = monitor.with_control(given.clone());
     }
-    if let Some(i) = interpreter {
-        monitor = monitor.with_interpreter(i);
+    let sources = set.sources.clone();
+    monitor = with_readings(monitor, (set, builtin, interpreter));
+    if let Some(name) = args.tab.as_deref() {
+        monitor.select_named(name);
     }
     if args.write {
         let writes = writes(args, &dir);
@@ -192,7 +249,7 @@ fn tui(args: &Args, history: &mut History) -> i32 {
             .map(ergo_aeron_tools::embedded::Embedded::dir),
         interval: std::time::Duration::from_millis(args.interval.max(50)),
         open: start_on(args),
-        schemas: args.schema.clone(),
+        schemas: sources,
         history,
         control,
         archive_dir: args.archive_dir.as_deref(),
@@ -207,6 +264,28 @@ fn tui(args: &Args, history: &mut History) -> i32 {
     };
     history.save();
     status
+}
+
+/// `monitor` decoding with the schemas and rules [`readings`] loaded.
+#[cfg(feature = "tui")]
+fn with_readings(
+    mut monitor: ergo_aeron_tools::Monitor,
+    (set, builtin, interpreter): Readings,
+) -> ergo_aeron_tools::Monitor {
+    if let Some(c) = set.catalogue {
+        monitor = monitor.with_schemas(c);
+    }
+    // Where the schemas came from (or why none did), on the Messages tab.
+    if let Some(note) = set.note {
+        monitor.note(note);
+    }
+    if let Some(b) = builtin {
+        monitor = monitor.with_builtin_schemas(b);
+    }
+    if let Some(i) = interpreter {
+        monitor = monitor.with_interpreter(i);
+    }
+    monitor
 }
 
 /// What `--write` lets the terminal UI write to, and where it logs it.
@@ -227,20 +306,22 @@ fn writes(args: &Args, dir: &std::path::Path) -> ergo_aeron_tools::writer::Write
 /// their values mean.
 #[cfg(feature = "tui")]
 type Readings = (
+    ergo_aeron_tools::cli::SchemaSet,
     Option<std::sync::Arc<ergo_sbe_inspect::Catalogue>>,
     Option<std::sync::Arc<ergo_aeron_tools::interpret::Interpreter>>,
 );
 
-/// The schemas the messages are decoded with, and the rules that say what
-/// their values mean.
+/// The user's and the built-in schemas the messages are decoded with, and
+/// the rules that say what their values mean.
 ///
 /// A converters file that cannot be read, or a rule that is not valid, is an
 /// error naming the file: the screen never opens without saying so.
 #[cfg(feature = "tui")]
 fn readings(args: &Args) -> Result<Readings, String> {
-    let catalogue = ergo_aeron_tools::cli::schemas(args)?;
+    let set = ergo_aeron_tools::cli::schema_set(args)?;
+    let builtin = ergo_aeron_tools::cli::builtin(args)?;
     let interpreter = ergo_aeron_tools::cli::interpreter(args).map_err(|e| e.to_string())?;
-    Ok((catalogue, interpreter))
+    Ok((set, builtin, interpreter))
 }
 
 /// The driver's directory the tabs read: the embedded driver's own, or the

@@ -1,6 +1,6 @@
 //! The terminal's parts of phase 3d on the core alone (T21) and on ratatui's
 //! test backend (T13): the history picker (spec 8.8) with its filter,
-//! and embedded mode's standing `LIVE RECEIVER` banner (spec 8.7, D17).
+//! and embedded mode's standing `EMBEDDED` mark (spec 8.7, D17).
 
 #![cfg(feature = "tui")]
 
@@ -154,16 +154,26 @@ fn render(m: &Monitor, width: u16, height: u16) -> Result<Vec<String>, Box<dyn s
 }
 
 #[test]
-fn embedded_mode_shows_live_receiver_and_its_own_driver_at_80_columns() -> TestResult {
+fn embedded_mode_shows_the_embedded_mark_and_its_own_driver_at_80_columns() -> TestResult {
     let m = monitor(true);
+    // Narrow, the mark is the one word and the driver's own line follows.
     let lines = render(&m, 80, 24)?;
     assert!(
-        lines[0].starts_with("ergo-aeron  [READ ONLY]  [LIVE RECEIVER]  own driver"),
+        lines[0].starts_with("ergo-aeron  [READ ONLY]  EMBEDDED  own driver"),
         "{}",
         lines[0]
     );
+    // Wide enough, it says what it means.
+    let wide = render(&m, 160, 24)?;
+    assert!(
+        wide[0].starts_with(
+            "ergo-aeron  [READ ONLY]  EMBEDDED: own driver, can slow a publisher  own driver"
+        ),
+        "{}",
+        wide[0]
+    );
     let attached = render(&monitor(false), 80, 24)?;
-    assert!(!attached[0].contains("LIVE RECEIVER"), "{}", attached[0]);
+    assert!(!attached[0].contains("EMBEDDED"), "{}", attached[0]);
     // Both at once: the stats are the attached driver's, never called "own".
     let mut both = Monitor::new(BUILT)
         .with_history(entries())
@@ -171,9 +181,17 @@ fn embedded_mode_shows_live_receiver_and_its_own_driver_at_80_columns() -> TestR
     both.update(healthy(10_000));
     let lines = render(&both, 80, 24)?;
     assert!(
-        lines[0].starts_with("ergo-aeron  [READ ONLY]  [LIVE RECEIVER]  dir=/dev/shm/aeron-test"),
+        lines[0].starts_with("ergo-aeron  [READ ONLY]  EMBEDDED  dir=/dev/shm/aeron-test"),
         "{}",
         lines[0]
+    );
+    let wide = render(&both, 140, 24)?;
+    assert!(
+        wide[0].starts_with(
+            "ergo-aeron  [READ ONLY]  EMBEDDED: own driver, can slow a publisher  dir=/dev/shm/aeron-test"
+        ),
+        "{}",
+        wide[0]
     );
     both.apply(Action::History);
     assert!(

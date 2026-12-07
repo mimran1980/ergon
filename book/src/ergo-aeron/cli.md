@@ -41,9 +41,9 @@ light background:
 
 | Style | Means | Where |
 |---|---|---|
-| green | healthy, running | an `OK` verdict, a healthy stream, a live or valid recording, `[READ ONLY]` |
-| yellow | warning, lagging, stale | a `WARN` verdict, a lagging stream or recording, a loss row, `[PAUSED]`, `[LIVE RECEIVER]` |
-| red | error, dead, invalid | an `ALARM` verdict (bold), a dead stream, an error row, an `INVALID` entry, a watched counter that rose |
+| green | healthy, running | an `OK` verdict, a healthy stream, a live or valid recording, `[READ ONLY]`, the `PASSIVE` mode mark |
+| yellow | warning, lagging, stale | a `WARN` verdict, a lagging stream or recording, a loss row, `[PAUSED]`, the `CLIENT:` mode mark |
+| red | error, dead, invalid | an `ALARM` verdict (bold), a dead stream, an error row, an `INVALID` entry, a watched counter that rose, the `EMBEDDED` mode mark (bold) |
 | cyan | ids and names | stream, session, counter and recording ids, field names |
 | dim | secondary text | counter types, times, channels, sources, the help line |
 | bold | headers | every column header |
@@ -171,7 +171,10 @@ N --follow` joins the stream through the tool's own driver as a guarded
 receiver instead ([Attached or embedded](modes.md)); a receiver has nothing
 retained, so `--follow` is needed and `--counts` is not offered. Without
 `--schema`, a stream or channel read before has its schemas offered on
-standard error: `schemas used with stream N last time: ...`.
+standard error: `schemas used with stream N last time: ...`. Aeron's own
+messages show by name without it ([built-in
+schemas](messages.md#aerons-own-messages); `--no-builtin-schemas` turns them
+off).
 
 ```text
 {{#include ../../../aeron-tools/tests/book/messages.txt}}
@@ -180,7 +183,7 @@ standard error: `schemas used with stream N last time: ...`.
 | `--format` | Prints |
 |---|---|
 | `table` (terminal default) | position, time read, length, match class, message and the one-line reading |
-| `json` (pipe default) | one object per message: position, `seen_ms`, session, stream, length, class, message, the one-line reading and the inspector's own JSON reading |
+| `json` (pipe default) | one object per message: position, `seen_ms`, session, stream, length, class, message, the one-line reading, the inspector's own JSON reading, the `schema` that named it and any `cluster_session` header |
 | `compact` | the one-line reading |
 | `pretty` | where the message sits, then one field per line |
 | `raw` | each message as a 4-byte little-endian length and its bytes; refused on a terminal |
@@ -205,6 +208,10 @@ has 5 seconds from such a signal to end: one still running then, whether stuck
 is ended with status 130 and says nothing more. `compact`, `pretty` and `raw`
 are for `messages` only.
 
+`messages` closes the driver's files before it writes what it read, so a
+stalled pipe never keeps a deleted log's shared memory. A stream that closed
+while the output was stalled ends the run with `the stream has closed`.
+
 `--interpret` shows what each value means beside its raw value, and
 `--converters FILE` (or the environment variable `ERGO_AERON_CONVERTERS`)
 gives the rules that say so in a TOML file ([what the values
@@ -227,6 +234,10 @@ any size. `--dump BYTES` (default 65536), `--ascii` and `--scan-over-zeroes`
 are `LogInspector`'s options; `--dump-all` shows every payload in full.
 `--file` refuses anything but a regular file.
 
+The log is open only while a chunk of it is read, never while a frame is
+printed. One deleted or replaced under a stalled output ends the run there
+(exit status 2); what was printed stands.
+
 ```sh
 ergo-aeron log --stream 1001 --scan-over-zeroes | jq -c 'select(.frame.type == 1) | .frame.offset'
 ```
@@ -235,7 +246,9 @@ ergo-aeron log --stream 1001 --scan-over-zeroes | jq -c 'select(.frame.type == 1
 
 The one write action: refused unless given `--write` and `--confirm
 PID@START_MS` with the driver's pid and start time
-([how it works](driver.md#terminate)).
+([how it works](driver.md#terminate)). It is refused with status 2 in
+[safe mode](modes.md#safe-mode), which `--safe`, `ERGO_AERON_SAFE`,
+`ERGO_AERON_PROD` and a production host name turn on.
 
 ```sh
 ergo-aeron driver terminate --dry-run   # the preview and the token; sends nothing
@@ -280,8 +293,8 @@ command) reads and writes none ([history](modes.md#history)).
 | 0 | printed; or the reader closed the pipe (not for `driver terminate`); or a followed stream closed; for `driver terminate`, only that the driver stopped: its `cnc.dat` gone, its heartbeat cleared or another driver started there; or its `--dry-run` printed |
 | 1 | `health` judged `ALARM`; or `driver terminate` was sent and, after `--wait`, the driver still runs, does not answer (heartbeat stale, files still there: it may be paused) or cannot be read; or an interrupt (`--embedded` only) ended the `--wait`: it prints that the termination was requested and is not confirmed; or `archive-dir verify` found an entry Java's `verify` would mark INVALID |
 | 2 | for `archive-dir`, no `--archive-dir`, or a catalogue, mark file or segment that cannot be read or holds a length Aeron never writes (what was printed before it stands); for `recordings`, `recording` and `replay`, no `--control`, a control channel that is not an `aeron:` URI, no archive answering in 10 s, no such recording, an `aeron:ipc` control channel with `--embedded`, or a build without the archive control reader; for `replay`, also a position outside the recording or inside a frame, `--format raw` to a terminal, a schema that does not load, or a replay that the archive fails, never connects or ends short of what was asked (what was printed before it stands) |
-| 2 | in embedded mode, the driver did not start, its directory exists, or the channel is refused (`fc=min`, IPC, a spy, a parameter given twice), or `AERON_CONGESTIONCONTROL_SUPPLIER` names a supplier other than `default` or `static`; a `--channel` without `--embedded`; `history` with history off; an interrupt (`--embedded` only) between the two reads of `health --between`, which prints no verdict; no driver could be read at the directory (`health` then prints no verdict, only the reason), or bad arguments (including `health --watch`), or no subcommand with stdout not a terminal (the screen is never written into a pipe); for `messages` and `log`, also a stream that is not there or cannot be chosen; for `messages`, a schema that does not load, or `--format raw` to a terminal; for `log`, a log file that is not a regular file, cannot be read or fails its checks; for `driver terminate`, a refusal (no `--write`, no `--confirm`, a token that does not match, a driver that is no longer the one read or whose heartbeat is already stale, or an action log that cannot be written, or an interrupt before the request was sent, or `--embedded` with no other driver's directory in `--aeron-dir`: nothing was sent) or a request that could not be written |
-| 130 | with `--embedded`, `messages --follow` or `replay --follow`, the run was still going 5 seconds after SIGINT, SIGTERM or SIGHUP and was ended; an embedded driver's directory may be left behind |
+| 2 | in embedded mode, the driver did not start, its directory exists, or the channel is refused (`fc=min`, IPC, a spy, a parameter given twice), or `AERON_CONGESTIONCONTROL_SUPPLIER` names a supplier other than `default` or `static`; a `--channel` without `--embedded`; `history` with history off; an interrupt (`--embedded` only) between the two reads of `health --between`, which prints no verdict; no driver could be read at the directory (`health` then prints no verdict, only the reason), or bad arguments (including `health --watch`), or no subcommand with stdout not a terminal (the screen is never written into a pipe); for `messages` and `log`, also a stream that is not there or cannot be chosen; for `messages`, a schema that does not load, or `--format raw` to a terminal; for `log`, a log file that is not a regular file, cannot be read or fails its checks, or is deleted or replaced while being read; for `driver terminate`, a refusal (no `--write`, no `--confirm`, a token that does not match, a driver that is no longer the one read or whose heartbeat is already stale, or an action log that cannot be written, or an interrupt before the request was sent, or `--embedded` with no other driver's directory in `--aeron-dir`: nothing was sent) or a request that could not be written |
+| 130 | with `--embedded`, `messages --follow` or `replay --follow`, the run was still going 5 seconds after SIGINT, SIGTERM or SIGHUP and was ended; its embedded driver's directory is removed first |
 
 Diagnostics go to standard error, one line each, starting `ergo-aeron:`; a
 control character in them (a directory name, Aeron's text) shows as `?`.

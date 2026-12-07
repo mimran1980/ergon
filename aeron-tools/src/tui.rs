@@ -1,8 +1,10 @@
 //! The terminal UI: turns terminal events into the core's keys and actions,
 //! and draws [`Screen`]. No selection, filter or sort logic lives here.
 
-use std::io::{self, Write as _};
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
@@ -16,14 +18,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Sparkline, Table, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::archive::replay::{REPLAY_TAIL, ReplayFrom, Wanted};
+use crate::archive::replay::{MAX_TAIL, REPLAY_TAIL, ReplayFrom, Wanted};
 use crate::history::{Entry, History, Kind};
-use crate::keys::{KEYS, Key};
-use crate::monitor::{Action, MATCH_LIMIT, Monitor, Preview, Screen};
+use crate::keys::{Hint, Key};
+use crate::monitor::{Action, MATCH_LIMIT, Monitor, PickKind, Posture, Preview, Screen};
 use crate::snapshot::{now_ms, read};
 use crate::style::{Icon, Look, Role, cell_role, decoded_roles, row_look, verdict_look};
 use crate::tables::{TABS, Tab, clean, columns, printable};
-use crate::tap::{Feed, Start, Tap};
+use crate::tap::{Closing, Feed, Start, Tap};
 use crate::writer::{InFlight, View};
 
 /// Where things were drawn, for mouse hit-testing.
@@ -204,13 +206,56 @@ fn widths(screen: &Screen, total: u16) -> Vec<u16> {
             u16::try_from(widest.min(60)).unwrap_or(60)
         })
         .collect();
+    // What says which row is which stays whole on a narrow screen: the
+    // stream, its alias and a client's first id (the name after it is cut).
+    let floor: Vec<u16> = t
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            if !matches!(
+                c,
+                "stream" | "alias" | "writer" | "readers" | "publisher" | "subscribers"
+            ) {
+                return 0;
+            }
+            let id = t
+                .rows
+                .iter()
+                .filter_map(|r| r.get(i)?.split([' ', ',']).next())
+                .map(|id| id.chars().count().min(12))
+                .max();
+            u16::try_from(id.unwrap_or(0)).unwrap_or(0)
+        })
+        .collect();
     let gaps = u16::try_from(natural.len().saturating_sub(1)).unwrap_or(u16::MAX);
     let room = total.saturating_sub(gaps);
-    let fits =
-        |cap: u16| natural.iter().map(|&w| u32::from(w.min(cap))).sum::<u32>() <= u32::from(room);
+    // Headers are cut before what is under them, when the data alone fits: a
+    // position cut short reads as a smaller one.
+    let data: Vec<u16> = (0..t.columns.len())
+        .map(|i| {
+            let widest = t.rows.iter().filter_map(|r| r.get(i));
+            let widest = widest.map(|s| s.chars().take(16).count()).max();
+            u16::try_from(widest.unwrap_or(0)).unwrap_or(0)
+        })
+        .zip(&floor)
+        .map(|(d, &f)| d.max(f))
+        .collect();
+    let floor = if data.iter().map(|&d| u32::from(d)).sum::<u32>() <= u32::from(room) {
+        data
+    } else {
+        floor
+    };
+    let cut = |cap: u16| {
+        natural
+            .iter()
+            .zip(&floor)
+            .map(move |(&n, &f)| n.min(cap.max(f)))
+    };
+    let fits = |cap: u16| cut(cap).map(u32::from).sum::<u32>() <= u32::from(room);
     // The largest cap that fits; 0 when not even one cell per column fits.
     let cap = (0..=60u16).rev().find(|&c| fits(c)).unwrap_or(0);
-    let mut w: Vec<u16> = natural.iter().map(|&n| n.min(cap)).collect();
+    let mut w: Vec<u16> = cut(cap).collect();
     let used: u16 = w.iter().sum();
     if let Some(last) = w.last_mut() {
         *last += room.saturating_sub(used);
@@ -309,12 +354,30 @@ fn side(frame: &mut Frame<'_>, area: Rect, screen: &Screen, look: Look) {
         let text: Vec<Line<'_>> = pairs
             .iter()
             .map(|(k, v)| {
+                // An unlabelled value continues the one above.
+                if k.is_empty() {
+                    return Line::from(format!("  {}", clean(v)));
+                }
                 Line::from(vec![
                     Span::styled(format!("{k}:"), look.style(Role::Id)),
                     Span::raw(format!(" {}", clean(v))),
                 ])
             })
             .collect();
+        // A stream's log facts stay on screen when the detail is taller
+        // than the pane; the whole of it is still there to scroll to.
+        let summary = log_summary(pairs);
+        // The border takes a column, and word wrapping wastes some more.
+        let width = usize::from(area.width.saturating_sub(8)).max(1);
+        let needed: usize = text.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
+        let pinned = !summary.is_empty() && needed >= usize::from(area.height);
+        let rows = if pinned {
+            u16::try_from(summary.len() + 1).unwrap_or(0)
+        } else {
+            0
+        };
+        let [main, foot] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(area);
         frame.render_widget(
             Paragraph::new(text)
                 .wrap(Wrap { trim: false })
@@ -324,9 +387,43 @@ fn side(frame: &mut Frame<'_>, area: Rect, screen: &Screen, look: Look) {
                         .borders(Borders::LEFT)
                         .title(" detail (Esc closes) "),
                 ),
-            area,
+            main,
         );
+        if pinned {
+            frame.render_widget(
+                Paragraph::new(summary.into_iter().map(Line::from).collect::<Vec<_>>()).block(
+                    Block::new()
+                        .borders(Borders::LEFT | Borders::TOP)
+                        .title(" log summary (] scrolls to all) "),
+                ),
+                foot,
+            );
+        }
     }
+}
+
+/// A stream detail's term length, MTU and term tail positions, short enough
+/// for a narrow pane; empty for every other detail.
+fn log_summary(pairs: &[(String, String)]) -> Vec<String> {
+    let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let Some(term) = get("term length") else {
+        return Vec::new();
+    };
+    let mut first = format!("term length: {}", clean(term));
+    if let Some(mtu) = get("MTU") {
+        let _ = write!(first, "  MTU: {}", clean(mtu));
+    }
+    let tails: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k.starts_with("tail "))
+        .map(|(k, v)| {
+            let position = v.rsplit_once(' ').map_or(v.as_str(), |(_, p)| p);
+            format!("{k}: pos {}", clean(position))
+        })
+        .collect();
+    std::iter::once(first)
+        .chain(tails.chunks(2).map(|two| two.join("  ")))
+        .collect()
 }
 
 /// The Messages tab's counts per message type (C6), under the list.
@@ -363,10 +460,12 @@ fn drawn_tabs(screen: &Screen) -> Vec<usize> {
 /// (Messages and the archive tabs), body, and the sparkline or type counts.
 fn rows(area: Rect, screen: &Screen) -> [Rect; 7] {
     let types = u16::try_from(screen.types.rows.len().min(4)).unwrap_or(0);
-    let status = matches!(
-        screen.tab,
-        Some(Tab::Messages | Tab::Recordings | Tab::Payload | Tab::ArchiveDir)
-    );
+    // The control channel prompt says what it will do on this line.
+    let status = screen.prompt.is_some()
+        || matches!(
+            screen.tab,
+            Some(Tab::Messages | Tab::Recordings | Tab::Payload | Tab::ArchiveDir)
+        );
     let bottom = if !screen.history.is_empty() {
         3
     } else if types > 0 {
@@ -379,7 +478,7 @@ fn rows(area: Rect, screen: &Screen) -> [Rect; 7] {
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(u16::from(status)),
+        Constraint::Length(u16::from(status) + u16::from(screen.clients.is_some())),
         Constraint::Min(2),
         Constraint::Length(bottom),
     ])
@@ -465,8 +564,15 @@ pub fn draw_with(frame: &mut Frame<'_>, screen: &Screen, look: &Look) -> Regions
     let [top, health, tabs, filter, status, body, bottom] = rows(area, screen);
     let messages = status.height > 0;
     let ranges = bars(frame, screen, *look, [top, health, tabs, filter]);
-    if messages {
-        frame.render_widget(Paragraph::new(clean(&screen.messages)), status);
+    if screen.prompt.is_some() {
+        let effect = "Enter attaches a client to the live driver and archive.";
+        frame.render_widget(Paragraph::new(effect).style(look.style(Role::Warn)), status);
+    } else if messages {
+        let lines: Vec<Line<'_>> = std::iter::once(&screen.messages)
+            .chain(&screen.clients)
+            .map(|line| Line::from(clean(line)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), status);
     }
     if screen.zoomed
         && let Some(p) = &screen.preview
@@ -562,12 +668,15 @@ fn overlays(
     body: Rect,
 ) -> (bool, usize) {
     let help_max = if screen.help {
-        help(frame, area, screen.help_scroll)
+        help(frame, area, screen)
     } else {
         0
     };
     if let Some(p) = &screen.picker {
         picker(frame, area, p);
+    }
+    if let Some(text) = &screen.popup {
+        popup(frame, area, text, look);
     }
     if let Some(view) = &screen.writer {
         // Below the tab bar and filter line, so `[WRITE]` stays in sight.
@@ -580,6 +689,7 @@ fn overlays(
         crate::tui_writer::draw(frame, below, view, look);
     }
     let modal = screen.help
+        || screen.popup.is_some()
         || screen.picker.is_some()
         || matches!(
             screen.writer,
@@ -588,24 +698,84 @@ fn overlays(
     (modal, help_max)
 }
 
-/// The history picker (spec 8.8): the filter, then one line per entry, the
-/// selected one reversed and the filter's matches underlined.
+/// Columns of the stream picker's longest cell: a long channel URI must not
+/// push the clients' names off the box.
+const PICKED_CELL: usize = 40;
+
+/// The terminal columns `text` takes.
+fn terminal_width(text: &str) -> usize {
+    text.chars().map(columns).sum()
+}
+
+/// The longest start of `text` that takes at most `width` columns.
+fn fit_columns(text: &str, width: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|&c| {
+            used += columns(c);
+            used <= width
+        })
+        .collect()
+}
+
+/// A picker: the filter, then one line per row, the selected one reversed and
+/// the filter's matches underlined. The history shows kind, value, stream and
+/// schemas (spec 8.8); the streams every column, under their names.
 fn picker(frame: &mut Frame<'_>, area: Rect, p: &crate::monitor::Picker) {
+    let (title, empty, shown) = match p.kind {
+        PickKind::History => (
+            " history: type to filter, Enter opens, Esc closes ",
+            "(nothing remembered matches)",
+            4,
+        ),
+        PickKind::Streams => (
+            " streams: type to filter, Enter taps, Esc closes ",
+            "(no stream matches)",
+            p.table.columns.len(),
+        ),
+    };
+    // The streams' columns line up; the history's cells follow each other.
+    let widths: Vec<usize> = if p.kind == PickKind::Streams {
+        p.table
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(c, name)| {
+                let longest = p.table.rows.iter().filter_map(|row| row.get(c));
+                longest
+                    .map(|v| terminal_width(v).min(PICKED_CELL))
+                    .fold(name.len(), usize::max)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut lines = vec![Line::from(format!("/{}_", clean(&p.filter)))];
     if p.table.rows.is_empty() {
-        lines.push(Line::from("(nothing remembered matches)"));
+        lines.push(Line::from(empty));
+    } else if !widths.is_empty() {
+        let names = p.table.columns.iter().zip(&widths);
+        let names: Vec<String> = names.map(|(n, &w)| format!("{n:<w$}")).collect();
+        lines.push(Line::from(names.join("  ")));
     }
-    let room = usize::from(area.height.saturating_sub(4)).max(1);
+    let room = usize::from(area.height.saturating_sub(5)).max(1);
     let first = p.selected.saturating_sub(room.saturating_sub(1));
     for (i, row) in p.table.rows.iter().enumerate().skip(first).take(room) {
         let hits = p.hits.get(i);
         let mut spans = Vec::new();
-        for (c, text) in row.iter().take(4).enumerate() {
+        for (c, text) in row.iter().take(shown).enumerate() {
             if c > 0 {
                 spans.push(Span::raw("  "));
             }
             let hits = hits.and_then(|h| h.get(c));
-            spans.extend(cell(text, hits, Style::new(), None, area.width).spans);
+            if let Some(&width) = widths.get(c) {
+                let text = fit_columns(text, width);
+                let pad = width.saturating_sub(terminal_width(&text));
+                spans.extend(cell(&text, hits, Style::new(), None, area.width).spans);
+                spans.push(Span::raw(" ".repeat(pad)));
+            } else {
+                spans.extend(cell(text, hits, Style::new(), None, area.width).spans);
+            }
         }
         let line = Line::from(spans);
         lines.push(if i == p.selected {
@@ -626,11 +796,7 @@ fn picker(frame: &mut Frame<'_>, area: Rect, p: &crate::monitor::Picker) {
     );
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::new()
-                .borders(Borders::ALL)
-                .title(" history: type to filter, Enter opens, Esc closes "),
-        ),
+        Paragraph::new(lines).block(Block::new().borders(Borders::ALL).title(title)),
         popup,
     );
 }
@@ -642,6 +808,65 @@ const fn literal_note(screen: &Screen) -> &'static str {
     } else {
         ""
     }
+}
+
+/// The safe mark's style: white on red when production marked the run (bold
+/// and reversed without colour), the warning colour otherwise.
+fn safe_style(look: Look, production: bool) -> Style {
+    match (production, look.color) {
+        (true, true) => Style::new()
+            .fg(Color::White)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD),
+        (true, false) => Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        (false, _) => look.style(Role::Warn).add_modifier(Modifier::BOLD),
+    }
+}
+
+/// `text` broken into lines of at most `width` characters, at spaces.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// A box in the middle of the screen that has the keys: a safe-mode refusal
+/// or the production warning before a tap.
+fn popup(frame: &mut Frame<'_>, area: Rect, text: &str, look: Look) {
+    let width = area.width.saturating_sub(2).clamp(10, 76);
+    // The text is the tool's own, its variable parts cleaned where they come in.
+    let lines = wrap(text, usize::from(width.saturating_sub(2)));
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let at = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width.min(area.width),
+        height,
+    );
+    frame.render_widget(Clear, at);
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()).block(
+            Block::new()
+                .borders(Borders::ALL)
+                .title(" safe mode ")
+                .border_style(safe_style(look, true)),
+        ),
+        at,
+    );
 }
 
 /// The status, health, tab and filter lines; returns each tab's column range.
@@ -658,40 +883,64 @@ fn bars(
             |set| format!("  {} {text}", set.cell(icon).trim_end()),
         )
     };
-    let mut head = vec![
-        Span::styled("ergo-aeron", look.style(Role::Header)),
-        Span::raw("  "),
-        if screen.write {
+    // The top line with the mode mark `posture`: the read-only, client,
+    // receiver and paused marks come first, so a narrow terminal keeps them.
+    let head = |posture: &str| {
+        let mut head = vec![
+            Span::styled("ergo-aeron", look.style(Role::Header)),
+            Span::raw("  "),
+        ];
+        // Safe mode first, at the left, so a narrow terminal keeps it.
+        if let Some(safe) = &screen.safe {
+            head.push(Span::styled(
+                safe.mark.clone(),
+                safe_style(look, safe.production),
+            ));
+            head.push(Span::styled(" (? why)  ", look.style(Role::Dim)));
+        }
+        head.push(if screen.write {
             Span::styled("[WRITE]", look.style(Role::Warn))
         } else {
             Span::styled("[READ ONLY]", look.style(Role::Ok))
-        },
-    ];
-    // The read-only, receiver and paused marks first, so a narrow
-    // terminal keeps them.
-    if screen.mode.receiver() {
+        });
+        // The mode mark, always: in words as well as colour.
+        head.push(match screen.posture {
+            Posture::Passive => Span::styled(format!("  {posture}"), look.style(Role::Ok)),
+            Posture::Client { .. } => {
+                Span::styled(mark(Icon::Live, posture), look.style(Role::Warn))
+            }
+            Posture::Embedded | Posture::EmbeddedClient { .. } => Span::styled(
+                mark(Icon::Live, posture),
+                look.style(Role::Error).add_modifier(Modifier::BOLD),
+            ),
+        });
+        if screen.paused {
+            head.push(Span::styled(
+                mark(Icon::Paused, "[PAUSED]"),
+                look.style(Role::Warn),
+            ));
+        }
+        if !screen.mouse {
+            head.push(Span::styled(
+                "  [MOUSE OFF: select text; M turns it on]",
+                look.style(Role::Warn),
+            ));
+        }
         head.push(Span::styled(
-            mark(Icon::Live, "[LIVE RECEIVER]"),
-            look.style(Role::Warn),
+            format!("  {}", clean(&screen.status)),
+            look.style(Role::Dim),
         ));
-    }
-    if screen.paused {
-        head.push(Span::styled(
-            mark(Icon::Paused, "[PAUSED]"),
-            look.style(Role::Warn),
-        ));
-    }
-    if !screen.mouse {
-        head.push(Span::styled(
-            "  [MOUSE OFF: select text; M turns it on]",
-            look.style(Role::Warn),
-        ));
-    }
-    head.push(Span::styled(
-        format!("  {}", clean(&screen.status)),
-        look.style(Role::Dim),
-    ));
-    frame.render_widget(Paragraph::new(Line::from(head)), top);
+        Line::from(head)
+    };
+    // The mark in words when the whole line fits, else short, so the
+    // driver's pid and heartbeat (liveness) stay on a narrow terminal.
+    let line = head(&screen.posture.mark());
+    let line = if line.width() > usize::from(top.width) {
+        head(&screen.posture.short())
+    } else {
+        line
+    };
+    frame.render_widget(Paragraph::new(line), top);
     let first = screen.health.reasons.first().map_or("", String::as_str);
     let others = screen.health.reasons.len().saturating_sub(1);
     let tail = if others > 0 {
@@ -729,14 +978,29 @@ fn bars(
         spans.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs);
-    let (filter_text, filter_style) = filter_line(screen, look);
+    let (filter_text, filter_style) = filter_line(screen, look, usize::from(filter.width));
     frame.render_widget(Paragraph::new(filter_text).style(filter_style), filter);
     ranges
 }
 
+/// The hints that fit `width` columns, in order, each two spaces apart.
+fn hint_text(hints: &[Hint], width: usize) -> String {
+    let mut line = String::new();
+    for hint in hints {
+        let one = format!("{} {}", hint.key.name(), hint.does);
+        let gap = if line.is_empty() { "" } else { "  " };
+        if line.len() + gap.len() + one.len() > width {
+            break;
+        }
+        line.push_str(gap);
+        line.push_str(&one);
+    }
+    line
+}
+
 /// The filter line's text and style: the prompt, the filter being typed or
-/// kept, or the key hints.
-fn filter_line(screen: &Screen, look: Look) -> (String, Style) {
+/// kept, and the keys that do something now.
+fn filter_line(screen: &Screen, look: Look, width: usize) -> (String, Style) {
     match (&screen.preview, screen.editing) {
         _ if screen.prompt.is_some() => (
             format!(
@@ -750,18 +1014,13 @@ fn filter_line(screen: &Screen, look: Look) -> (String, Style) {
             format!("/{}_{}", clean(&screen.filter), literal_note(screen)),
             Style::new(),
         ),
-        _ if screen.filter.is_empty() => (
-            "? help   / filter   Space pause   m mark   s sort   q quit".into(),
-            look.style(Role::Dim),
-        ),
-        _ => (
-            format!(
-                "/{}   (Esc clears){}",
-                clean(&screen.filter),
-                literal_note(screen)
-            ),
-            Style::new(),
-        ),
+        _ if screen.filter.is_empty() => (hint_text(&screen.hints, width), look.style(Role::Dim)),
+        _ => {
+            let kept = format!("/{}{}", clean(&screen.filter), literal_note(screen));
+            let used = Line::from(kept.as_str()).width() + 2;
+            let hints = hint_text(&screen.hints, width.saturating_sub(used));
+            (format!("{kept}  {hints}"), Style::new())
+        }
     }
 }
 
@@ -777,27 +1036,48 @@ fn column_ranges(start: u16, widths: &[u16]) -> Vec<(u16, u16)> {
         .collect()
 }
 
-/// The key help from `scroll` lines down; returns the most it can scroll.
-fn help(frame: &mut Frame<'_>, area: Rect, scroll: usize) -> usize {
-    let lines: Vec<Line<'_>> = KEYS
-        .iter()
-        .map(|b| {
-            let vim: Vec<String> = b
-                .vim
-                .iter()
-                .map(|seq| seq.iter().map(|k| k.name()).collect::<String>())
-                .collect();
-            let plain: Vec<String> = b.plain.iter().map(|k| k.name()).collect();
-            Line::from(format!(
-                "{:<10} {:<16} {}",
-                vim.join(" "),
-                plain.join(" "),
-                b.help
-            ))
+/// The help from `screen.help_scroll` lines down: the mode and how to move
+/// between modes, safe mode, then the keys of the shown tab ([`crate::help`]);
+/// returns the most it can scroll.
+fn help(frame: &mut Frame<'_>, area: Rect, screen: &Screen) -> usize {
+    let (scroll, safe) = (screen.help_scroll, screen.safe.as_ref());
+    let tab = screen.tab.unwrap_or(Tab::Counters);
+    let title = TABS.iter().find(|t| t.tab == tab).map_or("", |t| t.title);
+    let mode_style = match screen.posture {
+        Posture::Passive => Style::new().fg(Color::Green),
+        Posture::Client { .. } => Style::new().fg(Color::Yellow),
+        Posture::Embedded | Posture::EmbeddedClient { .. } => {
+            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+        }
+    };
+    // Modes first, then safe mode: what is off, why, and how to override it.
+    let lines: Vec<Line<'_>> = crate::help::modes(&screen.posture, safe.is_some())
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, text)| {
+            let style = if i == 0 { mode_style } else { Style::new() };
+            wrap(&text, 74)
+                .into_iter()
+                .map(move |l| Line::from(Span::styled(l, style)))
         })
+        .chain([Line::from("")])
+        .chain(safe.into_iter().flat_map(|s| {
+            let style = safe_style(Look::plain(), s.production);
+            wrap(&format!("{} {}", s.mark, s.why), 74)
+                .into_iter()
+                .map(move |l| Line::from(Span::styled(l, style)))
+                .chain([Line::from("")])
+        }))
+        .chain([Line::from(format!("Keys on the {title} tab:"))])
+        .chain(
+            crate::help::keys(tab)
+                .iter()
+                .map(|b| Line::from(crate::help::text(b))),
+        )
         .chain([
             Line::from(""),
             Line::from("Mouse: click a tab, a row or a column header; wheel scrolls."),
+            Line::from("Ctrl-C quits at once."),
             Line::from(
                 "To select text with the mouse, M turns capture off (or start with --no-mouse).",
             ),
@@ -820,9 +1100,9 @@ fn help(frame: &mut Frame<'_>, area: Rect, scroll: usize) -> usize {
         .len()
         .saturating_sub(usize::from(popup.height.saturating_sub(2)));
     let title = if hidden > 0 {
-        " keys: vim  plain  action (j/k or wheel: scroll) "
+        " keys: vim  plain  action (Esc closes; j/k or wheel: scroll) "
     } else {
-        " keys: vim  plain  action "
+        " keys: vim  plain  action (Esc closes) "
     };
     let scroll = u16::try_from(scroll.min(hidden)).unwrap_or(u16::MAX);
     frame.render_widget(Clear, popup);
@@ -846,6 +1126,8 @@ fn tap(dir: &Path, monitor: &mut Monitor, stream: i32, session: Option<i32>) -> 
     match opened {
         Ok(t) => {
             monitor.tapped(t.label().to_owned());
+            let (stream_id, session_id) = t.ids();
+            monitor.tapped_stream(stream_id, session_id);
             Some(Feed::spawn(t))
         }
         Err(why) => {
@@ -905,17 +1187,184 @@ pub struct Session<'a> {
 ///
 /// A terminal I/O error.
 pub fn run(session: Session<'_>, monitor: Monitor) -> io::Result<()> {
-    let mut terminal = ratatui::init();
+    let mut terminal = hold_screen(ratatui::try_init)?;
+    // At once, before anything that can panic: the event loop makes its own
+    // (see there) so that it drops before the feeds, and this one covers the
+    // mouse capture and the opening of the feeds.
+    let _screen = GiveBackScreen;
+    // Test seam (feature `test-seams`): standard output's lock is held for
+    // ever, as it is by a screen thread stuck writing to a terminal nobody
+    // reads, for a test that a signalled run still ends. It says so once the
+    // lock is held, so the test does not signal before then.
+    #[cfg(feature = "test-seams")]
+    if std::env::var_os("ERGO_AERON_TEST_STDOUT_STUCK").is_some() {
+        std::thread::spawn(|| {
+            let mut held = io::stdout().lock();
+            let _ = held.write_all(b"[stdout-lock-held]");
+            let _ = held.flush();
+            loop {
+                std::thread::park();
+            }
+        });
+    }
     let mut writes = InFlight::default();
     let result = capture(monitor.mouse())
         .and_then(|()| event_loop(&mut terminal, session, monitor, &mut writes));
-    let _ = execute!(io::stdout(), DisableMouseCapture);
-    ratatui::restore();
+    give_back_screen();
     // A write still waiting when the screen closed: say how it ended.
     if let Some(line) = writes.finish() {
         crate::cli::report(line);
     }
     result
+}
+
+/// Whether standard output is still a terminal. Test seam (feature
+/// `test-seams`): with `ERGO_AERON_TEST_TERMINAL_GONE_MS` set it is not once
+/// the loop that began at `began` is that many milliseconds old, for a test
+/// that the loop ends with no signal.
+#[cfg_attr(not(feature = "test-seams"), allow(unused_variables))]
+fn terminal_up(began: Instant) -> bool {
+    #[cfg(feature = "test-seams")]
+    {
+        // Test seam: a panic on the screen thread, for a test of what the
+        // terminal is left in.
+        assert!(
+            std::env::var_os("ERGO_AERON_TEST_PANIC").is_none(),
+            "test panic"
+        );
+    }
+    #[cfg(feature = "test-seams")]
+    if std::env::var("ERGO_AERON_TEST_TERMINAL_GONE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .is_some_and(|ms| began.elapsed() >= Duration::from_millis(ms))
+    {
+        return false;
+    }
+    io::stdout().is_terminal()
+}
+
+/// Whether [`run`] holds the terminal (raw mode, alternate screen): not held,
+/// held, or being given back by one thread now.
+static SCREEN: AtomicU8 = AtomicU8::new(NOT_HELD);
+const NOT_HELD: u8 = 0;
+const HELD: u8 = 1;
+const GIVING_BACK: u8 = 2;
+
+/// Whether some thread is in the middle of giving the terminal back, so the
+/// signal handler's forced exit waits for it instead of cutting it short.
+#[must_use]
+pub fn giving_back_screen() -> bool {
+    SCREEN.load(Ordering::SeqCst) == GIVING_BACK
+}
+
+/// Take the terminal with `take`, counting the screen as held from before it
+/// starts, so a signal that lands while the terminal is being taken (raw mode
+/// is already on) is still given back; a failed take releases it.
+fn hold_screen<T>(take: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    SCREEN.store(HELD, Ordering::SeqCst);
+    take().inspect_err(|_| {
+        // `try_init` has set raw mode and entered the alternate screen by
+        // the time its last step (the size query) can fail: undo both.
+        ratatui::restore();
+        SCREEN.store(NOT_HELD, Ordering::SeqCst);
+    })
+}
+
+/// How long to sleep next while waiting until `until`: a short nap, never
+/// past the end of the wait.
+fn nap(now: Instant, until: Instant) -> Duration {
+    until
+        .saturating_duration_since(now)
+        .min(Duration::from_millis(10))
+}
+
+/// Let go of the screen without a write: raw mode off, the state released.
+/// For the forced exit, when the helper that gives the whole screen back
+/// could not start or did not finish in time.
+fn abandon_screen() {
+    give_back_raw_mode();
+    SCREEN.store(NOT_HELD, Ordering::SeqCst);
+}
+
+/// Give the terminal back for the forced exit, waiting at most `within`.
+///
+/// A thread of its own does the writes, which need standard output's lock (a
+/// screen thread stuck in a write to a terminal nobody reads holds it for
+/// ever); the wait also covers the screen thread giving the screen back
+/// itself. Then, whatever happened (no thread could start, or it was
+/// starved), raw mode is given back here and the screen released.
+pub fn give_back_within(within: Duration) {
+    let helper = std::thread::Builder::new()
+        .name("give-back".into())
+        .spawn(give_back_screen)
+        .ok();
+    wait_then_abandon(helper.as_ref(), within);
+}
+
+/// The wait of [`give_back_within`] for `helper`, then [`abandon_screen`].
+fn wait_then_abandon(helper: Option<&std::thread::JoinHandle<()>>, within: Duration) {
+    let until = Instant::now() + within;
+    while (helper.is_some_and(|t| !t.is_finished()) || giving_back_screen())
+        && Instant::now() < until
+    {
+        std::thread::sleep(nap(Instant::now(), until));
+    }
+    abandon_screen();
+}
+
+/// Leave raw mode if [`run`] holds the terminal, with no write.
+///
+/// It needs no lock on standard output, which a screen thread stuck writing
+/// to a terminal nobody reads holds for ever. The signal handler calls it
+/// itself when it cannot start the thread that gives the whole screen back.
+pub fn give_back_raw_mode() {
+    if SCREEN.load(Ordering::SeqCst) != NOT_HELD {
+        let _ = ratatui::crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// Give the terminal back if [`run`] holds it, once.
+///
+/// The signal handler calls this before it ends the process, so a run that
+/// is stuck waiting for a reader thread does not leave the terminal raw. A
+/// piped command never holds the terminal, so no screen code reaches a pipe.
+/// Raw mode goes first: the writes after it wait for standard output's lock.
+pub fn give_back_screen() {
+    if SCREEN
+        .compare_exchange(HELD, GIVING_BACK, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        give_back_raw_mode();
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        ratatui::restore();
+        SCREEN.store(NOT_HELD, Ordering::SeqCst);
+    }
+}
+
+/// Gives the terminal back when it drops, so that it can be done before the
+/// feeds are waited for.
+struct GiveBackScreen;
+
+impl Drop for GiveBackScreen {
+    fn drop(&mut self) {
+        // A panic: ratatui's hook has restored the terminal and printed the
+        // message, and a second restore would move the cursor over it. Its
+        // restore leaves the mouse captured, which does not move the cursor.
+        if std::thread::panicking() {
+            // As in `give_back_screen`: the forced exit waits while the write
+            // is under way.
+            if SCREEN
+                .compare_exchange(HELD, GIVING_BACK, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let _ = execute!(io::stdout(), DisableMouseCapture);
+                SCREEN.store(NOT_HELD, Ordering::SeqCst);
+            }
+            return;
+        }
+        give_back_screen();
+    }
 }
 
 /// Capture the mouse, or give it back to the terminal so it selects text.
@@ -956,8 +1405,72 @@ pub fn osc52(text: &str) -> String {
     out
 }
 
+/// Open `what` on the Messages tab, or in production safe mode ask first
+/// and open it only on `Enter` ([`answered`]). Every tap goes through here:
+/// the start, the Streams tab, the history and any picker to come. The
+/// reader of the tap before keeps running until the answer is yes.
+fn open(
+    s: &mut Session<'_>,
+    monitor: &mut Monitor,
+    feed: &mut Option<Feed>,
+    waiting: &mut Option<Open>,
+    what: Open,
+) {
+    let about = match &what {
+        Open::Stream(n, session) => format!(
+            "stream {n}{} of the driver in {}",
+            session.map_or_else(String::new, |x| format!(" session {x}")),
+            s.dir.display()
+        ),
+        Open::Channel { uri, stream, .. } => format!("stream {stream} on channel {uri}"),
+    };
+    if monitor.warn_before_tap(&clean(&about)) {
+        *waiting = Some(what);
+        return;
+    }
+    drop(feed.take());
+    *feed = start_tap(s, monitor, &what);
+}
+
+/// The taps asked for since the last turn (a watched stream, a history pick),
+/// then the answer to a warning that was up. The old reader thread stops when
+/// its feed drops.
+fn taps(
+    s: &mut Session<'_>,
+    monitor: &mut Monitor,
+    feed: &mut Option<Feed>,
+    waiting: &mut Option<Open>,
+) {
+    if let Some((n, session)) = monitor.take_tap_request() {
+        open(s, monitor, feed, waiting, Open::Stream(n, Some(session)));
+    }
+    if let Some(e) = monitor.take_pick() {
+        picked(s, monitor, feed, waiting, e);
+    }
+    answered(s, monitor, feed, waiting);
+}
+
+/// What the tap warning was answered: `Enter` opens what waited, `Esc` drops it.
+fn answered(
+    s: &mut Session<'_>,
+    monitor: &mut Monitor,
+    feed: &mut Option<Feed>,
+    waiting: &mut Option<Open>,
+) {
+    match monitor.take_tap_answer() {
+        Some(true) => {
+            if let Some(what) = waiting.take() {
+                drop(feed.take());
+                *feed = start_tap(s, monitor, &what);
+            }
+        }
+        Some(false) => *waiting = None,
+        None => {}
+    }
+}
+
 /// Open `what` on the Messages tab and remember it with the schemas loaded.
-fn open(s: &mut Session<'_>, monitor: &mut Monitor, what: &Open) -> Option<Feed> {
+fn start_tap(s: &mut Session<'_>, monitor: &mut Monitor, what: &Open) -> Option<Feed> {
     if let Some(at) = TABS.iter().position(|t| t.tab == Tab::Messages) {
         monitor.apply(Action::SelectTab(at));
     }
@@ -1051,6 +1564,84 @@ fn archive_feed(s: &Session<'_>) -> crate::archive::ArchiveFeed {
     crate::archive::ArchiveFeed::start(via, s.control.clone(), s.archive_dir, s.interval)
 }
 
+/// When the client was detached, tell the archive's readers and any replay
+/// through it to stop; the Archive dir tab's reader, which only reads files,
+/// starts again alone.
+///
+/// None is waited for here: a reader still connecting finishes its connect
+/// first (it makes no replay and lists nothing after it), so its thread goes
+/// to `closing`, and the top line says CLIENT until `closing` is empty.
+fn detach(
+    s: &mut Session<'_>,
+    monitor: &mut Monitor,
+    archive: &mut Option<crate::archive::ArchiveFeed>,
+    replay: &mut Option<Feed>,
+    closing: &mut Closing,
+) {
+    if monitor.take_disconnect_request() {
+        if let Some(feed) = replay.take() {
+            closing.absorb(feed.close());
+            monitor.replay_failed("the client was detached".into());
+        }
+        if let Some(feed) = archive.take() {
+            closing.absorb(feed.close());
+        }
+        s.control = None;
+        *archive = s.archive_dir.is_some().then(|| archive_feed(s));
+    }
+    // Every reader of the client has ended: only now is it PASSIVE again.
+    if closing.done() {
+        monitor.client_closed();
+    }
+}
+
+/// Open the control session `control`: a replay from the session before goes
+/// with it, as does its reader.
+fn reconnect(
+    s: &mut Session<'_>,
+    control: crate::archive::Control,
+    archive: &mut Option<crate::archive::ArchiveFeed>,
+    replay: &mut Option<Feed>,
+    closing: &mut Closing,
+) {
+    if let Some(old) = replay.take() {
+        closing.absorb(old.close());
+    }
+    if let Some(old) = archive.take() {
+        closing.absorb(old.close());
+    }
+    *archive = Some(connect(s, control));
+}
+
+/// Hand the replay's messages to the Payload tab, and drop the feed when it
+/// has stopped.
+fn drain_replay(replay: &mut Option<Feed>, monitor: &mut Monitor) {
+    if let Some((all, stopped)) = replay.as_ref().map(drain) {
+        if !all.is_empty() {
+            monitor.take_replay(all, now_ms());
+        }
+        if let Some(why) = stopped {
+            monitor.replay_failed(why);
+            *replay = None;
+        }
+    }
+}
+
+/// Start the replay the screen asked for, closing the one before it.
+fn restart_replay(
+    s: &Session<'_>,
+    monitor: &mut Monitor,
+    replay: &mut Option<Feed>,
+    closing: &mut Closing,
+) {
+    if let Some(id) = monitor.take_replay_request() {
+        if let Some(old) = replay.take() {
+            closing.absorb(old.close());
+        }
+        *replay = open_replay(s, monitor, id);
+    }
+}
+
 /// Remember `control` and read the archive tabs again through it.
 fn connect(s: &mut Session<'_>, control: crate::archive::Control) -> crate::archive::ArchiveFeed {
     s.history.remember(Entry {
@@ -1069,9 +1660,10 @@ fn connect(s: &mut Session<'_>, control: crate::archive::Control) -> crate::arch
 /// records.
 fn open_replay(s: &Session<'_>, monitor: &mut Monitor, id: i64) -> Option<Feed> {
     let control = s.control.clone()?;
-    // shortcut: up to a whole term plus REPLAY_TAIL is replayed and decoded on
-    // the screen thread, a few MiB a frame; with large terms that takes many
-    // frames, so decode off the screen thread if it is too slow.
+    // At most MAX_TAIL is replayed before the feed follows (when the term's
+    // start is further back than that, an active recording starts at the end
+    // and a stopped one shows MAX_TAIL from the term's start), decoded on the
+    // screen thread a bounded few MiB a frame.
     let wanted = Wanted {
         from: ReplayFrom::Tail(REPLAY_TAIL),
         length: None,
@@ -1079,12 +1671,19 @@ fn open_replay(s: &Session<'_>, monitor: &mut Monitor, id: i64) -> Option<Feed> 
     };
     // Through the tool's own driver when there is one, as the listing goes.
     let feed = Feed::replay(s.embedded.unwrap_or(s.dir), control, id, wanted);
-    monitor.replaying(format!(
-        "{} (the last {} MiB and its term, then live)",
-        feed.label(),
-        REPLAY_TAIL >> 20
-    ));
+    monitor.replaying(replay_note(feed.label()));
     Some(feed)
+}
+
+/// The status line for a replay of `label`: what it shows, by case.
+fn replay_note(label: &str) -> String {
+    format!(
+        "{label} (from the start of the term that holds the last {tail} MiB; a term that starts \
+         over {max} MiB back shows its first {max} MiB when the recording has stopped, and only \
+         what comes next while it records; an active recording then goes on live)",
+        tail = REPLAY_TAIL >> 20,
+        max = MAX_TAIL >> 20
+    )
 }
 
 /// What `feed` read since the last frame, as one batch (the list is rebuilt
@@ -1098,6 +1697,7 @@ fn drain(feed: &Feed) -> (crate::tap::Batch, Option<String>) {
                 all.messages.extend(b.messages);
                 all.skipped += b.skipped;
                 all.broken += b.broken;
+                all.oversize += b.oversize;
                 all.dropped += b.dropped;
                 all.left.extend(b.left);
             }
@@ -1112,6 +1712,7 @@ fn picked(
     s: &mut Session<'_>,
     monitor: &mut Monitor,
     feed: &mut Option<Feed>,
+    waiting: &mut Option<Open>,
     e: crate::history::Entry,
 ) {
     match e.kind {
@@ -1128,8 +1729,7 @@ fn picked(
                     session: None,
                 }
             };
-            drop(feed.take());
-            *feed = open(s, monitor, &what);
+            open(s, monitor, feed, waiting, what);
         }
         Kind::AeronDir | Kind::ArchiveDir | Kind::Control => {}
     }
@@ -1144,11 +1744,36 @@ fn event_loop(
     let mut next_read = Instant::now();
     let mut regions = Regions::default();
     let start = s.open.take();
-    let mut feed = start.and_then(|what| open(&mut s, &mut monitor, &what));
+    let mut feed = None;
+    // A tap that waits for its warning to be answered.
+    let mut waiting: Option<Open> = None;
+    if let Some(what) = start {
+        open(&mut s, &mut monitor, &mut feed, &mut waiting, what);
+    }
     let mut archive = (s.control.is_some() || s.archive_dir.is_some()).then(|| archive_feed(&s));
     let mut replay: Option<Feed> = None;
+    // The readers of a client that was detached or replaced, told to stop and
+    // not yet gone; dropping it waits for them a little.
+    let mut closing = Closing::default();
+    // Declared after the feeds, so it drops before them: a feed waits for its
+    // reader thread (a viewer still opening takes up to about 15 s; a replay
+    // is waited for 2 s), and a run ended after its five seconds must not
+    // leave the terminal raw.
+    // Test seam (feature `test-seams`): a panic where `open` or
+    // `archive_feed` could panic, with the screen taken and the mouse
+    // captured, for a test of what the terminal is left in.
+    #[cfg(feature = "test-seams")]
+    assert!(
+        std::env::var_os("ERGO_AERON_TEST_PANIC_EARLY").is_none(),
+        "test early panic"
+    );
+    let _screen = GiveBackScreen;
     let mut captured = monitor.mouse();
-    while !monitor.quit() && !crate::embedded::interrupted() {
+    // A terminal that hangs up makes its input readable for ever (crossterm's
+    // poll then spins until its timeout, each turn): end the run when the
+    // screen stops being a terminal.
+    let began = Instant::now();
+    while !monitor.quit() && !crate::embedded::interrupted() && terminal_up(began) {
         if Instant::now() >= next_read {
             monitor.poll(s.dir);
             next_read = Instant::now() + s.interval;
@@ -1157,34 +1782,21 @@ fn event_loop(
         // starts without `--control`. Before the drain, so that no row of the
         // old session is taken after the monitor dropped them.
         if let Some(control) = monitor.take_connect_request() {
-            // A replay from the session before goes with it.
-            replay = None;
-            archive = Some(connect(&mut s, control));
+            reconnect(&mut s, control, &mut archive, &mut replay, &mut closing);
         }
+        detach(
+            &mut s,
+            &mut monitor,
+            &mut archive,
+            &mut replay,
+            &mut closing,
+        );
         for (tab, table, status) in archive.iter().flat_map(crate::archive::ArchiveFeed::drain) {
             monitor.take_archive(tab, table, status);
         }
-        if let Some(id) = monitor.take_replay_request() {
-            drop(replay.take());
-            replay = open_replay(&s, &mut monitor, id);
-        }
-        if let Some((all, stopped)) = replay.as_ref().map(drain) {
-            if !all.is_empty() {
-                monitor.take_replay(all, now_ms());
-            }
-            if let Some(why) = stopped {
-                monitor.replay_failed(why);
-                replay = None;
-            }
-        }
-        if let Some((n, session)) = monitor.take_tap_request() {
-            // The old reader thread stops when its feed drops.
-            drop(feed.take());
-            feed = open(&mut s, &mut monitor, &Open::Stream(n, Some(session)));
-        }
-        if let Some(e) = monitor.take_pick() {
-            picked(&mut s, &mut monitor, &mut feed, e);
-        }
+        restart_replay(&s, &mut monitor, &mut replay, &mut closing);
+        drain_replay(&mut replay, &mut monitor);
+        taps(&mut s, &mut monitor, &mut feed, &mut waiting);
         if let Some((all, stopped)) = feed.as_ref().map(drain) {
             if !all.is_empty() {
                 monitor.take(all, now_ms());
@@ -1251,6 +1863,19 @@ mod tests {
 
     fn spans(lines: &[Line<'_>]) -> usize {
         lines.iter().map(|l| l.spans.len()).sum()
+    }
+
+    /// The line says what `range` does with a term that starts further back
+    /// than the cap, in both cases, and not that the last 1 MiB is shown.
+    #[test]
+    fn the_replay_line_says_what_a_big_term_shows_by_case() {
+        let line = replay_note("recording 7");
+        assert_eq!(
+            line,
+            "recording 7 (from the start of the term that holds the last 1 MiB; a term that \
+             starts over 4 MiB back shows its first 4 MiB when the recording has stopped, and \
+             only what comes next while it records; an active recording then goes on live)"
+        );
     }
 
     #[test]
@@ -1386,5 +2011,217 @@ mod tests {
         assert_eq!(marked(&lines[0], Modifier::BOLD), "");
         assert_eq!(marked(&lines[1], Modifier::BOLD), "price12345");
         assert_eq!(marked(&lines[1], Modifier::REVERSED), "12345");
+    }
+
+    /// In production safe mode every tap asks first, whoever opens it: nothing
+    /// is read before `Enter`, `Esc` reads nothing, and the next tap asks again.
+    #[test]
+    fn production_asks_before_a_tap_opens_and_every_time() {
+        use crate::health::Built;
+        use crate::keys::Key;
+        let safe = crate::safe::detect(
+            false,
+            |name| (name == "ERGO_AERON_PROD").then(|| "eu-1".into()),
+            "box-1",
+        );
+        let mut monitor = Monitor::new(Built::linked()).with_safe(safe);
+        let mut history = History::off();
+        let dir = Path::new("/nonexistent-ergo-aeron-test-dir");
+        let mut s = Session {
+            dir,
+            embedded: None,
+            interval: Duration::from_millis(50),
+            open: None,
+            schemas: Vec::new(),
+            history: &mut history,
+            control: None,
+            archive_dir: None,
+            look: Look::plain(),
+        };
+        let mut feed = None;
+        let mut waiting = None;
+        let on_messages = |m: &Monitor| m.screen().tab == Some(Tab::Messages);
+        assert!(!on_messages(&monitor));
+
+        // Asked: the box is up and nothing was opened or even selected.
+        open(
+            &mut s,
+            &mut monitor,
+            &mut feed,
+            &mut waiting,
+            Open::Stream(7, None),
+        );
+        assert!(monitor.screen().popup.is_some());
+        assert_eq!(waiting, Some(Open::Stream(7, None)));
+        answered(&mut s, &mut monitor, &mut feed, &mut waiting);
+        assert!(!on_messages(&monitor) && waiting.is_some());
+
+        // Esc: nothing read.
+        monitor.key(Key::Esc);
+        answered(&mut s, &mut monitor, &mut feed, &mut waiting);
+        assert!(!on_messages(&monitor) && waiting.is_none() && feed.is_none());
+
+        // The same tap again asks again; Enter opens it.
+        open(
+            &mut s,
+            &mut monitor,
+            &mut feed,
+            &mut waiting,
+            Open::Stream(7, None),
+        );
+        assert!(monitor.screen().popup.is_some());
+        monitor.key(Key::Enter);
+        answered(&mut s, &mut monitor, &mut feed, &mut waiting);
+        assert!(on_messages(&monitor) && waiting.is_none());
+
+        // And a third asks once more.
+        open(
+            &mut s,
+            &mut monitor,
+            &mut feed,
+            &mut waiting,
+            Open::Stream(8, None),
+        );
+        assert!(monitor.screen().popup.is_some());
+        assert_eq!(waiting, Some(Open::Stream(8, None)));
+    }
+
+    /// The tests below change the one process-wide [`SCREEN`] state.
+    static SCREEN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The screen counts as held before the terminal is taken, so a signal
+    /// that lands while it is taken still gives it back; a failed take
+    /// releases it.
+    #[test]
+    fn the_screen_is_held_while_the_terminal_is_taken_and_released_if_that_fails() {
+        let _one = SCREEN_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        SCREEN.store(NOT_HELD, Ordering::SeqCst);
+        let got = hold_screen(|| {
+            assert_eq!(SCREEN.load(Ordering::SeqCst), HELD, "held during the take");
+            Ok(7)
+        });
+        assert_eq!(got.ok(), Some(7));
+        assert_eq!(SCREEN.load(Ordering::SeqCst), HELD);
+        SCREEN.store(NOT_HELD, Ordering::SeqCst);
+        let failed = hold_screen::<()>(|| Err(io::Error::other("no terminal")));
+        assert!(failed.is_err());
+        assert_eq!(
+            SCREEN.load(Ordering::SeqCst),
+            NOT_HELD,
+            "not held after a failed take"
+        );
+    }
+
+    /// The helper that gives the screen back never ran (the thread could not
+    /// start) or is starved for the whole wait: the wait still ends on time,
+    /// and the screen is let go with the terminal's mode given back.
+    #[test]
+    fn a_missing_or_starved_helper_does_not_keep_the_screen_held() {
+        let _one = SCREEN_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        SCREEN.store(HELD, Ordering::SeqCst);
+        wait_then_abandon(None, Duration::from_millis(50));
+        assert_eq!(SCREEN.load(Ordering::SeqCst), NOT_HELD, "no helper");
+
+        SCREEN.store(GIVING_BACK, Ordering::SeqCst);
+        let starved = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3)));
+        let began = Instant::now();
+        wait_then_abandon(Some(&starved), Duration::from_millis(60));
+        let took = began.elapsed();
+        assert_eq!(SCREEN.load(Ordering::SeqCst), NOT_HELD, "starved helper");
+        assert!(took >= Duration::from_millis(60), "{took:?}");
+        assert!(
+            took < Duration::from_millis(500),
+            "the wait did not end: {took:?}"
+        );
+    }
+
+    /// A nap never runs past the end of the wait.
+    #[test]
+    fn a_nap_is_clamped_to_the_time_left() {
+        let now = Instant::now();
+        assert_eq!(
+            nap(now, now + Duration::from_secs(1)),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            nap(now, now + Duration::from_millis(3)),
+            Duration::from_millis(3)
+        );
+        assert_eq!(nap(now + Duration::from_millis(5), now), Duration::ZERO);
+    }
+
+    /// Detaching (`c`, then Enter) hands the readers over without waiting for
+    /// them, and the mark says CLIENT until every one has ended: a reader that
+    /// was still connecting makes its client before it sees the stop, so
+    /// PASSIVE at once would be false.
+    #[cfg(all(feature = "archive", feature = "test-seams"))]
+    #[test]
+    fn detaching_does_not_wait_and_the_mark_stays_until_the_readers_end() {
+        use crate::archive::{Control, hold_readers_for};
+        use crate::monitor::ClientState;
+        let dir = std::env::temp_dir().join(format!("ergo-detach-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // A channel the reader refuses at once: it makes no client, and so
+        // ends as soon as it is told to, but for the held half second.
+        let control = Control {
+            channel: "refused".into(),
+            stream_id: 10,
+            response: None,
+        };
+        let mut history = History::off();
+        let mut s = Session {
+            dir: &dir,
+            embedded: None,
+            interval: Duration::from_millis(50),
+            open: None,
+            schemas: Vec::new(),
+            history: &mut history,
+            control: Some(control.clone()),
+            archive_dir: None,
+            look: Look::plain(),
+        };
+        let mut monitor = Monitor::new(crate::Built::linked())
+            .with_archive_tabs(&[Tab::Recordings])
+            .with_control(control);
+        // Each reader takes half a second to end, as one still connecting does.
+        hold_readers_for(500);
+        let mut archive = Some(archive_feed(&s));
+        let mut replay: Option<Feed> = None;
+        let mut closing = Closing::default();
+        monitor.key(Key::Char('c'));
+        monitor.key(Key::Enter);
+        let began = Instant::now();
+        detach(
+            &mut s,
+            &mut monitor,
+            &mut archive,
+            &mut replay,
+            &mut closing,
+        );
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(250), "waited {took:?}");
+        assert!(archive.is_none() && s.control.is_none());
+        // Still closing: the mark says so, and the front end does not clear it.
+        assert!(!closing.done());
+        assert!(matches!(
+            monitor.screen().posture,
+            Posture::Client {
+                state: ClientState::Closing,
+                ..
+            }
+        ));
+        let until = Instant::now() + Duration::from_secs(30);
+        while !closing.done() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        hold_readers_for(0);
+        assert!(closing.done(), "the readers never ended");
+        monitor.client_closed();
+        assert_eq!(monitor.screen().posture, Posture::Passive);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

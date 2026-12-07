@@ -1,7 +1,7 @@
 //! `ergo-aeron counters --explain`: the counters table or JSON, each counter
 //! with what it counts, what its value means and what support should check,
 //! resolved against the whole read even when a filter keeps few counters.
-//! Without the flag nothing changes.
+//! Without the flag no explain field is added; the resolved names stay.
 
 #![cfg(feature = "cli")]
 
@@ -170,21 +170,68 @@ fn explain_says_an_unknown_counter_is_unknown() -> TestResult {
 
 #[test]
 fn without_the_flag_the_output_is_what_it_was() -> TestResult {
-    // The extra read data changes nothing a plain `counters` prints: the
-    // same read with its ids and keys stripped gives the same bytes.
+    // What the read's ids and keys add to a plain `counters` is exactly the
+    // resolved fields below (JSON) and their context before the label (table);
+    // every other byte equals the same read with its ids and keys stripped.
     let with = read();
     let mut without = with.clone();
     without.details.clear();
+    // (counter id, client id, context): the only counters the read resolves.
+    let resolved: [(i64, i64, &str); 6] = [
+        (50, 4711, "stream 1001/77 by 4711"),
+        (51, 4711, "stream 1001/77 by 4711"),
+        (52, 4711, "stream 1001/77 by 4711"),
+        (53, 4712, "stream 1001/77 by 4712"),
+        (60, 4711, "client 4711"),
+        (61, 4712, "client 4712"),
+    ];
+    let json = |words: &[&str], s: &Snapshot| run(words, s.clone()).and_then(|t| Ok(objects(&t)?));
     for words in [
         vec!["--format", "json", "counters"],
-        vec!["--format", "table", "counters"],
         vec!["--format", "json", "counters", "--type", "4"],
     ] {
-        assert_eq!(
-            run(&words, with.clone())?,
-            run(&words, without.clone())?,
-            "{words:?}"
-        );
+        let (added, plain) = (json(&words, &with)?, json(&words, &without)?);
+        assert_eq!(added.len(), plain.len(), "{words:?}");
+        assert!(!added.is_empty(), "{words:?}");
+        for (mut row, old) in added.into_iter().zip(plain) {
+            let id = row["id"].as_i64().ok_or("no id")?;
+            for key in ["alias", "client_id", "client_name", "context"] {
+                assert!(old[key].is_null(), "{words:?} unresolved {id} has {key}");
+            }
+            let want = resolved.iter().find(|r| r.0 == id);
+            assert_eq!(row["client_id"], want.map_or(Value::Null, |r| r.1.into()));
+            assert_eq!(row["context"], want.map_or(Value::Null, |r| r.2.into()));
+            assert!(
+                row["alias"].is_null() && row["client_name"].is_null(),
+                "{row}"
+            );
+            for key in ["client_id", "context"] {
+                row[key] = Value::Null;
+            }
+            assert_eq!(row, old, "{words:?}");
+        }
+    }
+    let table = ["--format", "table", "counters"];
+    let (added, plain) = (run(&table, with.clone())?, run(&table, without.clone())?);
+    assert_eq!(added.lines().count(), plain.lines().count());
+    let labels = json(&["--format", "json", "counters"], &with)?;
+    for (new, old) in added.lines().zip(plain.lines()) {
+        let id = old
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<i64>().ok());
+        match resolved.iter().find(|r| Some(r.0) == id) {
+            None => assert_eq!(new, old),
+            Some(&(id, _, context)) => {
+                let label = labels
+                    .iter()
+                    .find(|r| r["id"] == id)
+                    .and_then(|r| r["label"].as_str())
+                    .ok_or("no label")?;
+                let head = old.strip_suffix(label).ok_or("label is not last")?;
+                assert_eq!(new, format!("{head}{context} | {label}"));
+            }
+        }
     }
     let plain = run(&["--format", "json", "counters", "--type", "4"], read())?;
     assert!(!plain.contains("description"), "{plain}");
@@ -234,4 +281,30 @@ fn the_binary_explains_a_live_drivers_counters() -> TestResult {
 #[test]
 fn explain_is_only_for_counters() {
     assert!(Args::try_parse_from(["ergo-aeron", "streams", "--explain"]).is_err());
+}
+
+/// Row 9: `--explain` on a driver with very many counters is bounded in work
+/// and output (each counter's links used to scan every counter, so the whole
+/// was quadratic), and says that it cut.
+#[test]
+fn explaining_very_many_counters_is_bounded_and_says_so() {
+    let mut s = healthy(10_000);
+    let base = i32::try_from(s.counters.len()).unwrap_or(0);
+    s.counters.extend((0..5_000).map(|n| Counter {
+        id: base + n,
+        type_id: 0,
+        value: 0,
+        label: format!("spare {n}"),
+        stream: None,
+    }));
+    let began = std::time::Instant::now();
+    let text = ergo_aeron_tools::explain::blocks(&s, &s);
+    let blocks = text.matches("\ncounter ").count();
+    assert!(blocks <= 1_000, "{blocks} blocks");
+    assert!(text.contains("explained the first"), "no note");
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
 }

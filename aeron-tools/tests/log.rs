@@ -365,6 +365,33 @@ fn the_payload_is_capped_at_64_kib_unless_all_of_it_is_asked_for() -> TestResult
     Ok(())
 }
 
+/// Row 9: `--dump-all` shows a whole payload however long, but never builds a
+/// payload and its hex of a term's size (a hostile frame may claim a gigabyte).
+#[test]
+fn dump_all_is_bounded_by_what_a_frame_may_hold_and_says_when_it_cut() -> TestResult {
+    let cap = 8 << 20;
+    // A frame claiming 10 MiB in a 16 MiB term: over the bound.
+    let mut f = LogFile::new(16 << 20, 0);
+    let claimed = 10_i32 << 20;
+    f.frame(0, 0, claimed, 0xC0, &vec![0xAB; (10 << 20) - 32]);
+    let path = f.write("log-dump-all-cap")?;
+    let (_, frames) = log_json(&path, &["--dump-all"])?;
+    let first = frames.first().ok_or("no frame")?;
+    assert_eq!(first["payload"].as_str().map(str::len), Some(2 * cap));
+    let note = first["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("cut") && note.contains(&claimed.to_string()),
+        "{note:?}"
+    );
+    // Under the bound nothing is cut and nothing is said.
+    let mut f = LogFile::new(1 << 20, 0);
+    f.frame(0, 0, 200_000, 0xC0, &vec![0xAB; 199_968]);
+    let path = f.write("log-dump-all-whole")?;
+    let (_, frames) = log_json(&path, &["--dump-all"])?;
+    assert_eq!(frames[0]["note"], Value::Null);
+    Ok(())
+}
+
 #[test]
 fn table_columns_line_up_at_the_widest_values() -> TestResult {
     // The table prints each row as it is read, with fixed widths: the
@@ -438,6 +465,28 @@ fn a_fifo_is_refused_and_never_waited_for() -> TestResult {
     let mut err = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().ok_or("no stderr")?, &mut err)?;
     assert!(err.contains("not a regular file"), "{err}");
+    Ok(())
+}
+
+/// A driver's log is a regular file in its directory: a link there is not
+/// followed, whatever it points at.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_is_refused_not_followed() -> TestResult {
+    let real = LogFile::new(65536, 100).write("log-link-target")?;
+    let link = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("aeron-tools-log-link.logbuffer");
+    if link.symlink_metadata().is_ok() {
+        std::fs::remove_file(&link)?;
+    }
+    std::os::unix::fs::symlink(&real, &link)?;
+    let out = run(&["log", "--file", &link.display().to_string()])?;
+    std::fs::remove_file(&link)?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.stdout, b"");
+    let err = String::from_utf8(out.stderr)?;
+    assert!(err.contains("symbolic link"), "{err}");
+    // The same file by its own name reads.
+    assert!(run(&["log", "--file", &real])?.status.success());
     Ok(())
 }
 

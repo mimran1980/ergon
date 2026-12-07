@@ -409,8 +409,9 @@ fn the_recordings_tab_lists_once_then_asks_only_for_what_is_new_or_not_stopped()
     assert!(archive.singles.borrow().is_empty());
     assert_eq!(listing.table().rows.len(), 10);
     // Fifty refreshes in the next five seconds (an `--interval` of 100 ms):
-    // never another full listing, and one status request per recording not
-    // stopped, each time.
+    // never another full listing, and a status request for each recording
+    // not stopped, but no more often than the rate limit allows (the test
+    // below holds the rate).
     archive.lists.borrow_mut().clear();
     for i in 1..=50 {
         listing.refresh(&archive, at + std::time::Duration::from_millis(100 * i))?;
@@ -420,7 +421,11 @@ fn the_recordings_tab_lists_once_then_asks_only_for_what_is_new_or_not_stopped()
         "a refresh asked for a full listing: {:?}",
         archive.lists.borrow()
     );
-    assert_eq!(archive.singles.borrow().len(), 50 * 2);
+    assert!(
+        archive.singles.borrow().len() == 2,
+        "{:?}",
+        archive.singles.borrow()
+    );
     assert!(
         archive
             .singles
@@ -436,6 +441,50 @@ fn the_recordings_tab_lists_once_then_asks_only_for_what_is_new_or_not_stopped()
     archive.lists.borrow_mut().clear();
     listing.refresh(&archive, at + sec(70))?;
     assert_eq!(*archive.lists.borrow(), [(0, MAX_LIST)]);
+    Ok(())
+}
+
+/// Row 6 of the safety spec: many open recordings must not become many
+/// requests a second on the archive's conductor.
+#[test]
+fn open_recordings_are_asked_about_at_a_bounded_rate() -> TestResult {
+    let at = std::time::Instant::now();
+    let open: Vec<i64> = (0..500).collect();
+    let archive = Counting::new(500, &open);
+    let mut listing = Listing::default();
+    listing.refresh(&archive, at)?;
+    let mut asked: Vec<(u64, i64)> = Vec::new();
+    // Refreshes every 100 ms for 30 s, however fast the screen asks.
+    for tick in 1..=300_u64 {
+        let before = archive.singles.borrow().len();
+        listing.refresh(&archive, at + std::time::Duration::from_millis(100 * tick))?;
+        asked.extend(
+            archive.singles.borrow()[before..]
+                .iter()
+                .map(|&id| (tick, id)),
+        );
+    }
+    // At most 16 requests in any second (ten refreshes).
+    for first in 1..=291_u64 {
+        let n = asked
+            .iter()
+            .filter(|(t, _)| (first..first + 10).contains(t))
+            .count();
+        assert!(n <= 16, "{n} requests in the second from tick {first}");
+    }
+    // No recording is asked about twice within five seconds.
+    let mut last: std::collections::BTreeMap<i64, u64> = std::collections::BTreeMap::new();
+    for &(t, id) in &asked {
+        if let Some(&before) = last.get(&id) {
+            assert!(
+                t - before >= 50,
+                "recording {id} asked at ticks {before} and {t}"
+            );
+        }
+        last.insert(id, t);
+    }
+    // And the open recordings do come round: none is starved.
+    assert!(last.len() >= 400, "{} recordings asked in 30 s", last.len());
     Ok(())
 }
 
@@ -578,7 +627,10 @@ fn no_archive_on_the_control_channel_is_exit_two_with_one_line_and_no_secret() -
         .output()?;
     let err = String::from_utf8(o.stderr)?;
     assert_eq!(o.status.code(), Some(2), "{err}");
-    assert_eq!(err.trim_end().lines().count(), 1, "{err}");
+    // The one line of the failure, after the notice that a client attaches.
+    let lines: Vec<_> = err.trim_end().lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(lines[0].contains("attaching a client"), "{err}");
     assert!(err.contains("password=***"), "{err}");
     assert!(!err.contains(secret), "the credential was echoed: {err}");
     assert!(start.elapsed() < std::time::Duration::from_secs(30));
@@ -667,5 +719,32 @@ fn t23_an_archive_dir_read_is_remembered() -> TestResult {
     let text = String::from_utf8(o.stdout)?;
     assert!(text.contains("\"kind\":\"archive-dir\""), "{text}");
     assert!(text.contains("tests/archive/fixture"), "{text}");
+    Ok(())
+}
+
+/// A command that attaches a client to the live driver says so on standard
+/// error before it connects, as the screen does (nothing answers at the
+/// address, so each ends after its connect timeout).
+#[cfg(feature = "archive")]
+#[test]
+fn recordings_recording_and_replay_say_that_they_attach_a_client() -> TestResult {
+    let fx = Fixture::start("archive-says")?;
+    let dir = fx.dir.display().to_string();
+    for command in [&["recordings"][..], &["recording", "1"], &["replay", "1"]] {
+        let o = common::ergo_aeron()
+            .args([
+                "--aeron-dir",
+                &dir,
+                "--control",
+                "aeron:udp?endpoint=localhost:1",
+            ])
+            .args(command)
+            .output()?;
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            said.contains("attaching a client to the live driver and archive"),
+            "{command:?}: {said}"
+        );
+    }
     Ok(())
 }

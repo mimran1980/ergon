@@ -2,6 +2,192 @@
 
 ## [Unreleased]
 
+## [0.1.46] — 2026-12-07
+
+### Added
+
+- Read `ERGON_SCHEMA_DIR` in `ergo-aeron` when no `--schema` is given: the `*.xml` files in
+  that directory and its `aeron/` are the schemas (at most 64 files of 4 MiB and 8 MiB in all,
+  each read and parsed once as a file, links followed, only regular files read). An explicit
+  `--schema` wins; the Messages tab's status line and standard error say where the schemas came
+  from (counting the files that loaded), and a directory or file that cannot be used is a
+  warning, not an error. The Kubernetes DaemonSet sets `ERGON_SCHEMA_DIR=/schemas`. Breaking:
+  `cli::schema_set` and the `schema_env` module are new, and `ergo-sbe-inspect`'s
+  `CatalogueBuilder` has a new `add_xml`.
+- Detach `ergo-aeron`'s Aeron client from the screen: `c` (or `F12`) while one is connecting,
+  up, or (for a `--control` run or with no archive in the counters) failing asks `Detach the
+  Aeron client?`, and `Enter` closes the control session and any replay through it, without
+  holding the screen, and goes back to PASSIVE (or EMBEDDED). A reader still connecting makes
+  its client before it sees the stop, so the top line says `CLIENT: detaching` until every
+  reader has ended, `c` asks nothing meanwhile, and no replay starts from a client that was
+  closed. It works for `--control` and `--embedded` runs too, and `c` then asks for a channel
+  again, starting with the one `--control` gave. `?` now lists the keys of the tab you are on
+  and a Modes section (the mode, how to move between modes, what safe mode turns off), built
+  from the key table the handlers use, so a key has no help line missing and a help line no key
+  (which tab a key is for is the one hand-typed table, `help::only_on`). The book has a
+  table of which command and tab runs in which mode. Breaking: `Monitor` has new
+  `take_disconnect_request` and `client_closed`, `ArchiveFeed::close` and `Feed::close` hand
+  back `tap::Closing`, `archive::Online::connect_until` is new, and the `help` module is new.
+- Add safe mode to `ergo-aeron` (`--safe`, `ERGO_AERON_SAFE`, `ERGO_AERON_PROD=REASON`, and
+  a host name or `NODE_NAME` holding a part of `ERGO_AERON_PROD_PATTERNS`, default `prod`):
+  it refuses `driver terminate`, `--write`, `--embedded`, `--control`, `replay` and the
+  `c` / `F12` key, by what each call does, and nothing in the tool turns it off. Reads stay
+  on. A production match marks the terminal UI's top line red, asks before every tap of a
+  stream's messages, and prints one warning line on standard error. Breaking: `Args` has a
+  new `safe` field and `Screen` new `safe` and `popup` fields.
+- Add `kubectl aeron overview` to `k8s/ergo-aeron`: one line per driver of every node
+  (health, streams, clients, errors, loss, how far behind), exit status as `health`.
+- Make `kubectl aeron` with no command a picker: choose a row to open that driver's
+  terminal UI; with no terminal it prints the overview. It used to print the usage.
+- Add production safe mode to `kubectl aeron`: on a context, node or API server whose
+  name holds `prod` (`ERGO_AERON_PROD_PATTERNS`), with `ERGO_AERON_SAFE=1`, or when the
+  context cannot be read, it refuses `--write`, `driver terminate`, `--embedded`,
+  `--control` and `replay`. It prevents mistakes; it is not a security boundary.
+- Add `ergon-tune` network checks: socket buffer limits against Aeron's, and buffers the
+  driver would refuse to start with (T28), UDP receive-buffer errors (T29), `irqbalance`
+  running (T30, only info when every hot CPU is boot-isolated), ENA exceeded allowances
+  (T31), an interface's MTU (T32) and a pod's data NIC being virtual (K8). The
+  `ergon-tune` command runs `ethtool -S` for T31. `ERGON_HOST_CHECKS=require` refuses
+  what T28, T30, T32 and K8 warn of, and a K8 that is unknown (the named NIC cannot be
+  read).
+- Show each stream's publisher and subscriber clients (name, version, heartbeat age,
+  position, how far behind, the slowest marked) and its last message in the
+  `ergo-aeron` Streams detail, which `]` and `[` now scroll.
+- Pick a stream on the `ergo-aeron` Messages tab with `w`, and name the tapped stream's
+  publisher and subscriber clients under it.
+- Add `--tab` to open the `ergo-aeron` terminal UI on a given tab; `just run-sample`
+  opens on Streams, and its UDP book stream differs from the IPC one.
+- Show what an id stands for across `ergo-aeron`'s tables, details and JSON: a client's id
+  with its name, the channel's `alias=`, and the stream, recording, archive and cluster
+  ids behind a counter, error or loss row; `/` matches either.
+- Name Aeron Archive and Cluster messages with schemas built into `ergo-aeron`, and decode
+  your message behind a cluster session header with your schema. A `--schema` file with
+  the same id wins; `--no-builtin-schemas` turns them off.
+- `just run-sample` adds a fourth stream with another message type and an `alias=` on each
+  stream; its `archive` mode also shows the archive's requests, responses and recording
+  events.
+- `just run-sample write`, `write archive` and `archive write` open the viewer with
+  `--write` on a sample driver that accepts `driver terminate`; the sample then ends
+  cleanly. Unknown arguments are refused.
+- Ship ready-built `ergo-aeron` and `sbe-inspect` binaries on each GitHub
+  release, with `http` (`https://` schema URLs), for Linux (x86_64 and arm64) and
+  macOS (arm64), as archives and as `.deb` and `.rpm` packages, with SHA-256
+  checksums; `cargo binstall` fetches the archives. On Linux they need OpenSSL 3,
+  and `ergo-aeron` also `libbsd.so.0` and `libuuid.so.1`.
+
+### Changed
+
+- Show one mode mark on `ergo-aeron`'s top line, in words and colour: `PASSIVE: files only, no
+  Aeron client`, `CLIENT: connected to <channel> as an Aeron client` or `EMBEDDED: own driver,
+  can slow a publisher` (both, joined by `+`, for `--embedded` with an archive client). It
+  replaces `[LIVE CLIENT]` and `[LIVE RECEIVER]`, names the channel the client is really on (the
+  one `--control` gave, also in the detach box), says `connecting to` until the archive has
+  answered and `cannot connect to` while the session fails, and changes the moment a client is
+  attached or detached. On a terminal too narrow for the whole line the mark is one word
+  (`PASSIVE`, `EMBEDDED`, `CLIENT <channel>`) so the driver's pid and heartbeat stay on the
+  line. On standard error the commands that attach a client or start a driver begin their one
+  line with `CLIENT:` or `EMBEDDED:`, and `--help` names the mode of every command. Breaking:
+  `Screen` has a new `posture` (`monitor::Posture`, with `monitor::ClientState`) in place of the
+  unreleased `client`, `Monitor::with_control` is new, and the footer's `help` hint reads `keys`.
+- Bound `ergo-aeron`'s load on a live system: the Recordings tab asks about each open
+  recording at most every 5 seconds and about 16 per refresh, the Payload replay starts
+  at the end when its term would replay more than 4 MiB (a stopped recording shows 4 MiB
+  from the term's start) and is closed when its screen
+  takes nothing for 30 seconds, the Messages tap reads a term in chunks of at most 64 KiB
+  and rests after a poll that found data (about half a core at most), `log --dump-all`
+  shows at most 8 MiB of a frame, `counters --explain` explains at most 1000 counters, and
+  the terminal UI builds only the tab on show on each refresh.
+- Keep `ergo-aeron`'s safe mode on when `ERGO_AERON_PROD_PATTERNS` or `NODE_NAME` is not
+  valid UTF-8, and say in its refusals how `kubectl aeron` sets `ERGO_AERON_PROD` and
+  `ERGO_AERON_SAFE` (also when the context cannot be read).
+- Say on standard error, before connecting, that `ergo-aeron recordings`, `recording` and
+  `replay` attach a client to the live driver (or to the tool's own driver with `--embedded`),
+  as the screen does.
+- End an embedded viewer's stream, with the reason, when less than 32 MiB plus three terms
+  of its newest image is free in the driver's shared memory, checked once a second and when
+  an image is first seen (it was checked only at the start).
+- Read a message that is counted but not listed (`messages --counts`, or one a full list has
+  no room for) from its first 16 KiB for its name, as a row is, and decode what `messages`
+  and `recording replay` print a few messages at a time, so neither holds a whole batch's
+  readings at once.
+- Say `1 message over 2 MiB cut` on standard error for a message cut for its length, apart
+  from the fragments a skip cut. Breaking: `Batch` has a new `oversize` field.
+- Do not take a PID-namespace stamp of `none` on Linux (no `/proc`) as proof that an embedded
+  driver's owner is gone; only the driver's heartbeat guards its directory then.
+- Bound what `ergo-aeron` holds for messages to 64 MiB in all (`budget` module, checked
+  at build time and by tests that fill every list). Before, a message of up to 16 MiB was
+  reassembled, the fragments waiting had no limit, the reader thread queued 64 batches and
+  a list kept 5,000 messages of any size. Now a message over 2 MiB is cut instead of
+  reassembled, fragments of all sessions of a stream share 8 MiB (the longest-waiting
+  message is cut first), the reader thread queues about 2 MiB for the screen, a list keeps
+  3 MiB as well as 5,000 messages, a row is read from the first 16 KiB of a message and a
+  preview from the first 32 KiB, and say so (`[first N bytes read]` after the row,
+  `read_bytes` in the JSON). `messages` and `log` report a cut message on standard error.
+- The `ergo-aeron` Streams table gains `alias`, `writer` and `readers` columns before
+  `channel`, Errors gains `context`, and Loss gains `alias` and `clients`.
+- `ergo-aeron-tools`: `messages::decode`, `decode_with`, `preview` and `json` take
+  `messages::Schemas` (an `Option<&Catalogue>` still converts).
+- The `ergo-aeron` key line shows the keys that work on the current tab and state,
+  instead of one fixed list.
+- `ergo-aeron-tools`: `Screen` gains `clients` and `hints`, `Picker` gains `kind`, and
+  `Monitor` gains `tapped_stream` and `select_named`; `Log::last_message` is public and
+  `Log` gains `bytes_read`.
+- The `ergo-aeron` Streams JSON `channel` is the channel completed from the other
+  counters of its registration, so its `alias` can be read in it. The stream picker lists
+  only streams a tap can read and says `not on this driver` for an image's publisher.
+- A message is named by a built-in Aeron schema only when its bytes are whole.
+
+### Fixed
+
+- Show a message that no loaded schema decodes as `unknown message (schema id N template T,
+  M bytes)` in `ergo-aeron`'s Messages tab and `messages`, naming the missing schema id and the
+  loaded ones, instead of inventing fields from a schema that only shares its template id or
+  leaves bytes over. A message is decoded only when the header's schema id and template id both
+  match a loaded schema and the reading uses every byte (a header whose version is above the
+  loaded schema's is a newer writer, which may append groups and var data: it is still named
+  and says how many bytes lie after the fields the loaded version knows); the preview shows the
+  best guess, marked, and the JSON has it under `guess`. The preview names the schema id and
+  version that decoded a message, and reads the same first 16 KiB as the row, so a larger
+  message is named alike by both.
+- Bound the memory of `ergo-aeron`'s message lists by bytes as well as by count, and the queue from its reader thread the same way. A pause no longer copies the
+  list, and `messages --counts` keeps no list. Breaking: `Messages::ring` holds
+  `Arc<Decoded>`.
+- Close the driver's files before `ergo-aeron messages` and `log` write what they read,
+  so a stalled output no longer keeps a deleted log's `/dev/shm` space. `log` now ends
+  with status 2 if its log is deleted or replaced while it prints.
+- Remove an embedded driver's directory when `ergo-aeron` ends a run that did not stop
+  after a signal, remove those a killed run left in the default location, and refuse to
+  start an embedded driver with less than 64 MiB free. A leftover is removed only when the
+  `owner-pid-namespace` file in it names this process's PID namespace, so another
+  container's driver, stopped or not, is never taken for gone; a directory an earlier
+  version left has no such file and stays.
+- Double the wait before `ergo-aeron`'s embedded viewer rejoins after each further leave
+  (1 s up to 32 s), so a viewer that cannot keep up holds a publisher that waits for it
+  less often, and say so on standard error and the Messages tab.
+- Ask before `c`/`F12` attaches a client to the live driver and archive in `ergo-aeron`.
+- Give the terminal back on the forced exit of `ergo-aeron`'s terminal UI even when the helper
+  thread that does it cannot start or gets no time in 500 ms (raw mode is now always given back
+  and the screen released after the wait), count the screen as held from before the terminal is
+  taken so a signal during start-up still gives it back, and keep the wait's naps within its
+  limit. Breaking: `tui::give_back_within` is new.
+- End `ergo-aeron`'s terminal UI when its terminal goes away or SIGINT, SIGTERM or SIGHUP
+  comes, instead of spinning on a hung-up terminal, and join its archive reader threads on
+  the way out, after giving the terminal back (also before the forced exit of a run that
+  does not stop within 5 seconds, which waits at most half a second for it, so a terminal
+  nobody reads cannot keep the run from ending). Swapping a replay no longer waits more
+  than 2 seconds for its reader thread, and a panic gives the mouse back as well as the
+  screen.
+- Read `cnc.dat` and `loss-report.dat` by offset instead of mapping them, so a file cut
+  short or replaced while it is read is an error the tool reports, never SIGBUS. The error
+  log and loss report are read up to 16 MiB each.
+- Refuse a log that is a symbolic link in `ergo-aeron log` and the stream readers, and
+  refuse a last message read from a driver that has restarted since the snapshot.
+- Refuse a `cnc.dat` or `loss-report.dat` that is a symbolic link or not a regular file in
+  `ergo-aeron`, so a FIFO named like one no longer hangs it for ever.
+- Open a driver's or archive's file again when a signal interrupts the open, as std's
+  open does, so a signal that lands while `messages --follow` reopens a log no longer ends
+  it with status 2.
+
 ## [0.1.45] — 2026-12-05
 
 This release has breaking changes: some composite fields change the wire `blockLength`,

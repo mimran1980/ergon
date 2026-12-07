@@ -141,7 +141,7 @@ pub fn no_device(interface: &str) -> ReadError {
 
 /// How deep [`pci_devices`] follows `lower_*` links: a VLAN on a bond of
 /// Azure `hv_netvsc` interfaces over their VFs is three levels.
-const LOWER_DEPTH: u32 = 4;
+pub const LOWER_DEPTH: u32 = 4;
 
 /// The PCI devices of `interface` and of the interfaces below it
 /// (`lower_*`: an Azure VF, a VLAN's or bond's NICs), into `out`; the first

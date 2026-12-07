@@ -55,6 +55,13 @@ own position as the floor and drops what lies behind it. It reads every
 millisecond on a thread of its own; a messages screen that draws slowly drops
 messages from its own queue instead (`dropped`), never from the stream.
 
+The reads are bounded. A poll takes the new frames of a term in reads of at
+most 64 KiB (one 4 KiB read when nothing is new), by offset with `pread`, not
+one system call a frame. After a poll that found data the thread rests as long
+as the poll took, between 1 ms and 100 ms, so a stream that never stops
+arriving costs about half a core at most, and what the tap could not read in
+time is counted as `skipped`, never slowing the publisher.
+
 After each copy the tap reads the floor again and drops the frames below it,
 and it reads each frame's header again after its body. A frame that fails
 either check is skipped, never shown. Not covered: an untethered IPC

@@ -1,4 +1,4 @@
 $ ergo-aeron streams --format table
-stream  session  pub pos  pub limit  snd pos  snd limit  rcv hwm  rcv pos  subscribers (id@pos)  slowest  behind  headroom %  channel
-  1001       77    97920      98304        -          -        -        -  7@65536 9@97920             7   32384         1.2  aeron:ipc?term-length=65536
-  2002        5  1048576    1179648  1046528    1179648        -        -  13@1040384                 13    8192        94.1  aeron:udp?endpoint=10.0.0.1:40123
+stream  session  pub pos  pub limit  snd pos  snd limit  rcv hwm  rcv pos  subscribers (id@pos)  slowest  behind  headroom %  alias  writer   readers           channel
+  1001       77    97920      98304        -          -        -        -  7@65536 9@97920             7   32384         1.2  -      unknown  unknown, unknown  aeron:ipc?term-length=65536
+  2002        5  1048576    1179648  1046528    1179648        -        -  13@1040384                 13    8192        94.1  -      unknown  unknown           aeron:udp?endpoint=10.0.0.1:40123

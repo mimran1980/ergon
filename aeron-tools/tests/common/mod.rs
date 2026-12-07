@@ -29,6 +29,11 @@ pub fn ergo_aeron() -> std::process::Command {
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
         .env_remove("CLICOLOR")
+        // Safe mode reads the host name and these: never this machine's.
+        .env_remove("ERGO_AERON_SAFE")
+        .env_remove("ERGO_AERON_PROD")
+        .env_remove("NODE_NAME")
+        .env("ERGO_AERON_PROD_PATTERNS", "")
         .env("XDG_STATE_HOME", state_home())
         .stdin(std::process::Stdio::null());
     command

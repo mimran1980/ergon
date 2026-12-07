@@ -7,9 +7,12 @@ report, the driver's metadata, and one stream's messages decoded with your SBE
 schemas. It has a terminal UI and a subcommand per tab, and reads an Aeron
 Archive too.
 
-By default it reads the driver's files and starts no Aeron client and adds no
-subscription, so the driver and its publishers cannot tell it is there. The
-exceptions are `--embedded` and the archive's `--control` (below).
+By default it is **PASSIVE**: it reads the driver's files and starts no Aeron
+client and adds no subscription, so the driver and its publishers cannot tell
+it is there. The archive's `--control` (or `c` on the Recordings tab) makes it a
+**CLIENT**, and `--embedded` makes it **EMBEDDED** (a driver of its own). The
+top line of the screen always says which, and `?` explains how to move between
+them.
 
 Built for Aeron 1.54.3. Part of [ergon](https://github.com/mimran1980/ergon).
 0.x alpha: any release may change the API. Written with heavy AI assistance
@@ -17,7 +20,36 @@ Built for Aeron 1.54.3. Part of [ergon](https://github.com/mimran1980/ergon).
 
 ## Install
 
-Aeron's C is built from source, so the build needs, beyond Rust 1.99:
+Each [release](https://github.com/mimran1980/ergon/releases) has ready-built
+binaries for Linux (x86_64 and arm64) and macOS (arm64), with Aeron linked in,
+the default features and `http`, so `--schema https://...` works. Copy and run:
+
+```sh
+t=$(uname -m | sed s/arm64/aarch64/)-$(uname -s | sed 's/Darwin/apple-darwin/;s/Linux/unknown-linux-gnu/')
+f=ergo-aeron-$t.tar.gz
+u=https://github.com/mimran1980/ergon/releases/latest/download/$f
+curl -fsSL --remote-name-all "$u" "$u.sha256" && { sha256sum -c "$f.sha256" || shasum -a 256 -c "$f.sha256"; } && tar -xzf "$f" ergo-aeron
+./ergo-aeron --help
+```
+
+On Linux the binary needs glibc 2.28 or newer, `libbsd.so.0`, `libuuid.so.1`,
+OpenSSL 3 (`libssl.so.3`), on arm64 `libatomic.so.1`, and, for HTTPS, the
+system's CA certificates
+(`apt-get install libbsd0 libuuid1 libssl3 ca-certificates`, on arm64 also
+`libatomic1`): that is Debian 12,
+Ubuntu 22.04, RHEL 9 or newer, or RHEL 8 with EPEL. `cargo binstall
+ergo-aeron-tools` fetches the same binary.
+
+The release also has a `.deb` and an `.rpm`, named like the archive, which
+install these with it
+(on the RHEL family enable EPEL first):
+
+```sh
+sudo apt-get install ./ergo-aeron-x86_64-unknown-linux-gnu.deb   # Debian, Ubuntu
+sudo dnf install ./ergo-aeron-x86_64-unknown-linux-gnu.rpm       # Fedora, RHEL family
+```
+
+Or build it: Aeron's C is built from source, so the build needs, beyond Rust 1.99:
 
 | For | Needs |
 |---|---|
@@ -98,7 +130,35 @@ archive`) opens it on live publishers and consumers
 In the terminal UI the archive tabs come with `--control` or `--archive-dir`
 (`--archive-dir` alone opens with no driver). Without `--control`, an archive
 seen in the driver's counters adds the Recordings tab by itself, and `c` (or
-`F12`) then opens its control session; nothing connects until you press it.
+`F12`) then asks to open its control session, which attaches a client to the
+live driver and archive; nothing connects until you press `Enter`. While one is
+attached the top line says `CLIENT: connecting to ...` and then `connected to ...`,
+and `c` again detaches it (also with `--control` or `--embedded`).
+
+The line under the tabs shows the keys that work where you are; `?` lists
+them all. `--tab streams` (any subcommand name) opens on that tab.
+
+| Where | Keys beyond moving, filtering and pausing |
+|---|---|
+| Streams | `Enter`: publisher and subscriber clients (name, position, behind, slowest) and the last message; `w`: the stream's messages |
+| Messages | `w`: pick a stream; `Enter`: preview; a line names the tapped stream's clients |
+
+All of it is read from the driver's files: no client, no subscription.
+
+## Names, not bare ids
+
+Wherever a client, channel or counter shows, what the same read knows is shown
+with it: a client's id and then its name, the channel's `alias=`, and the
+stream, recording, archive and cluster ids a counter carries. `/` matches
+either, and the JSON gains the fields.
+
+## Aeron's own messages
+
+The Aeron Archive, Cluster and Cluster mark schemas (Aeron 1.54.3) are built
+in, so their messages show by name with no `--schema` and no JDK; your message
+behind a cluster session header is decoded with your schema. Your schema wins
+where an id clashes, and `--no-builtin-schemas` turns them off
+([how](https://mimran1980.github.io/ergon/ergo-aeron/messages.html#aerons-own-messages)).
 
 ## Features
 
@@ -122,6 +182,16 @@ seen in the driver's counters adds the Recordings tab by itself, and `c` (or
 | `--embedded` | starts a media driver of the tool's own in a new directory; `--channel` joins a stream as a real receiver | never started unless asked for; read [the guards](https://mimran1980.github.io/ergon/ergo-aeron/modes.html#the-guards) first. A viewer that is a stream's only receiver paces its publisher; do not join an `fc=min` publisher |
 | `--control` | an Aeron client and a control session on the archive, read requests only (`replay` also subscribes to what the archive sends back) | none; no credentials are sent |
 | history | remembers directories, streams and schema paths in `~/.local/state/ergo-aeron/` (or `$XDG_STATE_HOME`) | `--no-history` turns it off |
+
+**Safe mode** refuses `driver terminate`, `--write`, `--embedded`, `--control`
+(so `recordings` and `recording`), `replay` and the terminal UI's
+`c` / `F12`; reads stay on. It is on with `--safe`, with `ERGO_AERON_SAFE` set to
+anything but empty or `0`, with `ERGO_AERON_PROD=REASON`, and when the host name
+or `NODE_NAME` holds a part of `ERGO_AERON_PROD_PATTERNS` (comma separated,
+default `prod`). Nothing in the tool turns it off. In production it also marks
+the top line red and asks before each tap of a stream's messages. It guards
+against mistakes and is not a security boundary: use RBAC on `kubectl exec`
+([details](https://mimran1980.github.io/ergon/ergo-aeron/modes.html#safe-mode)).
 
 In the terminal UI started with `--write`, `a` (or `F2`) on the Driver tab
 lists the action, previews it, and sends it only when the `PID@START_MS` token
@@ -163,4 +233,6 @@ shared CPUs rather than on the driver's.
 ## Licence
 
 Apache-2.0. The counter descriptions restate or quote Aeron's
-`AeronCounters.java` (Apache-2.0, Aeron's authors).
+`AeronCounters.java` (Apache-2.0, Aeron's authors). The three schemas under
+`schemas/` are unchanged copies from Aeron 1.54.3 (Apache-2.0, Aeron's
+authors).

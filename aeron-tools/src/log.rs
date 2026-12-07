@@ -12,7 +12,6 @@
 //! before use, so a damaged or hostile file gives a reason, never a crash.
 
 use std::fmt::Write as _;
-use std::fs::File;
 use std::path::Path;
 
 use serde::Serialize;
@@ -20,10 +19,13 @@ use serde::Serialize;
 use crate::actions::{Access, ActionInfo};
 use crate::snapshot::Snapshot;
 use crate::tables::{Table, clean};
-use crate::tap::{PARTITIONS, TapError, le_i32, le_i64, log_path, read_at, read_layout_meta};
+use crate::tap::{
+    Held, PARTITIONS, TapError, le_i32, le_i64, log_path, open_regular, read_at, read_layout_meta,
+};
 
 /// A data frame header (`aeron_data_header_t`) and the frame alignment.
 const HEADER: usize = 32;
+const HEADER_BYTES: u64 = 32;
 const ALIGN: i64 = 32;
 /// Offsets in `aeron_logbuffer_metadata_t` (packed to 4): the three term
 /// tail counters, then the active term count; after a 128-byte padding
@@ -37,6 +39,23 @@ const META_PAGE_SIZE: usize = 280;
 const META_DEFAULT_HEADER: usize = 320;
 /// Bytes of a term read at once while walking it.
 const CHUNK: usize = 1 << 20;
+/// How far back from the stream's position its last message is looked for,
+/// and how much is read at a time while looking.
+const LOOK_BACK: i64 = 1 << 20;
+// The fragments and the joined message of one look back (budget.rs).
+#[allow(clippy::cast_possible_wrap)] // a small constant
+const _: () = assert!(2 * LOOK_BACK <= crate::budget::LAST_MESSAGE as i64);
+const BACK_CHUNK: i64 = 1 << 16;
+const BACK_CHUNK_BYTES: usize = 1 << 16;
+/// Fragment flags and frame types.
+const BEGIN: u8 = 0x80;
+const END: u8 = 0x40;
+const PADDING: u16 = 0;
+const DATA: u16 = 1;
+/// What a read says when the log was deleted or replaced under it: a walk
+/// has printed frames by then, a look back for the last message has nothing.
+const GONE_WALK: &str = "deleted or replaced while it was being read; what was read stands";
+const GONE_LAST: &str = "deleted or replaced while its last message was being read";
 
 /// The log inspector's row of the tool table the book shows beside the tabs
 /// and [`crate::ACTIONS`]: a read, so no gate.
@@ -58,6 +77,13 @@ pub const LOG: ActionInfo = ActionInfo {
 /// an MTU (64 KiB) in a driver's log, but a hostile file may claim a frame
 /// as long as its term.
 pub const DEFAULT_DUMP: usize = 64 * 1024;
+
+/// The most payload shown of one frame, whatever `--dump` or `--dump-all` asks.
+///
+/// A payload and its hex are held while a row is made, and a frame in a
+/// damaged or hostile file may claim a term's length (up to a gigabyte). Aeron
+/// allows no message above 16 MiB; a frame over this is cut and says so.
+pub const DUMP_MAX: usize = 8 << 20;
 
 /// What to print of each frame (`LogInspector`'s arguments and properties).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,16 +228,20 @@ pub struct Frame {
     /// The payload, up to the dump limit, in hex or as text; `None` where
     /// the walk stopped.
     pub payload: Option<String>,
-    /// Why the walk of this term stopped here; `None` for a whole frame.
+    /// Why the walk of this term stopped here, or that the payload was cut at
+    /// [`DUMP_MAX`]; `None` for a whole frame.
     pub note: Option<String>,
 }
 
-/// An open log file.
+/// A log file being inspected, held open only while it is read, so that a
+/// stalled output never keeps a deleted log's memory.
 #[derive(Debug)]
 pub struct Log {
-    file: File,
+    file: Held,
     path: String,
     meta: Metadata,
+    /// Bytes read from the file so far.
+    read_bytes: u64,
 }
 
 fn file_error(path: &str, reason: &dyn std::fmt::Display) -> TapError {
@@ -230,14 +260,11 @@ impl Log {
     /// length a driver never writes (as `aeron_raw_log_map_existing` checks).
     pub fn open(path: &Path) -> Result<Self, TapError> {
         let shown = path.display().to_string();
-        // A FIFO or a device would block (or never end) in `File::open`.
-        let kind = std::fs::metadata(path).map_err(|e| file_error(&shown, &e))?;
-        if !kind.is_file() {
-            return Err(file_error(&shown, &"not a regular file"));
-        }
-        let mut file = File::open(path).map_err(|e| file_error(&shown, &e))?;
+        // Not through a link, and a FIFO or a device would block (or never
+        // end) in a plain open.
+        let file = open_regular(path).map_err(|e| file_error(&shown, &e))?;
         // One read of the length and the metadata, as checked.
-        let (layout, m) = read_layout_meta(&mut file).map_err(|r| file_error(&shown, &r))?;
+        let (layout, m) = read_layout_meta(&file).map_err(|r| file_error(&shown, &r))?;
         let term = layout.term_length;
         let bits = term.trailing_zeros();
         let initial = layout.initial_term_id;
@@ -274,10 +301,13 @@ impl Log {
             default_header: Header::parse(m.get(META_DEFAULT_HEADER..).unwrap_or(&[])),
             tails,
         };
+        let mut file = Held::new(path, file).map_err(|e| file_error(&shown, &e))?;
+        file.close();
         Ok(Self {
             file,
             path: shown,
             meta,
+            read_bytes: 0,
         })
     }
 
@@ -300,6 +330,158 @@ impl Log {
     #[must_use]
     pub const fn metadata(&self) -> &Metadata {
         &self.meta
+    }
+
+    /// Bytes this log has read from its file so far: the work a look back
+    /// has cost.
+    #[must_use]
+    pub const fn bytes_read(&self) -> u64 {
+        self.read_bytes
+    }
+
+    /// How many times the file has been opened since [`Self::open`] read its
+    /// metadata: a look back should cost one, not one per read.
+    #[must_use]
+    pub const fn opens(&self) -> u64 {
+        self.file.reopened()
+    }
+
+    /// The newest whole message that ends at or before stream position
+    /// `end`, a frame boundary: its position and bytes, fragments joined.
+    ///
+    /// Frames only link forward, so this looks back from `end` for the
+    /// header whose frame ends exactly there, at most `LOOK_BACK` (1 MiB) bytes:
+    /// the work does not grow with the term. The file is only read, never
+    /// mapped, so a hole in a sparse log gets no page. Padding, a frame still
+    /// being written and the fragments of an unfinished message are passed
+    /// over. `None` when there is no such message to be had: nothing was
+    /// written, the driver has cleaned it, or it lies further back.
+    ///
+    /// # Errors
+    ///
+    /// [`TapError::File`] when the file cannot be read.
+    pub fn last_message(&mut self, end: i64) -> Result<Option<(i64, Vec<u8>)>, TapError> {
+        // One open for the whole look back (its identity checked on opening),
+        // closed on return: no log is held after the call.
+        let found = self.look_back(end);
+        self.file.close();
+        found
+    }
+
+    /// [`Self::last_message`]'s walk, leaving the file open for the caller to
+    /// close.
+    fn look_back(&mut self, end: i64) -> Result<Option<(i64, Vec<u8>)>, TapError> {
+        if end <= 0 || end % ALIGN != 0 {
+            return Ok(None);
+        }
+        let term = self.meta.term_length;
+        let bits = term.trailing_zeros();
+        let low = end.saturating_sub(LOOK_BACK).max(0);
+        let mut end = end;
+        let mut at = end - ALIGN;
+        // Fragments of one message, the last first.
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        // The stream position of the bytes read, and the bytes.
+        let mut window: (i64, Vec<u8>) = (end, Vec::new());
+        while at >= low {
+            // A frame lies in one term: once `at` is in an earlier term than
+            // the frame's end, nothing further back can end at `end`.
+            if at >> bits != (end - 1) >> bits {
+                break;
+            }
+            let offset = at & (term - 1);
+            let count = at >> bits;
+            let file_at = u64::try_from((count % PARTITIONS) * term + offset).unwrap_or(0);
+            if at < window.0 {
+                let from = (at + ALIGN - BACK_CHUNK).max(at - offset);
+                let mut bytes = vec![0; usize::try_from(at + ALIGN - from).unwrap_or(0)];
+                let back = u64::try_from(at - from).unwrap_or(0);
+                self.read_kept(file_at - back, &mut bytes, GONE_LAST)?;
+                // Every frame header has a non-zero byte, so a whole chunk of
+                // zeros was cleaned or never written: go no further into it.
+                // shortcut: so does padding longer than a chunk, which then
+                // hides the message before it until the next one; walk it if
+                // that is ever seen to matter.
+                if bytes.len() == BACK_CHUNK_BYTES && bytes.iter().all(|&b| b == 0) {
+                    return Ok(None);
+                }
+                window = (from, bytes);
+            }
+            let skip = usize::try_from(at - window.0).unwrap_or(0);
+            let Some(raw) = window.1.get(skip..skip + HEADER) else {
+                break;
+            };
+            let header = Header::parse(raw);
+            let flags = raw.get(5).copied().unwrap_or(0);
+            // Negative while the frame is being written.
+            let length = i64::from(header.frame_length).abs();
+            // Term ids wrap, as Aeron's `aeron_add_wrap_i32` does.
+            #[allow(clippy::cast_possible_truncation)]
+            let term_id = self.meta.initial_term_id.wrapping_add(count as i32);
+            // A payload could look like a header; it would have to name its
+            // own offset and term, and end exactly at the frame after it.
+            let aligned = (length + ALIGN - 1) & !(ALIGN - 1);
+            let frame = i64::from(header.term_offset) == offset
+                && header.term_id == term_id
+                && length >= ALIGN
+                && aligned == end - at
+                && offset + aligned <= term
+                && match header.frame_type {
+                    PADDING => true,
+                    DATA => length <= self.meta.mtu,
+                    _ => false,
+                };
+            if frame {
+                if header.frame_type == PADDING || header.frame_length < 0 {
+                    parts.clear();
+                } else if !parts.is_empty() || flags & END != 0 {
+                    // An END frame closes a message, so fragments gathered
+                    // after it belong to one whose start is gone: drop them.
+                    if flags & END != 0 {
+                        parts.clear();
+                    }
+                    let mut payload = vec![0; usize::try_from(length - ALIGN).unwrap_or(0)];
+                    self.read_kept(file_at + HEADER_BYTES, &mut payload, GONE_LAST)?;
+                    // The header again: a frame cleaned or overwritten while
+                    // its body was read no longer has it.
+                    let mut again = [0; HEADER];
+                    self.read_kept(file_at, &mut again, GONE_LAST)?;
+                    if Header::parse(&again) != header {
+                        return Ok(None);
+                    }
+                    parts.push(payload);
+                    if flags & BEGIN != 0 {
+                        parts.reverse();
+                        return Ok(Some((at, parts.concat())));
+                    }
+                }
+                end = at;
+            }
+            at -= ALIGN;
+        }
+        Ok(None)
+    }
+
+    /// Fill `buf` from `at`, holding the file open for this read only, so a
+    /// stalled output never keeps a deleted log's memory.
+    fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<(), TapError> {
+        let read = self.read_kept(at, buf, GONE_WALK);
+        self.file.close();
+        read
+    }
+
+    /// As [`Self::read`], leaving the file open for the caller to close;
+    /// `gone` is what to say if the file has been deleted or replaced.
+    fn read_kept(&mut self, at: u64, buf: &mut [u8], gone: &str) -> Result<(), TapError> {
+        self.read_bytes += buf.len() as u64;
+        let read = self.file.get().and_then(|file| read_at(file, at, buf));
+        read.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                file_error(&self.path, &gone)
+            } else {
+                file_error(&self.path, &e)
+            }
+        })
     }
 
     /// The frames of partition `index` (0 to 2), in order, read a chunk at
@@ -362,8 +544,7 @@ impl Frames<'_> {
             let room = usize::try_from(self.term - at).unwrap_or(0);
             let mut buf = vec![0_u8; want.min(room)];
             let file_at = self.base + u64::try_from(at).unwrap_or(0);
-            read_at(&mut self.log.file, file_at, &mut buf)
-                .map_err(|e| file_error(&self.log.path, &e))?;
+            self.log.read(file_at, &mut buf)?;
             self.window = (at, buf);
         }
         let skip = usize::try_from(at - self.window.0).unwrap_or(0);
@@ -406,10 +587,16 @@ impl Frames<'_> {
             } else {
                 None
             };
+            let mut note = note;
             let payload = if note.is_none() {
-                let shown = usize::try_from(length - ALIGN)
-                    .unwrap_or(0)
-                    .min(self.options.dump);
+                let held = usize::try_from(length - ALIGN).unwrap_or(0);
+                let shown = held.min(self.options.dump).min(DUMP_MAX);
+                // Cut by the bound, not by the limit the user gave.
+                if shown < held && shown == DUMP_MAX {
+                    note = Some(format!(
+                        "payload cut at {DUMP_MAX} bytes: the frame is {length} bytes long"
+                    ));
+                }
                 let ascii = self.options.ascii;
                 let text = payload(ascii, self.bytes(at + ALIGN, shown)?);
                 self.offset = at + ((length + ALIGN - 1) & !(ALIGN - 1));
@@ -550,12 +737,10 @@ pub fn frame_row(f: &Frame) -> String {
         h.stream_id.to_string(),
         h.term_id.to_string(),
         h.reserved_value.to_string(),
-        clean(
-            f.payload
-                .as_deref()
-                .or(f.note.as_deref())
-                .unwrap_or_default(),
-        ),
+        clean(&match (f.payload.as_deref(), f.note.as_deref()) {
+            (Some(p), Some(n)) => format!("{p} ({n})"),
+            (p, n) => p.or(n).unwrap_or_default().to_owned(),
+        }),
     ];
     table_line(cells.iter().map(String::as_str))
 }
@@ -578,29 +763,34 @@ pub fn stream_fields(
         stream_id,
         Some(session_id),
     ) {
-        // The main fields only, so they fit a detail pane on a small
-        // terminal; `ergo-aeron log` prints all of them.
-        Ok(log) => {
-            let m = log.metadata();
-            let mut out = vec![
-                ("log".to_owned(), clean(&m.log)),
-                ("term length".to_owned(), m.term_length.to_string()),
-                ("MTU".to_owned(), m.mtu.to_string()),
-                ("initial term id".to_owned(), m.initial_term_id.to_string()),
-                ("active index".to_owned(), m.active_index.to_string()),
-                ("EOS position".to_owned(), m.eos_position.to_string()),
-            ];
-            out.extend(m.tails.iter().map(|t| {
-                (
-                    format!("tail {}", t.index),
-                    format!(
-                        "term {} offset {} pos {}",
-                        t.term_id, t.term_offset, t.position
-                    ),
-                )
-            }));
-            out
-        }
+        Ok(log) => log_fields(&log),
         Err(e) => vec![("log".to_owned(), clean(&e.to_string()))],
     }
+}
+
+/// The main fields of an open log, as [`stream_fields`] shows them.
+///
+/// Only the main ones, so they fit a detail pane on a small terminal;
+/// `ergo-aeron log` prints all of them.
+#[must_use]
+pub fn log_fields(log: &Log) -> Vec<(String, String)> {
+    let m = log.metadata();
+    let mut out = vec![
+        ("log".to_owned(), clean(&m.log)),
+        ("term length".to_owned(), m.term_length.to_string()),
+        ("MTU".to_owned(), m.mtu.to_string()),
+        ("initial term id".to_owned(), m.initial_term_id.to_string()),
+        ("active index".to_owned(), m.active_index.to_string()),
+        ("EOS position".to_owned(), m.eos_position.to_string()),
+    ];
+    out.extend(m.tails.iter().map(|t| {
+        (
+            format!("tail {}", t.index),
+            format!(
+                "term {} offset {} pos {}",
+                t.term_id, t.term_offset, t.position
+            ),
+        )
+    }));
+    out
 }

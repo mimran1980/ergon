@@ -193,7 +193,7 @@ fn layout_of(c: &Counter) -> KeyLayout {
 }
 
 /// The ids counter `c` of `s` carries.
-fn ids_for(s: &Snapshot, c: &Counter) -> Ids {
+pub(crate) fn ids_for(s: &Snapshot, c: &Counter) -> Ids {
     let detail = s.details.get(&c.id);
     let key: &[u8] = detail.map_or(&[], |d| d.key.as_slice());
     let mut ids = Ids {
@@ -351,6 +351,21 @@ pub fn client_names(s: &Snapshot) -> std::collections::HashMap<i64, String> {
         .iter()
         .filter(|b| b.type_id == HEARTBEAT)
         .filter_map(|b| Some((ids_for(s, b).client_id?, client_name(&b.label)?.to_owned())))
+        .collect()
+}
+
+/// The client's Aeron version in its heartbeat's label, if it says one.
+pub(crate) fn client_version(label: &str) -> Option<&str> {
+    let (_, rest) = label.split_once(" version=")?;
+    rest.split_whitespace().next()
+}
+
+/// Every client's heartbeat counter, by client id.
+pub(crate) fn heartbeats(s: &Snapshot) -> std::collections::HashMap<i64, &Counter> {
+    s.counters
+        .iter()
+        .filter(|b| b.type_id == HEARTBEAT)
+        .filter_map(|b| Some((ids_for(s, b).client_id?, b)))
         .collect()
 }
 
@@ -676,10 +691,11 @@ fn siblings(s: &Snapshot, c: &Counter, out: &mut Vec<Link>) {
         .iter()
         .filter(|o| layout_of(o) == KeyLayout::Stream && stream_of(s, o).as_ref() == Some(&this))
         .collect();
+    let beats = heartbeats(s);
     for o in same.iter().filter(|o| o.id != c.id) {
-        let who = ids_for(s, o)
-            .owner_id
-            .map_or_else(String::new, |n| format!(", client {n}"));
+        let who = ids_for(s, o).owner_id.map_or_else(String::new, |n| {
+            format!(", {}", client_text(n, beats.get(&n).copied()))
+        });
         out.push(link(
             "sibling",
             format!("{} counter {} = {}{who}", short_name(o), o.id, o.value),

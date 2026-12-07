@@ -1,4 +1,4 @@
-//! The Kubernetes checks (K1–K7): what a pod's settings do to a
+//! The Kubernetes checks (K1–K8): what a pod's settings do to a
 //! busy-spinning thread. They run only inside a pod.
 //!
 //! Each finding says where the fix goes: the pod spec, or the node (the
@@ -9,7 +9,7 @@ use crate::cpu::{Thread, t7_sched_policy};
 use crate::cpuset::CpuSet;
 use crate::finding::{Finding, HotSet, Role, Severity};
 use crate::host::{Host, ReadError};
-use crate::net::Nic;
+use crate::net::{Nic, interface_device, no_device, pci_devices};
 use crate::quota::{CpuCgroup, cpu_cgroup, t9_cpu_quota};
 
 const K_EVIDENCE: &str = "Kubernetes documentation (Pod QoS, CPU Management Policies, Topology \
@@ -32,7 +32,7 @@ pub struct Needs {
     /// The process locks its memory (`mlockall`): `CAP_IPC_LOCK`, or
     /// `RLIMIT_MEMLOCK`.
     pub mlock: bool,
-    /// The data NIC, for the NUMA check (K7).
+    /// The data NIC, for the NUMA (K7) and virtual-interface (K8) checks.
     pub nic: Option<Nic>,
 }
 
@@ -50,7 +50,7 @@ impl Needs {
         }
     }
 
-    /// This, with the NIC for K7.
+    /// This, with the NIC for K7 and K8.
     #[must_use]
     pub fn with_nic(mut self, nic: Nic) -> Self {
         self.nic = Some(nic);
@@ -92,7 +92,7 @@ pub fn in_pod(host: &Host) -> bool {
     cgroup_path(host).is_some_and(|p| p.contains("kubepods"))
 }
 
-/// The checks that apply here: K1–K7, with T9 and T7 reused. Empty when this
+/// The checks that apply here: K1–K8, with T9 and T7 reused. Empty when this
 /// does not run inside a pod. Call this once, before the loop.
 #[must_use]
 pub fn k8s_checks(host: &Host, cpus: &HotSet, needs: &Needs) -> Vec<Finding> {
@@ -110,6 +110,7 @@ pub fn k8s_checks(host: &Host, cpus: &HotSet, needs: &Needs) -> Vec<Finding> {
         k5_capabilities(host, needs),
         k6_memory_high(host, cg.as_ref().ok()),
         k7_numa(host, cg.as_ref().ok(), needs.nic.as_ref()),
+        k8_virtual_nic(host, needs.nic.as_ref()),
     ]
 }
 
@@ -693,6 +694,75 @@ fn cpuset_nodes(host: &Host, set: &CpuSet) -> Result<Vec<u32>, ReadError> {
             path: "/sys/devices/system/node".to_owned(),
             detail: "no nodeN/cpulist",
         })
+    }
+}
+
+const K8_EVIDENCE: &str = "Kubernetes documentation (Cluster Networking: a pod has its own \
+     network namespace, which the CNI connects); veth(4); Linux /sys/class/net/<if>/device \
+     (present only for an interface with a device); not measured here";
+
+/// What to do about a virtual data NIC. A pod that already sees a device
+/// (taken to mean `hostNetwork`, or a NIC of its own) need not ask for one.
+fn k8_fix(host: &Host) -> String {
+    let seen: Vec<String> = host
+        .list("/sys/class/net")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| matches!(interface_device(host, i), Ok(Some(_))))
+        .collect();
+    if seen.is_empty() {
+        "Fix (pod spec): `hostNetwork: true` (with `dnsPolicy: ClusterFirstWithHostNet`), or \
+         give the pod a NIC or VF of its own (a secondary ENI through a device-moving CNI)"
+            .to_owned()
+    } else {
+        format!(
+            "Fix: this pod already sees a NIC with a device ({}), as under `hostNetwork` or with \
+             a NIC of its own: send the data on it and name it",
+            seen.join(", ")
+        )
+    }
+}
+
+/// K8: the pod's data NIC is not a virtual interface.
+fn k8_virtual_nic(host: &Host, nic: Option<&Nic>) -> Finding {
+    let id = "K8";
+    let sev = Severity::Warn;
+    let Some(nic) = nic else {
+        return Finding::ok(
+            id,
+            sev,
+            K8_EVIDENCE,
+            "no NIC named: the virtual-interface check is off".to_owned(),
+        );
+    };
+    match pci_devices(host, nic) {
+        // No device on it or below it.
+        Err(e) if e == no_device(&nic.to_string()) => Finding::found(
+            id,
+            sev,
+            K8_EVIDENCE,
+            format!(
+                "this pod's data NIC {nic} is a virtual interface with no device behind it (a \
+                 CNI's veth, an ipvlan or macvlan, or a tunnel): its packets pass through the \
+                 kernel's virtual device before any NIC, and the NIC's settings cannot be seen or \
+                 set through it. {}",
+                k8_fix(host)
+            ),
+        ),
+        // A device that is not PCI (VMBus, virtio) is still a device.
+        Ok(_) | Err(ReadError::NoDevice { .. }) => Finding::ok(
+            id,
+            sev,
+            K8_EVIDENCE,
+            format!("{nic} has a device behind it"),
+        ),
+        Err(e) => Finding::unknown(
+            id,
+            sev,
+            K8_EVIDENCE,
+            format!("cannot tell whether {nic} is a virtual interface"),
+            e,
+        ),
     }
 }
 

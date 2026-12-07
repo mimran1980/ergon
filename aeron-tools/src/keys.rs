@@ -146,13 +146,13 @@ pub const KEYS: &[Binding] = &[
     },
     Binding {
         action: Action::Watch,
-        help: "show the selected stream's (or recording's) messages",
+        help: "selected stream's messages or replay; Messages tab: pick a stream",
         vim: &[&[Char('w')]],
         plain: &[Key::F(4)],
     },
     Binding {
         action: Action::Interpret,
-        help: "Messages tab: hide or show what the values mean (shown at start)",
+        help: "Messages, Payload: hide or show what the values mean (shown at start)",
         vim: &[&[Char('i')]],
         plain: &[Key::Char('i')],
     },
@@ -170,13 +170,13 @@ pub const KEYS: &[Binding] = &[
     },
     Binding {
         action: Action::DetailDown,
-        help: "Counters: scroll the open detail down",
+        help: "Counters, Streams: scroll the open detail down",
         vim: &[&[Char(']')]],
         plain: &[Key::F(10)],
     },
     Binding {
         action: Action::DetailUp,
-        help: "Counters: scroll the open detail up",
+        help: "Counters, Streams: scroll the open detail up",
         vim: &[&[Char('[')]],
         plain: &[Key::F(11)],
     },
@@ -236,7 +236,7 @@ pub const KEYS: &[Binding] = &[
     },
     Binding {
         action: Action::Connect,
-        help: "connect to the archive seen in the counters (again: other channel)",
+        help: "attach a client to the archive in the counters (asks first)",
         vim: &[&[Char('c')]],
         plain: &[Key::F(12)],
     },
@@ -248,13 +248,13 @@ pub const KEYS: &[Binding] = &[
     },
     Binding {
         action: Action::Zoom,
-        help: "Messages: the open preview full screen, lines wrapped (again: back)",
+        help: "Messages, Payload: the open preview full screen, wrapped (again: back)",
         vim: &[&[Char('z')]],
         plain: &[Char('z')],
     },
     Binding {
         action: Action::Copy,
-        help: "Messages: copy the open preview to the clipboard (OSC 52)",
+        help: "Messages, Payload: copy the open preview to the clipboard (OSC 52)",
         vim: &[&[Char('y')]],
         plain: &[Char('y')],
     },
@@ -271,6 +271,25 @@ pub const KEYS: &[Binding] = &[
         plain: &[Key::F(1)],
     },
 ];
+
+/// One key the screen shows that it takes now (the hint line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Hint {
+    /// The key to press, from [`KEYS`].
+    pub key: Key,
+    /// What it does here, in a word or two.
+    pub does: &'static str,
+}
+
+/// The key of [`KEYS`] a hint shows for `action`: its single vim key, or
+/// with `plain` (or none such) its first plain key.
+pub(crate) fn key_of(action: Action, plain: bool) -> Option<Key> {
+    let b = KEYS.iter().find(|b| b.action == action)?;
+    let vim = b.vim.iter().find(|seq| seq.len() == 1 && !plain);
+    vim.and_then(|seq| seq.first())
+        .or_else(|| b.plain.first())
+        .copied()
+}
 
 /// Turns keys into actions, holding the first key of a vim sequence.
 #[derive(Clone, Debug, Default)]

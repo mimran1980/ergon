@@ -291,7 +291,7 @@ fn the_binary_removes_its_directory_on_exit_and_names_it() -> TestResult {
         stderr.contains("embedded driver") && stderr.contains(&d),
         "{stderr}"
     );
-    assert!(stderr.contains("LIVE RECEIVER"), "{stderr}");
+    assert!(stderr.contains("EMBEDDED: embedded driver"), "{stderr}");
     assert!(!dir.exists(), "{d} left behind");
     Ok(())
 }
@@ -726,6 +726,58 @@ fn a_frozen_viewer_leaves_within_its_bound_and_rejoins_live_while_the_publisher_
     Ok(())
 }
 
+/// Every join holds a publisher that waits for this receiver until the
+/// viewer leaves again, so one that keeps leaving waits longer each time.
+#[test]
+fn a_viewer_that_leaves_again_waits_longer_before_it_rejoins() -> TestResult {
+    let f = feed("emb-backoff", 3316)?;
+    let e = Embedded::start(&scratch("backoff"))?;
+    let typed = format!(
+        "aeron:udp?endpoint=localhost:{}|control=localhost:{}",
+        port()?,
+        f.control
+    );
+    let mut viewer = Viewer::open(e.dir(), &typed, 3316, None)?;
+    let mut said = Vec::new();
+    for _ in 0..2 {
+        let mut seq = join(&f, &mut viewer)?;
+        burst(&f, &mut seq, 64, 1024)?;
+        wait_for_lag(e.dir(), 3316, 24 * 1024)?;
+        std::thread::sleep(Duration::from_millis(50));
+        said.extend(viewer.poll(1 << 20)?.left);
+    }
+    assert!(
+        said.len() == 2 && said[0].ends_with(" in 1 s") && said[1].ends_with(" in 2 s"),
+        "{said:?}"
+    );
+    let left = Instant::now();
+    join(&f, &mut viewer)?;
+    assert!(
+        left.elapsed() >= Duration::from_millis(1800),
+        "rejoined after {:?}",
+        left.elapsed()
+    );
+    drop(viewer);
+    Ok(())
+}
+
+/// What the screen and the command line call the stream says what joining it
+/// can do to its publisher.
+#[test]
+fn the_receivers_name_says_it_can_slow_a_publisher() {
+    let feed = ergo_aeron_tools::tap::Feed::viewer(
+        std::path::Path::new("/nonexistent"),
+        "aeron:udp?endpoint=localhost:1",
+        1,
+        None,
+    );
+    assert!(
+        feed.label().contains("can slow a publisher"),
+        "{}",
+        feed.label()
+    );
+}
+
 /// A viewer whose driver is still closing the endpoint it left (the error
 /// seen once under load on the rejoin) tries again instead of failing.
 #[test]
@@ -1139,11 +1191,14 @@ fn a_second_viewer_is_refused_whatever_way_the_driver_directory_is_spelled() -> 
     let parent = dir.parent().ok_or("no parent")?.to_path_buf();
     let link = parent.join(format!("{}-link", name.to_string_lossy()));
     std::os::unix::fs::symlink(&dir, &link)?;
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let relative = PathBuf::from("..").join(
-        dir.strip_prefix(manifest.parent().ok_or("no workspace")?)
-            .map_err(|_| "scratch is not under the workspace")?,
-    );
+    // One ".." per component of the working directory reaches the root from
+    // wherever the target directory is, even outside the checkout.
+    let up: PathBuf = std::env::current_dir()?
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .map(|_| "..")
+        .collect();
+    let relative = up.join(dir.strip_prefix("/")?);
     let aliases = [
         (
             "dot-dot",
@@ -1852,6 +1907,74 @@ fn a_receive_channel_in_error_ends_the_stream_with_the_reason() -> TestResult {
     Ok(())
 }
 
+/// The embedded driver's images grow in shared memory that other drivers
+/// use too: the 64 MiB checked at the start is not enough for a run. While
+/// the viewer runs, the free space is checked again, and a viewer that finds
+/// less than it must keep free ends the stream with the reason, so that the
+/// image it holds goes with it. (A real tmpfs cannot be filled by a test, so
+/// the amount to keep free is raised past what exists.)
+#[test]
+fn a_viewer_ends_the_stream_when_the_shared_memory_runs_low() -> TestResult {
+    let e = Embedded::start(&scratch("space-low"))?;
+    let typed = format!("aeron:udp?endpoint=localhost:{}", port()?);
+    let mut viewer = Viewer::open(e.dir(), &typed, 3334, None)?;
+    assert!(viewer.poll(1 << 20).is_ok(), "ended with space to spare");
+    viewer.keep_free(u64::MAX);
+    viewer.check_space_every(Duration::ZERO);
+    let said = viewer
+        .poll(1 << 20)
+        .err()
+        .map(|why| why.to_string())
+        .unwrap_or_default();
+    assert!(
+        said.contains("free") && said.contains("shared memory"),
+        "{said:?}"
+    );
+    Ok(())
+}
+
+/// A joined stream can take three of its publisher's terms of shared memory,
+/// and its terms are the publisher's to choose: the room a viewer keeps is
+/// counted from the term of the image it joined, not only from a fixed
+/// margin. (A real tmpfs cannot be filled by a test, so the margin is set to
+/// what is free less 12 MiB: enough for the margin alone, not for three
+/// 8 MiB terms on top of it.)
+#[test]
+fn a_viewer_keeps_room_for_three_terms_of_the_stream_it_joined() -> TestResult {
+    let f = feed_with("emb-space-terms", 3335, 8 << 20)?;
+    let e = Embedded::start(&scratch("space-terms"))?;
+    let typed = format!(
+        "aeron:udp?endpoint=localhost:{}|control=localhost:{}",
+        port()?,
+        f.control
+    );
+    let mut viewer = Viewer::open(e.dir(), &typed, 3335, None)?;
+    let _ = join(&f, &mut viewer)?;
+    // The term is read from the image's log at a lag check (10 ms apart): one
+    // poll after that wait has read it.
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = viewer.poll(1 << 20)?;
+    let parent = e.dir().parent().ok_or("no parent")?;
+    let stat = rustix::fs::statvfs(parent)?;
+    let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+    viewer.check_space_every(Duration::ZERO);
+    // Room for the margin and three terms and more: the stream goes on.
+    viewer.keep_free(free.saturating_sub(100 << 20));
+    assert!(viewer.poll(1 << 20).is_ok(), "ended with room to spare");
+    // Room for the margin alone: it ends, and says what it needs.
+    viewer.keep_free(free.saturating_sub(12 << 20));
+    let said = viewer
+        .poll(1 << 20)
+        .err()
+        .map(|why| why.to_string())
+        .unwrap_or_default();
+    assert!(
+        said.contains("shared memory") && said.contains("3 terms of 8 MiB"),
+        "{said:?}"
+    );
+    Ok(())
+}
+
 /// An error Aeron's client conductor raises (here: the driver goes away under
 /// the client, which a suspend longer than the driver timeout looks like to
 /// it) reaches Aeron's default handler, which calls `exit()` from a C thread
@@ -1934,12 +2057,18 @@ fn a_closed_subscription_is_no_channel_error_before_the_client_error() -> TestRe
 }
 
 /// The reviewer's case: the whole process is suspended (Ctrl-Z, a laptop
-/// asleep, a paused VM) for longer than the driver timeout. Its client
-/// conductor then finds the driver's heartbeat old and calls the error
-/// handler; Aeron's own handler would `exit()` from that thread, skipping the
-/// clean-up and leaving the directory (and a raw terminal) behind. Here the
-/// command reports the error and ends the normal way. (The terminal's
-/// restore is the same normal exit; it needs a terminal and is not run here.)
+/// asleep, a paused VM) for longer than the client liveness timeout. On
+/// resume the client conductor finds it was not serviced in time (1002), or
+/// first reads the driver's notice that it timed the client out (1001), and
+/// calls the error handler; Aeron's own handler would `exit()` from that
+/// thread, skipping the clean-up and leaving the directory (and a raw
+/// terminal) behind. Here the command reports the error and ends the normal
+/// way. (The terminal's restore is the same normal exit; it needs a terminal
+/// and is not run here.)
+///
+/// The driver timeout is left alone: the driver is in the same process, so
+/// after a resume it may refresh its heartbeat before the client reads it,
+/// and then nothing is wrong and no error is due.
 ///
 /// What it proves: that a handler is installed and the process does not
 /// `exit()`; it fails without one (exit status 1, directory left) and passes
@@ -1949,7 +2078,7 @@ fn a_closed_subscription_is_no_channel_error_before_the_client_error() -> TestRe
 /// `embedded::tests::a_transient_error_does_not_hide_the_fatal_one_after_it`
 /// (red on the first handler).
 #[test]
-fn a_process_suspended_past_the_driver_timeout_ends_with_the_reason_and_removes_its_directory()
+fn a_process_suspended_past_the_client_timeout_ends_with_the_reason_and_removes_its_directory()
 -> TestResult {
     let dir = scratch("suspend");
     let d = dir.display().to_string();
@@ -1957,7 +2086,7 @@ fn a_process_suspended_past_the_driver_timeout_ends_with_the_reason_and_removes_
     let typed = format!("aeron:udp?endpoint=localhost:{}", port()?);
     let mut child = Running(
         common::ergo_aeron()
-            .env("AERON_DRIVER_TIMEOUT", "1000")
+            .env("AERON_CLIENT_LIVENESS_TIMEOUT", "2s")
             .args([
                 "--embedded",
                 "--embedded-dir",
@@ -1978,27 +2107,19 @@ fn a_process_suspended_past_the_driver_timeout_ends_with_the_reason_and_removes_
     // The client is still waiting for the driver's answer to the join when
     // that counter appears; let it finish before the suspend.
     std::thread::sleep(Duration::from_millis(500));
-    // Whether the client's conductor or the driver's runs first after a
-    // suspend is up to the scheduler (the client's came first in about three
-    // suspends in four here). Suspend until the error is raised, at most
-    // twelve times; a run that never raises it FAILS, so the test never
-    // passes without having exercised the handler. (Without the handler,
-    // Aeron's own exits the process with status 1 and leaves the directory.)
-    let mut ended = None;
-    for _ in 0..12 {
-        signal(&child.0, "STOP")?;
-        std::thread::sleep(Duration::from_millis(2500));
-        signal(&child.0, "CONT")?;
-        std::thread::sleep(Duration::from_millis(600));
-        if let Some(status) = child.0.try_wait()? {
-            ended = Some(status);
-            break;
-        }
-    }
+    // Still running: what ends it below is the suspend.
+    assert!(child.0.try_wait()?.is_none(), "ended before the suspend");
+    signal(&child.0, "STOP")?;
+    std::thread::sleep(Duration::from_secs(3));
+    signal(&child.0, "CONT")?;
+    let status = wait_exit(&mut child.0);
     let said_text = std::fs::read_to_string(&said)?;
-    let status = ended.ok_or_else(|| format!("no error raised in 12 suspends: {said_text}"))?;
+    let status = status.map_err(|why| format!("{why}: {said_text}"))?;
     assert_eq!(status.code(), Some(2), "{status:?}: {said_text}");
-    assert!(said_text.contains("MediaDriver keepalive"), "{said_text}");
+    assert!(
+        said_text.contains("Aeron error 1002") || said_text.contains("Aeron error 1001"),
+        "{said_text}"
+    );
     assert!(!dir.exists(), "{d} left behind: {said_text}");
     std::fs::remove_file(&said)?;
     Ok(())

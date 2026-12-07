@@ -167,9 +167,17 @@ fn a_named_client_is_shown_by_its_name() {
             mark: None,
         },
     );
-    let row = t.rows.iter().find(|r| r[0] == "50").ok_or("no row 50");
-    assert!(
-        row.is_ok_and(|r| r[5].ends_with("  [owner md gateway]")),
+    // The context, then the counter's own label, whole. A missing row or
+    // counter is a failure, not two `None`s that are equal.
+    let row = t.rows.iter().find(|r| r[0] == "50");
+    let label = s.counters.iter().find(|c| c.id == 50).map(|c| &c.label);
+    let (Some(row), Some(label)) = (row, label) else {
+        assert!(row.is_some() && label.is_some(), "{:?}", t.rows);
+        return;
+    };
+    assert_eq!(
+        row[5],
+        format!("stream 1001/77 by 4711 md gateway | {label}"),
         "{:?}",
         t.rows
     );

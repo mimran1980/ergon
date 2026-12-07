@@ -184,6 +184,122 @@ fn messages_prints_the_streams_retained_messages_in_every_format() -> TestResult
     Ok(())
 }
 
+/// `messages` with `ERGON_SCHEMA_DIR` set and the given extra arguments.
+fn messages_with_env(
+    dir: &str,
+    env: &std::ffi::OsStr,
+    more: &[&str],
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let mut args = vec![
+        "messages",
+        "--aeron-dir",
+        dir,
+        "--stream",
+        "3003",
+        "--format",
+        "compact",
+    ];
+    args.extend(more);
+    let out = common::ergo_aeron()
+        .env(ergo_aeron_tools::schema_env::ENV, env)
+        .args(&args)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok((
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    ))
+}
+
+#[test]
+fn messages_finds_its_schemas_in_ergon_schema_dir_unless_a_flag_is_given() -> TestResult {
+    use ergo_aeron_tools::schema_env::ENV;
+    let stream = car_stream("cli-schema-env", 3003, 2)?;
+    let dir = stream.fx.dir.display().to_string();
+    let schemas = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-schema-env");
+    std::fs::create_dir_all(&schemas)?;
+    std::fs::copy(car_schema(), schemas.join("car.xml"))?;
+    let want =
+        std::fs::read_to_string(format!("{ROOT}/../sbe/inspect/tests/book/car.compact.txt"))?;
+
+    // The variable alone: the messages decode, and standard error says where
+    // the schemas came from.
+    let (out, err) = messages_with_env(&dir, schemas.as_os_str(), &[])?;
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        vec![want.trim_end(); 2],
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "schemas: {} from {ENV}, 1 files",
+            schemas.display()
+        )),
+        "{err}"
+    );
+
+    // A flag wins: the variable is not read, so a bad one is not mentioned.
+    let (out, err) = messages_with_env(
+        &dir,
+        std::ffi::OsStr::new("/no/such/schemas"),
+        &["--schema", &car_schema()],
+    )?;
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec![want.trim_end(); 2]);
+    assert!(!err.contains(ENV), "{err}");
+
+    // A bad directory is a warning, never an error: the bytes are shown.
+    let (out, err) = messages_with_env(&dir, std::ffi::OsStr::new("/no/such/schemas"), &[])?;
+    assert!(err.contains(&format!("{ENV}=/no/such/schemas")), "{err}");
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(!out.contains("Car"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn the_schema_count_is_of_the_files_that_loaded() -> TestResult {
+    use ergo_aeron_tools::schema_env::ENV;
+    let stream = car_stream("cli-schema-count", 3003, 2)?;
+    let dir = stream.fx.dir.display().to_string();
+    let schemas = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-schema-count");
+    if schemas.exists() {
+        std::fs::remove_dir_all(&schemas)?;
+    }
+    std::fs::create_dir_all(&schemas)?;
+    std::fs::copy(car_schema(), schemas.join("car.xml"))?;
+    std::fs::write(schemas.join("broken.xml"), "<not-a-schema/>")?;
+    let (_, err) = messages_with_env(&dir, schemas.as_os_str(), &[])?;
+    // The broken file is named and skipped, and the count is of what loaded.
+    assert!(err.contains("broken.xml"), "{err}");
+    assert!(
+        err.contains(&format!(
+            "schemas: {} from {ENV}, 1 files",
+            schemas.display()
+        )),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_schema_directory_is_never_taken_for_a_url() -> TestResult {
+    let stream = car_stream("cli-schema-url", 3003, 2)?;
+    let dir = stream.fx.dir.display().to_string();
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-schema-url");
+    let schemas = base.join("https:/sub");
+    std::fs::create_dir_all(&schemas)?;
+    std::fs::copy(car_schema(), schemas.join("car.xml"))?;
+    // The value as typed has `://` in it: the files in it are still files.
+    let typed = format!("{}/https://sub", base.display());
+    let (out, err) = messages_with_env(&dir, std::ffi::OsStr::new(&typed), &[])?;
+    assert!(out.contains("Car"), "{out} {err}");
+    assert!(!err.contains("warning"), "{err}");
+    Ok(())
+}
+
 #[test]
 fn messages_interprets_its_values_when_asked() -> TestResult {
     let stream = stream_with("cli-interpret", 3010, 1, &trade())?;
@@ -426,20 +542,25 @@ fn messages_names_the_streams_when_it_cannot_choose_and_formats_are_checked() ->
     Ok(())
 }
 
-#[test]
-fn messages_without_follow_prints_a_message_larger_than_one_read() -> TestResult {
-    let fx = Fixture::start("cli-big")?;
+/// `messages --format raw` of one message of `len` bytes, published to a
+/// stream of its own on a 32 MiB term (so Aeron itself accepts it).
+fn print_one_message(
+    name: &str,
+    stream: i32,
+    len: usize,
+) -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
+    let fx = Fixture::start(name)?;
     let (_ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=33554432";
     let _sub = aeron.add_subscription(
         uri,
-        3005,
+        stream,
         Handlers::NONE,
         Handlers::NONE,
         Duration::from_secs(5),
     )?;
-    let p = aeron.add_publication(uri, 3005, Duration::from_secs(5))?;
-    let big = vec![0x5a_u8; 3 << 20];
+    let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
+    let big = vec![0x5a_u8; len];
     let until = Instant::now() + Duration::from_secs(5);
     while p.offer(&big).is_err() {
         assert!(Instant::now() < until, "offer");
@@ -447,15 +568,16 @@ fn messages_without_follow_prints_a_message_larger_than_one_read() -> TestResult
     fx.wait_for(|s| {
         s.counters
             .iter()
-            .any(|c| c.type_id == 12 && c.value >= 3 << 20)
+            .any(|c| c.type_id == 12 && c.value >= i64::try_from(len).unwrap_or(i64::MAX))
     })?;
     let dir = fx.dir.display().to_string();
+    let stream = stream.to_string();
     let out = run(&[
         "messages",
         "--aeron-dir",
         &dir,
         "--stream",
-        "3005",
+        &stream,
         "--format",
         "raw",
     ])?;
@@ -464,7 +586,33 @@ fn messages_without_follow_prints_a_message_larger_than_one_read() -> TestResult
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(out.stdout.len(), 4 + big.len(), "the whole message, once");
+    Ok((
+        out.stdout,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+#[test]
+fn messages_without_follow_prints_a_message_larger_than_one_read() -> TestResult {
+    // 1.5 MiB: more than one 1 MiB read, within the 2 MiB a message may be.
+    let len = 3 << 19;
+    let (out, _) = print_one_message("cli-big", 3005, len)?;
+    assert_eq!(out.len(), 4 + len, "the whole message, once");
+    Ok(())
+}
+
+/// A message over the budget is not held to print it: nothing is printed
+/// for it, the command still ends (the tool's memory has a bound), and it
+/// says on stderr that a message was cut.
+#[test]
+fn messages_without_follow_prints_nothing_of_a_message_over_the_budget() -> TestResult {
+    let (out, err) = print_one_message("cli-over", 3006, ergo_aeron_tools::budget::MESSAGE + 1)?;
+    assert!(out.is_empty(), "{} bytes printed", out.len());
+    assert!(err.contains("1 message over 2 MiB cut"), "stderr: {err}");
+    assert!(
+        !err.contains("skipped 0 bytes"),
+        "a size cut is not a skip: {err}"
+    );
     Ok(())
 }
 
@@ -681,8 +829,8 @@ fn an_interrupted_attached_follow_says_what_it_lost_and_exits_0() -> TestResult 
         assert!(lost > 0, "SIG{sig}: it never fell behind");
         signal(&f.child, sig)?;
         let status = exit_within_10s(&mut f.child)?;
-        assert_eq!(status.code(), Some(0), "SIG{sig}: {status:?}");
         let said = std::io::read_to_string(f.child.stderr.take().ok_or("no stderr")?)?;
+        assert_eq!(status.code(), Some(0), "SIG{sig}: {status:?}: {said}");
         let skipped: u64 = said
             .lines()
             .filter_map(|l| {
@@ -709,6 +857,114 @@ fn an_interrupt_ends_a_follow_stuck_on_a_pipe_nobody_reads() -> TestResult {
     signal(&f.child, "INT")?;
     let status = exit_within_10s(&mut f.child)?;
     assert_eq!(status.code(), Some(130), "{status:?}");
+    Ok(())
+}
+
+/// A signal that lands while the follow is opening a driver's file (a log it
+/// reads again after every batch, or `cnc.dat`) makes that open fail with
+/// EINTR. That is not the end of the follow: the open is made again. The seam
+/// interrupts every other open of such a file.
+#[test]
+fn an_open_a_signal_interrupts_does_not_end_a_follow() -> TestResult {
+    for (n, ends) in (0..).zip([".logbuffer", "cnc.dat"]) {
+        let fx = Fixture::start(&format!("cli-eintr-{n}"))?;
+        let (_ctx, aeron) = fx.client()?;
+        let uri = c"aeron:ipc?term-length=65536";
+        let stream = 3020 + n;
+        let consumer = aeron.add_subscription(
+            uri,
+            stream,
+            Handlers::NONE,
+            Handlers::NONE,
+            Duration::from_secs(5),
+        )?;
+        let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
+        fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
+        offer_seq(&p, &consumer, 0)?;
+        let dir = fx.dir.display().to_string();
+        let mut child = common::ergo_aeron()
+            .args([
+                "messages",
+                "--aeron-dir",
+                &dir,
+                "--stream",
+                &stream.to_string(),
+            ])
+            .args(["--follow", "--format", "compact"])
+            .env("ERGO_AERON_TEST_OPEN_INTR", ends)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        for seq in 0..6 {
+            if seq > 0 {
+                offer_seq(&p, &consumer, seq)?;
+            }
+            let mut line = String::new();
+            if lines.read_line(&mut line)? == 0 {
+                let status = child.wait()?;
+                let said = std::io::read_to_string(child.stderr.take().ok_or("no stderr")?)?;
+                return Err(format!("{ends}: message {seq}: {status:?}: {said}").into());
+            }
+            assert_eq!(sequence(&line)?, seq, "{ends}");
+        }
+        signal(&child, "INT")?;
+        let status = exit_within_10s(&mut child)?;
+        let said = std::io::read_to_string(child.stderr.take().ok_or("no stderr")?)?;
+        assert_eq!(status.code(), Some(0), "{ends}: {status:?}: {said}");
+    }
+    Ok(())
+}
+
+/// A real error on a driver's file is not made again or swallowed: the run
+/// ends with status 2 and says which file and why.
+#[cfg(unix)]
+#[test]
+fn a_log_the_follow_may_not_read_ends_it_with_status_2_and_says_why() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Fixture::start("cli-eacces")?;
+    let (_ctx, aeron) = fx.client()?;
+    let uri = c"aeron:ipc?term-length=65536";
+    let consumer = aeron.add_subscription(
+        uri,
+        3030,
+        Handlers::NONE,
+        Handlers::NONE,
+        Duration::from_secs(5),
+    )?;
+    let p = aeron.add_publication(uri, 3030, Duration::from_secs(5))?;
+    fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
+    offer_seq(&p, &consumer, 0)?;
+    let dir = fx.dir.display().to_string();
+    let mut child = common::ergo_aeron()
+        .args(["messages", "--aeron-dir", &dir, "--stream", "3030"])
+        .args(["--follow", "--format", "compact"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    if lines.read_line(&mut String::new())? == 0 {
+        return Err("printed nothing".into());
+    }
+    // The follow reads the log again after a batch: it may not now.
+    let log = std::fs::read_dir(fx.dir.join("publications"))?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "logbuffer"))
+        .ok_or("no log")?;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000))?;
+    offer_seq(&p, &consumer, 1)?;
+    let status = exit_within_10s(&mut child)?;
+    let said = std::io::read_to_string(child.stderr.take().ok_or("no stderr")?)?;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644))?;
+    assert_eq!(status.code(), Some(2), "{status:?}: {said}");
+    assert!(
+        said.contains("logbuffer") && said.contains("Permission denied"),
+        "{said}"
+    );
     Ok(())
 }
 
@@ -889,6 +1145,125 @@ fn the_bare_binary_refuses_a_pipe_and_writes_no_screen_codes() -> TestResult {
     for name in subcommands() {
         assert!(err.contains(&name), "{name} not listed: {err}");
     }
+    Ok(())
+}
+
+#[test]
+fn the_tab_flag_takes_every_tab_name_and_nothing_else() {
+    for t in TABS {
+        let args = Args::try_parse_from(["ergo-aeron", "--tab", t.subcommand]);
+        assert_eq!(
+            args.ok().and_then(|a| a.tab).as_deref(),
+            Some(t.subcommand),
+            "{}",
+            t.subcommand
+        );
+    }
+    assert!(Args::try_parse_from(["ergo-aeron", "--tab", "nowhere"]).is_err());
+    // `--stream` opens on the Messages tab, so the two cannot both be given.
+    assert!(Args::try_parse_from(["ergo-aeron", "--tab", "streams", "--stream", "1"]).is_err());
+}
+
+#[test]
+fn the_monitor_opens_on_the_named_tab_when_it_is_shown() {
+    let mut m = ergo_aeron_tools::Monitor::new(common::BUILT);
+    assert_ne!(m.tab(), ergo_aeron_tools::Tab::Streams);
+    assert!(m.select_named("streams"));
+    assert_eq!(m.tab(), ergo_aeron_tools::Tab::Streams);
+    // A tab no driver or archive shows, and a name no tab has, change nothing.
+    assert!(!m.select_named("recordings"));
+    assert!(!m.select_named("nowhere"));
+    assert_eq!(m.tab(), ergo_aeron_tools::Tab::Streams);
+    let mut m = ergo_aeron_tools::Monitor::new(common::BUILT)
+        .with_archive_tabs(&[ergo_aeron_tools::Tab::Recordings]);
+    assert!(m.select_named("recordings"));
+    assert_eq!(m.tab(), ergo_aeron_tools::Tab::Recordings);
+}
+
+/// What the terminal UI draws in the first `wait` of a run under a terminal
+/// (`script` gives the binary one), with `args` after `--aeron-dir`.
+#[cfg(all(feature = "tui", unix))]
+fn terminal_output(
+    dir: &std::path::Path,
+    args: &[&str],
+    until: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Read as _;
+    let bin = std::env::var_os("ERGO_AERON_BIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ergo-aeron").into());
+    let mut line = vec![bin.to_string_lossy().into_owned(), "--no-history".into()];
+    line.extend(["--aeron-dir".into(), dir.display().to_string()]);
+    line.extend(args.iter().map(|a| (*a).to_owned()));
+    // The pty starts with no size: give it one, then run the binary in it.
+    // macOS drops `DYLD_*` at `script` and `sh`, which the dynamic form of the
+    // binary needs to find libaeron: the shell sets them again.
+    line.splice(
+        0..0,
+        ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]
+            .map(|name| std::env::var(name).unwrap_or_default()),
+    );
+    let sized = [
+        "sh",
+        "-c",
+        "stty rows 50 cols 200; [ -z \"$1\" ] || export DYLD_LIBRARY_PATH=\"$1\"; \
+         [ -z \"$2\" ] || export DYLD_FALLBACK_LIBRARY_PATH=\"$2\"; shift 2; exec \"$@\"",
+        "sh",
+    ];
+    let mut script = std::process::Command::new("script");
+    if cfg!(target_os = "macos") {
+        script.args(["-q", "/dev/null"]).args(sized).args(&line);
+    } else {
+        let mut all: Vec<&str> = sized.to_vec();
+        all.extend(line.iter().map(String::as_str));
+        let quoted: Vec<String> = all
+            .iter()
+            .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+            .collect();
+        script.args(["-qfec", &quoted.join(" "), "/dev/null"]);
+    }
+    let mut child = script
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut out = child.stdout.take().ok_or("no stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0_u8; 4096];
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end && !String::from_utf8_lossy(&seen).contains(until) {
+        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
+            seen.extend(chunk);
+        }
+    }
+    child.kill()?;
+    child.wait()?;
+    Ok(String::from_utf8_lossy(&seen).into_owned())
+}
+
+/// The binary on a real driver, under a terminal: `--tab` decides which
+/// tab's table is drawn first.
+#[cfg(all(feature = "tui", unix))]
+#[test]
+fn the_binary_opens_on_the_tab_it_was_asked_for() -> TestResult {
+    let fx = Fixture::start("tab-binary")?;
+    // A header only the Streams table has, and one only the Counters table has.
+    let streams = terminal_output(&fx.dir, &["--tab", "streams"], "headroom")?;
+    assert!(streams.contains("headroom"), "{streams:?}");
+    let counters = terminal_output(&fx.dir, &[], "label")?;
+    assert!(counters.contains("label"), "{counters:?}");
+    assert!(
+        !counters.contains("headroom"),
+        "the default tab is not Streams: {counters:?}"
+    );
     Ok(())
 }
 

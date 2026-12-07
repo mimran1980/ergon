@@ -18,9 +18,10 @@ use crate::filter::{ListFilter, MARK_LIMIT, char_spans};
 use crate::health::{Built, Health, judge};
 use crate::history::{Entry, Kind};
 use crate::interpret::Interpreter;
-use crate::keys::{Key, KeyMap};
+use crate::keys::{Hint, Key, KeyMap, key_of};
 use crate::links::Target;
 use crate::messages::{Decoded, Messages};
+use crate::safe::Safe;
 use crate::snapshot::{Snapshot, now_ms, read};
 use crate::streams::IPC_PREFIX;
 use crate::tables::{Source, TABS, Tab, Table, columns, row_key, table};
@@ -102,9 +103,9 @@ pub enum Action {
     Related,
     /// Counters tab: jump to the marked link, on the tab and row it names.
     Follow,
-    /// Counters tab: scroll the open detail up a line.
+    /// Counters and Streams tabs: scroll the open detail up a line.
     DetailUp,
-    /// Counters tab: scroll the open detail down a line.
+    /// Counters and Streams tabs: scroll the open detail down a line.
     DetailDown,
     /// Ask for the control session of the archive seen in the counters
     /// (again: ask which channel).
@@ -229,8 +230,13 @@ pub struct Screen {
     pub preview: Option<Preview>,
     /// Messages and Payload tabs: counts per message type (C6).
     pub types: Table,
-    /// Counters tab: lines the open detail is scrolled down.
+    /// Counters and Streams tabs: lines the open detail is scrolled down.
     pub detail_scroll: usize,
+    /// Messages tab: the tapped stream's publisher and subscriber clients.
+    pub clients: Option<String>,
+    /// The keys that do something here, the tab's own first; empty while a
+    /// box with instructions of its own has the keyboard.
+    pub hints: Vec<Hint>,
     /// The tab's status line: on Messages what is tapped and what was lost;
     /// on the archive tabs their source, disk use and any read failure.
     pub messages: String,
@@ -239,7 +245,7 @@ pub struct Screen {
     /// The history picker, while it is open.
     pub picker: Option<Picker>,
     /// How the tool reaches the driver; embedded mode is drawn with a
-    /// standing `LIVE RECEIVER` mark.
+    /// standing `EMBEDDED` mark.
     pub mode: Mode,
     /// The control channel being typed, while the prompt is open.
     pub prompt: Option<String>,
@@ -247,6 +253,138 @@ pub struct Screen {
     pub write: bool,
     /// The writer flow: its menu, preview and confirm box, or result line.
     pub writer: Option<View>,
+    /// What the tool is to the live system now, drawn on the top line as a
+    /// mark in colour and in words.
+    pub posture: Posture,
+    /// Safe mode, when it is on.
+    pub safe: Option<SafeLine>,
+    /// A box over everything that takes every key until it is answered.
+    pub popup: Option<String>,
+}
+
+/// What the screen says about safe mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SafeLine {
+    /// The mark, `[SAFE]` or `[PROD SAFE: why]`.
+    pub mark: String,
+    /// Production marked this run: the mark is drawn red.
+    pub production: bool,
+    /// What is off, why it is on, and how to override it.
+    pub why: String,
+}
+
+/// What the tool is to the live system: the one mark the top line always
+/// shows, so it is never in doubt whether the tool can be felt.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum Posture {
+    /// Reads files only: no Aeron client, no subscription.
+    #[default]
+    Passive,
+    /// An Aeron client is attached to the live driver and archive.
+    Client {
+        /// The control channel it is attached on, as shown (no credentials).
+        to: String,
+        /// How far it has got.
+        state: ClientState,
+    },
+    /// A driver of its own, through which streams are joined as a receiver.
+    Embedded,
+    /// A driver of its own, and an Aeron client through it on an archive
+    /// (`--embedded` with `--control`, or confirmed with `c`).
+    EmbeddedClient {
+        /// The control channel the client is on, as shown (no credentials).
+        to: String,
+        /// How far it has got.
+        state: ClientState,
+    },
+}
+
+/// What answering the box that has the keys does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupKind {
+    /// A refusal or a note: any answer closes it.
+    Says,
+    /// The tap warning: `Enter` reads, `Esc` cancels.
+    Tap,
+    /// The detach box: `Enter` detaches the client, `Esc` keeps it.
+    Detach,
+}
+
+/// How far an Aeron client of the tool's has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum ClientState {
+    /// Its control session is being made.
+    Connecting,
+    /// Its control session is up and the archive has answered.
+    Connected,
+    /// Its control session failed and is made again every interval: each
+    /// try makes a client on the live driver.
+    Failing,
+    /// It was detached and its readers have not all ended: the mark stays
+    /// until they have, because a reader still connecting makes its client
+    /// before it sees the stop.
+    Closing,
+}
+
+impl Posture {
+    /// The mark, in words: it reads without colour.
+    #[must_use]
+    pub fn mark(&self) -> String {
+        match self {
+            Self::Passive => "PASSIVE: files only, no Aeron client".into(),
+            Self::Client { to, state } => client_words(to, *state),
+            Self::Embedded => EMBEDDED_WORDS.into(),
+            Self::EmbeddedClient { to, state } => {
+                format!("{EMBEDDED_WORDS} + {}", client_words(to, *state))
+            }
+        }
+    }
+
+    /// The mark in as few words as hold the mode, for a terminal too narrow
+    /// for [`Self::mark`] beside the rest of the top line.
+    #[must_use]
+    pub fn short(&self) -> String {
+        match self {
+            Self::Passive => "PASSIVE".into(),
+            Self::Client { to, state } => short_client(to, *state),
+            Self::Embedded => "EMBEDDED".into(),
+            Self::EmbeddedClient { to, state } => {
+                format!("EMBEDDED + {}", short_client(to, *state))
+            }
+        }
+    }
+}
+
+/// The EMBEDDED mark in words.
+const EMBEDDED_WORDS: &str = "EMBEDDED: own driver, can slow a publisher";
+
+/// The CLIENT mark in words, by how far the client has got.
+fn client_words(to: &str, state: ClientState) -> String {
+    match state {
+        ClientState::Connected => format!("CLIENT: connected to {to} as an Aeron client"),
+        ClientState::Connecting => format!("CLIENT: connecting to {to} as an Aeron client"),
+        ClientState::Failing => {
+            format!("CLIENT: cannot connect to {to}, trying again as an Aeron client")
+        }
+        ClientState::Closing => format!("CLIENT: detaching from {to}, closing its sessions"),
+    }
+}
+
+/// The short CLIENT mark.
+fn short_client(to: &str, state: ClientState) -> String {
+    // A long channel would push the driver's pid and heartbeat off the line.
+    let brief: String = if to.chars().count() > 24 {
+        to.chars().take(22).chain("..".chars()).collect()
+    } else {
+        to.to_owned()
+    };
+    let to = brief.as_str();
+    match state {
+        ClientState::Connected => format!("CLIENT {to}"),
+        ClientState::Connecting => format!("CLIENT connecting {to}"),
+        ClientState::Failing => format!("CLIENT retrying {to}"),
+        ClientState::Closing => "CLIENT detaching".into(),
+    }
 }
 
 /// How the tool reaches a driver (spec 8.7).
@@ -271,10 +409,63 @@ impl Mode {
     }
 }
 
-/// The history picker (spec 8.8): entries this run can open, filtered.
+/// What the open picker picks from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum PickKind {
+    /// What was used before (spec 8.8).
+    #[default]
+    History,
+    /// The driver's streams, to tap one.
+    Streams,
+}
+
+/// What identifies a picker row across reads: a stream's ids, or the whole
+/// history row.
+fn pick_key(kind: PickKind, row: &[String]) -> Vec<String> {
+    match kind {
+        // Two channels may share the ids, so the channel (last) is in the key.
+        PickKind::Streams => row.iter().take(2).chain(row.last()).cloned().collect(),
+        PickKind::History => row.to_vec(),
+    }
+}
+
+/// The key of row `selected` of `table`, empty when it has none.
+fn anchor_of(kind: PickKind, table: &Table, selected: usize) -> Vec<String> {
+    table
+        .rows
+        .get(selected)
+        .map(|row| pick_key(kind, row))
+        .unwrap_or_default()
+}
+
+/// The selected row of `table`: the row with `anchor`'s key if this read
+/// still has it, else the row `selected` was, kept on the table.
+fn picked_index(kind: PickKind, table: &Table, selected: usize, anchor: &[String]) -> usize {
+    let last = table.rows.len().saturating_sub(1);
+    if anchor.is_empty() {
+        return selected.min(last);
+    }
+    table
+        .rows
+        .iter()
+        .position(|row| pick_key(kind, row) == anchor)
+        .unwrap_or_else(|| selected.min(last))
+}
+
+/// A picker row, as what Enter on it takes.
+enum Picked {
+    Entry(Entry),
+    Stream(i32, i32),
+}
+
+/// The open picker: the history entries this run can open, or the driver's
+/// streams, filtered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Picker {
-    /// Kind, value, stream and schemas per entry, newest first, filtered.
+    /// What is picked from.
+    pub kind: PickKind,
+    /// History: kind, value, stream and schemas per entry, newest first.
+    /// Streams: stream, session, channel, publisher and subscribers.
     pub table: Table,
     /// Per row, per cell: char indices the filter matched.
     pub hits: Vec<Vec<Vec<usize>>>,
@@ -296,6 +487,11 @@ pub struct Monitor {
     history: HashMap<i32, VecDeque<i64>>,
     tab: usize,
     views: [TabView; TABS.len()],
+    /// The key of the row each tab not shown had selected when it was left, to
+    /// find it again when it is shown: only the shown tab is built on a read.
+    parked: [Option<String>; TABS.len()],
+    /// Tables built so far ([`Monitor::tables_built`]).
+    built_tables: std::cell::Cell<u64>,
     help: bool,
     editing: bool,
     keys: KeyMap,
@@ -306,19 +502,23 @@ pub struct Monitor {
     /// The rules that say what the values mean (the `Interpret` action turns
     /// them on and off).
     interpreter: Option<Arc<Interpreter>>,
-    frozen_messages: Option<VecDeque<Decoded>>,
+    frozen_messages: Option<VecDeque<Arc<Decoded>>>,
     /// The Payload tab's replayed messages, and the paused copy of them.
     payload: Messages,
-    frozen_payload: Option<VecDeque<Decoded>>,
+    frozen_payload: Option<VecDeque<Arc<Decoded>>>,
     replay_request: Option<i64>,
     tap_request: Option<(i32, i32)>,
-    /// Streams detail: the open stream (stream, session) and its log's
-    /// metadata ([`crate::log::stream_fields`]).
-    stream_log: Option<StreamLog>,
+    /// Streams detail: the open stream (stream, session) and what it shows
+    /// (clients, last message, log fields: [`crate::clients::log_rows`]).
+    stream_detail: Option<StreamDetail>,
+    /// The Messages tab's tapped stream and session id.
+    tapped_stream: Option<(i32, i32)>,
     /// History entries the picker offers ([`Self::with_history`]).
     remembered: Vec<Entry>,
-    /// The picker's filter and selection, while it is open.
-    picking: Option<(ListFilter, usize)>,
+    /// The picker's filter, selection and the key of the selected row (so a
+    /// read that adds or drops a row does not move the selection to another
+    /// one), while it is open.
+    picking: Option<(PickKind, ListFilter, usize, Vec<String>)>,
     /// Lines of help scrolled off the top, and the most that can be (the
     /// front end says: [`Self::set_help_max`]).
     help_scroll: usize,
@@ -347,6 +547,22 @@ pub struct Monitor {
     mouse: bool,
     /// Text to copy to the clipboard, until the front end takes it.
     copy_request: Option<String>,
+    /// Safe mode, as engaged for this run.
+    safe: Option<Safe>,
+    /// The box that has the keys, and what answering it does.
+    popup: Option<(String, PopupKind)>,
+    /// The answer to the last tap warning, until the front end takes it.
+    tap_answer: Option<bool>,
+    /// The client was detached: the front end closes its sessions, once.
+    disconnect_request: bool,
+    /// The client was detached, by the user, and not attached again.
+    detached: bool,
+    /// The control session the run started with (`--control`): the channel
+    /// the mark and the detach box name, and the first one asked for again.
+    given: Option<Control>,
+    /// A detached client's channel, as shown, until the front end says its
+    /// readers have all ended: the mark says CLIENT until then.
+    closing: Option<String>,
 }
 
 /// An archive found in the counters, and what the user asked of it.
@@ -356,8 +572,9 @@ struct Detected {
     asked: Option<Control>,
 }
 
-/// The open Streams detail's (stream, session) and its log's fields.
-type StreamLog = ((i32, i32), Vec<(String, String)>);
+/// The open Streams detail's stream (stream, session, channel) and what was
+/// read about it: its clients, last message and log fields.
+type StreamDetail = ((i32, i32, String), Vec<(String, String)>);
 
 impl Monitor {
     /// An empty monitor judging versions against `built`.
@@ -374,7 +591,8 @@ impl Monitor {
             frozen_payload: None,
             replay_request: None,
             tap_request: None,
-            stream_log: None,
+            stream_detail: None,
+            tapped_stream: None,
             remembered: Vec::new(),
             picking: None,
             picked: None,
@@ -389,6 +607,8 @@ impl Monitor {
             history: HashMap::new(),
             tab: 0,
             views: Default::default(),
+            parked: Default::default(),
+            built_tables: std::cell::Cell::new(0),
             help: false,
             editing: false,
             keys: KeyMap::default(),
@@ -409,6 +629,13 @@ impl Monitor {
             help_scroll: 0,
             help_max: 0,
             copy_request: None,
+            safe: None,
+            popup: None,
+            tap_answer: None,
+            disconnect_request: false,
+            detached: false,
+            given: None,
+            closing: None,
         };
         monitor.read_with(Some(Arc::new(Interpreter::standard())));
         monitor
@@ -476,21 +703,186 @@ impl Monitor {
     }
 
     /// The [`Action::Connect`] key: nothing unless the counters show an
-    /// archive; the first time ask for the local control channel, after that
-    /// (or when IPC cannot reach it) ask which channel.
+    /// archive. Connecting attaches a client, so it only opens the prompt:
+    /// the local control channel at first (empty when IPC cannot reach it),
+    /// after that the one asked before; `Enter` connects.
     fn connect_key(&mut self) {
-        if self.detected.is_none() || self.seen().is_none() {
+        if self.safe.is_some() {
+            self.refuse("c / F12 (a client on the live driver and archive)");
             return;
         }
-        self.tab = Self::index(Tab::Recordings);
-        self.help = false;
-        let asked = self.asked().map(|c| c.channel.clone());
-        if asked.is_none() && !self.mode.receiver() {
-            self.ask(self.connect.channel.clone());
-        } else {
-            self.prompt = Some(asked.unwrap_or_else(|| "aeron:".into()));
-            self.editing = true;
+        if self.closing.is_some() {
+            self.jump_note =
+                Some("the client is still closing: the top line says PASSIVE when it has".into());
+            return;
         }
+        // The same key detaches a client that is up, connecting or (when it
+        // is the run's own `--control` one) failing; a failing one that was
+        // asked for here asks for another channel instead.
+        if self.detach_offered() {
+            self.ask_detach();
+            return;
+        }
+        if !self.attach_offered() {
+            return;
+        }
+        self.show_tab(Self::index(Tab::Recordings));
+        self.help = false;
+        // The channel the run was given, once detached; else the local one
+        // (empty when IPC cannot reach it).
+        let first = self.given.as_ref().map_or_else(
+            || {
+                if self.mode.receiver() {
+                    "aeron:"
+                } else {
+                    &self.connect.channel
+                }
+            },
+            |g| &g.channel,
+        );
+        let channel = self.asked().map_or(first, |c| &c.channel).to_owned();
+        self.prompt = Some(channel);
+        self.editing = true;
+    }
+
+    /// Whether a client of this tool's is attached to the live archive, and
+    /// to the driver it goes through: a control session was given
+    /// (`--control`) or confirmed.
+    fn live_client(&self) -> bool {
+        cfg!(feature = "archive")
+            && !self.detached
+            && (self.asked().is_some()
+                || (self.detected.is_none() && self.archive_tabs.contains(&Tab::Recordings)))
+    }
+
+    /// How far the live client has got: its control session is being made,
+    /// is up, or failed and is made again.
+    fn client_state(&self) -> ClientState {
+        match self.archive.get(&Tab::Recordings) {
+            None => ClientState::Connecting,
+            Some((_, s)) if crate::archive::status_archive_id(s).is_some() => {
+                ClientState::Connected
+            }
+            Some(_) => ClientState::Failing,
+        }
+    }
+
+    /// Whether `c` detaches: a client is attached and is connecting or up,
+    /// or failing with no archive in the counters to ask another channel of
+    /// (a `--control` run's own session, which would otherwise keep making
+    /// clients on the live driver with no way out but to quit). A failing
+    /// session on an archive seen in the counters asks for another channel
+    /// instead, and an empty one detaches.
+    fn detach_offered(&self) -> bool {
+        self.live_client()
+            && (self.client_state() != ClientState::Failing
+                || self.detected.is_none()
+                || self.seen().is_none())
+    }
+
+    /// Whether `c` asks for a channel to attach on: the counters show an
+    /// archive, or the client was detached (a `--control` run asks again, on
+    /// the channel it was given).
+    fn attach_offered(&self) -> bool {
+        self.safe.is_none() && (self.detached || (self.detected.is_some() && self.seen().is_some()))
+    }
+
+    /// What `c` does now, for its footer hint (`attach` names the prompt's
+    /// use); `None` when it does nothing: in safe mode, or while a detached
+    /// client is still closing.
+    fn connect_does(&self, attach: &'static str) -> Option<&'static str> {
+        if self.safe.is_some() || self.closing.is_some() {
+            None
+        } else if self.detach_offered() {
+            Some("detach")
+        } else {
+            self.attach_offered().then_some(attach)
+        }
+    }
+
+    /// The control session the live client is on: the one asked for, else
+    /// the run's `--control`, else the default.
+    fn client_control(&self) -> &Control {
+        self.asked()
+            .or(self.given.as_ref())
+            .unwrap_or(&self.connect)
+    }
+
+    /// What the tool is to the live system now.
+    fn posture(&self) -> Posture {
+        let client = if self.live_client() {
+            Some((self.client_control().shown().0, self.client_state()))
+        } else {
+            self.closing.clone().map(|to| (to, ClientState::Closing))
+        };
+        match (self.mode.receiver(), client) {
+            (false, None) => Posture::Passive,
+            (false, Some((to, state))) => Posture::Client { to, state },
+            (true, None) => Posture::Embedded,
+            (true, Some((to, state))) => Posture::EmbeddedClient { to, state },
+        }
+    }
+
+    /// Ask whether to detach the client: a box that says what it does.
+    fn ask_detach(&mut self) {
+        let to = self.client_control().shown().0;
+        self.popup = Some((
+            format!(
+                "Detach the Aeron client?\n\nIts control session is on {to}. Detaching closes its sessions and any replay through it, and goes back to {}: no Aeron client. The top line says the client is closing until its readers have ended. The Recordings tab keeps the driver's counters.\n\nEnter: detach    Esc: keep it",
+                if self.mode.receiver() {
+                    "EMBEDDED, with no client"
+                } else {
+                    "PASSIVE"
+                }
+            ),
+            PopupKind::Detach,
+        ));
+    }
+
+    /// Go back to passive: forget the control session, and tell the front end
+    /// to close the readers once. The mark stays CLIENT until the front end
+    /// says they have ended ([`Self::client_closed`]).
+    fn detach(&mut self) {
+        self.closing = Some(self.client_control().shown().0);
+        self.detached = true;
+        if let Some(d) = &mut self.detected {
+            d.asked = None;
+        }
+        self.archive.remove(&Tab::Recordings);
+        if self.detected.is_none() {
+            self.archive.insert(
+                Tab::Recordings,
+                (
+                    Table::default(),
+                    "detached: no Aeron client; c (F12) attaches again".into(),
+                ),
+            );
+        }
+        self.disconnect_request = true;
+    }
+
+    /// Whether the client was detached, once: the front end closes the
+    /// control session and any replay through it, without waiting for the
+    /// readers, and calls [`Self::client_closed`] when they have all ended.
+    pub const fn take_disconnect_request(&mut self) -> bool {
+        let asked = self.disconnect_request;
+        self.disconnect_request = false;
+        asked
+    }
+
+    /// Every reader of a detached client has ended: the mark goes to PASSIVE
+    /// (or EMBEDDED), and `c` can attach again.
+    pub fn client_closed(&mut self) {
+        self.closing = None;
+    }
+
+    /// The control session the run was started with (`--control`): the mark
+    /// and the detach box name its channel, and after a detach `c` asks for
+    /// that channel again.
+    #[must_use]
+    pub fn with_control(mut self, control: Control) -> Self {
+        self.given = Some(control);
+        self
     }
 
     /// The detected archive's control session the user asked for.
@@ -516,6 +908,7 @@ impl Monitor {
             return;
         }
         self.archive.remove(&Tab::Recordings);
+        self.detached = false;
         self.show_payload();
         self.connect_request = Some(control.clone());
         self.detected = Some(Detected {
@@ -538,7 +931,13 @@ impl Monitor {
                 let channel = self.prompt.take().unwrap_or_default();
                 self.editing = false;
                 if action == Action::InputDone {
-                    self.ask(channel);
+                    // An empty channel, with a session that failed and is
+                    // retried, detaches it.
+                    if channel.trim().is_empty() && self.live_client() {
+                        self.detach();
+                    } else {
+                        self.ask(channel);
+                    }
                 }
             }
             _ => {}
@@ -549,7 +948,9 @@ impl Monitor {
     fn counters_status(&self) -> String {
         let ids = self.seen();
         if let Some((_, failed)) = self.archive.get(&Tab::Recordings) {
-            return format!("{failed}  (c: another channel; the rows are the driver's counters)");
+            return format!(
+                "{failed}  (c: another channel, or Enter on an empty one detaches; the rows are the driver's counters)"
+            );
         }
         if let Some(c) = self.asked() {
             let (shown, _) = c.shown();
@@ -561,7 +962,9 @@ impl Monitor {
         let Some(ids) = ids else {
             return "no archive counters on the driver now".into();
         };
-        let how = if self.mode.receiver() {
+        let how = if self.safe.is_some() {
+            "safe mode: no client is attached".into()
+        } else if self.mode.receiver() {
             "c asks for a control channel".into()
         } else {
             format!(
@@ -633,6 +1036,20 @@ impl Monitor {
             .collect()
     }
 
+    /// Select the shown tab whose subcommand is `name` (`--tab`). `false`,
+    /// and no change, when no tab has that name or an archive tab is not
+    /// shown.
+    pub fn select_named(&mut self, name: &str) -> bool {
+        let Some(at) = TABS.iter().position(|t| t.subcommand == name) else {
+            return false;
+        };
+        let shown = self.is_shown(at);
+        if shown {
+            self.show_tab(at);
+        }
+        shown
+    }
+
     fn is_shown(&self, i: usize) -> bool {
         TABS.get(i)
             .is_some_and(|t| !t.tab.is_archive() || self.archive_tabs.contains(&t.tab))
@@ -674,6 +1091,15 @@ impl Monitor {
         self.clamp();
     }
 
+    /// Name the Messages and Payload tabs' Aeron messages with the built-in
+    /// schemas ([`crate::builtin::catalogue`]).
+    #[must_use]
+    pub fn with_builtin_schemas(mut self, builtin: Arc<Catalogue>) -> Self {
+        self.payload.set_builtin(Some(Arc::clone(&builtin)));
+        self.messages.set_builtin(Some(builtin));
+        self
+    }
+
     /// Decode new messages with `catalogue` (schemas loaded while running).
     pub fn set_schemas(&mut self, catalogue: Arc<Catalogue>) {
         self.payload.set_catalogue(Arc::clone(&catalogue));
@@ -704,12 +1130,28 @@ impl Monitor {
         &self.messages
     }
 
+    /// What both message lists cost in memory, the copies a pause holds
+    /// included (a message in a list and its copy counts once). It stays
+    /// inside [`crate::budget::LISTS_WORST`].
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.messages.held_with(self.frozen_messages.as_ref())
+            + self.payload.held_with(self.frozen_payload.as_ref())
+    }
+
     /// A tap opened on `label`: the Messages tab starts again.
     pub fn tapped(&mut self, label: String) {
         self.messages.open(label);
         self.frozen_messages = None;
+        self.tapped_stream = None;
         let i = Self::index(Tab::Messages);
         self.views[i] = TabView::default();
+    }
+
+    /// The stream the open tap reads: the Messages tab names its publisher
+    /// and subscriber clients. Call after [`Self::tapped`], which forgets it.
+    pub const fn tapped_stream(&mut self, stream_id: i32, session_id: i32) {
+        self.tapped_stream = Some((stream_id, session_id));
     }
 
     /// The tap stopped (the stream closed, or could not be opened).
@@ -801,6 +1243,34 @@ impl Monitor {
         TABS.iter().position(|t| t.tab == tab).unwrap_or(0)
     }
 
+    /// Put tab `i`'s selection on the row `key` names, if it still has one.
+    fn refind(&mut self, i: usize, key: &str) {
+        let tab = TABS[i].tab;
+        if let Some(at) = self
+            .filtered_tab(i)
+            .rows
+            .iter()
+            .position(|r| row_key(tab, r) == key)
+        {
+            self.views[i].selected = at;
+        }
+    }
+
+    /// Show tab `n`: the one left keeps the key of its selected row, and the
+    /// one shown finds the row its key names.
+    fn show_tab(&mut self, n: usize) {
+        let (old, new) = (self.tab % TABS.len(), n % TABS.len());
+        if old == new {
+            self.tab = n;
+        } else {
+            self.parked[old] = self.selected_key(old);
+            self.tab = n;
+            if let Some(key) = self.parked[new].take() {
+                self.refind(new, &key);
+            }
+        }
+    }
+
     /// Take a new read. Each tab's selection stays on the same item (counter,
     /// stream, error, loss row or field) when rows move or are inserted.
     pub fn update(&mut self, s: Snapshot) {
@@ -822,53 +1292,95 @@ impl Monitor {
             self.archive_tabs.push(Tab::Recordings);
             self.detected = Some(Detected::default());
         }
-        let keys: Vec<Option<String>> = (0..TABS.len()).map(|i| self.selected_key(i)).collect();
+        // Only the shown tab is built: the others keep the key they were left
+        // with ([`Self::show_tab`]) and find it when they are shown.
+        let shown = self.tab % TABS.len();
+        let key = self.selected_key(shown);
         self.failure = None;
         self.previous = self.now.replace(s);
-        for (i, key) in keys.into_iter().enumerate() {
-            let Some(key) = key else { continue };
-            let tab = TABS[i].tab;
-            if let Some(at) = self
-                .filtered_tab(i)
-                .rows
-                .iter()
-                .position(|r| row_key(tab, r) == key)
-            {
-                self.views[i].selected = at;
-            }
+        if let Some(key) = key {
+            self.refind(shown, &key);
         }
         self.clamp();
         if self.frozen.is_none() {
-            self.stream_log = None;
+            self.stream_detail = None;
         }
-        self.refresh_stream_log();
+        self.refresh_stream_detail();
     }
 
-    /// The open Streams detail's stream as (stream, session), if any.
-    fn open_stream(&self) -> Option<(i32, i32)> {
+    /// The open Streams detail's stream as (stream, session, channel), if
+    /// any.
+    fn open_stream(&self) -> Option<(i32, i32, String)> {
         let i = Self::index(Tab::Streams);
         if self.tab() != Tab::Streams || !self.views[i].open {
             return None;
         }
         let rows = self.filtered_tab(i).rows;
         let row = rows.get(self.views[i].selected)?;
-        Some((row.first()?.parse().ok()?, row.get(1)?.parse().ok()?))
+        Some((
+            row.first()?.parse().ok()?,
+            row.get(1)?.parse().ok()?,
+            row.last()?.clone(),
+        ))
     }
 
-    /// Read the open Streams detail's log metadata when its stream changed
-    /// (or after a new read cleared it): a few hundred bytes of one file.
-    fn refresh_stream_log(&mut self) {
+    /// Read the open Streams detail's clients, last message and log metadata
+    /// when its stream changed (or after a new read cleared them): a few
+    /// hundred bytes of one log file, and at most 1 MiB looking back for the
+    /// last message (in production safe mode only the log's header, no
+    /// message).
+    fn refresh_stream_detail(&mut self) {
         let Some(key) = self.open_stream() else {
-            self.stream_log = None;
+            self.stream_detail = None;
             return;
         };
-        if self.stream_log.as_ref().is_some_and(|(k, _)| *k == key) {
+        if self.stream_detail.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        let fields = self.shown().map_or_else(Vec::new, |(now, _)| {
-            crate::log::stream_fields(now, key.0, key.1)
+        let pairs = self
+            .shown()
+            .map_or_else(Vec::new, |(now, _)| self.read_stream(now, &key));
+        self.stream_detail = Some((key, pairs));
+    }
+
+    /// What the Streams detail says about a stream before its row's columns.
+    ///
+    /// The clients come from the counters of this read; the log is opened
+    /// and read afresh each time (and closed after each read), because its
+    /// tails and end-of-stream position change while the head position
+    /// stands still.
+    fn read_stream(
+        &self,
+        now: &Snapshot,
+        (stream_id, session_id, channel): &(i32, i32, String),
+    ) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        let found = crate::streams::streams(now).into_iter().find(|st| {
+            // The row's channel cell is cleaned; so is the one compared.
+            st.stream_id == *stream_id
+                && st.session_id == *session_id
+                && crate::tables::clean(&st.channel) == *channel
         });
-        self.stream_log = Some((key, fields));
+        let Some(st) = found else {
+            return pairs;
+        };
+        let who = crate::clients::Names::new(now);
+        pairs.extend(crate::clients::channel_rows(&who, &st));
+        pairs.extend(crate::clients::client_rows(&who, &st));
+        pairs.extend(crate::clients::log_rows(
+            now,
+            &st,
+            self.messages.schemas(),
+            self.messages.interpreter(),
+            !self.production(),
+        ));
+        pairs
+    }
+
+    /// Whether this is a production safe-mode run, where nothing reads
+    /// message content unasked.
+    fn production(&self) -> bool {
+        self.safe.as_ref().and_then(Safe::production).is_some()
     }
 
     /// Read the driver in `dir` now and take the read, or record why it
@@ -907,6 +1419,22 @@ impl Monitor {
     /// Feed a key: text while the filter box or the history picker is open
     /// (the picker also takes the arrow keys), else the key table.
     pub fn key(&mut self, key: Key) {
+        if let Some((_, kind)) = self.popup {
+            let answer = match key {
+                Key::Enter => Some(true),
+                Key::Esc | Key::Char('q') => Some(false),
+                _ => None,
+            };
+            if let Some(yes) = answer {
+                self.popup = None;
+                match kind {
+                    PopupKind::Detach if yes => self.detach(),
+                    PopupKind::Tap => self.tap_answer = Some(yes),
+                    PopupKind::Detach | PopupKind::Says => {}
+                }
+            }
+            return;
+        }
         if self.editing || self.writer.typing() {
             match key {
                 Key::Char(c) => self.apply(Action::Input(c)),
@@ -982,17 +1510,34 @@ impl Monitor {
             .collect()
     }
 
-    /// The offered entries that match the picker's filter, with their rows
-    /// and match positions.
-    fn picker_rows(&self, filter: &ListFilter) -> (Vec<&Entry>, Table, Vec<Vec<Vec<usize>>>) {
-        let offered = self.offered();
-        let mut table = crate::history::table(offered.iter().copied());
+    /// The picker's rows that match its filter, with what Enter on each
+    /// takes and the match positions. Streams are those of the shown read.
+    fn picker_rows(
+        &self,
+        kind: PickKind,
+        filter: &ListFilter,
+    ) -> (Vec<Picked>, Table, Vec<Vec<Vec<usize>>>) {
+        let (offered, mut table): (Vec<Picked>, Table) = match kind {
+            PickKind::History => {
+                let entries = self.offered();
+                let table = crate::history::table(entries.iter().copied());
+                let picks = entries.into_iter().cloned().map(Picked::Entry);
+                (picks.collect(), table)
+            }
+            PickKind::Streams => {
+                let (table, ids) = self.shown().map_or_else(Default::default, |(now, _)| {
+                    crate::clients::picker_table(now)
+                });
+                let picks = ids.into_iter().map(|(a, b)| Picked::Stream(a, b));
+                (picks.collect(), table)
+            }
+        };
         let mut kept = Vec::new();
         let mut rows = Vec::new();
         let mut all_hits = Vec::new();
-        for (entry, row) in offered.into_iter().zip(table.rows.drain(..)) {
+        for (pick, row) in offered.into_iter().zip(table.rows.drain(..)) {
             if let Some(h) = hits(filter, &row) {
-                kept.push(entry);
+                kept.push(pick);
                 rows.push(row);
                 all_hits.push(h);
             }
@@ -1001,50 +1546,65 @@ impl Monitor {
         (kept, table, all_hits)
     }
 
-    /// Open the history picker; typing goes to its filter.
-    fn open_picker(&mut self) {
-        self.picking = Some((ListFilter::default(), 0));
+    /// Open a picker; typing goes to its filter.
+    fn open_picker(&mut self, kind: PickKind) {
+        let filter = ListFilter::default();
+        let (_, table, _) = self.picker_rows(kind, &filter);
+        let anchor = anchor_of(kind, &table, 0);
+        self.picking = Some((kind, filter, 0, anchor));
         self.editing = true;
         self.help = false;
     }
 
-    /// An action while the history picker is open: movement, the filter,
-    /// pick (Enter) or close (Esc); every other action is ignored.
+    /// An action while a picker is open: movement, the filter, pick (Enter)
+    /// or close (Esc); every other action is ignored.
     fn picker_action(&mut self, action: Action) {
-        let Some((filter, selected)) = self.picking.clone() else {
+        let Some((kind, mut filter, selected, anchor)) = self.picking.clone() else {
             return;
         };
-        let (entries, _, _) = self.picker_rows(&filter);
-        let last = entries.len().saturating_sub(1);
-        let chosen = entries.get(selected).map(|e| (*e).clone());
-        let mut next = (filter, selected);
+        let (mut picks, table, _) = self.picker_rows(kind, &filter);
+        let last = picks.len().saturating_sub(1);
+        let mut selected = picked_index(kind, &table, selected, &anchor);
         match action {
-            Action::Up => next.1 = selected.saturating_sub(1),
-            Action::Down => next.1 = (selected + 1).min(last),
-            Action::Input(c) => next = (ListFilter::new(&format!("{}{c}", next.0.query())), 0),
+            Action::Up => selected = selected.saturating_sub(1),
+            Action::Down => selected = (selected + 1).min(last),
+            Action::Input(c) => {
+                filter = ListFilter::new(&format!("{}{c}", filter.query()));
+                selected = 0;
+            }
             Action::InputBack => {
-                let mut text = next.0.query().to_owned();
+                let mut text = filter.query().to_owned();
                 text.pop();
-                next = (ListFilter::new(&text), 0);
+                filter = ListFilter::new(&text);
+                selected = 0;
             }
-            Action::InputDone => {
-                self.picked = chosen;
+            Action::InputDone | Action::Back | Action::Close => {
                 self.picking = None;
                 self.editing = false;
-                return;
-            }
-            Action::Back | Action::Close => {
-                self.picking = None;
-                self.editing = false;
+                if action == Action::InputDone && !picks.is_empty() {
+                    match picks.swap_remove(selected.min(last)) {
+                        Picked::Entry(entry) => self.picked = Some(entry),
+                        Picked::Stream(stream, session) => {
+                            self.tap_request = Some((stream, session));
+                        }
+                    }
+                }
                 return;
             }
             _ => return,
         }
-        self.picking = Some(next);
+        // The row now selected, found by its key on the next read.
+        let (_, now, _) = self.picker_rows(kind, &filter);
+        let anchor = anchor_of(kind, &now, selected);
+        self.picking = Some((kind, filter, selected, anchor));
     }
 
     /// Apply one action.
     pub fn apply(&mut self, action: Action) {
+        // A box has every key, and the mouse does nothing under it.
+        if self.popup.is_some() {
+            return;
+        }
         self.jump_note = None;
         // The writer's menu and confirm box take every action: nothing under
         // them moves, and no key means anything else.
@@ -1081,9 +1641,9 @@ impl Monitor {
             Action::PageDown => self.move_by(isize::try_from(half).unwrap_or(1)),
             Action::Top => self.view().selected = 0,
             Action::Bottom => self.view().selected = len.saturating_sub(1),
-            Action::NextTab => self.tab = self.step_tab(false),
-            Action::PrevTab => self.tab = self.step_tab(true),
-            Action::SelectTab(n) if self.is_shown(n) => self.tab = n,
+            Action::NextTab => self.show_tab(self.step_tab(false)),
+            Action::PrevTab => self.show_tab(self.step_tab(true)),
+            Action::SelectTab(n) if self.is_shown(n) => self.show_tab(n),
             Action::Open if len > 0 => self.open_detail(),
             Action::SelectTab(_) | Action::Open => {}
             Action::Back => self.back(true),
@@ -1130,7 +1690,7 @@ impl Monitor {
                 self.help = !self.help;
                 self.help_scroll = 0;
             }
-            Action::History => self.open_picker(),
+            Action::History => self.open_picker(PickKind::History),
             Action::Writes => {
                 self.help = false;
                 self.jump_note = self.writer.open(self.tab()).err();
@@ -1141,7 +1701,7 @@ impl Monitor {
             Action::Connect => self.connect_key(),
         }
         self.clamp();
-        self.refresh_stream_log();
+        self.refresh_stream_detail();
     }
 
     /// Open the selected row's detail, from its top.
@@ -1180,6 +1740,11 @@ impl Monitor {
         for (tab, key) in keys {
             self.refind_message(tab, key.as_deref());
         }
+        // The open stream's detail was read from the paused read.
+        if !pausing {
+            self.stream_detail = None;
+            self.refresh_stream_detail();
+        }
     }
 
     /// Recordings tab: replay the selected recording (the Payload tab).
@@ -1196,15 +1761,18 @@ impl Monitor {
             .map(|id| id.parse())
         {
             self.replay_request = Some(id);
-            self.tab = Self::index(Tab::Payload);
+            self.show_tab(Self::index(Tab::Payload));
         }
     }
 
     /// Streams tab: show the selected stream's messages (the Messages tab).
-    /// Recordings tab: replay the selected recording.
+    /// Recordings tab: replay the selected recording. Messages tab, with no
+    /// preview open: pick a stream.
     fn watch(&mut self) {
         if self.tab() == Tab::Recordings {
             self.watch_recording();
+        } else if self.tab() == Tab::Messages && !self.previewing() {
+            self.open_picker(PickKind::Streams);
         } else if self.tab() == Tab::Streams
             && let Some(row) = self
                 .visible()
@@ -1216,14 +1784,15 @@ impl Monitor {
             )
         {
             self.tap_request = Some((stream, session));
-            self.tab = Self::index(Tab::Messages);
+            self.show_tab(Self::index(Tab::Messages));
         }
     }
 
-    /// The Counters detail's keys: mark the next link, follow it, scroll.
-    /// They do nothing on any other tab.
+    /// The detail's keys: on Counters mark the next link, follow it and
+    /// scroll; on Streams scroll. They do nothing on any other tab.
     fn counter_detail(&mut self, action: Action) {
-        if self.tab() != Tab::Counters {
+        let scrolls = matches!(action, Action::DetailUp | Action::DetailDown);
+        if self.tab() != Tab::Counters && !(scrolls && self.tab() == Tab::Streams) {
             return;
         }
         match action {
@@ -1237,11 +1806,7 @@ impl Monitor {
                 v.scroll = v.scroll.saturating_sub(1);
             }
             Action::DetailDown => {
-                // A row wraps to a few lines at most; no scrolling past them.
-                let most = self
-                    .screen()
-                    .detail
-                    .map_or(0, |d| d.len().saturating_mul(4));
+                let most = scroll_limit(self.screen().detail.as_deref());
                 let v = self.view();
                 v.scroll = v.scroll.saturating_add(1).min(most);
             }
@@ -1349,6 +1914,49 @@ impl Monitor {
     pub fn set_help_max(&mut self, lines: usize) {
         self.help_max = lines;
         self.help_scroll = self.help_scroll.min(lines);
+    }
+
+    /// Run in safe mode ([`crate::safe`]): the top line says so, the help
+    /// says why and how to override it, `c` and `F12` are refused, and in
+    /// production a tap asks first ([`Self::warn_before_tap`]).
+    #[must_use]
+    pub fn with_safe(mut self, safe: Option<Safe>) -> Self {
+        self.safe = safe;
+        self
+    }
+
+    /// In production safe mode, ask before reading `what`: a box that says
+    /// what will be read and what it costs, answered with `Enter` (go on)
+    /// or `Esc` (cancel). True when it asks; the front end then reads
+    /// nothing until [`Self::take_tap_answer`] says yes. Every tap asks
+    /// again, and nothing is remembered.
+    pub fn warn_before_tap(&mut self, what: &str) -> bool {
+        if !self.production() {
+            return false;
+        }
+        self.popup = Some((
+            format!(
+                "Production: about to read {what}.\n\nPassive: no Aeron client and no subscription, so the driver and its publishers cannot tell. It does read the live log files, uses memory here, and shows production data.\n\nEnter: read it    Esc: cancel"
+            ),
+            PopupKind::Tap,
+        ));
+        self.tap_answer = None;
+        true
+    }
+
+    /// The answer to the tap warning, once: `true` to read, `false` to cancel.
+    pub const fn take_tap_answer(&mut self) -> Option<bool> {
+        self.tap_answer.take()
+    }
+
+    /// Say, in a box, that safe mode has `what` off.
+    fn refuse(&mut self, what: &str) {
+        if let Some(safe) = &self.safe {
+            self.popup = Some((
+                format!("{}\n\nEnter or Esc closes this.", safe.refusal(what)),
+                PopupKind::Says,
+            ));
+        }
     }
 
     /// The text the user asked to copy to the clipboard, once.
@@ -1502,7 +2110,7 @@ impl Monitor {
             at = find(self);
         }
         let Some(at) = at else { return false };
-        self.tab = i;
+        self.show_tab(i);
         self.views[i].selected = at;
         true
     }
@@ -1537,7 +2145,7 @@ impl Monitor {
     }
 
     /// The messages `tab` shows: its list, or the copy taken at a pause.
-    fn shown_messages(&self, tab: Tab) -> &VecDeque<Decoded> {
+    fn shown_messages(&self, tab: Tab) -> &VecDeque<Arc<Decoded>> {
         let frozen = match tab {
             Tab::Payload => &self.frozen_payload,
             _ => &self.frozen_messages,
@@ -1552,6 +2160,7 @@ impl Monitor {
         self.shown_messages(tab)
             .iter()
             .find(|d| d.position.to_string() == key)
+            .map(Arc::as_ref)
     }
 
     /// The preview's text, while it is open.
@@ -1559,12 +2168,23 @@ impl Monitor {
         self.previewing()
             .then(|| self.selected_message())
             .flatten()
-            .map(|d| crate::messages::preview(self.log_of(self.tab()).catalogue(), d))
+            .map(|d| crate::messages::preview(self.log_of(self.tab()).schemas(), d))
+    }
+
+    /// How many tab tables this monitor has built, a table being a copy of a
+    /// tab's rows as text: what a read, a key or a draw costs in memory, for
+    /// tests and diagnostics.
+    #[must_use]
+    pub const fn tables_built(&self) -> u64 {
+        self.built_tables.get()
     }
 
     fn raw_tab(&self, i: usize) -> Table {
+        self.built_tables.set(self.built_tables.get() + 1);
         if TABS[i].tab.is_messages() {
-            return crate::messages::table(self.shown_messages(TABS[i].tab).iter());
+            return crate::messages::table(
+                self.shown_messages(TABS[i].tab).iter().map(Arc::as_ref),
+            );
         }
         if TABS[i].tab.is_archive() {
             return self.archive_table(TABS[i].tab);
@@ -1705,8 +2325,13 @@ impl Monitor {
         };
         let line = match self.seen() {
             Some(ids) if self.detected.as_ref().is_some_and(|d| d.asked.is_none()) => format!(
-                "{line}  {} detected (Recordings tab; c connects)",
-                archives(&ids)
+                "{line}  {} detected (Recordings tab; {})",
+                archives(&ids),
+                if self.safe.is_some() {
+                    "safe mode: no client"
+                } else {
+                    "c connects"
+                }
             ),
             _ => line,
         };
@@ -1716,17 +2341,20 @@ impl Monitor {
         }
     }
 
-    /// The history picker as drawn, while it is open.
+    /// The open picker as drawn.
     fn picker(&self) -> Option<Picker> {
-        self.picking.as_ref().map(|(filter, selected)| {
-            let (entries, table, hits) = self.picker_rows(filter);
-            Picker {
-                selected: (*selected).min(entries.len().saturating_sub(1)),
-                table,
-                hits,
-                filter: filter.query().to_owned(),
-            }
-        })
+        self.picking
+            .as_ref()
+            .map(|(kind, filter, selected, anchor)| {
+                let (_, table, hits) = self.picker_rows(*kind, filter);
+                Picker {
+                    kind: *kind,
+                    selected: picked_index(*kind, &table, *selected, anchor),
+                    table,
+                    hits,
+                    filter: filter.query().to_owned(),
+                }
+            })
     }
 
     /// The shown tab's own status line ([`Screen::messages`]).
@@ -1744,6 +2372,152 @@ impl Monitor {
                 .map(|(_, s)| s.clone())
                 .unwrap_or_default(),
         }
+    }
+
+    /// The keys that do something on the screen as it is now, the tab's own
+    /// first. Empty while a box with instructions of its own has the
+    /// keyboard: help, a filter being typed, a picker, a prompt, the writer.
+    fn hints(
+        &self,
+        rows: usize,
+        preview: Option<&Preview>,
+        detail: Option<&[(String, String)]>,
+    ) -> Vec<Hint> {
+        if self.help
+            || self.editing
+            || self.prompt.is_some()
+            || self.picking.is_some()
+            || self.writer.is_open()
+        {
+            return Vec::new();
+        }
+        let mut hints = Hints(Vec::new());
+        let paused = self.frozen.is_some() || self.frozen_messages.is_some();
+        let pause = if paused { "resume" } else { "pause" };
+        let v = &self.views[self.tab % TABS.len()];
+        let meanings = self.tab().is_messages() && self.log_of(self.tab()).label.is_some();
+        if let Some(p) = preview {
+            let last = p.lines.len().saturating_sub(1);
+            hints.add(true, Action::Search, "search");
+            hints.add(p.matches.len() > 1, Action::NextMatch, "next");
+            hints.add(p.matches.len() > 1, Action::PrevMatch, "prev");
+            let zoom = if v.zoomed { "list" } else { "full" };
+            hints.add(true, Action::Zoom, zoom);
+            hints.add(true, Action::Copy, "copy");
+            hints.add(p.scroll < last, Action::Down, "down");
+            hints.add(p.scroll > 0, Action::Up, "up");
+            let close = if v.zoomed { "back" } else { "close" };
+            hints.plain(Action::Back, close);
+            hints.add(true, Action::Help, "keys");
+            hints.add(true, Action::Pause, pause);
+            hints.add(meanings, Action::Interpret, "meanings");
+            return hints.0;
+        }
+        self.tab_hints(&mut hints, rows, detail);
+        if self.writer.has_result() {
+            hints.plain(Action::Back, "dismiss");
+        } else if v.open {
+            hints.plain(Action::Back, "close");
+        } else if !v.filter.query().is_empty() {
+            hints.plain(Action::Back, "clear");
+        } else {
+            hints.add(!self.writer.running(), Action::Back, "quit");
+        }
+        hints.add(true, Action::Help, "keys");
+        hints.add(true, Action::Search, "filter");
+        hints.add(rows > 0, Action::Sort, "sort");
+        hints.add(true, Action::Pause, pause);
+        hints.add(true, Action::History, "history");
+        hints.0
+    }
+
+    /// The list's hints that belong to the shown tab.
+    fn tab_hints(&self, hints: &mut Hints, rows: usize, detail: Option<&[(String, String)]>) {
+        let tab = self.tab();
+        let v = &self.views[self.tab % TABS.len()];
+        let closed = rows > 0 && !v.open;
+        let meanings = tab.is_messages() && self.log_of(tab).label.is_some();
+        match tab {
+            Tab::Streams => hints.add(rows > 0, Action::Watch, "messages"),
+            Tab::Messages => {
+                hints.add(self.shown().is_some(), Action::Watch, "pick stream");
+            }
+            Tab::Recordings => {
+                if self.counters_view() {
+                    let does = self.connect_does("connect");
+                    hints.add(does.is_some(), Action::Connect, does.unwrap_or_default());
+                } else {
+                    hints.add(rows > 0, Action::Watch, "replay");
+                }
+            }
+            Tab::Driver => hints.add(self.writer.offers(tab), Action::Writes, "write actions"),
+            _ => {}
+        }
+        let open = if tab.is_messages() {
+            "preview"
+        } else {
+            "detail"
+        };
+        if closed {
+            hints.plain(Action::Open, open);
+        }
+        hints.add(meanings, Action::Interpret, "meanings");
+        if tab == Tab::Recordings && !self.counters_view() {
+            let does = self.connect_does(if self.detached {
+                "attach"
+            } else {
+                "other channel"
+            });
+            hints.add(does.is_some(), Action::Connect, does.unwrap_or_default());
+        }
+        if tab == Tab::Counters
+            && v.open
+            && let Some((now, _)) = self.shown()
+        {
+            let links = self
+                .selected_counter()
+                .map_or(0, |id| crate::explain::jumps(now, id).len());
+            hints.add(links > 0, Action::Follow, "follow");
+            hints.add(links > 1, Action::Related, "next link");
+        }
+        if matches!(tab, Tab::Counters | Tab::Streams) && detail.is_some() {
+            let most = scroll_limit(detail);
+            hints.add(v.scroll < most, Action::DetailDown, "scroll");
+            hints.add(v.scroll > 0, Action::DetailUp, "back up");
+        }
+        hints.add(
+            tab == Tab::Counters && self.now.is_some(),
+            Action::Mark,
+            "mark",
+        );
+    }
+
+    /// The open detail of `row`, as label and value lines.
+    fn detail_pairs(&self, columns: &[&str], row: &[String]) -> Vec<(String, String)> {
+        // The Streams detail starts with the stream's clients, last message
+        // and log metadata (3c): the row itself is on screen in the list
+        // beside it.
+        let mut pairs: Vec<(String, String)> = self
+            .stream_detail
+            .as_ref()
+            .map(|(_, read)| read.clone())
+            .unwrap_or_default();
+        pairs.extend(
+            columns
+                .iter()
+                .zip(row)
+                .map(|(c, v)| ((*c).to_owned(), v.clone())),
+        );
+        // The Counters detail explains the counter and its links.
+        if self.tab() == Tab::Counters
+            && let Some((now, _)) = self.shown()
+            && let Some(id) = row.first().and_then(|s| s.parse::<i32>().ok())
+        {
+            let n = crate::explain::jumps(now, id).len();
+            let cursor = (n > 0).then(|| self.views[self.tab % TABS.len()].link % n);
+            pairs.extend(crate::explain::rows(now, id, cursor));
+        }
+        pairs
     }
 
     /// What to draw.
@@ -1774,33 +2548,67 @@ impl Monitor {
         let detail = selected
             .filter(|_| v.open && !messages_tab)
             .and_then(|i| table.rows.get(i))
-            .map(|row| {
-                // The Streams detail starts with the stream's log metadata
-                // (3c): the row itself is on screen in the list beside it.
-                let mut pairs: Vec<(String, String)> = self
-                    .stream_log
-                    .as_ref()
-                    .map(|(_, log)| log.clone())
-                    .unwrap_or_default();
-                pairs.extend(
-                    table
-                        .columns
-                        .iter()
-                        .zip(row)
-                        .map(|(c, v)| ((*c).to_owned(), v.clone())),
-                );
-                // The Counters detail explains the counter and its links.
-                if self.tab() == Tab::Counters
-                    && let Some((now, _)) = self.shown()
-                    && let Some(id) = row.first().and_then(|s| s.parse::<i32>().ok())
-                {
-                    let n = crate::explain::jumps(now, id).len();
-                    let cursor = (n > 0).then(|| v.link % n);
-                    pairs.extend(crate::explain::rows(now, id, cursor));
-                }
-                pairs
-            });
-        let history = match (self.tab(), selected.and_then(|i| table.rows.get(i))) {
+            .map(|row| self.detail_pairs(&table.columns, row));
+        let history = self.counter_history(selected.and_then(|i| table.rows.get(i)));
+        let clients = self
+            .tapped_stream
+            .filter(|_| self.tab() == Tab::Messages)
+            .zip(self.shown())
+            .map(|((stream, session), (now, _))| crate::clients::header(now, stream, session));
+        let key_line = self.hints(table.rows.len(), preview.as_ref(), detail.as_deref());
+        Screen {
+            clients,
+            hints: key_line,
+            tab: Some(self.tab()),
+            selected,
+            offset: v.offset,
+            sort: v.sort,
+            filter: v.filter.query().to_owned(),
+            filter_literal: v.filter.literal(),
+            editing: self.editing,
+            mouse: self.mouse,
+            zoomed: v.zoomed && preview.is_some(),
+            detail_scroll: if matches!(self.tab(), Tab::Counters | Tab::Streams) && detail.is_some()
+            {
+                v.scroll
+            } else {
+                0
+            },
+            detail,
+            help: self.help,
+            help_scroll: self.help_scroll,
+            paused: self.frozen.is_some() || self.frozen_messages.is_some(),
+            health: self.health(),
+            status: self.status(),
+            history,
+            table,
+            hits,
+            preview,
+            types: if messages_tab {
+                self.log_of(self.tab()).types()
+            } else {
+                Table::default()
+            },
+            messages: self.tab_status(),
+            picker: self.picker(),
+            mode: self.mode,
+            tabs: self.shown_tabs(),
+            prompt: self.prompt.as_deref().map(crate::tables::clean),
+            write: self.writer.enabled(),
+            writer: self.writer.view(),
+            posture: self.posture(),
+            safe: self.safe.as_ref().map(|s| SafeLine {
+                mark: s.mark(),
+                production: s.production().is_some(),
+                why: format!("Off: {}. {}", crate::safe::OFF, s.why()),
+            }),
+            popup: self.popup.as_ref().map(|(text, _)| text.clone()),
+        }
+    }
+
+    /// The per-sample growth of the selected counter, on the Counters tab.
+    fn counter_history(&self, row: Option<&Vec<String>>) -> Vec<u64> {
+        match (self.tab(), row) {
             (Tab::Counters, Some(row)) => row
                 .first()
                 .and_then(|id| id.parse::<i32>().ok())
@@ -1813,48 +2621,32 @@ impl Monitor {
                 })
                 .unwrap_or_default(),
             _ => Vec::new(),
-        };
-        let status = self.status();
-        let picker = self.picker();
-        Screen {
-            tab: Some(self.tab()),
-            selected,
-            offset: v.offset,
-            sort: v.sort,
-            filter: v.filter.query().to_owned(),
-            filter_literal: v.filter.literal(),
-            editing: self.editing,
-            mouse: self.mouse,
-            zoomed: v.zoomed && preview.is_some(),
-            detail_scroll: if self.tab() == Tab::Counters && detail.is_some() {
-                v.scroll
-            } else {
-                0
-            },
-            detail,
-            help: self.help,
-            help_scroll: self.help_scroll,
-            paused: self.frozen.is_some() || self.frozen_messages.is_some(),
-            health: self.health(),
-            status,
-            history,
-            table,
-            hits,
-            preview,
-            types: if messages_tab {
-                self.log_of(self.tab()).types()
-            } else {
-                Table::default()
-            },
-            messages: self.tab_status(),
-            picker,
-            mode: self.mode,
-            tabs: self.shown_tabs(),
-            prompt: self.prompt.as_deref().map(crate::tables::clean),
-            write: self.writer.enabled(),
-            writer: self.writer.view(),
         }
     }
+}
+
+/// The hint line being built, from the key table.
+struct Hints(Vec<Hint>);
+
+impl Hints {
+    /// `action`'s vim key, when it does something here.
+    fn add(&mut self, when: bool, action: Action, does: &'static str) {
+        if let Some(key) = key_of(action, false).filter(|_| when) {
+            self.0.push(Hint { key, does });
+        }
+    }
+
+    /// `action`'s plain key: Enter and Esc say more than `l` and `q`.
+    fn plain(&mut self, action: Action, does: &'static str) {
+        if let Some(key) = key_of(action, true) {
+            self.0.push(Hint { key, does });
+        }
+    }
+}
+
+/// How far a detail scrolls: a row wraps to a few lines at most.
+fn scroll_limit(detail: Option<&[(String, String)]>) -> usize {
+    detail.map_or(0, |d| d.len().saturating_mul(4))
 }
 
 /// `an archive`, `archive 42` or `archives 42, 43`.
@@ -1937,6 +2729,32 @@ mod tests {
 
     fn marked(query: &str, cells: &[String]) -> Option<Vec<Vec<usize>>> {
         hits(&ListFilter::new(query), cells)
+    }
+
+    #[test]
+    fn a_pause_does_not_copy_the_messages() {
+        let mut m = super::Monitor::new(crate::Built::linked());
+        let batch = crate::tap::Batch {
+            messages: vec![crate::tap::Captured {
+                position: 0,
+                session_id: 1,
+                stream_id: 1,
+                bytes: vec![1; 64],
+            }],
+            ..crate::tap::Batch::default()
+        };
+        m.take(batch, 1);
+        let before = m.held_bytes();
+        m.apply(super::Action::Pause);
+        // The memory, not only the pointers: the pause costs nothing until the
+        // live list moves on.
+        assert!(before > 0);
+        assert_eq!(m.held_bytes(), before, "the pause held a copy");
+        let frozen = m.frozen_messages.as_ref().and_then(|r| r.front());
+        assert_eq!(
+            frozen.map(|d| d.bytes.as_ptr()),
+            m.messages.ring.front().map(|d| d.bytes.as_ptr())
+        );
     }
 
     #[test]

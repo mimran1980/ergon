@@ -71,9 +71,11 @@ has() { grep -q -e "$1" <<<"$2"; }
 say "build"
 printf '%s\n' "$(cat "$HERE/Dockerfile")" '
 FROM build AS fixture-build
-RUN cargo build --release --locked -p ergo-aeron-tools --no-default-features --features cli,tui,static --example fixture_driver
+# An example is built with the dev-dependencies of the crate, which turn on its
+# test seams, and the lib refuses those in a release build: a debug build.
+RUN cargo build --locked -p ergo-aeron-tools --no-default-features --features cli,tui,static --example fixture_driver
 FROM debian:trixie-slim AS fixture
-COPY --from=fixture-build /src/target/release/examples/fixture_driver /usr/local/bin/' >"$TMP/Dockerfile"
+COPY --from=fixture-build /src/target/debug/examples/fixture_driver /usr/local/bin/' >"$TMP/Dockerfile"
 cp "$HERE/Dockerfile.dockerignore" "$TMP/Dockerfile.dockerignore"
 build() { docker buildx build ${BUILDER:+--builder "$BUILDER"} --load --progress=plain "$@" "$ROOT"; }
 build -f "$HERE/Dockerfile" -t "$IMG"
@@ -118,29 +120,30 @@ check "health with no driver exits 2 ($rc) and visits both nodes" test "$rc" = 2
 
 driver() { # driver UMASK [VOLUME]: (re)start the driver pod, uid and gid 1500, on W1
     local volume=${2:-'hostPath: {path: /dev/shm/aeron, type: Directory}'}
-    kubectl delete pod driver --ignore-not-found --wait >/dev/null
-    docker exec "$W1" sh -c 'rm -rf /dev/shm/aeron/driver'
+    local pod=${POD:-driver} node=${NODE:-$W1} sub=${SUB:-driver}
+    kubectl delete pod "$pod" --ignore-not-found --wait >/dev/null
+    docker exec "$node" rm -rf "/dev/shm/aeron/$sub"
     kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
-metadata: {name: driver}
+metadata: {name: $pod}
 spec:
-  nodeName: $W1
+  nodeName: $node
   terminationGracePeriodSeconds: 1
   securityContext: {runAsUser: 1500, runAsGroup: 1500, fsGroup: 1500}
   containers:
     - name: driver
       image: $FIXTURE
-      command: [sh, -c, "umask $1; exec fixture_driver /dev/shm/aeron/driver"]
+      command: [sh, -c, "umask $1; exec fixture_driver /dev/shm/aeron/$sub"]
       volumeMounts: [{name: aeron, mountPath: /dev/shm/aeron}]
   volumes: [{name: aeron, $volume}]
 YAML
-    kubectl wait pod/driver --for=condition=Ready --timeout=120s >/dev/null
+    kubectl wait "pod/$pod" --for=condition=Ready --timeout=120s >/dev/null
     for _ in $(seq 30); do
-        has '^driver in' "$(kubectl logs driver 2>/dev/null)" && return 0
+        has '^driver in' "$(kubectl logs "$pod" 2>/dev/null)" && return 0
         sleep 1
     done
-    kubectl logs driver
+    kubectl logs "$pod"
     return 1
 }
 show_modes() {
@@ -205,11 +208,11 @@ check "messages --follow, the ConfigMap directory as --schema" decodes /schemas
 
 say "a followed stream with no terminal does not stay in the pod"
 running() { kubectl -n $NS exec "$(viewer)" -- sh -c 'cat /proc/[0-9]*/comm | grep -c ^ergo-aeron$ || true'; }
-sleep 12 # the runs above end
+sleep 18 # the runs above end: their 10 s, and 5 s more if stuck writing
 decodes /schemas/car.xml >/dev/null
 left=$(running)
 check "a pipe that closed left the follow running in the pod ($left)" [ "$left" -gt 0 ]
-sleep 12
+sleep 18
 left=$(running)
 check "nothing left after ERGO_AERON_TIMEOUT ($left running)" [ "$left" = 0 ]
 (sleep 6; printf '\003') | timeout 30 script -qfec "TERM=xterm kubectl aeron messages $W1 --stream 1002 --follow" "$TMP/follow.log" >/dev/null || true
@@ -319,6 +322,140 @@ out=$(kubectl exec "$dbg" -- ergo-aeron --no-history --aeron-dir "$dir" streams 
 echo "$out" | head -n 3 | cut -c1-200
 check "a driver pod newer than the debug pod is not seen" has 'cannot read the Aeron driver' "$out"
 kubectl delete pod "$dbg" --wait >/dev/null
+
+say "overview and picker: two drivers on one node, one on the other"
+kubectl delete pod driver --wait >/dev/null
+for n in "$W1" "$W2"; do docker exec "$n" sh -c 'rm -rf /dev/shm/aeron/*'; done
+rollout >/dev/null
+driver 022
+POD=driver2 SUB=driver2 driver 022
+POD=driver3 NODE=$W2 driver 022
+sleep 5
+overview() { # overview EXPECTED "what": sets $out
+    local rc=0
+    out=$(kubectl aeron overview 2>"$TMP/overview.err") || rc=$?
+    echo "--- overview: $2 (exit $rc)"
+    echo "$out"
+    cat "$TMP/overview.err"
+    check "overview, $2: exit $1 (got $rc)" [ "$rc" = "$1" ]
+}
+# cell NODE DRIVER COLUMN-NUMBER
+cell() { awk -v n="$1" -v d="$2" -v c="$3" '$1 == n && $2 == d { print $c }' <<<"$out"; }
+# Nothing the plugin runs is left in any viewer pod.
+left_in_pods() {
+    local pod
+    for pod in $(kubectl -n $NS get pod -l app=ergo-aeron --field-selector status.phase=Running -o 'jsonpath={.items[*].metadata.name}'); do
+        kubectl -n $NS exec "$pod" -- sh -c 'cat /proc/[0-9]*/comm' | grep -E '^(ergo-aeron|timeout|bash|awk)$' || true
+    done
+}
+nothing_left() {
+    local left
+    left=$(left_in_pods)
+    check "$1: nothing left running in the viewer pods (${left//$'\n'/ })" [ -z "$left" ]
+}
+overview 0 "all readable"
+check "three drivers, a row each" [ "$(grep -c ' driver' <<<"$(tail -n +2 <<<"$out")")" = 3 ]
+# Each count against the subcommand it comes from, on the same driver.
+for d in driver driver2; do
+    count() { kubectl aeron "$@" --aeron-dir "/aeron/$d" --format json </dev/null | grep -c .; true; }
+    s=$(count streams "$W1")
+    c=$(kubectl aeron counters "$W1" --type 11 --aeron-dir "/aeron/$d" --format json | grep -c . || true)
+    e=$(count errors "$W1")
+    l=$(count loss "$W1")
+    got="$(cell "$W1" $d 4) $(cell "$W1" $d 5) $(cell "$W1" $d 6) $(cell "$W1" $d 7)"
+    check "$d: streams clients errors loss are the subcommands' ($got = $s $c $e $l)" [ "$got" = "$s $c $e $l" ]
+done
+check "the fixture's one client is counted once" [ "$(cell "$W1" driver 5)" = 1 ]
+check "the held subscriber shows as behind (a positive number, not 0 or -)" has '^[1-9][0-9]*$' "$(cell "$W1" driver 8)"
+nothing_left "after overview"
+out=$(kubectl aeron </dev/null 2>/dev/null)
+check "no terminal: kubectl aeron prints the overview, no prompt" has "^$W2 " "$out"
+check "and asks nothing" [ "$(grep -c 'pick a driver' <<<"$out")" = 0 ]
+
+signal_driver STOP
+sleep 15
+overview 1 "the first node's drivers stopped"
+check "both are ALARM, the other node's is not" [ "$(cell "$W1" driver 3) $(cell "$W1" driver2 3) $(cell "$W2" driver 3)" = "ALARM ALARM OK" ]
+signal_driver CONT
+sleep 3
+nothing_left "after an ALARM overview"
+
+POD=locked SUB=locked driver 077
+sleep 3
+overview 2 "one driver the viewer cannot read"
+check "it is a row" [ "$(cell "$W1" locked 3)" = UNREADABLE ]
+check "the others still read" [ "$(cell "$W2" driver 3)" = OK ]
+
+out=$(ERGO_AERON_TIMEOUT=2 kubectl aeron overview 2>&1 || true)
+echo "--- overview with ERGO_AERON_TIMEOUT=2"
+echo "$out"
+# `locked` is unreadable anyway: only this message says the limit cut a row off.
+check "rows cut off by the time limit are shown, with the reason" has "no answer in the node's 2 seconds" "$out"
+sleep 6
+nothing_left "after a cut-off overview"
+timeout 2 kubectl aeron overview >/dev/null 2>&1 || echo "killed the client: $?"
+sleep 20
+nothing_left "after kubectl was killed mid-overview"
+
+: >"$TMP/pick.log"
+waitfor() { # waitfor TEXT TIMES: until the picker has drawn it
+    for _ in $(seq 90); do
+        [ "$(grep -a -c "$1" "$TMP/pick.log")" -ge "$2" ] && return
+        sleep 1
+    done
+}
+rc=0
+(waitfor 'pick a driver' 1; echo 1; waitfor Streams 1; sleep 3; printf q; waitfor 'pick a driver' 2; echo q) |
+    timeout 200 script -qfec "stty rows 30 cols 150; TERM=xterm kubectl aeron" "$TMP/pick.log" >/dev/null || rc=$?
+check "the picker exits 0 on q (got $rc)" [ "$rc" = 0 ]
+sed 's/\x1b\][^\x07]*\x07//g; s/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1b[()=>][0-9A-Za-z]\?//g; s/\r//g' "$TMP/pick.log" >"$TMP/pick.txt"
+echo "--- picker transcript (the terminal UI's own screen cut to its first lines)"
+grep -a -E '^(#|[0-9] |pick a driver|kubectl aeron:)' "$TMP/pick.txt" || true
+check "the picker listed twice: before and after the terminal UI" [ "$(grep -a -c 'pick a driver' "$TMP/pick.txt")" = 2 ]
+check "and the terminal UI drew in between" grep -a -q 'Streams' "$TMP/pick.txt"
+nothing_left "after the picker"
+
+docker exec "$W2" mv /dev/shm/aeron /dev/shm/aeron.away
+kubectl -n $NS delete pod -l app=ergo-aeron --field-selector "spec.nodeName=$W2" --wait >/dev/null
+sleep 5
+overview 2 "a node whose viewer is not running"
+check "it is a row" [ "$(cell "$W2" - 3)" = UNREADABLE ]
+
+say "production safe mode"
+out=$(kubectl aeron streams "$W1" 2>&1)
+check "a kind context is not production" [ "$(grep -c 'SAFE MODE' <<<"$out")" = 0 ]
+rc=0
+out=$(ERGO_AERON_PROD_PATTERNS=KIND- kubectl aeron streams "$W1" --write 2>&1) || rc=$?
+echo "$out" | cut -c1-200
+check "the refusal exits 2 ($rc)" [ "$rc" = 2 ]
+check "the real context name is matched, any case" has 'context name matches "KIND-"' "$out"
+check "and --write is refused" has 'SAFE MODE refuses --write' "$out"
+out=$(ERGO_AERON_PROD_PATTERNS=127.0. kubectl aeron streams "$W1" 2>&1 >/dev/null)
+check "the real API server host is matched and not printed" has 'API server host matches "127.0."' "$out"
+check "(not printed)" [ "$(grep -c '127\.0\.0\.1' <<<"$out")" = 0 ]
+name=$(kubectl -n $NS exec "$(viewer)" -- sh -c 'echo "$NODE_NAME"')
+check "the DaemonSet gives the pod its NODE_NAME ($name)" [ "$name" = "$W1" ]
+# What ergo-aeron in the pod is told, read from the running process.
+told() { # told [ENV=VALUE...]: the safe mode variables of a followed stream
+    env ERGO_AERON_TIMEOUT=5 "$@" kubectl aeron messages "$W1" --stream 1002 --follow >/dev/null 2>&1 &
+    sleep 2
+    kubectl -n $NS exec "$(viewer)" -- sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" != ergo-aeron ] || tr "\0" "\n" <$p/environ; done' | grep '^ERGO_AERON_' | LC_ALL=C sort | tr '\n' ' '
+    wait $! || true
+}
+got=$(told ERGO_AERON_SAFE=1)
+check "ERGO_AERON_SAFE reaches ergo-aeron ($got)" [ "$got" = "ERGO_AERON_SAFE=1 " ]
+got=$(told ERGO_AERON_PROD_PATTERNS=worker)
+want="ERGO_AERON_PROD=node $W1 matches \"worker\" ERGO_AERON_PROD_PATTERNS=worker ERGO_AERON_SAFE=1 "
+check "a matching node name reaches it as production, with the patterns ($got)" [ "$got" = "$want" ]
+sleep 8
+nothing_left "after followed streams ended by the time limit"
+rc=0
+out=$(ERGO_AERON_SAFE=1 kubectl aeron overview 2>&1) || rc=$?
+echo "$out" | cut -c1-200
+# `locked` and the node with no viewer are still unreadable: 2, as in a normal run.
+check "overview in safe mode still reads, exit 2 as before ($rc)" [ "$rc" = 2 ]
+check "and shows the node's row" has "^$W1 .* OK " "$out"
+check "and says so" has 'SAFE MODE (context kind-' "$out"
 
 say "result"
 [ "$failed" = 0 ] && echo "ALL PASS" || echo "FAILURES"

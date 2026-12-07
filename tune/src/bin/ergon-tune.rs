@@ -9,7 +9,8 @@
 //!
 //! - `--hot`: the busy-spinning CPUs (default: the node's isolated ones).
 //! - `--nic`: a data NIC, a kernel interface (`ens6`) or a DPDK port's PCI
-//!   address (`0000:00:06.0`); adds T2, T6 and T20. Repeatable.
+//!   address (`0000:00:06.0`); adds T2, T6 and T20, and for an interface T31
+//!   (which runs `ethtool -S`) and T32; the first one is K8's. Repeatable.
 //! - `--family`: the instance family (`c7i`, `c7a`, `c8g`, `c9g`); adds T26.
 //! - `--tcp`: the app sends latency-sensitive TCP (T21 warns, not informs;
 //!   under `--root` T21 is not read: the tree's `/proc/sys/net` need not be the
@@ -21,8 +22,14 @@
 //! - `--require`: exit 1 when a start under `ERGON_HOST_CHECKS=require`
 //!   would refuse, or when there are no hot CPUs to check.
 //!
-//! Under `--root`, T9 is not run: `/proc/self` there is this process, not an
-//! app's.
+//! Under `--root`, T9 is not run (`/proc/self` there is this process, not an
+//! app's), nor are T21, T29 and T31: a mounted tree's `/proc/sys/net` and
+//! `/proc/net` answer for this process's network namespace, a captured one's
+//! for the one it was captured in, and `ethtool` never reads a tree.
+//!
+//! T28 and T32 read `AERON_SOCKET_SO_RCVBUF`, `AERON_SOCKET_SO_SNDBUF`,
+//! `AERON_RCV_INITIAL_WINDOW_LENGTH` and `AERON_MTU_LENGTH` from this
+//! process's environment: run with the media driver's.
 //!
 //! Exit status: 0 reported, 1 refused (`--require`), 2 usage.
 
@@ -33,7 +40,8 @@ use ergon_tune::{
     Thread, isolated_cpus, k8s_checks, t1_isolation, t2_nic_irqs, t3_thp, t5_numa_balancing,
     t6_nic_node, t8_smt_siblings, t9_cpu_quota, t10_smt_on, t12_clocksource, t13_workqueue_cpumask,
     t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm, t18_steal, t20_irq_idle,
-    t21_tcp_autocorking, t25_frequency, t26_family_layout,
+    t21_tcp_autocorking, t25_frequency, t26_family_layout, t28_socket_buffers,
+    t29_udp_rcvbuf_errors, t30_irqbalance, t31_ena_allowance, t32_mtu,
 };
 
 const USAGE: &str = "usage: ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--family NAME] [--tcp] \
@@ -136,6 +144,56 @@ fn t9_not_checked() -> Finding {
     }
 }
 
+/// T29 under `--root`: `<root>/proc/net` need not be the namespace to check.
+/// It links to `self/net`, so a mounted procfs answers for the reader's; a
+/// captured tree for the one it was captured in.
+fn t29_not_checked() -> Finding {
+    Finding {
+        id: "T29",
+        severity: Severity::Info,
+        status: Status::Unknown(
+            "/proc/net there need not be the network namespace to check (a mounted procfs \
+             answers for ergon-tune's own, a captured tree for the one it was captured in): run \
+             it without --root in that namespace"
+                .to_owned(),
+        ),
+        message: "UDP receive-buffer errors not checked under --root".to_owned(),
+        evidence: "Linux proc(5) (/proc/net is a link to self/net)",
+    }
+}
+
+/// T31 under `--root`: `ethtool` asks the kernel, never the tree, so its
+/// answer is not the mounted node's nor the captured one's.
+fn t31_not_checked() -> Finding {
+    Finding {
+        id: "T31",
+        severity: Severity::Info,
+        status: Status::Unknown(
+            "ethtool answers for ergon-tune's own network namespace, not for a mounted or \
+             captured tree: run it without --root where the interface is"
+                .to_owned(),
+        ),
+        message: "ENA allowances not checked under --root".to_owned(),
+        evidence: "ethtool(8) (it asks the running kernel); network_namespaces(7)",
+    }
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// `ethtool -S interface`'s output, in this process's network namespace.
+fn ethtool_stats(interface: &str) -> Result<String, String> {
+    let out = std::process::Command::new("ethtool")
+        .args(["-S", interface])
+        .output()
+        .map_err(|e| format!("cannot run ethtool: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("ethtool -S {interface}: {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
     let mut f = Vec::new();
     f.extend(t1_isolation(host, spin));
@@ -161,12 +219,28 @@ fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
         t21_not_checked()
     });
     f.push(t25_frequency(host));
+    f.extend(t28_socket_buffers(host, env_var));
+    f.push(if host.is_live() {
+        t29_udp_rcvbuf_errors(host)
+    } else {
+        t29_not_checked()
+    });
+    f.push(t30_irqbalance(host, spin));
     if let Some(family) = &a.family {
         f.extend(t26_family_layout(host, family, spin));
     }
     for nic in &a.nics {
         f.extend(t2_nic_irqs(host, nic, spin));
         f.extend(t6_nic_node(host, nic, spin));
+        // A DPDK port has no kernel interface to ask.
+        if let Nic::Interface(name) = nic {
+            f.push(if host.is_live() {
+                t31_ena_allowance(host, name, ethtool_stats)
+            } else {
+                t31_not_checked()
+            });
+            f.push(t32_mtu(host, name, env_var));
+        }
     }
     if !a.nics.is_empty() {
         f.extend(t20_irq_idle(host, &a.nics, spin));
