@@ -14,6 +14,10 @@ concurrency:
   group: "pages"
   cancel-in-progress: false
 
+env:
+  # A runner has no local denylist; the pattern checks still run.
+  SECRET_DENYLIST: none
+
 jobs:
   build:
     runs-on: ubuntu-24.04

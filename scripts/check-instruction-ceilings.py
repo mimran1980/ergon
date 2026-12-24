@@ -35,6 +35,7 @@ def build(profile, out):
         CARGO_TARGET_DIR=str(out / profile / "target"),
         CARGO_PROFILE_BENCH_LTO="true" if profile == "lto" else "false",
         CARGO_PROFILE_BENCH_CODEGEN_UNITS="1",
+        CARGO_TERM_COLOR="never",  # CI sets `always`, and the search below reads plain text
     )
     command = "cargo bench -p ergo-sbe-benchmarks --bench fast_groups_bench --no-run".split()
     log = subprocess.run(command, cwd=ROOT, env=env, stderr=subprocess.PIPE, text=True)

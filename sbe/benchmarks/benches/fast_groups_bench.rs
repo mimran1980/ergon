@@ -1734,21 +1734,49 @@ fn arms<R: Runner>(r: &mut R) {
     let l2s = l2_src();
     let l2_ref = l2_reference(&l2s);
     let l2_sum = l2_checksum(&l2s);
-    for (name, encode) in [
-        ("l2/encode/add", l2_add as fn(&mut [u8], &L2Src) -> usize),
-        ("l2/encode/add_struct", l2_add_struct),
-        ("l2/encode/bulk_add", l2_bulk_add),
-        ("l2/encode/add_unchecked", l2_add_unchecked),
-        ("l2/encode/add_struct_unchecked", l2_add_struct_unchecked),
-        ("l2/encode/bulk_add_unchecked", l2_bulk_add_unchecked),
-        ("l2/encode/levels_from", l2_levels_from),
-        ("l2/encode/holder", l2_holder),
-        ("l2/encode/holder_unchecked", l2_holder_unchecked),
-        ("l2/encode/handwritten", l2_handwritten),
-        ("l2/encode/handwritten_entries", l2_handwritten_entries),
-    ] {
-        encode_arm(r, name, &l2s, &l2_ref, encode);
-    }
+    // One call per arm, no loop: on x86-64 the loop calls each arm through a pointer, which adds
+    // one or two instructions to every count.
+    encode_arm(r, "l2/encode/add", &l2s, &l2_ref, l2_add);
+    encode_arm(r, "l2/encode/add_struct", &l2s, &l2_ref, l2_add_struct);
+    encode_arm(r, "l2/encode/bulk_add", &l2s, &l2_ref, l2_bulk_add);
+    encode_arm(
+        r,
+        "l2/encode/add_unchecked",
+        &l2s,
+        &l2_ref,
+        l2_add_unchecked,
+    );
+    encode_arm(
+        r,
+        "l2/encode/add_struct_unchecked",
+        &l2s,
+        &l2_ref,
+        l2_add_struct_unchecked,
+    );
+    encode_arm(
+        r,
+        "l2/encode/bulk_add_unchecked",
+        &l2s,
+        &l2_ref,
+        l2_bulk_add_unchecked,
+    );
+    encode_arm(r, "l2/encode/levels_from", &l2s, &l2_ref, l2_levels_from);
+    encode_arm(r, "l2/encode/holder", &l2s, &l2_ref, l2_holder);
+    encode_arm(
+        r,
+        "l2/encode/holder_unchecked",
+        &l2s,
+        &l2_ref,
+        l2_holder_unchecked,
+    );
+    encode_arm(r, "l2/encode/handwritten", &l2s, &l2_ref, l2_handwritten);
+    encode_arm(
+        r,
+        "l2/encode/handwritten_entries",
+        &l2s,
+        &l2_ref,
+        l2_handwritten_entries,
+    );
     for (name, decode) in [
         (
             "l2/decode/into_chain",
@@ -1834,17 +1862,28 @@ fn arms<R: Runner>(r: &mut R) {
     random_text_arm(r, "trades/encode/add_text_5_to_12", 5..=12);
     random_text_arm(r, "trades/encode/add_text_1_to_40", 1..=40);
     fixed_text_arms(r);
-    for (name, encode) in [
-        (
-            "trades/encode/add",
-            trades_add as fn(&mut [u8], &TradesSrc) -> usize,
-        ),
-        ("trades/encode/add_unchecked", trades_add_unchecked),
-        ("trades/encode/fills_from", trades_fills_from),
-        ("trades/encode/handwritten", trades_handwritten),
-    ] {
-        encode_arm(r, name, &ts, &tr_ref, encode);
-    }
+    encode_arm(r, "trades/encode/add", &ts, &tr_ref, trades_add);
+    encode_arm(
+        r,
+        "trades/encode/add_unchecked",
+        &ts,
+        &tr_ref,
+        trades_add_unchecked,
+    );
+    encode_arm(
+        r,
+        "trades/encode/fills_from",
+        &ts,
+        &tr_ref,
+        trades_fills_from,
+    );
+    encode_arm(
+        r,
+        "trades/encode/handwritten",
+        &ts,
+        &tr_ref,
+        trades_handwritten,
+    );
     for (name, decode) in [
         (
             "trades/decode/into_chain",

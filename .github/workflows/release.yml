@@ -19,6 +19,8 @@ permissions:
 env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
+  # A runner has no local denylist; the pattern checks still run.
+  SECRET_DENYLIST: none
 
 jobs:
   release:
