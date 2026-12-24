@@ -5,14 +5,16 @@
 pub enum SessionState {
     /// Ingress is connected to the leader and the session is active.
     Connected,
-    /// The leader is gone. The client waits for a `NewLeaderEvent` on egress
-    /// (up to the new-leader timeout) or, once one has arrived, for the new
-    /// leader's ingress publication to connect (up to the message timeout).
+    /// Waiting for a `NewLeaderEvent` after leader loss, up to the new-leader
+    /// timeout. Once a new leader is announced, a poll can adopt its connected
+    /// ingress publication before the message timeout expires while its egress
+    /// image is open.
     AwaitingNewLeader,
-    /// The cluster closed the session (`SessionEvent(CLOSED)`) or the ingress
-    /// publication reached its maximum position. The next poll moves to `Closed`.
+    /// The ingress publication reached its maximum position. Polling advances
+    /// the session to `Closed`.
     PendingClose,
-    /// Terminal state: no further operation is valid.
+    /// Terminal state. An accepted `SessionEvent(CLOSED)` enters it directly.
+    /// Egress polls return zero in this state.
     Closed,
 }
 

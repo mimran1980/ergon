@@ -29,9 +29,13 @@ impl AccessorTable {
     /// `accessor_type` is then `None`, never guessed.
     pub(crate) fn from_tokens(decoder: &TokenStream) -> Self {
         let mut map = HashMap::new();
-        let Ok(file) = syn::parse2::<syn::File>(decoder.clone()) else {
+        let Ok(mut file) = syn::parse2::<syn::File>(decoder.clone()) else {
             return Self(map);
         };
+        let Ok(batches) = super::HookBatch::parse(&file.items) else {
+            return Self(map);
+        };
+        super::HookBatch::expand(batches, &mut file.items);
         for item in &file.items {
             let syn::Item::Impl(imp) = item else { continue };
             if imp.trait_.is_some() {

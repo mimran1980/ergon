@@ -24,13 +24,12 @@ use ergo_aeron_cluster::cluster_codec_types::EventCode;
 use ergo_aeron_cluster::{
     AeronCluster, ClusterError, ConnectStep, NullListener, SessionBuilder, SessionState,
 };
-use rusteron_client::Handlers;
 use serial_test::serial;
 
 use common::Capture;
 use fake::{
     CLIENT_EGRESS, CLUSTER_SESSION_ID, ENDPOINTS, FakeCluster, MEMBER_INGRESS, connect, finish,
-    new_leader_event, offer, session_event, session_id, wait_until,
+    new_leader_event, offer, session_event, session_event_for_term, session_id, wait_until,
 };
 
 /// How long a test keeps the client's driver frozen.
@@ -206,8 +205,6 @@ fn assert_pending_add_dropped(
     let _late_member = cluster.aeron.add_subscription(
         c"aeron:udp?endpoint=localhost:19234",
         101,
-        Handlers::NONE,
-        Handlers::NONE,
         Duration::from_secs(5),
     )?;
     let started = Instant::now();
@@ -401,7 +398,10 @@ fn closed_after_a_new_leader_in_one_poll_ends_the_session() -> Result<(), Box<dy
     )?;
     let new_egress = cluster.egress()?;
     offer(&new_egress, &new_leader_event(2, 1, ENDPOINTS)?)?;
-    offer(&new_egress, &session_event(EventCode::CLOSED, 1, "", 0)?)?;
+    offer(
+        &new_egress,
+        &session_event_for_term(2, EventCode::CLOSED, 1, "", 0)?,
+    )?;
     let_land();
 
     Egress::new().poll(&mut client)?;
@@ -425,7 +425,10 @@ fn closed_while_a_new_leader_is_pending_ends_the_session() -> Result<(), Box<dyn
     let mut egress = Egress::new();
     egress.poll_until(&mut client, SessionState::AwaitingNewLeader)?;
 
-    offer(&new_egress, &session_event(EventCode::CLOSED, 1, "", 0)?)?;
+    offer(
+        &new_egress,
+        &session_event_for_term(2, EventCode::CLOSED, 1, "", 0)?,
+    )?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while client.state() != SessionState::Closed {
         egress.poll(&mut client)?;
@@ -466,7 +469,10 @@ fn closed_beside_a_failing_new_leader_event_ends_the_session() -> Result<(), Box
     let new_egress = cluster.egress()?;
     // Member 2 is not in the endpoint list, so this event alone would fail.
     offer(&new_egress, &new_leader_event(2, 2, ENDPOINTS)?)?;
-    offer(&new_egress, &session_event(EventCode::CLOSED, 1, "", 0)?)?;
+    offer(
+        &new_egress,
+        &session_event_for_term(2, EventCode::CLOSED, 1, "", 0)?,
+    )?;
     let_land();
 
     Egress::new().poll(&mut client)?;
@@ -722,8 +728,6 @@ fn a_zero_fragment_poll_drives_the_state_and_reads_nothing() -> Result<(), Box<d
     let _late_member = cluster.aeron.add_subscription(
         c"aeron:udp?endpoint=localhost:19234",
         101,
-        Handlers::NONE,
-        Handlers::NONE,
         Duration::from_secs(5),
     )?;
     wait_until(

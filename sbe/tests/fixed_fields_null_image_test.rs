@@ -84,7 +84,7 @@ fn optional_enum_none_writes_nullval() -> Result<(), Box<dyn std::error::Error>>
         let fields = OptionalEnumNullifyFixedFields {
             optional_enum: None,
             required_enum_from_optional_type: OptionalEncodingEnumType::Alpha,
-            optional_composite: OptionalComposite::new(0),
+            optional_composite: OptionalComposite::new(None),
         };
         let _ = OptionalEnumNullifyEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&fields);
         let dec = OptionalEnumNullifyDecoder::try_from(

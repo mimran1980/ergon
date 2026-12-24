@@ -110,15 +110,29 @@ pub fn text(s: &Snapshot, id: i32) -> String {
 /// [`text`], read against `whole`.
 #[must_use]
 pub fn blocks(shown: &Snapshot, whole: &Snapshot) -> String {
-    let mut out = String::new();
-    for c in shown.counters.iter().take(MAX_EXPLAINED) {
-        let _ = writeln!(out, "\ncounter {}: {}", c.id, clean(&c.label));
-        out.push_str(&text(whole, c.id));
-    }
-    if shown.counters.len() > MAX_EXPLAINED {
-        let _ = writeln!(out, "\n{}", cut_note(shown.counters.len()));
-    }
-    out
+    counter_blocks(shown, whole).collect()
+}
+
+pub(crate) fn counter_blocks<'a>(
+    shown: &'a Snapshot,
+    whole: &'a Snapshot,
+) -> impl Iterator<Item = String> + 'a {
+    shown
+        .counters
+        .iter()
+        .take(MAX_EXPLAINED)
+        .map(|c| {
+            format!(
+                "\ncounter {}: {}\n{}",
+                c.id,
+                clean(&c.label),
+                text(whole, c.id)
+            )
+        })
+        .chain(
+            (shown.counters.len() > MAX_EXPLAINED)
+                .then(|| format!("\n{}\n", cut_note(shown.counters.len()))),
+        )
 }
 
 /// The most counters `--explain` explains in one read.

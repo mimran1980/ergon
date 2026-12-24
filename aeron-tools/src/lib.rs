@@ -16,7 +16,7 @@
 //! with the `archive` feature), the Recordings tab's detection of an archive
 //! from the driver's counters, what each counter means ([`counter_docs`]) and
 //! links to ([`explain`], [`links`]). The
-//! `ergo-aeron` binary adds a command line (`cli` feature) and a terminal UI
+//! `ergo-aeron-tools` binary adds a command line (`cli` feature) and a terminal UI
 //! (`tui` feature); neither holds behaviour. The colour and icon roles both
 //! draw with are the `style` module, which is presentation, not core, and
 //! needs the `cli` feature.
@@ -25,14 +25,14 @@
 //!
 //! | Feature | Default | Adds | Needs to build |
 //! |---|---|---|---|
-//! | `cli` | yes | the `ergo-aeron` binary's subcommands | |
+//! | `cli` | yes | the `ergo-aeron-tools` binary's subcommands | |
 //! | `tui` | yes | the terminal UI (turns on `cli`) | |
-//! | `static` | yes | Aeron's C linked into the binary | `CMake`, a C compiler, libclang |
-//! | `archive` | yes | the archive control reader (`recordings`, `recording`, `replay`, `--control`) | a JDK 17 or newer, and network the first time (Aeron's Gradle) |
+//! | `archive` | yes | the archive control reader (`recordings`, `recording`, `replay`, `--control`) | |
 //! | `http` | no | schemas from HTTPS URLs | the platform's TLS library (OpenSSL headers on Linux) |
 //!
-//! Without `static` the Aeron C is still built from source (`CMake`, a C
-//! compiler, libclang) and the program needs `libaeron` on the loader path.
+//! Aeron's C is linked into the binary: `ergo-aeron` uses prebuilt static
+//! libraries, or builds Aeron from source with `ERGO_AERON_SYS_FROM_SOURCE=1`
+//! (`CMake` 3.30 or newer, C and C++ compilers and `make`).
 //! `java-tests` and `test-seams` are for this crate's own tests.
 //! A library user who wants only the core sets `default-features = false` and
 //! adds the features wanted.
@@ -58,7 +58,7 @@
 //! ```
 
 // The test seams read environment variables that change what the tool does
-// (a stuck output lock, a panic, interrupted opens). A release build, which
+// (a stuck output lock, a panic). A release build, which
 // `--all-features` or `--all-targets` would give them through the crate's own
 // dev-dependency, must never carry them. This also rules out
 // `cargo test --release` for this crate: its tests run with debug assertions.
@@ -67,7 +67,7 @@ compile_error!(
     "feature `test-seams` is for the crate's own tests and may not be in a release build. \
      `--all-targets`, `--example` and `cargo test --release` turn it on through the \
      crate's dev-dependencies: build the product with \
-     `cargo build --release -p ergo-aeron-tools --bin ergo-aeron` (no examples, tests or \
+     `cargo build --release -p ergo-aeron-tools --bin ergo-aeron-tools` (no examples, tests or \
      benches), and run the examples and the tests in the debug profile"
 );
 
@@ -87,16 +87,18 @@ pub mod counter_docs;
 pub mod embedded;
 pub mod explain;
 pub mod filter;
-pub(crate) mod guard;
 pub mod health;
 pub mod help;
 pub mod history;
 pub mod interpret;
+#[cfg(feature = "cli")]
+pub mod k8s;
 pub mod keys;
 pub mod links;
 pub mod log;
 pub mod messages;
 pub mod monitor;
+mod payload;
 pub mod safe;
 pub mod schema_env;
 pub mod snapshot;

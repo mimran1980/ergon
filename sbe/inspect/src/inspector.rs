@@ -1,6 +1,7 @@
 //! The entry point: [`Inspector::inspect`].
 
 use std::borrow::Cow;
+use std::{cell::Cell, rc::Rc};
 
 use crate::catalogue::Catalogue;
 use crate::detect::Detector;
@@ -17,6 +18,7 @@ pub struct Inspector<'c> {
     learnt: Option<Framing>,
     stream: bool,
     work: Work,
+    allocation_budget: Option<usize>,
 }
 
 impl<'c> Inspector<'c> {
@@ -30,6 +32,7 @@ impl<'c> Inspector<'c> {
             learnt: None,
             stream: false,
             work: Work::default(),
+            allocation_budget: None,
         }
     }
 
@@ -48,6 +51,14 @@ impl<'c> Inspector<'c> {
     #[must_use]
     pub const fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Set an estimated allocation budget across every candidate and nested
+    /// reading in one inspection. A walk reaching it reports a work limit.
+    #[must_use]
+    pub const fn with_allocation_budget(mut self, bytes: usize) -> Self {
+        self.allocation_budget = Some(bytes);
         self
     }
 
@@ -78,6 +89,7 @@ impl<'c> Inspector<'c> {
     /// tried again (spec 6.6). All work is counted in [`Inspector::work`].
     pub fn inspect<'a>(&mut self, bytes: &'a [u8]) -> Reading<'a> {
         let mut detector = Detector::new(self.catalogue, self.limits);
+        detector.allocation_room = self.allocation_budget.map(|n| Rc::new(Cell::new(n)));
         detector.stream = self.stream;
         let reading = if bytes.len() > self.limits.max_input {
             detector.hit(Limit::InputSize);

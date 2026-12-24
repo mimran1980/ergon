@@ -27,28 +27,21 @@ from the old term cannot restore it.
 <div class="ergon-anim" data-anim="ha-book-never-stale" data-title="HA order book: never serve a stale price across a leader change"></div>
 
 *Animation, in words:* a `LeadershipAwareBook` starts not serving
-(`NotReady`), and `live_image()` returns `None`. A term-1 snapshot at seq 10
-installs bid 5.00 / ask 5.01 without any checks and starts serving.
-Increments 11 and 12 each pass three checks (serving, same term,
-seq = `last_seq` + 1); the sample then moves the caller's bids and asks
-`Vec`s in whole and frees the old ones.
-Seq 14 fails the sequence check with `SequenceGap { expected: 13, got: 14 }`:
-serving stops at once and the last image stays only behind `frozen_image()`,
-for debugging. A `NewLeaderEvent` calls `on_leadership_release`, which sets the
-reason to `LeadershipRelease` and keeps the term. The missing seq 13, sent to
-`apply_increment`, is `DroppedNotServing` after one compare, as it would
-have been at any point since the gap. A term-2
-snapshot (bids 5.10 and 5.09, ask 5.11, as in the kill-leader test) replaces
-the image whole and serving resumes. A late term-1 increment then fails the
-term check (`TermMismatch { book_term: 2, msg_term: 1 }`) and serving stops
-again until the next snapshot. Terms, sequences and the increments' levels
-are illustrative; the outcomes follow `ha_book.rs`. On the wire path,
-`BookFollower::on_app_payload` treats any book that arrives while not serving
-as a snapshot, so there increments are never dropped, only replaced by the
-next full book; and the term passed there is the listener's current term,
-not one carried by the message, so the term check guards direct callers that
-know each message's term. The costs shown are compares and field writes counted in the
-code; this sample has no recorded timings.
+(`NotReady`), and `live_image()` returns `None`. After `on_session_up(1)`,
+the image of epoch 1, seq 10 (bid 5.00, ask 5.01) is applied and served. Seq
+11 replaces it whole. Seq 14 is applied too, with `Applied { missed: 2 }`:
+every frame is a whole image, so the two missing ones held nothing it lacks.
+Then the leader dies: `on_session_lost` stops serving at once, `live_image()`
+is `None`, and `frozen_image()` keeps the last image for debugging. After
+`on_session_up(2)` a late epoch-1 image is
+`Rejected(StaleEpoch { min_epoch: 2, got: 1 })` and changes nothing. The first
+epoch-2 image (bids 5.10 and 5.09, ask 5.11, as in the kill-leader test)
+replaces the old one and serving starts again. Another late epoch-1 image is
+rejected the same way, and the book goes on serving. On the wire path
+`BookFollower::on_app_payload` decodes the payload and applies the same rules:
+the epoch comes from the message. Epochs, sequences and the levels before the
+failover are illustrative; the outcomes follow `ha_book.rs`. This sample has no
+recorded timings.
 
 Source: [`samples/cluster-ha-orderbook/src/`](https://github.com/mimran1980/ergon/tree/main/samples/cluster-ha-orderbook/src)
 

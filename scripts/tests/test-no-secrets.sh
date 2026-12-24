@@ -40,6 +40,9 @@ add other.rs "-----BEGIN PRIVATE KEY-----"; expect fail "PEM header outside the 
 echo "zq9-literal-xy" > "$tmp/deny"
 fresh; add a.txt "value zq9-literal-xy here"; expect fail "denylisted literal"
 fresh; add a.txt "nothing here"; expect pass "denylist, no match"
+rm "$tmp/deny"
+fresh; expect fail "missing denylist"
+fresh; if SECRET_DENYLIST=none "$check" "$tmp/r" >/dev/null 2>&1; then echo "ok: denylist opted out"; else echo "FAIL: denylist opted out: wanted pass, got fail"; fails=$((fails + 1)); fi
 
 if ((fails)); then echo "test-no-secrets: $fails failed"; exit 1; fi
 echo "test-no-secrets: all passed"

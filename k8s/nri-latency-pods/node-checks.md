@@ -3,7 +3,7 @@
 Every setting a latency node needs, what it is for, and the one line to check
 it. A node service writes `/run/ergon/node.json` with these facts so the NRI
 plugin and the pod can read them (the NIC's node and PHC name among them). The table's own "how to check" column is how to verify a node.
-**A normal pod cannot change any of these** — they are node settings.
+**A normal pod cannot change any of these.** They are node settings.
 
 ## Checklist
 
@@ -16,7 +16,7 @@ plugin and the pod can read them (the NIC's node and PHC name among them). The t
 | `full-pcpus-only` | x86 with SMT only | c8g has no SMT; the option is a no-op there | `grep full-pcpus /var/lib/kubelet/config.yaml` |
 | kernel | `>= 6.2` (cgroup v2) | keeps a thread's requested affinity across cpuset changes | `uname -r`; `stat -fc %T /sys/fs/cgroup` |
 | cgroup v2 | mounted | the plugin refuses cgroup v1 | `test -f /sys/fs/cgroup/cgroup.controllers` |
-| `net.core.rmem_max` / `wmem_max` | at least Aeron's `AERON_SOCKET_SO_RCVBUF` / `SNDBUF` (16 MiB on the EKS node) | the media driver refuses to start when its receive window is larger than the `SO_RCVBUF` the kernel granted (`aeron_driver.c`, rusteron-media-driver 0.2.11); Aeron's default buffer is 128 KiB | `sysctl net.core.rmem_max net.core.wmem_max` |
+| `net.core.rmem_max` / `wmem_max` | at least Aeron's `AERON_SOCKET_SO_RCVBUF` / `SNDBUF` (16 MiB on the EKS node) | the media driver refuses to start when its receive window is larger than the `SO_RCVBUF` the kernel granted (`aeron_driver.c`, Aeron 1.54.4); Aeron's default buffer is 128 KiB | `sysctl net.core.rmem_max net.core.wmem_max` |
 | `net.core.busy_poll` / `busy_read` | `0` (unset) | global: every blocking read on the host would spin. Not measured from committed data; busy-poll per socket instead (`SO_BUSY_POLL`) | `sysctl net.core.busy_poll net.core.busy_read` |
 | `kernel.numa_balancing` | `0` | no automatic page migration under a latency pod; matters only with several NUMA nodes; not measured | `sysctl kernel.numa_balancing` |
 | hugepages | boot `hugepagesz=2M hugepages=256` | `AERON_DIR` on hugetlbfs removes 4 KiB page faults | `grep HugePages /proc/meminfo` |
@@ -24,7 +24,7 @@ plugin and the pod can read them (the NIC's node and PHC name among them). The t
 | fair server | `runtime` 0 on each isolated CPU, at every boot (debugfs, kernel 6.12+); only where nothing real-time runs there | its 1 s timer IPIs isolated CPUs and keeps their tick on ([evidence](../nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix)) | `cat /sys/kernel/debug/sched/fair_server/cpu<N>/runtime` |
 | `nohz_full` | every non-reserved CPU | keeps the tick off the loop's core | `cat /sys/devices/system/cpu/nohz_full` |
 | `rcu_nocbs` | every non-reserved CPU | RCU callbacks off the hot cores | `cat /sys/devices/system/cpu/rcu_nocbs 2>/dev/null` or `grep rcu_nocbs /proc/cmdline` |
-| `isolcpus=managed_irq` | every non-reserved CPU | no stray IRQ on the loop's core | `grep isolcpus /proc/cmdline` |
+| `isolcpus=managed_irq,domain,<cpus>` | every non-reserved CPU | no stray IRQ and no other task on the loop's core. Without `domain` the plugin refuses hot pods | `grep isolcpus /proc/cmdline` |
 | `irqaffinity` | the reserved CPUs | NIC IRQs on the kept CPU, never the loop's | `grep irqaffinity /proc/cmdline`; `grep eth0 /proc/interrupts` |
 | NIC IRQ CPU | CPU 1 (kept), **not** a shared CPU | IRQs on a core of their own, not the loop's ([settings](https://mimran1980.github.io/ergon/deploy/hft.html#settings)); not measured here | `grep . /proc/irq/*/smp_affinity_list` |
 | `gro_flush_timeout`, `napi_defer_hard_irqs` | node unit writes `/sys/class/net/<dev>/…` | per-netdev sysfs, not a sysctl | `cat /sys/class/net/eth0/gro_flush_timeout` |
@@ -44,7 +44,7 @@ The kernel blocks them in a pod (checked in `net/core/sysctl_net_core.c`):
   write bits). A pod write fails; an NRI `SetLinuxSysctl` on them makes runc
   fail the create.
 - `net.core.busy_read`, `busy_poll` live in `net_core_table`, registered
-  **only for `init_net`** — host-wide.
+  **only for `init_net`**, so they are host-wide.
 - `gro_flush_timeout`, `napi_defer_hard_irqs` are **per-netdev sysfs
   attributes**, not sysctls.
 
@@ -78,5 +78,5 @@ A systemd unit (EKS: from user data, next to the IRQ watcher) writes
 }
 ```
 
-Pods mount it read-only (`hostPath`, which is not allowed under PSS Baseline —
-put the latency namespace under a policy that allows exactly this path).
+Pods mount it read-only (`hostPath`, which is not allowed under PSS Baseline,
+so put the latency namespace under a policy that allows exactly this path).

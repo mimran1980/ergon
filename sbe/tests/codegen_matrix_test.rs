@@ -86,12 +86,20 @@ const SHAPES: &[(&str, &str, &str)] = &[
     ("d_opt_neg", "Option<f64>", "Option<f64>"),
     // The enum's null comes from its encodingType typedef.
     ("e_td_null", "Side", "Option<Side>"),
+    // No field presence: the enum's own makes it optional, as e_norm_opt.
+    ("e_own_opt", "Liquidity", "Option<Liquidity>"),
     ("c_float_null", "Bounds", "Option<Bounds>"),
-    // The built-in chrono conversion rescales a millisecond timeUnit.
+    // The built-in jiff conversion rescales a millisecond timeUnit.
+    ("ts_ms", "jiff::Timestamp", "Option<jiff::Timestamp>"),
+    // The same over a signed wire type: its own impl and rescale literal.
+    ("ts_signed", "jiff::Timestamp", "Option<jiff::Timestamp>"),
+    // `bool` only under `with_bool_domain_type`: no name or semanticType says so.
+    ("e_flag", "BooleanFlag", "Option<BooleanFlag>"),
+    // The built-in Decimal impl builds a composite whose mantissa is an `Option`.
     (
-        "ts_ms",
-        "chrono::DateTime<chrono::Utc>",
-        "Option<chrono::DateTime<chrono::Utc>>",
+        "c_null_dom",
+        "rust_decimal::Decimal",
+        "Option<rust_decimal::Decimal>",
     ),
     // Optional array and field-level optional composite: group entries write
     // their null image on `add()` at both group locations.
@@ -185,13 +193,17 @@ fn with_matrix_domain_types(c: GenerationConfig) -> GenerationConfig {
     .with_manual_domain_type(ConversionSelector::semantic_type("TagText"), "u32")
     .with_domain_type(
         ConversionSelector::semantic_type("UTCTimestamp"),
-        "chrono::DateTime<chrono::Utc>",
+        "jiff::Timestamp",
+    )
+    .with_domain_type(
+        ConversionSelector::named_type("OptMoney"),
+        "rust_decimal::Decimal",
     )
 }
 
 /// Crates the domain-typed matrix cells name: `rust_decimal` for the manual
-/// impls, `chrono` for the built-in timestamp conversion.
-const DOMAIN_DEPS: &str = "rust_decimal = \"1\"\nchrono = \"0.4\"\n";
+/// impls and the built-in one, `jiff` for the built-in timestamp conversion.
+const DOMAIN_DEPS: &str = "rust_decimal = \"1\"\njiff = \"1\"\n";
 
 /// Conversion selectors only, no domain type, so the generated surface is
 /// `*_as` / `*_from` plus `*_wire` raw renames rather than domain accessors.
@@ -199,6 +211,8 @@ fn with_matrix_conversions(c: GenerationConfig) -> GenerationConfig {
     c.with_conversion(ConversionSelector::semantic_type("ScaledPrice"))
         .with_conversion(ConversionSelector::named_type("Money"))
         .with_conversion(ConversionSelector::semantic_type("TagText"))
+        .with_conversion(ConversionSelector::named_type("Model"))
+        .with_conversion(ConversionSelector::named_type("Opts"))
 }
 
 /// T3: a try-hook that fails generation when any row of a decoder context
@@ -454,6 +468,20 @@ const VARIANTS: &[Variant] = &[
             "pub fn type_kw(",
         ],
     },
+    // Every shape written from a source: through the entry's own block in the
+    // fixed-stride `cells`, through the group buffer in `rows`. The two enum
+    // knobs cross the optional bool getter's null arm with an `Option` getter.
+    Variant {
+        name: "source_traits_domain_types",
+        domain_impls: true,
+        build: |c| {
+            with_matrix_domain_types(c.with_source_traits(true))
+                .with_bool_domain_type(true)
+                .with_all_enums_as_option()
+        },
+        module_suffix: "",
+        expect_src: &["pub trait NestedRowsCellsEntrySource"],
+    },
     Variant {
         name: "domain_objects_hook",
         domain_impls: true,
@@ -654,6 +682,12 @@ fn domain_dto_shape_matrix_types_and_compiles() -> Result<(), Box<dyn std::error
         wrong.len(),
         wrong.join("\n")
     );
+    // The DTO cell is the wire type either way; only `FlatFixedFields` shows
+    // that the field took its enum's own presence.
+    assert!(
+        src.contains("pub e_own_opt_v0: Option<Liquidity>,"),
+        "a field with no presence must take its enum's"
+    );
     assert!(
         !src.contains("pub k_const:"),
         "a constant-presence field must not appear in the DTO"
@@ -661,7 +695,7 @@ fn domain_dto_shape_matrix_types_and_compiles() -> Result<(), Box<dyn std::error
 
     assert!(
         src.contains("timestamp is more precise than the field's timeUnit"),
-        "the ts_ms cells must reach the built-in chrono rescale branch"
+        "the ts_ms cells must reach the built-in jiff rescale branch"
     );
 
     compile_and_run_with_deps("cm_shapes", &src, DOMAIN_IMPLS, DOMAIN_DEPS);

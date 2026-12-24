@@ -6,10 +6,7 @@ description = "Multi-exchange IPC sample: Bitget WebSocket → Aeron IPC, with t
 publish = false
 
 [dependencies]
-rusteron-client = { version = "0.3.6", features = ["static"] }
-rusteron-media-driver = { version = "0.3.6", features = ["static"] }
-# Only for `--features archive`: its build runs Aeron's Gradle (JDK 17+).
-rusteron-archive = { version = "0.3.6", features = ["static"], optional = true }
+ergo-aeron = { version = "0.1.1", features = ["media-driver"] }
 rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,10 +22,6 @@ proc-macro2 = "1"
 [[test]]
 name = "roundtrip_test"
 path = "tests/roundtrip_test.rs"
-
-[[test]]
-name = "ipc_roundtrip_test"
-path = "tests/ipc_roundtrip_test.rs"
 
 [[test]]
 name = "allocation_test"
@@ -58,7 +51,7 @@ path = "tests/json_label_test.rs"
 default = []
 bound-check-disabled = []
 # `examples/live.rs` records its streams in an Aeron Archive (`just run-sample archive`).
-archive = ["dep:rusteron-archive"]
+archive = ["ergo-aeron/archive"]
 
 [dev-dependencies]
 tempfile = "3"

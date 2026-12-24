@@ -311,9 +311,9 @@ fn c4_lag_is_matched_on_the_archive_and_the_recording() {
 
 #[test]
 fn the_online_reader_names_only_read_requests() -> TestResult {
-    // T15's archive half: the modules that hold the archive client call
+    // The modules that hold the archive client call
     // only what is on a list of known reads, so a new call (a `try_` variant
-    // of a write, `update_channel`, anything rusteron adds) fails here until
+    // of a write, `update_channel`, anything ergo-aeron adds) fails here until
     // someone has checked it sends no write and put it on the list.
     let mut source = String::new();
     for file in ["/src/archive.rs", "/src/archive/replay.rs"] {
@@ -332,9 +332,15 @@ fn the_online_reader_names_only_read_requests() -> TestResult {
     assert!(!squeezed.contains(".online.archive"));
     let mut calls = 0;
     for (at, _) in squeezed.match_indices("self.archive") {
-        let name: String = squeezed[at + "self.archive".len()..]
+        let call = squeezed[at + "self.archive".len()..]
             .strip_prefix('.')
-            .ok_or("self.archive is used other than to call a method on it")?
+            .ok_or("self.archive is used other than to call a method on it")?;
+        // Replay cancellation is a control request on the replay created by
+        // this client. Only this one proxy operation is permitted.
+        if call.starts_with("proxy().stop_replay(correlation,id)") {
+            continue;
+        }
+        let name: String = call
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
             .collect();
@@ -507,6 +513,20 @@ fn a_recording_that_stops_or_is_deleted_between_full_listings_is_followed() -> T
 }
 
 #[test]
+fn f04_incremental_listing_respects_the_same_cap_as_the_initial_listing() -> TestResult {
+    let at = std::time::Instant::now();
+    let archive = Counting::new(2, &[]);
+    let mut listing = Listing::default();
+    listing.refresh(&archive, at)?;
+    archive.n.set(i64::from(MAX_LIST) + 2);
+    listing.refresh(&archive, at + std::time::Duration::from_secs(1))?;
+    assert_eq!(listing.len(), usize::try_from(MAX_LIST)?);
+    assert!(listing.note().is_some());
+    assert_eq!(archive.lists.borrow().last(), Some(&(2, MAX_LIST - 2)));
+    Ok(())
+}
+
+#[test]
 fn a_listing_cut_at_the_limit_says_so() -> TestResult {
     let at = std::time::Instant::now();
     let archive = Counting::new(i64::from(MAX_LIST) + 5, &[]);
@@ -564,7 +584,7 @@ fn without_the_archive_feature_a_control_command_says_so() -> TestResult {
     let f = Fixture::start("no-reader")?;
     for command in [&["recordings"][..], &["recording", "1"]] {
         let start = std::time::Instant::now();
-        let o = common::ergo_aeron()
+        let o = common::ergo_aeron_tools()
             .arg("--aeron-dir")
             .arg(&f.dir)
             .args(["--control", "aeron:ipc"])
@@ -614,7 +634,7 @@ fn no_archive_on_the_control_channel_is_exit_two_with_one_line_and_no_secret() -
     let secret = "hunter2-not-a-real-one";
     let channel = format!("aeron:ipc?term-length=64k|password={secret}");
     let start = std::time::Instant::now();
-    let o = common::ergo_aeron()
+    let o = common::ergo_aeron_tools()
         .arg("--aeron-dir")
         .arg(&f.dir)
         .args([
@@ -705,14 +725,14 @@ fn t23_an_archive_dir_read_is_remembered() -> TestResult {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/archive/fixture");
     let state = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("t23-dir-{}", std::process::id()));
-    let o = common::ergo_aeron()
+    let o = common::ergo_aeron_tools()
         .env("XDG_STATE_HOME", &state)
         .arg("--archive-dir")
         .arg(&dir)
         .args(["archive-dir", "count-entries"])
         .output()?;
     assert!(o.status.success());
-    let o = common::ergo_aeron()
+    let o = common::ergo_aeron_tools()
         .env("XDG_STATE_HOME", &state)
         .args(["history", "--format", "json"])
         .output()?;
@@ -731,7 +751,7 @@ fn recordings_recording_and_replay_say_that_they_attach_a_client() -> TestResult
     let fx = Fixture::start("archive-says")?;
     let dir = fx.dir.display().to_string();
     for command in [&["recordings"][..], &["recording", "1"], &["replay", "1"]] {
-        let o = common::ergo_aeron()
+        let o = common::ergo_aeron_tools()
             .args([
                 "--aeron-dir",
                 &dir,

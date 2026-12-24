@@ -18,7 +18,7 @@
 
 #![cfg(feature = "test-harness")]
 
-use rusteron_client::cformat;
+use ergo_aeron::cformat;
 use std::error::Error;
 use std::time::{Duration, Instant};
 
@@ -55,22 +55,22 @@ fn snap(epoch: i64, sequence: u64, bids: Vec<Level>, asks: Vec<Level>) -> L2Snap
 /// Own embedded driver for the client (must outlive the client).
 struct OwnDriver {
     dir: String,
-    _guard: rusteron_media_driver::EmbeddedMediaDriver,
+    _guard: ergo_aeron::EmbeddedMediaDriver,
 }
 
-fn launch_own_driver(tag: &str) -> OwnDriver {
+fn launch_own_driver(tag: &str) -> Result<OwnDriver, Box<dyn Error>> {
     let dir = std::env::temp_dir().join(format!("{tag}-{pid}", pid = std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let dir_cstr = cformat!("{}", dir.display());
-    let dc = rusteron_media_driver::AeronDriverContext::new().unwrap();
-    dc.set_dir(&dir_cstr).unwrap();
-    dc.set_dir_delete_on_shutdown(true).unwrap();
-    dc.set_dir_delete_on_start(true).unwrap();
-    let _guard = rusteron_media_driver::AeronDriver::launch_embedded_guard(dc, false);
-    OwnDriver {
-        dir: dir.to_str().unwrap().to_string(),
+    let dc = ergo_aeron::AeronDriverContext::new()?;
+    dc.set_dir(&dir_cstr)?;
+    dc.set_dir_delete_on_shutdown(true)?;
+    dc.set_dir_delete_on_start(true)?;
+    let _guard = ergo_aeron::AeronDriver::launch_embedded(dc)?;
+    Ok(OwnDriver {
+        dir: dir.display().to_string(),
         _guard,
-    }
+    })
 }
 
 fn connect_own_driver(
@@ -195,7 +195,7 @@ fn encode_payload(snapshot: &L2Snapshot) -> Result<Vec<u8>, Box<dyn Error>> {
 #[serial]
 fn kill_leader_never_serves_stale_book() -> Result<(), Box<dyn Error>> {
     let mut cluster = TestCluster::three_node()?;
-    let driver = launch_own_driver("ha-kill");
+    let driver = launch_own_driver("ha-kill")?;
     let mut client = connect_own_driver(&cluster.ingress_channel, 19300, &driver.dir)?;
     assert_eq!(client.state(), SessionState::Connected);
 

@@ -18,8 +18,7 @@ use quote::{format_ident, quote};
 
 use crate::ir::{ByteOrder, Presence, PrimitiveType, Signal, Token};
 use crate::structured_ir::{
-    FieldType, MessageField, MessageGroup, MessageStructure, SchemaElements,
-    parse_composite_members, rust_type,
+    FieldType, MessageField, MessageGroup, MessageStructure, SchemaElements, rust_type,
 };
 
 use super::runtime::{find_matching_end, to_pascal_case, to_snake_case};
@@ -597,27 +596,12 @@ fn composite_checks(
 
 /// `AnyMessage::validate`: each known variant's `validate()`;
 /// `Unknown` is `ValidateError::UnknownTemplate`.
-pub(crate) fn any_message_validate_tokens(
-    messages: &[MessageStructure],
-    elements: &SchemaElements,
-    header_type: &str,
-) -> TokenStream {
+pub(crate) fn any_message_validate_tokens(messages: &[MessageStructure]) -> TokenStream {
     let mut arms = TokenStream::new();
     for m in messages {
         let variant = format_ident!("{}", to_pascal_case(&m.name));
         arms.extend(quote! { Self::#variant(d) => d.validate(), });
     }
-    let template_id = elements
-        .composites
-        .iter()
-        .find(|c| c[0].name == header_type)
-        .and_then(|c| {
-            parse_composite_members(c)
-                .into_iter()
-                .find(|m| m.name.to_lowercase().contains("templateid"))
-        })
-        .map_or_else(|| "template_id".to_string(), |m| to_snake_case(&m.name));
-    let template_id = syn::Ident::new(&template_id, Span::call_site());
     quote! {
         impl<'a> AnyMessage<'a> {
             /// [`Self`]'s message `validate()`. An `Unknown` frame has no
@@ -629,7 +613,7 @@ pub(crate) fn any_message_validate_tokens(
                     Self::Unknown { header, .. } => Err(sbe_rt::ValidateError::UnknownTemplate {
                         template_id: sbe_rt::checked_header_u16(
                             "templateId",
-                            header.#template_id() as u64,
+                            header.template_id() as u64,
                         )?,
                     }),
                 }

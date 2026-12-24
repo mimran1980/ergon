@@ -40,8 +40,12 @@ SHAPES = [
     ("fOptInf",    "OptInfF",   "",                            "optional float, nullValue Infinity"),
     ("dOptNeg",    "OptNegD",   "",                            "optional double, finite nullValue -1.0"),
     ("eTdNull",    "Side",      "",                            "enum whose encodingType typedef declares nullValue"),
+    ("eOwnOpt",    "Liquidity", "",                            "enum that is optional by its own presence"),
     ("cFloatNull", "Bounds",    "",                            "composite with float constant and non-NaN optional nulls"),
-    ("tsMs",       "uint64",    'semanticType="UTCTimestamp" timeUnit="millisecond"', "millisecond timestamp, built-in chrono domain type"),
+    ("tsMs",       "uint64",    'semanticType="UTCTimestamp" timeUnit="millisecond"', "millisecond timestamp, built-in jiff domain type"),
+    ("tsSigned",   "int64",     'semanticType="UTCTimestamp" timeUnit="microsecond"', "signed microsecond timestamp, built-in jiff domain type"),
+    ("eFlag",      "BooleanFlag", "",                          "bool enum known only by its value pair (with_bool_domain_type)"),
+    ("cNullDom",   "OptMoney",  'presence="optional"',        "optional decimal with an optional mantissa, built-in Decimal domain type"),
     ("aOpt",       "OptPair16", "",                            "optional fixed array (element null in every slot)"),
     ("cOpt",       "Pair",      'presence="optional"',        "optional composite (field-level presence)"),
     ("cEnumOpt",   "Fill",      'presence="optional"',        "optional composite holding enum-type-optional members"),
@@ -161,6 +165,10 @@ HEADER = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
             <type name="mantissa" primitiveType="int64"/>
             <type name="exponent" primitiveType="int8"/>
         </composite>
+        <composite name="OptMoney">
+            <type name="mantissa" primitiveType="int64" presence="optional" nullValue="9223372036854775807"/>
+            <type name="exponent" primitiveType="int8"/>
+        </composite>
         <composite name="Pair">
             <type name="lo" primitiveType="uint32"/>
             <type name="hi" primitiveType="uint32"/>
@@ -169,6 +177,10 @@ HEADER = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <enum name="BooleanType" encodingType="uint8">
             <validValue name="F" ext:jsonValue="f-label">0</validValue>
             <validValue name="T" ext:jsonValue="t-label">1</validValue>
+        </enum>
+        <enum name="BooleanFlag" encodingType="uint8">
+            <validValue name="False">0</validValue>
+            <validValue name="True">1</validValue>
         </enum>
         <enum name="Model" encodingType="char">
             <validValue name="A" ext:jsonValue="alpha">A</validValue>

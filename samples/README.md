@@ -32,7 +32,7 @@ See the book's
 
 ## Watch it live: `just run-sample`
 
-Needs only CMake and a C compiler. It starts
+It needs no Java, and no C compiler where ergo-aeron has a prebuilt Aeron. It starts
 [`exchange-example/examples/live.rs`](exchange-example/examples/live.rs): an
 embedded media driver in `exchange-example/target/aeron-live`, publishing SBE
 messages, 10 per second per publisher.
@@ -56,7 +56,7 @@ Each publisher and consumer is its own named Aeron client
 (`trade-publisher-a`, `book-consumer`, …); the tables and details show each
 client's id and name.
 
-`ergo-aeron` then opens on the Streams tab with both schemas loaded: `Enter`
+`ergo-aeron-tools` then opens on the Streams tab with both schemas loaded: `Enter`
 shows a stream's publisher and consumer clients and its last message, and `w`
 its messages, in colour, with what the values mean beside them: the timestamps
 of the `AppMessage` and of the `Trade` or `L2Book` inside it as UTC times, and
@@ -82,19 +82,19 @@ driver.
 | `Ctrl-C` | quit |
 
 Without a terminal (CI, a pipe: `just run-sample </dev/null`) it instead prints
-`ergo-aeron streams` and one decoded message of each session, then stops and
+`ergo-aeron-tools streams` and one decoded message of each session, then stops and
 exits non-zero unless every consumer decoded every message.
 
 ### With an Aeron Archive: `just run-sample archive`
 
 The same publishers, consumers and streams, plus a Java Aeron Archive
 (`io.aeron.archive.Archive`, on the sample's driver) recording them: one
-recording per publisher, five in all. Needs CMake, a C compiler and JDK 17 or
-newer (`$JAVA_HOME/bin/java`, else `java`); the recipe fetches the pinned
-Aeron jars. `ergo-aeron` opens as above, with `--control aeron:ipc` and
+recording per publisher, five in all. Needs JDK 17 or newer
+(`$JAVA_HOME/bin/java`, else `java`); the recipe fetches the pinned
+Aeron jars. `ergo-aeron-tools` opens as above, with `--control aeron:ipc` and
 `--archive-dir exchange-example/target/aeron-archive`.
 
-The archive adds its own internal streams, which `ergo-aeron` decodes by name
+The archive adds its own internal streams, which `ergo-aeron-tools` decodes by name
 with its built-in Aeron schemas:
 
 | Stream | Channel (`alias`) | Archive-internal traffic |
@@ -117,13 +117,13 @@ The other keys are as above, and quitting also stops the archive. While it
 runs, another terminal at the repository root can replay a recording as text:
 
 ```sh
-target/debug/ergo-aeron --aeron-dir samples/exchange-example/target/aeron-live \
+target/debug/ergo-aeron-tools --aeron-dir samples/exchange-example/target/aeron-live \
   --control aeron:ipc --schema samples/exchange-example/schemas/normalized-app.xml \
   replay 2
 ```
 
 The recordings stay on disk until the next `archive` run replaces them
-(`target/debug/ergo-aeron --archive-dir samples/exchange-example/target/aeron-archive archive-dir`
+(`target/debug/ergo-aeron-tools --archive-dir samples/exchange-example/target/aeron-archive archive-dir`
 reads them with nothing running).
 
 Without a terminal (`just run-sample archive </dev/null`) it also decodes one

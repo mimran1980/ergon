@@ -40,7 +40,7 @@ fn with_archive() -> Snapshot {
             201,
             113,
             7,
-            "control-session: name=app version=1.54.3 - archiveId=42",
+            "control-session: name=app version=1.54.4 - archiveId=42",
         ),
         counter(
             202,
@@ -52,9 +52,9 @@ fn with_archive() -> Snapshot {
     s
 }
 
-/// The whole screen as text, 240 columns wide so every mark is in words.
+/// The whole screen as text, 246 columns wide so every mark is in words.
 fn render(m: &Monitor) -> Result<String, Box<dyn std::error::Error>> {
-    render_at(m, 240)
+    render_at(m, 246)
 }
 
 fn first_line(m: &Monitor) -> Result<String, Box<dyn std::error::Error>> {
@@ -392,7 +392,7 @@ fn the_help_page_says_the_mode_and_how_to_move_between_modes() -> TestResult {
     assert!(page.contains(PASSIVE), "{page}");
     let modes = help::modes(&Posture::Passive, false).join("\n");
     assert!(modes.contains("c (F12)"), "{modes}");
-    assert!(modes.contains("ergo-aeron --embedded"), "{modes}");
+    assert!(modes.contains("ergo-aeron-tools --embedded"), "{modes}");
     let client = help::modes(
         &Posture::Client {
             to: "aeron:ipc".into(),

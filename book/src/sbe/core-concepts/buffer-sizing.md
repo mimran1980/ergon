@@ -12,12 +12,18 @@ Describe the shape (group counts, nested groups, var-data lengths) and get an
 | Message shape | Generated sizing | Prefer |
 |---------------|------------------|--------|
 | Fixed only | `{Msg}Encoder::compute_length_with_header()` (const) | stack / claim of that length |
-| Groups / nested / ragged | `{Msg}EncodedLength` staged builder | `len` then encode into a claim/slot of `len` |
+| Var-data, and groups of fixed-size entries | `{Msg}Encoder::try_compute_length_with_header(counts.., byte_lens..)` | `len` then encode into a claim/slot of `len` |
+| A group whose entries have nested groups or var-data | `{Msg}EncodedLength` staged builder, from `{Msg}Encoder::compute_length()` | `len` then encode into a claim/slot of `len` |
 
-`MAX_ENCODED_LENGTH` counts one entry per group and only var-data that
-declares `maxLength`, so it is an upper bound only for a message with no
-groups whose var-data all declare `maxLength`. After writing, assert that the
-computed length equals the encoded length.
+The direct form takes one entry count per group, then one byte length per
+var-data field, in schema order.
+
+`MAX_ENCODED_LENGTH` counts one entry block per top-level group, and each
+message var-data field at the `maxValue` of its length member (its type's maximum
+when the schema declares none). It leaves out groups and var-data inside an
+entry, so it is an upper bound only for a message with no groups. It is not
+generated above 64 KiB. After writing, assert that the computed length equals the
+encoded length.
 
 ```mermaid
 flowchart LR

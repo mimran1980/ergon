@@ -6,8 +6,8 @@
 #   docker build -t ergon-shared-cpus:dev .
 #   docker buildx build --platform linux/amd64,linux/arm64 -t ergon-shared-cpus:dev .
 #
-# Published as ghcr.io/mimran1980/ergon-shared-cpus:0.1.1.
-# See RELEASE.md for what is still not verified.
+# Published as ghcr.io/mimran1980/ergon-shared-cpus. See RELEASE.md for the
+# released tag and what is still not verified.
 
 FROM golang:1.27-trixie AS build
 WORKDIR /src

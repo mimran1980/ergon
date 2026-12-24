@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn an_approval_is_handed_out_only_for_its_own_action() -> TestResult {
         let scratch = std::env::temp_dir().join(format!(
-            "ergo-aeron-for-action-{}-{}",
+            "ergo-aeron-tools-for-action-{}-{}",
             std::process::id(),
             now_ms()
         ));

@@ -7,6 +7,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("schemas/nested.xml", "nested"),
         ("schemas/zero-length-header.xml", "zero_length_header"),
         ("schemas/setters.xml", "setters"),
+        // The unchecked group tier and `decode_unchecked` run over these two.
+        ("../benchmarks/schemas/l2-depth.xml", "l2_depth"),
+        ("../benchmarks/schemas/book-ticker.xml", "book_ticker"),
+        // Consecutive strings with 16-bit lengths: the fused bounds tests.
+        (
+            "../tests/fixtures/schemas/var-data-short-lengths.xml",
+            "short_lengths",
+        ),
     ] {
         let schema = manifest_dir.join(schema);
         ergo_sbe::generate(

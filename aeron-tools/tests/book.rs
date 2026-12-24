@@ -1,4 +1,4 @@
-//! T17: what the `ergo-aeron` chapters show (`book/src/ergo-aeron/`) is these
+//! T17: what the `ergo-aeron-tools` chapters show (`book/src/ergo-aeron-tools/`) is these
 //! files, compared with the checked-in copies after this test rebuilds them
 //! from a hand-built driver read: the command outputs are what the command
 //! line's own code (`cli::run_with`) prints for it, the rest come from the
@@ -73,7 +73,7 @@ fn sample() -> (Snapshot, Snapshot) {
 #[test]
 fn the_parity_and_key_tables() -> TestResult {
     let mut parity =
-        String::from("| Tab | Subcommand | Aeron 1.54.3 tool | Shows |\n|---|---|---|---|\n");
+        String::from("| Tab | Subcommand | Aeron 1.54.4 tool | Shows |\n|---|---|---|---|\n");
     for t in TABS {
         writeln!(
             parity,
@@ -84,7 +84,7 @@ fn the_parity_and_key_tables() -> TestResult {
     check("parity.md", &parity)?;
     // The commands that are not tabs: the log inspector and the actions.
     let mut tools = String::from(
-        "| Command | Aeron 1.54.3 tool | Access | Needs `--confirm` | What it does |\n|---|---|---|---|---|\n",
+        "| Command | Aeron 1.54.4 tool | Access | Needs `--confirm` | What it does |\n|---|---|---|---|---|\n",
     );
     // What each write changes on disk and whether it can be undone (T17).
     let mut writes = String::from(
@@ -146,7 +146,7 @@ fn the_command_line_help() -> TestResult {
     check("help.txt", &Args::command().render_help().to_string())
 }
 
-/// What `ergo-aeron <words>` prints on a terminal, given a driver that
+/// What `ergo-aeron-tools <words>` prints on a terminal, given a driver that
 /// answers with `reads`, one per read the command makes: the command line's
 /// own code path, not the core's tables called by hand. It must exit with
 /// `want`.
@@ -155,7 +155,8 @@ fn command_line(
     reads: Vec<Snapshot>,
     want: i32,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let args = Args::try_parse_from(std::iter::once("ergo-aeron").chain(words.iter().copied()))?;
+    let args =
+        Args::try_parse_from(std::iter::once("ergo-aeron-tools").chain(words.iter().copied()))?;
     let command = args.command.as_ref().ok_or("no subcommand")?;
     let mut reads = reads.into_iter();
     let mut out = Vec::new();
@@ -166,7 +167,7 @@ fn command_line(
     })?;
     assert_eq!(status, want, "{words:?}");
     Ok(format!(
-        "$ ergo-aeron {}\n{}",
+        "$ ergo-aeron-tools {}\n{}",
         words.join(" "),
         String::from_utf8(out)?
     ))
@@ -195,7 +196,7 @@ fn every_tab_as_a_table() -> TestResult {
     )
 }
 
-/// `ergo-aeron messages` on a real driver whose IPC stream 1001 holds two
+/// `ergo-aeron-tools messages` on a real driver whose IPC stream 1001 holds two
 /// car messages (kept by a subscriber that has not polled), run as the
 /// built binary, in the compact format and as counts per type.
 #[test]
@@ -205,8 +206,7 @@ fn the_messages_command() -> TestResult {
     let fx = common::driver::Fixture::start("book-messages")?;
     let (_ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let none = rusteron_client::Handlers::NONE;
-    let _sub = aeron.add_subscription(uri, 1001, none, none, Duration::from_secs(5))?;
+    let _sub = aeron.add_subscription(uri, 1001, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, 1001, Duration::from_secs(5))?;
     let car = std::fs::read(format!("{root}/../sbe/inspect/tests/book/car.bin"))?;
     for _ in 0..2 {
@@ -215,7 +215,7 @@ fn the_messages_command() -> TestResult {
     fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12 && c.value >= 320))?;
     let dir = fx.dir.display().to_string();
     let schema = format!("{root}/../sbe/tests/fixtures/schemas/car.xml");
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .args([
             "messages",
             "--aeron-dir",
@@ -233,13 +233,13 @@ fn the_messages_command() -> TestResult {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = format!(
-        "$ ergo-aeron messages --stream 1001 --schema car.xml --format compact\n{}",
+        "$ ergo-aeron-tools messages --stream 1001 --schema car.xml --format compact\n{}",
         String::from_utf8(out.stdout)?
     );
     check("messages.txt", &text)
 }
 
-/// `ergo-aeron log` on a copy of a real driver's log: an IPC stream with
+/// `ergo-aeron-tools log` on a copy of a real driver's log: an IPC stream with
 /// its session and term ids pinned in the channel, so the output repeats,
 /// holding two car messages. The copy has a relative name, so no local
 /// path reaches the book.
@@ -250,8 +250,7 @@ fn the_log_command() -> TestResult {
     let fx = common::driver::Fixture::start("book-log")?;
     let (_ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536|session-id=77|init-term-id=0|term-id=0|term-offset=0";
-    let none = rusteron_client::Handlers::NONE;
-    let _sub = aeron.add_subscription(c"aeron:ipc", 1001, none, none, Duration::from_secs(5))?;
+    let _sub = aeron.add_subscription(c"aeron:ipc", 1001, Duration::from_secs(5))?;
     let p = aeron.add_exclusive_publication(uri, 1001, Duration::from_secs(5))?;
     let car = std::fs::read(format!("{root}/../sbe/inspect/tests/book/car.bin"))?;
     for _ in 0..2 {
@@ -274,7 +273,7 @@ fn the_log_command() -> TestResult {
         "--format",
         "table",
     ];
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .args(words)
         .current_dir(&scratch)
         .output()?;
@@ -284,7 +283,7 @@ fn the_log_command() -> TestResult {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = format!(
-        "$ ergo-aeron {}\n{}",
+        "$ ergo-aeron-tools {}\n{}",
         words.join(" "),
         String::from_utf8(out.stdout)?
     );
@@ -435,7 +434,7 @@ fn the_history_command() -> TestResult {
         1_764_400_002_000,
     ));
     h.save();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("XDG_STATE_HOME", &state)
         .current_dir(format!("{}/..", env!("CARGO_MANIFEST_DIR")))
         .args(["history", "--format", "table"])
@@ -463,7 +462,7 @@ fn the_archive_outputs() -> TestResult {
         ),
         ("archive-verify.txt", &["verify"]),
     ] {
-        let out = common::ergo_aeron()
+        let out = common::ergo_aeron_tools()
             .current_dir(&archive)
             .args(["--archive-dir", "fixture", "archive-dir"])
             .args(args)

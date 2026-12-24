@@ -1,4 +1,4 @@
-//! What `ergo-aeron` may hold in memory for the messages it reads.
+//! Memory allowances for the passive monitor and its message readers.
 //!
 //! The tool runs next to a live system, in a pod with a limit of 256 MiB, and
 //! must never be the reason anything is killed. Every place that keeps
@@ -15,9 +15,104 @@
 //! | a message's preview | [`PREVIEW`] | one |
 //! | the Streams detail's last message, fragments and joined | [`LAST_MESSAGE`] | one |
 
-/// What the tool holds for messages, in the worst case: a fraction of the pod's
-/// 256 MiB.
-pub const TOTAL: usize = 64 << 20;
+/// Default passive process RSS ceiling. The shipped monitor pod has 256 MiB,
+/// leaving 64 MiB above this ceiling for pod overhead and operating margin.
+pub const PASSIVE: usize = 192 << 20;
+
+/// The existing message allowance, including a live feed and a replay.
+pub const TOTAL: usize = PASSIVE / 3;
+
+// Reserve space for the runtime and allocator, and a few simultaneous table
+// views. The rest is shared by the live, paused and incoming samples. The
+// per-record charges include indexes, history, deltas and conversion scratch.
+pub(crate) const TABLE: usize = PASSIVE / 24;
+pub(crate) const TAP_SCAN: usize = PASSIVE / 192;
+const RUNTIME: usize = PASSIVE / 8 - TAP_SCAN;
+/// One copy of the Archive dir tab's table. The reader builds one, one waits
+/// in the queue, one is drained, the monitor holds one and a draw clones one.
+pub(crate) const ARCHIVE: usize = PASSIVE / 48;
+/// Catalogue bytes and per-entry overhead charged to one disk or table scan.
+pub(crate) const ARCHIVE_SCAN: usize = ARCHIVE;
+/// Scans alive at once: the one being built and the previous one, which the
+/// feed keeps to work out growth and the time until the disk is full.
+const ARCHIVE_SCANS: usize = 2;
+const ARCHIVE_COPIES: usize = 5;
+/// What one sample of the driver's files (counters, errors and losses) may
+/// hold: the live, the paused and the incoming one share the rest.
+pub const SAMPLE: usize = (PASSIVE
+    - TOTAL
+    - RUNTIME
+    - TABLE
+    - TAP_SCAN
+    - ARCHIVE_COPIES * ARCHIVE
+    - ARCHIVE_SCANS * ARCHIVE_SCAN)
+    / 3;
+const _: () = assert!(
+    TOTAL
+        + RUNTIME
+        + TABLE
+        + TAP_SCAN
+        + ARCHIVE_COPIES * ARCHIVE
+        + ARCHIVE_SCANS * ARCHIVE_SCAN
+        + 3 * SAMPLE
+        <= PASSIVE,
+    "the sample allowance leaves out an item of the passive ledger"
+);
+/// What `log` reads of a live stream's log file in all (it can be three
+/// 1 GiB terms); a log file named on the command line is read whole.
+#[cfg(feature = "cli")]
+pub(crate) const LOG_SCAN: u64 = TOTAL as u64;
+/// What the error log and the loss report may take of a sample, together.
+pub(crate) const REPORTS: usize = SAMPLE / 2;
+/// The least a counter record costs a sample.
+pub const COUNTER: usize = 1024;
+pub(crate) const DISPLAY_WIDTH: usize = 160;
+pub(crate) const ENRICHMENT: usize = 16;
+#[cfg(feature = "cli")]
+pub(crate) const ICON_PROBE: usize = TABLE / 16;
+pub(crate) const PARTIAL: &str = "partial data";
+
+#[derive(Debug)]
+pub(crate) struct Allowance(usize);
+
+impl Allowance {
+    pub(crate) const fn new(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) const fn fits(&self, bytes: usize) -> bool {
+        bytes <= self.0
+    }
+
+    /// Return `bytes` that were taken and are now freed.
+    pub(crate) const fn give(&mut self, bytes: usize) {
+        self.0 = self.0.saturating_add(bytes);
+    }
+
+    pub(crate) const fn left(&self) -> usize {
+        self.0
+    }
+
+    pub(crate) const fn take(&mut self, bytes: usize) -> bool {
+        if let Some(left) = self.0.checked_sub(bytes) {
+            self.0 = left;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// What a table row of text holds: the row and its cells.
+pub(crate) fn row_bytes(row: &Vec<String>) -> usize {
+    4 * size_of::<Vec<String>>()
+        + row.capacity() * size_of::<String>()
+        + row.iter().map(String::capacity).sum::<usize>()
+}
+
+pub(crate) fn cut(section: &str) -> String {
+    format!("{PARTIAL}: {section} reached the passive memory budget")
+}
 
 /// The longest message that is reassembled, queued or listed.
 ///

@@ -5,18 +5,85 @@
 //! OWN embedded media driver + UDP transport, then drives it through
 //! `poll`. These helpers factor that shared scaffolding out.
 
-use rusteron_client::cformat;
+use ergo_aeron::{Aeron, AeronContext, cformat};
 use std::error::Error;
 use std::time::{Duration, Instant};
 
+use ergo_aeron_cluster::cluster_codec_types::{
+    EventCode, SessionConnectRequestEncoder, SessionConnectRequestFixedFields, SessionEventDecoder,
+};
 use ergo_aeron_cluster::egress::EgressListener;
 use ergo_aeron_cluster::{AeronCluster, SessionBuilder};
+use ergo_aeron_cluster_test_harness::TestCluster;
+
+/// Send a raw connect request with `credentials` to `cluster` and return the
+/// code of its `SessionEvent`. A poll error, a closed client or silence fails:
+/// none of those is a connection.
+#[allow(
+    dead_code,
+    reason = "not every test binary that shares these helpers uses it"
+)]
+pub fn connect_and_send(
+    cluster: &TestCluster,
+    credentials: &[u8],
+) -> Result<EventCode, Box<dyn Error>> {
+    let dir_cstr = cformat!("{}", cluster.aeron_dir().display());
+    let ctx = AeronContext::new()?;
+    ctx.set_dir(&dir_cstr)?;
+    let aeron = Aeron::new(&ctx)?;
+    aeron.start()?;
+
+    let ing = cformat!("{}", cluster.ingress_channel);
+    let egr = cformat!("{}", cluster.egress_channel);
+    let egress = aeron.add_subscription(&egr, 102, Duration::from_secs(5))?;
+    let ingress = aeron.add_publication(&ing, 101, Duration::from_secs(5))?;
+
+    let mut buf = [0u8; 512];
+    let complete = SessionConnectRequestEncoder::wrap_and_apply_header(&mut buf, 0)
+        .fixed(&SessionConnectRequestFixedFields {
+            correlation_id: 1,
+            response_stream_id: 102,
+            version: Some(0),
+        })
+        .response_channel(cluster.egress_channel.as_bytes())?
+        .encoded_credentials(credentials)?
+        .client_info(b"")?;
+    let request = complete.as_bytes_with_header();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut sent = false;
+    loop {
+        aeron.check_open()?;
+        // Refused until the cluster's ingress is connected.
+        if !sent {
+            sent = ingress.offer(request).is_ok();
+        }
+        let mut answer = None;
+        egress.poll_fragments(
+            |data, _| {
+                if let Ok(event) = SessionEventDecoder::decode(data, 0)
+                    && event.correlation_id() == 1
+                {
+                    answer = Some(event.code());
+                }
+            },
+            10,
+        )?;
+        if let Some(code) = answer {
+            return Ok(code);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("no answer to the connect request (sent={sent})").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// The client's own embedded C media driver, held alive for the test.
 /// Dropping this stops the driver.
 pub struct OwnDriver {
     pub dir: String,
-    _guard: rusteron_media_driver::EmbeddedMediaDriver,
+    _guard: ergo_aeron::EmbeddedMediaDriver,
 }
 
 /// Launch the client's own driver in a fresh temp dir tagged `tag`.
@@ -24,11 +91,11 @@ pub fn launch_own_driver(tag: &str) -> Result<OwnDriver, Box<dyn Error>> {
     let dir = std::env::temp_dir().join(format!("{tag}-{pid}", pid = std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let dir_cstr = cformat!("{}", dir.display());
-    let dc = rusteron_media_driver::AeronDriverContext::new()?;
+    let dc = ergo_aeron::AeronDriverContext::new()?;
     dc.set_dir(&dir_cstr)?;
     dc.set_dir_delete_on_shutdown(true)?;
     dc.set_dir_delete_on_start(true)?;
-    let guard = rusteron_media_driver::AeronDriver::launch_embedded_guard(dc, false);
+    let guard = ergo_aeron::AeronDriver::launch_embedded(dc)?;
     Ok(OwnDriver {
         dir: dir
             .to_str()

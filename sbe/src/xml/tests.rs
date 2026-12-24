@@ -2497,6 +2497,58 @@ fn field_inherits_optional_presence_from_type() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// sbe-tool `Message.getPresence`: a field with no `presence` takes its enum's
+/// own, not its `encodingType` typedef's, wherever the enum is declared.
+#[test]
+fn field_inherits_presence_from_its_enum() -> Result<(), Box<dyn std::error::Error>> {
+    const TYPES: &str = r#"<types>
+<composite name="messageHeader">
+  <type name="blockLength" primitiveType="uint16"/>
+  <type name="templateId" primitiveType="uint16"/>
+  <type name="schemaId" primitiveType="uint16"/>
+  <type name="version" primitiveType="uint16"/>
+</composite>
+<type name="OptU8" primitiveType="uint8" presence="optional"/>
+<enum name="Own" encodingType="uint8" presence="optional"><validValue name="A">1</validValue></enum>
+<enum name="Typedef" encodingType="OptU8"><validValue name="A">1</validValue></enum>
+  </types>"#;
+    const MESSAGE: &str = r#"<message name="M" id="1">
+<field name="own" id="1" type="Own"/>
+<field name="ownRequired" id="2" type="Own" presence="required"/>
+<field name="typedef" id="3" type="Typedef"/>
+<field name="typedefOptional" id="4" type="Typedef" presence="optional"/>
+  </message>"#;
+    let schema = |body: &str| {
+        format!(
+            r#"<messageSchema package="test" id="1" version="0" byteOrder="littleEndian">{body}</messageSchema>"#
+        )
+    };
+    let whole = schema(&format!("{TYPES}{MESSAGE}"));
+    let common = parse(crate::SchemaSource::xml(&schema(TYPES)))?;
+    let message_only = schema(MESSAGE);
+    for ir in [
+        parse(crate::SchemaSource::xml(&whole))?,
+        parse(crate::SchemaSource::xml(&message_only).with_shared(&common))?,
+    ] {
+        let fields: Vec<(&str, Presence)> = ir
+            .tokens
+            .iter()
+            .filter(|t| t.signal == Signal::BeginField && t.id.is_some())
+            .map(|t| (t.name.as_str(), t.encoding.presence))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("own", Presence::Optional),
+                ("ownRequired", Presence::Required),
+                ("typedef", Presence::Required),
+                ("typedefOptional", Presence::Optional),
+            ]
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn field_inherits_constant_presence_from_type() -> Result<(), Box<dyn std::error::Error>> {
     let schema = r#"<?xml version="1.0" encoding="UTF-8"?>

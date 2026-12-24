@@ -213,6 +213,78 @@ fn a_newer_writers_message_with_data_appended_is_still_named() -> TestResult {
     Ok(())
 }
 
+/// The header's `version` is untrusted wire data. The largest value it can
+/// carry buys one thing: the bytes left after the loaded version's fields are
+/// tolerated and counted. It never lets a cut message or another schema id
+/// through. The leftover itself is read by the inspector like any trailing
+/// bytes: as text or bytes, or as a further message when it starts with a
+/// header of a loaded template.
+#[test]
+fn a_header_version_far_above_the_schema_only_tolerates_the_leftover_bytes() -> TestResult {
+    let user = cluster()?;
+    let loaded = version_of(&user)?;
+    let top = u16::MAX;
+    let d = messages::decode(
+        Some(&user),
+        captured(at_version(market_data(111, true), top)),
+        1,
+    );
+    assert_eq!(d.class, "Exact", "{}", d.line);
+    // 7 bytes follow the one string the loaded version reads: the count is
+    // those bytes, whatever the version says.
+    let want = format!("7 bytes after the fields version {loaded} knows (the writer's is {top})");
+    assert!(d.line.contains(&want), "{}", d.line);
+    let preview = messages::preview(Some(&user), &d).join("\n");
+    assert!(preview.contains(&want), "{preview}");
+    assert!(!preview.contains("GUESS ONLY"), "{preview}");
+    // Leftover that is no header of a loaded template is shown as text or
+    // bytes after `then:`.
+    assert!(preview.contains("then:"), "{preview}");
+    assert!(preview.contains("Text, 7 bytes"), "{preview}");
+    // Leftover that starts with a header of a loaded template is not held
+    // back: the inspector reads it as a further message, so its fields are
+    // shown as a second reading (`|` in the row, `then:` in the preview).
+    let mut two = market_data(111, true);
+    two.truncate(78);
+    two.extend_from_slice(&market_data(111, false));
+    let d = messages::decode(Some(&user), captured(at_version(two, top)), 1);
+    assert_eq!(d.class, "Exact", "{}", d.line);
+    assert!(d.line.contains(" | Exact SessionEvent {"), "{}", d.line);
+    assert!(
+        d.line.contains("85 bytes after the fields version"),
+        "{}",
+        d.line
+    );
+    let preview = messages::preview(Some(&user), &d).join("\n");
+    assert!(
+        preview.contains("then:\n  SessionEvent  Exact"),
+        "{preview}"
+    );
+    // A message over the row's 16 KiB input: only that start is read, so the
+    // leftover the row sees is 16384 - 78 (header, block, string) bytes, not
+    // the 20 KiB; the row shows them as hex, so the line stays under 40 KiB
+    // (measured 33010 bytes).
+    let mut large = at_version(market_data(111, true), top);
+    large.resize(20 << 10, 0);
+    let d = messages::decode(Some(&user), captured(large), 1);
+    assert_eq!(d.class, "Exact", "{}", d.line);
+    assert!(d.line.contains("Unknown(16306)"), "{}", d.line);
+    assert!(d.line.len() < 40 << 10, "{} bytes of line", d.line.len());
+    // A message cut short is not a decode at any version.
+    let whole = market_data(111, true);
+    let cut = at_version(whole[..58].to_vec(), top);
+    let d = messages::decode(Some(&user), captured(cut), 1);
+    assert_eq!(d.class, "Unknown", "{}", d.line);
+    // Nor is one whose schema id is not loaded.
+    let d = messages::decode(
+        Some(&user),
+        captured(at_version(market_data(9, true), top)),
+        1,
+    );
+    assert_eq!(d.class, "Unknown", "{}", d.line);
+    Ok(())
+}
+
 /// A message over the row's input bound is named by its header alone, and its
 /// preview reads the same start as its row: both say the same.
 #[test]

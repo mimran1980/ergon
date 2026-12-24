@@ -182,21 +182,36 @@ make_repo book
 printf 'See https://mimran1980.github.io/ergon/guide/page.html#tune-the-nic.\n' >"$fixture/abs/book/docs/README.md"
 make_repo relative
 printf '[log](BENCHMARKS.md#experiment-log)\n' >"$fixture/abs/relative/docs/README.md"
+diagnostic_from() {
+    local repo="$1" source_dir="$2" out="$3" line
+    while IFS= read -r line; do
+        if [[ "$line" == "  FAIL: $repo/$source_dir/"* ]]; then
+            return 0
+        fi
+    done <"$out"
+    return 1
+}
+check_dead_link() {
+    local repo="$1" out="$2"
+    if LINK_REPO_ROOT="$repo" BOOK_CONTENT_ROOT="$repo/book/src" "$checker" >"$out" 2>&1; then
+        echo "expected a dead link in $repo to fail" >&2
+        cat "$out" >&2
+        exit 1
+    fi
+    if diagnostic_from "$repo" vendor "$out" || diagnostic_from "$repo" wt "$out"; then
+        echo "a submodule or nested checkout's links were checked ($repo)" >&2
+        cat "$out" >&2
+        exit 1
+    fi
+}
 for case in file anchor code book relative; do
-    repo="$fixture/abs/$case"
-    if LINK_REPO_ROOT="$repo" BOOK_CONTENT_ROOT="$repo/book/src" "$checker" >"$fixture/abs-$case.out" 2>&1; then
-        echo "expected a dead absolute link ($case) to fail" >&2
-        cat "$fixture/abs-$case.out" >&2
-        exit 1
-    fi
-    if grep -F -q 'vendor/' "$fixture/abs-$case.out"; then
-        echo "a submodule's links were checked ($case)" >&2
-        exit 1
-    fi
-    if grep -F -q 'wt/' "$fixture/abs-$case.out"; then
-        echo "a nested checkout's links were checked ($case)" >&2
-        exit 1
-    fi
+    check_dead_link "$fixture/abs/$case" "$fixture/abs-$case.out"
+done
+for parent in fixture-wt vendor; do
+    mkdir -p "$fixture/$parent"
+    cp -R "$fixture/abs/file" "$fixture/$parent/repo"
+    check_dead_link "$fixture/$parent/repo" "$fixture/$parent.out"
+    grep -F -q 'README.md:1:' "$fixture/$parent.out"
 done
 grep -F -q 'docs/BENCHMARK.md does not exist' "$fixture/abs-file.out"
 grep -F -q 'no heading #experiment-log' "$fixture/abs-anchor.out"
@@ -225,7 +240,7 @@ if LINK_REPO_ROOT="$repo" BOOK_CONTENT_ROOT="$repo/book/src" "$checker" >"$fixtu
     exit 1
 fi
 grep -F -q 'kept.md:1: missing.md' "$fixture/abs-kept.out"
-if grep -F -q 'scratch/' "$fixture/abs-kept.out"; then
+if diagnostic_from "$repo" scratch "$fixture/abs-kept.out"; then
     echo "an ignored directory's links were checked" >&2
     exit 1
 fi

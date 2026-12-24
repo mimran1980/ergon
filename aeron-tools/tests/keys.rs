@@ -14,6 +14,23 @@ fn feed(seq: &[Key]) -> Option<Action> {
     last
 }
 
+/// `c` / `F12` attaches a client, or detaches the one that is up: the `?`
+/// page says both, not only the first.
+#[test]
+fn the_connect_key_help_says_it_attaches_and_detaches() {
+    let help = KEYS
+        .iter()
+        .find(|b| b.action == Action::Connect)
+        .map(|b| b.help)
+        .unwrap_or_default();
+    assert!(help.contains("attach"), "{help}");
+    assert!(help.contains("detach"), "{help}");
+    assert!(help.contains("asks first"), "{help}");
+    // It also detaches a `--control` client with no archive in the counters,
+    // so the line does not tie the key to one.
+    assert!(!help.contains("in the counters"), "{help}");
+}
+
 #[test]
 fn every_action_has_a_vim_key_and_a_plain_key_that_do_the_same() {
     for b in KEYS {
@@ -73,6 +90,7 @@ fn the_table_covers_every_keyboard_action() {
         Action::Open,
         Action::Watch,
         Action::Interpret,
+        Action::RawPayload,
         Action::Back,
         Action::Close,
         Action::Search,
@@ -92,6 +110,7 @@ fn the_table_covers_every_keyboard_action() {
         Action::Zoom,
         Action::Copy,
         Action::Mouse,
+        Action::ArchiveStreams,
     ];
     for a in keyboard {
         assert!(KEYS.iter().any(|b| b.action == a), "{a:?} has no key");
@@ -106,6 +125,8 @@ fn a_broken_sequence_reads_the_second_key_alone() {
     assert_eq!(map.feed(Key::Char('j')), Some(Action::Down));
     assert_eq!(map.feed(Key::Char('g')), None);
     assert_eq!(map.feed(Key::Char('g')), Some(Action::Top));
-    assert_eq!(map.feed(Key::Char('x')), None);
+    assert_eq!(map.feed(Key::Char('X')), None);
+    assert_eq!(map.feed(Key::Char('g')), None);
+    assert_eq!(map.feed(Key::Char('x')), Some(Action::RawPayload));
     assert_eq!(map.feed(Key::Char('G')), Some(Action::Bottom));
 }

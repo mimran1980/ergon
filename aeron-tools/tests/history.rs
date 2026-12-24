@@ -14,7 +14,6 @@ use std::time::Duration;
 use common::TestResult;
 use common::driver::{Fixture, now_ms};
 use ergo_aeron_tools::history::{Entry, History, Kind, MAX_ENTRIES, MAX_FILE, path_from};
-use rusteron_client::Handlers;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -180,21 +179,28 @@ fn two_runs_saving_at_once_never_leave_a_torn_file_or_touch_a_file_that_is_not_t
     short.remember(entry(Kind::AeronDir, "/short", None, &[]));
     let (long_entries, short_entries) = (long.entries().to_vec(), short.entries().to_vec());
     let start = std::sync::Barrier::new(3);
-    let done = std::sync::atomic::AtomicBool::new(false);
+    // Writers still running: the reader looks until the last one is done.
+    let running = std::sync::atomic::AtomicUsize::new(2);
     let torn = std::thread::scope(|s| {
         for h in [&mut long, &mut short] {
-            let (start, done) = (&start, &done);
+            let (start, running) = (&start, &running);
             s.spawn(move || {
                 start.wait();
                 for _ in 0..200 {
+                    // A save writes only a history that changed: remember the
+                    // newest entry again (the entries stay the same) so every
+                    // round writes.
+                    if let Some(newest) = h.entries().first().cloned() {
+                        h.remember(newest);
+                    }
                     h.save();
                 }
-                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                running.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
         }
         start.wait();
         let mut torn = Vec::new();
-        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+        while running.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             let seen = History::load(&path);
             if !seen.notices().is_empty() {
                 torn.extend_from_slice(seen.notices());
@@ -340,10 +346,10 @@ fn history_file(state: &Path) -> PathBuf {
 
 /// An IPC stream holding one message whose bytes spell a marker.
 struct Marked {
-    _p: rusteron_client::AeronPublication,
-    _sub: rusteron_client::AeronSubscription,
-    _aeron: rusteron_client::Aeron,
-    _ctx: rusteron_client::AeronContext,
+    _p: ergo_aeron::AeronPublication,
+    _sub: ergo_aeron::AeronSubscription,
+    _aeron: ergo_aeron::Aeron,
+    _ctx: ergo_aeron::AeronContext,
     fx: Fixture,
 }
 
@@ -353,13 +359,7 @@ fn marked(name: &str, stream: i32) -> Result<Marked, Box<dyn std::error::Error>>
     let fx = Fixture::start(name)?;
     let (ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let sub = aeron.add_subscription(
-        uri,
-        stream,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let sub = aeron.add_subscription(uri, stream, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
     let until = std::time::Instant::now() + Duration::from_secs(5);
     while p.offer(MARKER).is_err() && std::time::Instant::now() < until {}
@@ -380,7 +380,7 @@ fn a_run_remembers_its_dir_stream_and_schemas_never_payloads_and_offers_them_aga
     let dir = m.fx.dir.display().to_string();
     let schema = format!("{ROOT}/../sbe/tests/fixtures/schemas/car.xml");
     let run = |args: &[&str]| {
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             .env("XDG_STATE_HOME", &state)
             .args(args)
             .output()
@@ -458,19 +458,275 @@ fn no_history_reads_and_writes_nothing() -> TestResult {
     let fx = Fixture::start("hist-off")?;
     let state = scratch("state-off");
     let dir = fx.dir.display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("XDG_STATE_HOME", &state)
         .args(["--no-history", "--aeron-dir", &dir, "counters"])
         .output()?;
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(!state.exists(), "{} made", state.display());
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("XDG_STATE_HOME", &state)
         .args(["--no-history", "history"])
         .output()?;
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stderr).contains("--no-history"));
     assert!(!state.exists());
+    Ok(())
+}
+
+#[test]
+fn a_dry_run_writes_no_history() -> TestResult {
+    let fx = Fixture::start("hist-dry")?;
+    let state = scratch("state-dry");
+    let dir = fx.dir.display().to_string();
+    let out = common::ergo_aeron_tools()
+        .env("XDG_STATE_HOME", &state)
+        .args(["--aeron-dir", &dir, "driver", "terminate", "--dry-run"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("DRY RUN"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(!state.exists(), "{} made", state.display());
+    Ok(())
+}
+
+/// The binary as run on a dressed terminal would be: colour forced, a UTF-8
+/// locale, icons left to the probe, no `NERD_FONT`, with `state` as its state
+/// directory. The probe that picks the icons caches its answer under it.
+fn dressed(state: &Path) -> std::process::Command {
+    let mut command = common::ergo_aeron_tools();
+    command
+        .env("XDG_STATE_HOME", state)
+        .env("CLICOLOR_FORCE", "1")
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env_remove("NERD_FONT")
+        .env_remove("ERGO_AERON_ICONS")
+        .args(["--color", "always", "--icons", "auto"]);
+    command
+}
+
+#[test]
+fn a_dry_run_on_a_dressed_terminal_writes_nothing() -> TestResult {
+    let fx = Fixture::start("hist-dry-dressed")?;
+    let state = scratch("state-dry-dressed");
+    let dir = fx.dir.display().to_string();
+    let out = dressed(&state)
+        .args(["--aeron-dir", &dir, "driver", "terminate", "--dry-run"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("DRY RUN"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(
+        !state.exists(),
+        "a dry run made {} (the icon probe's cache, or the history)",
+        state.display()
+    );
+    // `--no-history` is the same promise, for any command.
+    let state = scratch("state-off-dressed");
+    let out = dressed(&state)
+        .args(["--no-history", "--aeron-dir", &dir, "counters"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!state.exists(), "--no-history made {}", state.display());
+    Ok(())
+}
+
+#[test]
+fn a_refused_terminate_writes_no_history() -> TestResult {
+    let fx = Fixture::start("hist-refused")?;
+    let dir = fx.dir.display().to_string();
+    // Read-only (no `--write`), `--write` with no `--confirm`, and safe mode:
+    // all exit 2 having sent nothing, on a dressed terminal too (the icon
+    // probe would make the state directory), so nothing is made or read.
+    let cases: [(&str, &[&str]); 4] = [
+        ("read-only", &["driver", "terminate"]),
+        ("no-confirm", &["--write", "driver", "terminate"]),
+        ("safe", &["--safe", "driver", "terminate"]),
+        ("safe-write", &["--safe", "--write", "counters"]),
+    ];
+    for (name, words) in cases {
+        let state = scratch(&format!("state-refused-{name}"));
+        let out = dressed(&state)
+            .args(["--aeron-dir", &dir])
+            .args(words)
+            .output()?;
+        assert_eq!(out.status.code(), Some(2), "{name}: {}", text(&out.stderr));
+        assert!(
+            !state.exists(),
+            "{name}: a refused command made {}",
+            state.display()
+        );
+    }
+    // A history file that is there is not even read: a corrupt one would be
+    // one notice on a command that went on, and none on one that is refused.
+    let state = scratch("state-refused-corrupt");
+    let file = history_file(&state);
+    std::fs::create_dir_all(file.parent().ok_or("parent")?)?;
+    std::fs::write(&file, b"\x00\x01 not json")?;
+    for words in [
+        &["driver", "terminate"][..],
+        &["--safe", "driver", "terminate"],
+    ] {
+        let out = dressed(&state)
+            .args(["--aeron-dir", &dir])
+            .args(words)
+            .output()?;
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(!stderr.contains("history"), "{words:?}: {stderr}");
+        assert_eq!(std::fs::read(&file)?, b"\x00\x01 not json");
+        assert!(
+            !state.join("ergo-aeron").join("icons-probe").exists(),
+            "{words:?}: the icon probe wrote its cache"
+        );
+    }
+    // Only a passing run gets here: a failure keeps the directory to look at.
+    std::fs::remove_dir_all(&state)?;
+    Ok(())
+}
+
+#[test]
+fn an_embedded_dry_run_starts_no_driver() -> TestResult {
+    let fx = Fixture::start("hist-embedded-dry")?;
+    let state = scratch("state-embedded-dry");
+    let dir = fx.dir.display().to_string();
+    let out = common::ergo_aeron_tools()
+        .env("XDG_STATE_HOME", &state)
+        .args([
+            "--embedded",
+            "--aeron-dir",
+            &dir,
+            "driver",
+            "terminate",
+            "--dry-run",
+        ])
+        .output()?;
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        text(&out.stdout).contains("DRY RUN"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(
+        !stderr.contains("EMBEDDED"),
+        "a dry run started an embedded driver: {stderr}"
+    );
+    assert!(!state.exists(), "{} made", state.display());
+    // With no other driver's directory the preview would need the tool's own
+    // driver started: refused, as the real run is, with nothing started.
+    let out = common::ergo_aeron_tools()
+        .env("XDG_STATE_HOME", &state)
+        .args(["--embedded", "driver", "terminate", "--dry-run"])
+        .output()?;
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--aeron-dir"), "{stderr}");
+    assert!(!stderr.contains("EMBEDDED"), "{stderr}");
+    assert!(!state.exists(), "{} made", state.display());
+    Ok(())
+}
+
+/// `driver terminate` never uses the tool's own driver, so none is started for
+/// it, refused or not, and the directory the tool would have made is not.
+#[test]
+fn a_refused_terminate_starts_no_embedded_driver_and_sweeps_nothing() -> TestResult {
+    let fx = Fixture::start("hist-embedded-refused")?;
+    let dir = fx.dir.display().to_string();
+    let root = scratch("embedded-refused");
+    std::fs::create_dir_all(&root)?;
+    let own = root.join("own");
+    let own_text = own.display().to_string();
+    // A link to the live driver's directory under another name, and a path
+    // that reaches the same place through `..`.
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&fx.dir, &link)?;
+    std::fs::create_dir(root.join("x"))?;
+    let sidestep = root.join("x").join("..").join("link");
+    let cases: [(&str, Vec<String>); 5] = [
+        ("read-only", vec!["--embedded".into()]),
+        (
+            "read-only, own dir",
+            vec![
+                "--embedded".into(),
+                "--embedded-dir".into(),
+                own_text.clone(),
+            ],
+        ),
+        (
+            "write, no token, another driver named",
+            vec![
+                "--embedded".into(),
+                "--embedded-dir".into(),
+                own_text,
+                "--write".into(),
+                "--aeron-dir".into(),
+                dir.clone(),
+            ],
+        ),
+        (
+            "write, the own directory under a link",
+            vec![
+                "--embedded".into(),
+                "--embedded-dir".into(),
+                fx.dir.display().to_string(),
+                "--write".into(),
+                "--aeron-dir".into(),
+                link.display().to_string(),
+            ],
+        ),
+        (
+            "write, the own directory through `..`",
+            vec![
+                "--embedded".into(),
+                "--embedded-dir".into(),
+                fx.dir.display().to_string(),
+                "--write".into(),
+                "--aeron-dir".into(),
+                sidestep.display().to_string(),
+            ],
+        ),
+    ];
+    for (name, words) in cases {
+        let state = scratch("state-embedded-refused");
+        let out = common::ergo_aeron_tools()
+            .env("XDG_STATE_HOME", &state)
+            .args(&words)
+            .args(["driver", "terminate"])
+            .output()?;
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {stderr}");
+        assert!(
+            !stderr.contains("EMBEDDED"),
+            "{name}: an embedded driver started: {stderr}"
+        );
+        assert!(!own.exists(), "{name}: the embedded directory was made");
+        assert!(!state.exists(), "{name}: {} made", state.display());
+        // The directory is the tool's own under another name: say so.
+        if name.contains("own directory") {
+            assert!(
+                stderr.contains("no writes to the tool's own"),
+                "{name}: {stderr}"
+            );
+        }
+    }
+    // A dry run on a link to the same directory is refused the same way.
+    let out = common::ergo_aeron_tools()
+        .args(["--embedded", "--embedded-dir", &dir, "--aeron-dir"])
+        .arg(&link)
+        .args(["driver", "terminate", "--dry-run"])
+        .output()?;
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("no writes to the tool's own"), "{stderr}");
+    std::fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -482,7 +738,7 @@ fn a_corrupt_history_file_is_one_notice_and_a_normal_run() -> TestResult {
     std::fs::create_dir_all(file.parent().ok_or("parent")?)?;
     std::fs::write(&file, b"\x00\x01 not json")?;
     let dir = fx.dir.display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("XDG_STATE_HOME", &state)
         .args(["--aeron-dir", &dir, "counters", "--format", "json"])
         .output()?;

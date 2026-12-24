@@ -1,82 +1,84 @@
 # Timestamp conversions
 
-SBE timestamps are typically `uint64` fields with a `semanticType`
-(`UTCTimestamp` = nanos, `UTCTimestampMicros` = micros,
-`UTCTimestampMillis` = millis). The `chrono` feature maps them to
-`DateTime<Utc>` / `NaiveDateTime`. Enable it on both Cargo entries:
+SBE timestamps are usually `uint64` or `int64` fields with
+`semanticType="UTCTimestamp"`. Their `timeUnit` says what the integer counts
+(`second`, `millisecond`, `microsecond` or `nanosecond`; nanoseconds when
+absent). ergo-sbe can give those fields a `jiff::Timestamp` accessor. Add jiff
+to the crate that uses the codec:
 
 ```toml
-[build-dependencies]
-ergo-sbe = { version = "0.1", features = ["chrono"] }
-
 [dependencies]
-ergo-sbe = { version = "0.1", features = ["chrono"] }
-chrono = "0.4"
+jiff = "1"
 ```
 
-Then register the converters by `semanticType` in `build.rs`:
+Keep raw integers on the hot path (`dec.created_at_wire()`), and convert where a
+person reads the value.
 
-```rust,ignore
-use ergo_sbe::{ConversionSelector, GenerationConfig};
+Register the built-in conversion by `semanticType` in `build.rs`:
 
-let config = GenerationConfig::new("msgs")
-    .with_domain_type(
-        ConversionSelector::semantic_type("UTCTimestamp"),
-        "chrono::DateTime<chrono::Utc>",
-    )
-    .with_domain_type(
-        ConversionSelector::semantic_type("UTCTimestampMicros"),
-        "chrono::NaiveDateTime",
-    );
+```rust,no_run
+{{#include ../../../examples/timestamp-conversions.rs:timestamp_config}}
 ```
 
 Schema:
 
 ```xml
 <field name="created_at"  id="1" type="uint64" semanticType="UTCTimestamp"/>
-<field name="updated_at"  id="2" type="uint64" semanticType="UTCTimestampMicros"/>
+<field name="updated_at"  id="2" type="uint64" semanticType="UTCTimestamp" timeUnit="microsecond"/>
 ```
 
-In the generated API, `created_at()` returns `DateTime<Utc>` and `updated_at()`
-returns `NaiveDateTime` (not built in: you write its `TryFromSbe<u64>` and `TryToSbe<u64>` impls):
+Both accessors return `jiff::Timestamp`:
 
 ```rust,ignore
 // Decode
-let created: chrono::DateTime<chrono::Utc> = dec.created_at()?;
-let updated: chrono::NaiveDateTime = dec.updated_at()?;
+let created: jiff::Timestamp = dec.created_at()?;
+let updated: jiff::Timestamp = dec.updated_at()?;
 
 // Encode
-enc.created_at(chrono::Utc::now())?;
-enc.updated_at(
-    chrono::DateTime::from_timestamp_micros(1_720_000_000_000_000)
-        .ok_or("micros out of range")?
-        .naive_utc(),
-)?;
+enc.created_at(jiff::Timestamp::now())?;
+enc.updated_at(jiff::Timestamp::from_microsecond(1_720_000_000_000_000)?)?;
+```
+
+A whole frame, compiled with this book:
+
+```rust,no_run
+{{#include ../../../examples/timestamp-conversions.rs:timestamp_encode_decode}}
 ```
 
 ## `timeUnit` on a `UTCTimestamp` field
 
-A `uint64` `UTCTimestamp` field may say what it counts with `timeUnit`
-(`second`, `millisecond`, `microsecond` or `nanosecond`; nanoseconds when
-absent). The built-in `DateTime<Utc>` conversion honours it: the domain
-accessors read and write the field in its own unit, so one
-`semantic_type("UTCTimestamp")` mapping serves fields of every precision.
+The built-in conversion honours `timeUnit`: the domain accessors read and write
+the field in its own unit, so one `semantic_type("UTCTimestamp")` mapping serves
+fields of every precision.
 
 ```xml
 <field name="sentAt" id="1" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
 ```
 
-Writing a `DateTime` more precise than the field (sub-millisecond digits into
-a millisecond field) is an error rather than a truncation; truncate it first
-(`chrono::DurationRound::duration_trunc`) when that is what you mean. Under
-`DomainImpl::Manual` your impl receives the field's own unit.
+What the accessors refuse:
+
+- **Writing a `Timestamp` finer than the field** (sub-millisecond digits into a
+  millisecond field) is an error, not a truncation. Truncate it first when that
+  is what you mean, with
+  `ts.round(TimestampRound::new().smallest(Unit::Millisecond).mode(RoundMode::Trunc))?`.
+- **Writing a time before 1970** to a `uint64` field is an error: it is
+  unsigned. An `int64` field takes it.
+- **A value past the end of the integer type, counted in nanoseconds,** is an
+  error on read and on write, whatever the `timeUnit`: `uint64` covers 1970 to
+  2554, `int64` 1677 to 2262.
+
+Under `DomainImpl::Manual` your impl receives the field's own unit.
+
+A module has one `TryFromSbe<u64>` impl for `jiff::Timestamp`, built in or
+yours, and one for `i64`. So while any `uint64` field uses the built-in, no
+other `uint64` field can use your own `jiff::Timestamp` impl: generation fails.
+Map that field to a type of your own instead.
 
 ## One selector, many fields
 
-`ConversionSelector::semantic_type(..)` matches every field in the
-schema carrying that `semanticType`, not just one. You register the
-conversion once, not once per field. A schema with three separate
-`UTCTimestamp` timestamps needs no more config than one with a single field:
+`ConversionSelector::semantic_type(..)` matches every field in the schema
+carrying that `semanticType`, so you register the conversion once. Three
+`UTCTimestamp` fields need the same config as one:
 
 ```xml
 <field name="createdAt"  id="1" type="uint64" semanticType="UTCTimestamp"/>
@@ -84,38 +86,31 @@ conversion once, not once per field. A schema with three separate
 <field name="expiresAt"  id="3" type="uint64" semanticType="UTCTimestamp"/>
 ```
 
-```rust,ignore
-// Same one-time call as the two-field example above, no per-field repeats.
-let config = GenerationConfig::new("msgs")
-    .with_domain_type(
-        ConversionSelector::semantic_type("UTCTimestamp"),
-        "chrono::DateTime<chrono::Utc>",
-    );
-```
-
-All three fields get their own concrete accessor, generated from that one call:
+All three get their own concrete accessor:
 
 ```rust,ignore
-enc.created_at(chrono::Utc::now())?;
-enc.updated_at(chrono::Utc::now())?;
-enc.expires_at(chrono::Utc::now())?;
+enc.created_at(jiff::Timestamp::now())?;
+enc.updated_at(jiff::Timestamp::now())?;
+enc.expires_at(jiff::Timestamp::now())?;
 
-let created: chrono::DateTime<chrono::Utc> = dec.created_at()?;
-let updated: chrono::DateTime<chrono::Utc> = dec.updated_at()?;
-let expires: chrono::DateTime<chrono::Utc> = dec.expires_at()?;
+let created: jiff::Timestamp = dec.created_at()?;
+let updated: jiff::Timestamp = dec.updated_at()?;
+let expires: jiff::Timestamp = dec.expires_at()?;
 ```
 
-This is why `UTCTimestamp` and `UTCTimestampMicros` need separate
-`with_domain_type` calls in the two-field example above (they are different
-`semanticType` strings, so they are different selectors), but adding a fourth
-`UTCTimestamp` field to the *same* schema needs no config change at all.
-[`ConversionSelector::field_path`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ConversionSelector.html)
-is the escape hatch when one specific field needs to differ from its
-semantic-type siblings. It works because selectors resolve by precedence,
-not registration order: an exact `FieldPath` beats a `SemanticType`, which
-beats a `NamedType`. So a blanket `semantic_type("UTCTimestamp")` mapping plus
-one `field_path("Order.settledAt")` override does what it reads like,
-regardless of which you register first.
+For another precision, set `timeUnit`; do not invent a second `semanticType`.
+If a schema you cannot change calls its microsecond stamps
+`UTCTimestampMicros`, map that to a type of your own and convert with
+`ergo_sbe::jiff_converters::i64_micros_to_timestamp`. Do not map it to
+`jiff::Timestamp` itself: the built-in is for `UTCTimestamp` only, so
+generation fails.
+
+When one field needs to differ from its semantic-type siblings, use
+[`ConversionSelector::field_path`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ConversionSelector.html).
+Selectors resolve by precedence, not registration order: an exact `FieldPath`
+beats a `SemanticType`, which beats a `NamedType`. So a blanket
+`semantic_type("UTCTimestamp")` mapping plus one `field_path("Order.settledAt")`
+override works whichever you register first.
 
 Paths are `"Message.field"`, extended with the group names for fields inside a
 group: `"Order.legs.settledAt"`.
@@ -124,18 +119,21 @@ A schema that names its timestamps with an alias instead of a
 `semanticType` (`<type name="Timestamp" primitiveType="uint64"/>`) is
 selected the same way through `ConversionSelector::named_type("Timestamp")`:
 every field declared `type="Timestamp"` gets the domain accessors, and the raw
-`*_wire` accessor stays.
+`*_wire` accessor stays. The built-in conversion still wants
+`semanticType="UTCTimestamp"`, on the type or the field. Without it,
+`with_domain_type(.., "jiff::Timestamp")` on a 64-bit integer is a generation
+error: add the attribute, or map the field to a type of your own. Write the type as
+`jiff::Timestamp`. A re-export under another path does not compile on such a field, or on one
+with a coarser `timeUnit`, because ergo-sbe cannot see that it is the same type.
 
 ## Mixed precisions, one app type: `DomainImpl::Manual`
 
-The only built-in timestamp conversion makes `DateTime<Utc>` for a `uint64`
-`UTCTimestamp` field; any other type, `NaiveDateTime` included, needs your own
-impls. The example above ends in two app types. The opposite is common: three
-fields at three different wire precisions, all normalised to the same
-`DateTime<Utc>` so downstream app code never branches on precision. None of
-the three is the bare `uint64` + `semanticType="UTCTimestamp"` shape the
-built-in converter matches, so none gets an auto-generated impl. That is
-exactly the case [`DomainImpl::Manual`](../configuration/conversion-vs-domain.md#option-b-manual-impl-concrete-signatures-your-own-conversion-logic)
+The built-in conversion covers a `uint64` or `int64` `UTCTimestamp` field.
+Anything else needs your own impls. A common case: three fields at three wire
+precisions, each wrapped in its own composite, all read as `jiff::Timestamp`, so
+downstream code never branches on precision. None of the three is a bare 64-bit
+integer, so none gets a generated impl. That is the case
+[`DomainImpl::Manual`](../configuration/conversion-vs-domain.md#option-b-manual-impl-concrete-signatures-your-own-conversion-logic)
 is for: concrete domain accessor signatures from ergo-sbe, conversion body from you.
 
 Distinguish the three precisions with single-element composites (a distinct
@@ -161,96 +159,118 @@ use ergo_sbe::{ConversionSelector, GenerationConfig};
 let config = GenerationConfig::new("msgs")
     .with_manual_domain_type(
         ConversionSelector::named_type("TimestampNanos"),
-        "chrono::DateTime<chrono::Utc>",
+        "jiff::Timestamp",
     )
     .with_manual_domain_type(
         ConversionSelector::named_type("TimestampMicros"),
-        "chrono::DateTime<chrono::Utc>",
+        "jiff::Timestamp",
     )
     .with_manual_domain_type(
         ConversionSelector::named_type("TimestampMillis"),
-        "chrono::DateTime<chrono::Utc>",
+        "jiff::Timestamp",
     );
 ```
 
-Each composite is a genuinely new named type, so there is no built-in
-template to offer, so write the three impls yourself, one per precision
+Each composite is a new named type, so there is no built-in
+template to offer: write the impls yourself, one pair per precision
 (the traits live at the root of the generated module as `TryFromSbe` /
-`TryToSbe`; import from there, not from `ergo_sbe::codegen`, which
-is crate-private):
+`TryToSbe`; import from there: each module has its own, and `ergo-sbe` exports
+none):
 
 ```rust,ignore
 // my_msgs is the module name passed to GenerationConfig::new("my_msgs")
+use jiff::Timestamp;
 use my_msgs::{TryFromSbe, TryToSbe};
 use my_msgs::{TimestampMillis, TimestampMicros, TimestampNanos};
 
-impl TryFromSbe<TimestampNanos> for chrono::DateTime<chrono::Utc> {
+impl TryFromSbe<TimestampNanos> for Timestamp {
     type Error = &'static str;
     fn try_from_sbe(wire: TimestampNanos) -> Result<Self, Self::Error> {
         // A single-member composite wraps its wire bytes: TimestampNanos([u8; 8]).
         let ns = u64::from_le_bytes(wire.0);
-        chrono::DateTime::from_timestamp((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
-            .ok_or("timestamp out of range")
+        Timestamp::from_nanosecond(i128::from(ns)).map_err(|_| "timestamp out of range")
     }
 }
-impl TryToSbe<TimestampNanos> for chrono::DateTime<chrono::Utc> {
+impl TryToSbe<TimestampNanos> for Timestamp {
     type Error = &'static str;
     fn try_to_sbe(&self) -> Result<TimestampNanos, Self::Error> {
         // The wire type is uint64: pre-epoch has no representation, so it is
-        // an error. `as u64` on a negative i64 would wrap silently.
-        let ns = self.timestamp_nanos_opt().ok_or("overflow")?;
-        let ns = u64::try_from(ns).map_err(|_| "timestamp before 1970")?;
+        // an error. `as u64` on a negative value would wrap silently.
+        let ns = u64::try_from(self.as_nanosecond()).map_err(|_| "timestamp before 1970")?;
         Ok(TimestampNanos(ns.to_le_bytes()))
     }
 }
 
-impl TryFromSbe<TimestampMicros> for chrono::DateTime<chrono::Utc> {
+impl TryFromSbe<TimestampMicros> for Timestamp {
     type Error = &'static str;
     fn try_from_sbe(wire: TimestampMicros) -> Result<Self, Self::Error> {
-        let us = u64::from_le_bytes(wire.0);
-        chrono::DateTime::from_timestamp((us / 1_000_000) as i64, ((us % 1_000_000) * 1_000) as u32)
-            .ok_or("timestamp out of range")
+        let us = i64::try_from(u64::from_le_bytes(wire.0)).map_err(|_| "timestamp out of range")?;
+        Timestamp::from_microsecond(us).map_err(|_| "timestamp out of range")
     }
 }
-impl TryToSbe<TimestampMicros> for chrono::DateTime<chrono::Utc> {
+impl TryToSbe<TimestampMicros> for Timestamp {
     type Error = &'static str;
     fn try_to_sbe(&self) -> Result<TimestampMicros, Self::Error> {
-        let us = u64::try_from(self.timestamp_micros()).map_err(|_| "timestamp before 1970")?;
+        let us = u64::try_from(self.as_nanosecond().div_euclid(1_000))
+            .map_err(|_| "timestamp before 1970")?;
         Ok(TimestampMicros(us.to_le_bytes()))
     }
 }
 
-impl TryFromSbe<TimestampMillis> for chrono::DateTime<chrono::Utc> {
+impl TryFromSbe<TimestampMillis> for Timestamp {
     type Error = &'static str;
     fn try_from_sbe(wire: TimestampMillis) -> Result<Self, Self::Error> {
-        let ms = u64::from_le_bytes(wire.0);
-        chrono::DateTime::from_timestamp((ms / 1000) as i64, ((ms % 1000) * 1_000_000) as u32)
-            .ok_or("timestamp out of range")
+        let ms = i64::try_from(u64::from_le_bytes(wire.0)).map_err(|_| "timestamp out of range")?;
+        Timestamp::from_millisecond(ms).map_err(|_| "timestamp out of range")
     }
 }
-impl TryToSbe<TimestampMillis> for chrono::DateTime<chrono::Utc> {
+impl TryToSbe<TimestampMillis> for Timestamp {
     type Error = &'static str;
     fn try_to_sbe(&self) -> Result<TimestampMillis, Self::Error> {
-        let ms = u64::try_from(self.timestamp_millis()).map_err(|_| "timestamp before 1970")?;
+        let ms = u64::try_from(self.as_nanosecond().div_euclid(1_000_000))
+            .map_err(|_| "timestamp before 1970")?;
         Ok(TimestampMillis(ms.to_le_bytes()))
     }
 }
 ```
 
-All three fields now return the exact same app type despite three different
-wire precisions, so the caller never needs to know which precision a
-given field was wire-encoded at:
+All three fields now return the same app type despite three wire precisions:
 
 ```rust,ignore
-let created: chrono::DateTime<chrono::Utc> = dec.created_at()?;
-let updated: chrono::DateTime<chrono::Utc> = dec.updated_at()?;
-let deleted: chrono::DateTime<chrono::Utc> = dec.deleted_at()?;
+let created: jiff::Timestamp = dec.created_at()?;
+let updated: jiff::Timestamp = dec.updated_at()?;
+let deleted: jiff::Timestamp = dec.deleted_at()?;
 
-enc.created_at(chrono::Utc::now())?;
-enc.updated_at(chrono::Utc::now())?;
-enc.deleted_at(chrono::Utc::now())?;
+enc.created_at(jiff::Timestamp::now())?;
+enc.updated_at(jiff::Timestamp::now())?;
+enc.deleted_at(jiff::Timestamp::now())?;
 ```
 
-If you forget one of the three impls, the compile error names it directly
-(`` `chrono::DateTime<Utc>` has no `TryFromSbe<TimestampMillis>` impl ``)
+If you forget one of the impls, the compile error names it directly
+(`` `Timestamp` has no `TryFromSbe<TimestampMillis>` impl ``)
 instead of the default trait-bound message.
+
+## Keep chrono
+
+ergo-sbe has no built-in chrono mapping: chrono is unmaintained
+(RUSTSEC-2026-0543). You can still use it. Register
+`chrono::DateTime<chrono::Utc>` with `with_manual_domain_type` and write its two
+impls yourself. Your application code does not change.
+
+```rust,no_run
+{{#include ../../../examples/chrono-timestamps.rs:chrono_config}}
+```
+
+```rust,no_run
+{{#include ../../../examples/chrono-timestamps.rs:chrono_impls}}
+```
+
+Add chrono to your own `[dependencies]`.
+
+**Check `timeUnit` before you copy this.** The built-in conversion rescales a
+coarser `timeUnit`; your impl receives the field's raw value in that unit. The
+impls above read nanoseconds, so use them for nanosecond fields only. For a
+millisecond or microsecond field, give it a type of its own with
+`ConversionSelector::field_path`, or keep the jiff mapping and convert where you
+need chrono:
+`chrono::DateTime::from_timestamp_nanos(i64::try_from(ts.as_nanosecond())?)`.

@@ -5,6 +5,7 @@
 //! message type (C6), and each as a table row, a JSON object, or raw bytes.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use ergo_sbe_inspect::{Catalogue, Field, Framing, Inspector, MatchClass, Reading
 use serde_json::{Value, json};
 
 use crate::interpret::{self, Interpreter};
+use crate::payload;
 use crate::tables::{Table, clean, utc};
 use crate::tap::{Batch, Captured};
 
@@ -25,20 +27,68 @@ pub const RING_BYTES: usize = crate::budget::LIST;
 
 /// Bytes of text, and of interpretations, kept for one listed message.
 const KEPT_TEXT: usize = 64 << 10;
+const OUTPUT_CUT: &str = " [output limit reached]";
+
+struct BoundedText {
+    text: String,
+    room: usize,
+}
+
+impl fmt::Write for BoundedText {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let left = self.room - self.text.len();
+        if text.len() <= left {
+            self.text.push_str(text);
+            return Ok(());
+        }
+        self.text.push_str(&text[..text.floor_char_boundary(left)]);
+        Err(fmt::Error)
+    }
+}
+
+fn bounded_text(value: impl fmt::Display, limit: usize) -> (String, bool) {
+    let mut out = BoundedText {
+        text: String::new(),
+        room: limit,
+    };
+    let cut = write!(out, "{value}").is_err();
+    (out.text, cut)
+}
+
+fn compact_text(value: impl fmt::Display) -> String {
+    let (mut text, cut) = bounded_text(value, KEPT_TEXT - OUTPUT_CUT.len());
+    if cut {
+        text.push_str(OUTPUT_CUT);
+    }
+    text
+}
 
 /// What a listed message costs in memory, near enough.
 fn size(d: &Decoded) -> usize {
     size_of::<Decoded>()
-        + d.bytes.len()
-        + d.line.len()
-        + d.name.len()
+        + d.bytes.capacity()
+        + d.line.capacity()
+        + d.name.capacity()
         + meanings_size(&d.interpreted)
 }
 
 fn meanings_size(meanings: &interpret::Interpretations) -> usize {
     meanings
         .iter()
-        .map(|(path, i)| 128 + path.len() + i.interpreted.value.len())
+        .map(|(path, i)| {
+            let raw = match &i.raw {
+                interpret::Value::Enum { name, .. } => name.as_ref().map_or(0, String::capacity),
+                interpret::Value::Flags { names, .. } => {
+                    names.capacity() * size_of::<String>()
+                        + names.iter().map(String::capacity).sum::<usize>()
+                }
+                _ => 0,
+            };
+            128 + path.capacity()
+                + i.interpreted.value.capacity()
+                + raw
+                + i.interpreted.unit.as_ref().map_or(0, String::capacity)
+        })
         .sum()
 }
 
@@ -46,11 +96,7 @@ fn meanings_size(meanings: &interpret::Interpretations) -> usize {
 /// the bytes again), and no interpretations larger than the text.
 fn slim(mut d: Decoded) -> Decoded {
     if d.line.len() > KEPT_TEXT {
-        let mut end = KEPT_TEXT;
-        while !d.line.is_char_boundary(end) {
-            end -= 1;
-        }
-        d.line.truncate(end);
+        d.line.truncate(d.line.floor_char_boundary(KEPT_TEXT));
         d.line.push_str(" ..");
     }
     if meanings_size(&d.interpreted) > KEPT_TEXT {
@@ -102,10 +148,10 @@ pub struct Decoded {
     pub stream_id: i32,
     /// The message bytes.
     pub bytes: Vec<u8>,
-    /// `Exact`, `TemplateOnly`, `Inferred`, `Text`, `Padding`, `Ambiguous`
-    /// or `Unknown`.
+    /// `JSON`, `Raw`, `Exact`, `TemplateOnly`, `Inferred`, `Text`,
+    /// `Padding`, `Ambiguous` or `Unknown`.
     pub class: &'static str,
-    /// The message's schema name, or `?` when it is not one.
+    /// The message's schema name, `JSON` for JSON payloads or `?` without a name.
     pub name: String,
     /// The `compact` reading on one line, safe to print.
     pub line: String,
@@ -147,6 +193,7 @@ fn read<'a>(catalogue: &Catalogue, bytes: &'a [u8]) -> Reading<'a> {
     // One Aeron message is one payload; messages after it are still read
     // (the inspector retries trailing bytes).
     Inspector::new(catalogue)
+        .with_allocation_budget(crate::budget::DECODE / 2)
         .with_framing(Framing::Single)
         .inspect(bytes)
 }
@@ -216,7 +263,12 @@ struct Read<'a> {
 /// A header whose `version` is above the loaded schema's comes from a newer
 /// writer, which SBE lets append groups and var data after the ones this
 /// version knows: bytes left over are then expected ([`appended`]), not a
-/// sign of another message.
+/// sign of another message. The version is untrusted wire data (up to
+/// 65535), so it only tolerates and counts the leftover bytes of a message
+/// that is already bounded by `len` (the 16 KiB a row reads): the ids must
+/// still match and a cut message is still refused. The leftover is read as
+/// any trailing bytes are: shown as text or bytes, or, when it starts with a
+/// header of a loaded template, as a further message with its fields.
 fn decodes(reading: &Reading<'_>, len: usize, whole: usize) -> bool {
     matches!(
         reading,
@@ -360,6 +412,24 @@ impl<'a> Payload<'a> {
         )
     }
 
+    fn missing_snapshot_schema(&self) -> Option<String> {
+        if self
+            .body
+            .as_ref()
+            .is_some_and(|r| !r.guess && !matches!(r.reading, Reading::Unknown(_)))
+        {
+            return None;
+        }
+        let header = self.bytes.get(..SBE_HEADER)?;
+        let block = usize::from(u16_at(header, 0)?);
+        let id = u16_at(header, 4)?;
+        if SBE_HEADER + block > self.bytes.len() || header.iter().all(|&b| b == 0) {
+            return None;
+        }
+        (!loaded_ids(self.schemas).contains(&id))
+            .then(|| format!("unknown message (schema id {id})"))
+    }
+
     /// The match class and message name.
     fn classify(&self) -> (&'static str, String) {
         self.naming()
@@ -399,14 +469,12 @@ impl<'a> Payload<'a> {
         // The interpreter's meanings belong to the naming reading alone.
         let one = |r: &Read<'_>| {
             let named = self.naming().is_some_and(|n| std::ptr::eq(n, r));
-            r.reading
-                .compact_with(&|path: &str, field: &Field<'_>| {
-                    named.then(|| hook(path, field)).flatten()
-                })
-                .to_string()
-                .lines()
-                .collect::<Vec<_>>()
-                .join(" | ")
+            compact_text(r.reading.compact_with(&|path: &str, field: &Field<'_>| {
+                named.then(|| hook(path, field)).flatten()
+            }))
+            .lines()
+            .collect::<Vec<_>>()
+            .join(" | ")
         };
         let with_after = |r: &Read<'_>| {
             let mut line = one(r);
@@ -482,20 +550,69 @@ pub fn decode_chunks<'a>(
     messages: Vec<Captured>,
     seen_ms: i64,
 ) -> impl Iterator<Item = Vec<Decoded>> + 'a {
+    message_chunks(messages, move |m| {
+        decode_with(schemas, interpreter, m, seen_ms)
+    })
+}
+
+/// Present a batch in bounded chunks, without any payload decoding.
+#[cfg(feature = "cli")]
+pub(crate) fn raw_chunks(
+    messages: Vec<Captured>,
+    seen_ms: i64,
+) -> impl Iterator<Item = Vec<Decoded>> {
+    message_chunks(messages, move |m| {
+        let mut d = undecoded(m, seen_ms);
+        d.class = "Raw";
+        d.name.push('?');
+        d.line = raw_line(&d.bytes);
+        d
+    })
+}
+
+fn message_chunks(
+    messages: Vec<Captured>,
+    mut describe: impl FnMut(Captured) -> Decoded,
+) -> impl Iterator<Item = Vec<Decoded>> {
     let mut rest = messages.into_iter();
     std::iter::from_fn(move || {
         let mut chunk = Vec::new();
         let mut input = 0_usize;
-        while chunk.len() < crate::budget::CHUNK_MESSAGES && input < crate::budget::CHUNK_INPUT {
+        let mut output = 0_usize;
+        while chunk.len() < crate::budget::CHUNK_MESSAGES
+            && input < crate::budget::CHUNK_INPUT
+            && output < crate::budget::DECODE / 2
+        {
             let Some(m) = rest.next() else { break };
             input += m.bytes.len();
-            chunk.push(decode_with(schemas, interpreter, m, seen_ms));
+            let decoded = slim(describe(m));
+            output += size(&decoded);
+            chunk.push(decoded);
         }
         (!chunk.is_empty()).then_some(chunk)
     })
 }
 
-/// Decode `m`, read at `seen_ms`, with `schemas` (none: shown as bytes).
+/// A bounded dump kept on one line for a row.
+fn raw_line(bytes: &[u8]) -> String {
+    payload::raw(bytes, bytes.len()).replace('\n', "  ")
+}
+
+fn undecoded(m: Captured, seen_ms: i64) -> Decoded {
+    Decoded {
+        position: m.position,
+        seen_ms,
+        session_id: m.session_id,
+        stream_id: m.stream_id,
+        bytes: m.bytes,
+        class: "Unknown",
+        name: String::new(),
+        line: String::new(),
+        interpreted: BTreeMap::new(),
+    }
+}
+
+/// Describe `m`, read at `seen_ms`, as JSON, SBE or bytes.
 ///
 /// `schemas` is a [`Schemas`], or the user's catalogue alone. The values stay
 /// as they are: nothing is interpreted.
@@ -504,7 +621,7 @@ pub fn decode<'a>(schemas: impl Into<Schemas<'a>>, m: Captured, seen_ms: i64) ->
     decode_with(schemas, None, m, seen_ms)
 }
 
-/// Decode `m`, read at `seen_ms`, with `schemas` and an `interpreter`.
+/// Describe `m`, read at `seen_ms`, with `schemas` and an `interpreter`.
 ///
 /// With no interpreter the values stay as they are, and the reading is the
 /// same as [`decode`] gives. With one, every value it can make sense of is
@@ -516,11 +633,33 @@ pub fn decode_with<'a>(
     m: Captured,
     seen_ms: i64,
 ) -> Decoded {
+    decode_for(schemas.into(), interpreter, m, seen_ms, false)
+}
+
+fn decode_for(
+    schemas: Schemas<'_>,
+    interpreter: Option<&Interpreter>,
+    m: Captured,
+    seen_ms: i64,
+    snapshot: bool,
+) -> Decoded {
+    let mut d = undecoded(m, seen_ms);
+    if let Some(json) = payload::json(&d.bytes) {
+        d.class = "JSON";
+        d.name.push_str("JSON");
+        d.line = clean(&compact_text(&json));
+        return d;
+    }
     // The row is read from the start of a large message (and says so): what
     // reading makes (text, meanings) is bounded by the budget, whatever the
     // message holds.
-    let start = &m.bytes[..m.bytes.len().min(crate::budget::DECODE_INPUT)];
-    let payload = Payload::read(schemas.into(), start, m.bytes.len());
+    let start = &d.bytes[..d.bytes.len().min(crate::budget::DECODE_INPUT)];
+    let payload = Payload::read(schemas, start, d.bytes.len());
+    if payload::json_candidate(start) && payload.message().is_none() {
+        d.name.push('?');
+        d.line = raw_line(&d.bytes);
+        return d;
+    }
     let (class, name) = payload.classify();
     let meanings = match (payload.message(), interpreter) {
         (Some(msg), Some(interpreter)) => interpreter.interpret(msg),
@@ -531,21 +670,18 @@ pub fn decode_with<'a>(
     let hook =
         |path: &str, _field: &Field<'_>| meanings.get(path).map(interpret::Interpretation::text);
     let mut line = payload.line(&hook);
-    if start.len() < m.bytes.len() {
+    if snapshot && let Some(note) = payload.missing_snapshot_schema() {
+        line = format!("{note} | {line}");
+    }
+    if start.len() < d.bytes.len() {
         // Wherever the row is printed, it says what it was read from.
         let _ = write!(line, " [first {} bytes read]", start.len());
     }
-    Decoded {
-        position: m.position,
-        seen_ms,
-        session_id: m.session_id,
-        stream_id: m.stream_id,
-        bytes: m.bytes,
-        class,
-        name,
-        line: clean(&line),
-        interpreted: meanings,
-    }
+    d.class = class;
+    d.name = name;
+    d.line = clean(&compact_text(line));
+    d.interpreted = meanings;
+    d
 }
 
 /// The message as the Messages tab's row.
@@ -594,6 +730,10 @@ pub fn cap_text(lines: &mut Vec<String>, most: usize) {
 /// how that was worked out.
 #[must_use]
 pub fn preview<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Vec<String> {
+    preview_for(schemas.into(), d, false, false)
+}
+
+fn preview_for(schemas: Schemas<'_>, d: &Decoded, snapshot: bool, raw: bool) -> Vec<String> {
     let mut lines = vec![format!(
         "stream {} session {} position {} seen {} UTC, {} bytes",
         d.stream_id,
@@ -602,6 +742,20 @@ pub fn preview<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Vec<String> 
         utc(d.seen_ms),
         d.bytes.len()
     )];
+    if raw || raw_only(d) || d.class == "Text" {
+        lines.extend(
+            payload::raw(&d.bytes, d.bytes.len())
+                .lines()
+                .map(str::to_owned),
+        );
+        return lines;
+    }
+    if d.class == "JSON"
+        && let Some(json) = payload::json(&d.bytes)
+    {
+        lines.extend(format!("{json:#}").lines().map(clean));
+        return lines;
+    }
     // Only the start of a large message is read: what the preview weighs is
     // bounded by the budget, whatever the message holds.
     let shown = &d.bytes[..d.bytes.len().min(crate::budget::PREVIEW_INPUT)];
@@ -614,7 +768,13 @@ pub fn preview<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Vec<String> 
     // What names the message is read from the same start as its row (the
     // bound of the row's input), so the two never disagree on a large one.
     let start = &shown[..shown.len().min(crate::budget::DECODE_INPUT)];
-    let payload = Payload::read(schemas.into(), start, d.bytes.len());
+    let payload = Payload::read(schemas, start, d.bytes.len());
+    let missing = snapshot
+        .then(|| payload.missing_snapshot_schema())
+        .flatten();
+    if let Some(note) = &missing {
+        lines.push(note.clone());
+    }
     match payload.schema() {
         Some((schema, true)) => lines.push(format!(
             "named by the built-in schema {} (id {} version {})",
@@ -647,11 +807,10 @@ pub fn preview<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Vec<String> 
             mine.then(|| d.interpreted.get(path).map(interpret::Interpretation::text))
                 .flatten()
         };
-        r.reading
-            .pretty_with(&hook)
-            .to_string()
-            .lines()
+        let (text, cut) = bounded_text(r.reading.pretty_with(&hook), crate::budget::PREVIEW / 16);
+        text.lines()
             .map(clean)
+            .chain(cut.then(|| OUTPUT_CUT.trim().to_owned()))
             .collect()
     };
     if let Some(session) = &payload.session {
@@ -669,7 +828,9 @@ pub fn preview<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Vec<String> 
         cap_text(&mut lines, crate::budget::PREVIEW);
         return lines;
     }
-    lines.push("no schema loaded (--schema FILE|DIR): the bytes".into());
+    if missing.is_none() {
+        lines.push("no schema loaded (--schema FILE|DIR): the bytes".into());
+    }
     // No schema, so no header to strip: the bytes are what was shown.
     for chunk in shown.chunks(16) {
         let mut s = String::new();
@@ -681,9 +842,14 @@ pub fn preview<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Vec<String> 
     lines
 }
 
+/// Whether the message was explicitly shown raw or rejected as JSON.
+fn raw_only(d: &Decoded) -> bool {
+    d.class == "Raw" || (d.class == "Unknown" && payload::json_candidate(&d.bytes))
+}
+
 /// The message as one JSON object: where it sits, its class and name, the
-/// `compact` line, and the inspector's own JSON reading when a schema is
-/// loaded.
+/// `compact` line, and either the JSON payload or the inspector's own
+/// JSON reading when a schema is loaded.
 ///
 /// `schema` is the one that named the message; `cluster_session` is the
 /// session header's reading when the message travelled behind one. A message
@@ -692,27 +858,43 @@ pub fn preview<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Vec<String> 
 #[must_use]
 pub fn json<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Value {
     let value = |r: &Read<'_>| {
-        serde_json::from_str::<Value>(r.reading.json().to_string().trim()).unwrap_or(Value::Null)
+        let (text, cut) = bounded_text(r.reading.json(), crate::budget::DECODE / 16);
+        if cut {
+            json!({"partial": "output limit reached"})
+        } else {
+            serde_json::from_str::<Value>(text.trim()).unwrap_or(Value::Null)
+        }
     };
     // The same start of the message as its row is read from, so what this
     // makes is bounded by the budget too.
     let start = &d.bytes[..d.bytes.len().min(crate::budget::DECODE_INPUT)];
-    let payload = Payload::read(schemas.into(), start, d.bytes.len());
-    let (guess, body) = match payload.body.as_ref() {
+    let payload = (d.class != "JSON" && !raw_only(d))
+        .then(|| Payload::read(schemas.into(), start, d.bytes.len()));
+    let (guess, body) = match payload.as_ref().and_then(|p| p.body.as_ref()) {
         Some(r) if r.guess => (Some(r), None),
         other => (None, other),
     };
-    let reading = body.map_or(Value::Null, value);
+    let reading = if d.class == "JSON" {
+        payload::json(&d.bytes).unwrap_or(Value::Null)
+    } else {
+        body.map_or(Value::Null, value)
+    };
     let guess = guess.map_or(Value::Null, value);
-    let session = payload.session.as_ref().map_or(Value::Null, value);
-    let schema = payload.schema().map_or(Value::Null, |(s, builtin)| {
-        json!({
-            "package": s.package,
-            "id": s.id,
-            "version": s.version,
-            "builtin": builtin,
-        })
-    });
+    let session = payload
+        .as_ref()
+        .and_then(|p| p.session.as_ref())
+        .map_or(Value::Null, value);
+    let schema = payload
+        .as_ref()
+        .and_then(Payload::schema)
+        .map_or(Value::Null, |(s, builtin)| {
+            json!({
+                "package": s.package,
+                "id": s.id,
+                "version": s.version,
+                "builtin": builtin,
+            })
+        });
     let mut object = json!({
         "schema": schema,
         "cluster_session": session,
@@ -728,7 +910,7 @@ pub fn json<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Value {
         "guess": guess,
         "interpreted": interpreted_json(d),
     });
-    if start.len() < d.bytes.len() {
+    if payload.is_some() && start.len() < d.bytes.len() {
         object["read_bytes"] = json!(start.len());
     }
     object
@@ -767,7 +949,7 @@ fn raw_json(value: &interpret::Value) -> Value {
 }
 
 /// The message as a 4-byte little-endian length then its bytes: a framing
-/// `sbe-inspect` detects, so `ergo-aeron messages --format raw | sbe-inspect
+/// `sbe-inspect` detects, so `ergo-aeron-tools messages --format raw | sbe-inspect
 /// SCHEMAS` decodes it again.
 #[must_use]
 pub fn raw(d: &Decoded) -> Vec<u8> {
@@ -793,6 +975,7 @@ struct Kind {
 /// What the Messages tab holds: the ring and its counts.
 #[derive(Clone, Debug, Default)]
 pub struct Messages {
+    snapshot: bool,
     catalogue: Option<Arc<Catalogue>>,
     /// The tool's own schemas (none: off).
     builtin: Option<Arc<Catalogue>>,
@@ -824,6 +1007,14 @@ pub struct Messages {
 }
 
 impl Messages {
+    pub(crate) const fn set_snapshot(&mut self) {
+        self.snapshot = true;
+    }
+
+    pub(crate) fn preview(&self, decoded: &Decoded, raw: bool) -> Vec<String> {
+        preview_for(self.schemas(), decoded, self.snapshot, raw)
+    }
+
     /// Empty, decoding with `catalogue`.
     #[must_use]
     pub fn new(catalogue: Option<Arc<Catalogue>>) -> Self {
@@ -865,12 +1056,10 @@ impl Messages {
     /// their meanings too.
     pub fn set_interpreter(&mut self, interpreter: Option<Arc<Interpreter>>) {
         self.interpreter = interpreter;
-        let (catalogue, builtin) = (self.catalogue.clone(), self.builtin.clone());
         let schemas = Schemas {
-            user: catalogue.as_deref(),
-            builtin: builtin.as_deref(),
+            user: self.catalogue.as_deref(),
+            builtin: self.builtin.as_deref(),
         };
-        let interpreter = self.interpreter.clone();
         for d in &mut self.ring {
             let captured = Captured {
                 position: d.position,
@@ -878,11 +1067,12 @@ impl Messages {
                 stream_id: d.stream_id,
                 bytes: d.bytes.clone(),
             };
-            *d = Arc::new(slim(decode_with(
+            *d = Arc::new(slim(decode_for(
                 schemas,
-                interpreter.as_deref(),
+                self.interpreter.as_deref(),
                 captured,
                 d.seen_ms,
+                self.snapshot,
             )));
         }
         self.held = self.ring.iter().map(|d| size(d)).sum();
@@ -925,6 +1115,10 @@ impl Messages {
 
     /// Count a message by its name alone, read from its start as a row is.
     fn count_unlisted(&mut self, bytes: &[u8]) {
+        if payload::json(bytes).is_some() {
+            self.count("JSON".to_owned(), bytes.len());
+            return;
+        }
         // The name comes from the header, so the start is enough, and what the
         // inspector makes stays inside the budget whatever the message holds.
         let start = &bytes[..bytes.len().min(crate::budget::DECODE_INPUT)];
@@ -942,10 +1136,12 @@ impl Messages {
 
     /// A new tap opened on `label`: start again.
     pub fn open(&mut self, label: String) {
+        let snapshot = self.snapshot;
         let note = self.note.take();
         let interpreter = self.interpreter.take();
         let builtin = self.builtin.take();
         *self = Self::new(self.catalogue.take());
+        self.snapshot = snapshot;
         self.interpreter = interpreter;
         self.builtin = builtin;
         self.label = Some(label);
@@ -973,7 +1169,13 @@ impl Messages {
                 self.dropped += 1;
                 continue;
             }
-            let d = decode_with(self.schemas(), self.interpreter.as_deref(), m, seen_ms);
+            let d = decode_for(
+                self.schemas(),
+                self.interpreter.as_deref(),
+                m,
+                seen_ms,
+                self.snapshot,
+            );
             self.count(d.name.clone(), d.bytes.len());
             let d = slim(d);
             self.held += size(&d);

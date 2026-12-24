@@ -8,16 +8,19 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use ergo_aeron::cformat;
 use exchange_example::config::CHANNEL;
 use exchange_example::normalized_app::{
     AnyMessage, AppMessageDecoder, AppMessageEncoder, AppMessageFixedFields, Decimal,
     L2BookEncoder, L2BookFixedFields, Source, sbe_rt,
 };
-use rusteron_client::cformat;
 
 /// The embedded media driver aborts when several launch concurrently in one
 /// process, so serialise it (real singleton resources only).
 static DRIVER_LOCK: Mutex<()> = Mutex::new(());
+
+/// The outer message's `sent_ts`, distinct from the book's two timestamps.
+const SENT_TS: u64 = 1_700_000_000_000_000_000;
 
 /// Per-test expectations carried through the poll context.
 struct Expect {
@@ -38,11 +41,11 @@ fn run_roundtrip(symbol: &str, bids: u16, asks: u16, seq: u64) {
     let outer_len =
         AppMessageEncoder::compute_encoded_length_with_message_header(app_name.len(), inner_len);
 
-    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().expect("driver");
-    let ctx = rusteron_client::AeronContext::new().expect("ctx");
+    let driver = ergo_aeron::testing::EmbeddedDriver::launch().expect("driver");
+    let ctx = ergo_aeron::AeronContext::new().expect("ctx");
     let dir_cstr = cformat!("{}", driver.dir());
     ctx.set_dir(&dir_cstr).expect("dir");
-    let aeron = rusteron_client::Aeron::new(&ctx).expect("aeron");
+    let aeron = ergo_aeron::Aeron::new(&ctx).expect("aeron");
     aeron.start().expect("start");
 
     let channel = CHANNEL;
@@ -51,18 +54,19 @@ fn run_roundtrip(symbol: &str, bids: u16, asks: u16, seq: u64) {
         .expect("pub")
         .poll_blocking(Duration::from_secs(5))
         .expect("connect");
-    let sub = aeron.async_add_subscription::<
-        rusteron_client::AeronAvailableImageLogger,
-        rusteron_client::AeronUnavailableImageLogger,
-    >(channel, 1001, None, None).expect("sub")
-        .poll_blocking(Duration::from_secs(5)).expect("connect");
+    let sub = aeron
+        .async_add_subscription(channel, 1001)
+        .expect("sub")
+        .poll_blocking(Duration::from_secs(5))
+        .expect("connect");
 
-    let mut claim = pubn.try_claim_owned(outer_len).expect("claim");
+    let mut claim = pubn.try_claim(outer_len).expect("claim");
     {
         let buf = claim.data();
-        let _ = AppMessageEncoder::try_wrap_and_apply_header(buf, 0)
+        assert_eq!(buf.len(), outer_len);
+        let complete = AppMessageEncoder::try_wrap_and_apply_header(buf, 0)
             .unwrap()
-            .fixed(&AppMessageFixedFields { sent_ts: 1 })
+            .fixed(&AppMessageFixedFields { sent_ts: SENT_TS })
             .app_name(app_name)
             .unwrap()
             .payload_with(inner_len, |payload| -> Result<(), sbe_rt::EncodeError> {
@@ -101,10 +105,11 @@ fn run_roundtrip(symbol: &str, bids: u16, asks: u16, seq: u64) {
                 Ok(())
             })
             .expect("payload");
+        assert_eq!(complete.as_bytes_with_header().len(), outer_len);
     }
-    claim.commit().expect("commit");
+    claim.commit();
 
-    let mut assembler = rusteron_client::AeronFragmentClosureAssembler::new().expect("asm");
+    let mut assembler = ergo_aeron::AeronFragmentClosureAssembler::new().expect("asm");
     let mut expect = Expect {
         bids: bids as usize,
         asks: asks as usize,
@@ -123,11 +128,13 @@ fn run_roundtrip(symbol: &str, bids: u16, asks: u16, seq: u64) {
     assert!(expect.received, "no message for bids={bids} asks={asks}");
 }
 
-fn verify_counts(expect: &mut Expect, buf: &[u8], _hdr: &rusteron_client::AeronHeader) {
+fn verify_counts(expect: &mut Expect, buf: &[u8], _hdr: &ergo_aeron::AeronHeader) {
     let outer = AppMessageDecoder::try_decode(buf, 0).expect("wrap");
+    assert_eq!(outer.sent_ts(), SENT_TS);
     let (_name, after_name) = outer.into_app_name().expect("app");
     let (frame, _complete) = after_name.into_payload_as_message().expect("payload");
     if let AnyMessage::L2Book(book) = frame.message {
+        assert_eq!(book.source(), Source::Bitget);
         assert_eq!(book.sequence(), expect.seq);
         assert_eq!(book.bids().expect("bids").len(), expect.bids);
         assert_eq!(book.asks().expect("asks").len(), expect.asks);

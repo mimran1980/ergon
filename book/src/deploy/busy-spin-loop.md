@@ -9,7 +9,7 @@ that can block or take long runs on another thread.
 | step | call | bounded by |
 |---|---|---|
 | 1. network I/O | your socket or kernel-bypass poll: receive, run the handlers, flush sends | the backend's read burst |
-| 2. Aeron in | `subscription.poll_fn(handler, FRAGMENT_LIMIT)` | `FRAGMENT_LIMIT` |
+| 2. Aeron in | `subscription.poll_fragments(handler, FRAGMENT_LIMIT)` | `FRAGMENT_LIMIT` |
 | 3. Aeron out | `publication.offer` of what the handlers queued | stops at the first retryable error; the rest waits for the next turn |
 | 4. timers | one TSC read (`quanta`) and a compare | the timer's own work |
 
@@ -81,4 +81,4 @@ a thread off the loop's CPU. Each reads what it opened before the loop:
 - The other checks run once, before the loop
   ([where the checks run](../tune/overview.md#where-the-checks-run)).
 
-The Aeron calls one by one: [rusteron-client](https://docs.rs/rusteron-client).
+The Aeron calls one by one: [ergo-aeron](https://docs.rs/ergo-aeron).

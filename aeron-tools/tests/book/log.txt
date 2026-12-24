@@ -1,4 +1,4 @@
-$ ergo-aeron log --file stream-1001.logbuffer --dump 16 --format table
+$ ergo-aeron-tools log --file stream-1001.logbuffer --dump 16 --format table
 field              value
 log                stream-1001.logbuffer
 correlation id     3

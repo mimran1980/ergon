@@ -1,4 +1,4 @@
-//! Feature integration tests: null_as_option, DomainVarData variants, chrono,
+//! Feature integration tests: null_as_option, DomainVarData variants, jiff,
 //! compact_str/smol_str/bytes edge cases.
 #![allow(clippy::all, clippy::pedantic, clippy::restriction, clippy::nursery)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
@@ -145,33 +145,74 @@ fn domain_vardata_variants_all_compile() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// ── Chrono ────────────────────────────────────────────────────────────────
-
 #[test]
-#[cfg(feature = "chrono")]
-fn chrono_converter_roundtrip() -> Result<(), Box<dyn Error>> {
+#[cfg(feature = "jiff")]
+fn jiff_converter_roundtrip() -> Result<(), Box<dyn Error>> {
+    use ergo_sbe::jiff_converters::*;
     let now_ns: i64 = 1_720_000_000_000_000_000;
-    let dt = ergo_sbe::chrono_converters::i64_nanos_to_datetime(now_ns);
-    let back = ergo_sbe::chrono_converters::datetime_to_i64_nanos(dt);
-    assert_eq!(back, now_ns, "DateTime roundtrip must be exact");
+    let back = timestamp_to_i64_nanos(i64_nanos_to_timestamp(now_ns));
+    assert_eq!(back, now_ns, "Timestamp roundtrip must be exact");
     let now_us: i64 = 1_720_000_000_000_000;
-    let naive = ergo_sbe::chrono_converters::i64_micros_to_naive(now_us);
     assert_eq!(
-        ergo_sbe::chrono_converters::naive_to_i64_micros(naive),
+        timestamp_to_i64_micros(i64_micros_to_timestamp(now_us)),
         now_us
     );
     Ok(())
 }
 
 #[test]
-#[cfg(feature = "chrono")]
-fn chrono_edge_cases() -> Result<(), Box<dyn Error>> {
+#[cfg(feature = "jiff")]
+fn jiff_edge_cases() -> Result<(), Box<dyn Error>> {
+    use ergo_sbe::jiff_converters::*;
+    use jiff::Timestamp;
+
     let micro_epoch: i64 = -378_691_200_000_000;
-    let naive = ergo_sbe::chrono_converters::i64_micros_to_naive(micro_epoch);
     assert_eq!(
-        ergo_sbe::chrono_converters::naive_to_i64_micros(naive),
+        timestamp_to_i64_micros(i64_micros_to_timestamp(micro_epoch)),
         micro_epoch
     );
+
+    // Sub-second values before 1970 keep their place, they do not round to zero.
+    assert_eq!(
+        i64_nanos_to_timestamp(-1).to_string(),
+        "1969-12-31T23:59:59.999999999Z"
+    );
+    assert_eq!(
+        i64_micros_to_timestamp(-1).to_string(),
+        "1969-12-31T23:59:59.999999Z"
+    );
+    assert_eq!(timestamp_to_i64_nanos(i64_nanos_to_timestamp(-1)), -1);
+    // To microseconds, finer digits are dropped toward the past.
+    for (nanos, micros) in [
+        (999, 0),
+        (-1, -1),
+        (-999, -1),
+        (-1_000, -1),
+        (-1_001, -2),
+        (-1_000_000_001, -1_000_001),
+        (1_000_000_999, 1_000_000),
+    ] {
+        assert_eq!(
+            timestamp_to_i64_micros(i64_nanos_to_timestamp(nanos)),
+            micros,
+            "{nanos} ns"
+        );
+    }
+
+    // Every i64 of nanoseconds (1677 to 2262) is a Timestamp and comes back exactly.
+    for nanos in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+        assert_eq!(timestamp_to_i64_nanos(i64_nanos_to_timestamp(nanos)), nanos);
+    }
+    // i64 microseconds reach further than jiff's years -9999 to 9999: saturate.
+    assert_eq!(i64_micros_to_timestamp(i64::MAX), Timestamp::MAX);
+    assert_eq!(i64_micros_to_timestamp(i64::MIN), Timestamp::MIN);
+    for edge in [Timestamp::MIN, Timestamp::MAX] {
+        let micros = timestamp_to_i64_micros(edge);
+        assert_eq!(i64_micros_to_timestamp(micros).as_microsecond(), micros);
+    }
+    // A Timestamp outside 1677 to 2262 saturates to the end on its own side.
+    assert_eq!(timestamp_to_i64_nanos(Timestamp::MAX), i64::MAX);
+    assert_eq!(timestamp_to_i64_nanos(Timestamp::MIN), i64::MIN);
     Ok(())
 }
 

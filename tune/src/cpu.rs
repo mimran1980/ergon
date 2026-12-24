@@ -125,13 +125,17 @@ pub fn thread_affinity(host: &Host, thread: Thread) -> Result<CpuSet, ReadError>
 ///
 /// # Errors
 ///
-/// `/sys/devices/system/cpu/isolated` cannot be read or is not a CPU list.
+/// The boot list or a present partition list cannot be read or parsed.
 pub fn isolated_cpus(host: &Host) -> Result<CpuSet, ReadError> {
     let boot = host.read_cpu_list("/sys/devices/system/cpu/isolated")?;
-    let partitions = host
-        .read_cpu_list("/sys/fs/cgroup/cpuset.cpus.isolated")
-        .unwrap_or_default();
-    Ok(boot.union(&partitions))
+    match host.read_cpu_list("/sys/fs/cgroup/cpuset.cpus.isolated") {
+        Ok(partitions) => Ok(boot.union(&partitions)),
+        Err(ReadError::Io {
+            kind: std::io::ErrorKind::NotFound,
+            ..
+        }) => Ok(boot),
+        Err(e) => Err(e),
+    }
 }
 
 /// The online CPUs outside `busy`, if any.

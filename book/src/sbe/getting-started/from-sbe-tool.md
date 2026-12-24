@@ -48,7 +48,8 @@ checked once. Staged `into_entries()` … `finish()` is the same single pass
 with the order checked at compile time. `memoized()` has nothing to cache on a
 one-group message; [Decoder lanes](../feature-tour/decode-stages.md) animates
 a message where it pays. Counts come from the generated source, not timings;
-this book records no benchmark result.
+measured ratios are on
+[Performance at a glance](../../project/performance.md#codec-cost).
 
 ## Header modes (fair comparison table)
 
@@ -89,7 +90,7 @@ has no `asks` method. See
 |---------|----------|----------|
 | Body length after encode | `encoded_length()` | body region only via stage `encoded_length` where exposed |
 | Header + body | compute yourself (`8 + …`) | `encoded_length_with_header()` / `as_bytes_with_header()` |
-| Pre-size buffer | often oversize scratch | Exact: const `Encoder::compute_length_with_header()` (stack `[0u8; N]`), or `Encoder::compute_length()` / staged `*EncodedLength` when the length depends on groups or var-data |
+| Pre-size buffer | often oversize scratch | Exact: const `Encoder::compute_length_with_header()` (stack `[0u8; N]`), `Encoder::try_compute_length_with_header(..)` for var-data and groups of fixed-size entries, or `Encoder::compute_length()` (the staged `*EncodedLength`) when group entries have their own groups or var-data |
 
 Do not default to `vec![0u8; 4096]` or `Vec::with_capacity(MAX)` then
 truncate. See [Buffer sizing](../core-concepts/buffer-sizing.md) and
@@ -141,7 +142,7 @@ when the header metadata is not already available:
 |------|----------|
 | Untrusted / network | `try_decode` / `try_wrap` / `try_from` return `Result` (all failures) |
 | Known-good buffer | bare `wrap` panics if short; bare `decode` is a hybrid (panics if short, `Err` on wrong template/schema) |
-| Proven-tight hot path | `unsafe wrap_unchecked`; `decode_unchecked` = unchecked extent + checked identity |
+| Proven-tight hot path | `unsafe wrap_unchecked`; `decode_unchecked` = no checks, returns the decoder (route on the header first) |
 
 See [Trust Boundary](../core-concepts/trust-boundary.md).
 
@@ -171,7 +172,14 @@ let car = CarDecoder::default()
     .wrap(ReadBuf::new(buf), 8, block_len, version);   // body offset, not 0
 let mut ff = car.fuel_figures_decoder();               // consumes `car`
 while ff.advance()?.is_some() { /* … */ }
-let mut car = ff.parent()?;                            // hand it back
+let car = ff.parent()?;                                // hand it back
+let mut pf = car.performance_figures_decoder();        // next on the wire: walk it too
+while pf.advance()?.is_some() {
+    let mut acc = pf.acceleration_decoder();
+    while acc.advance()?.is_some() {}
+    pf = acc.parent()?;
+}
+let mut car = pf.parent()?;
 let coords = car.manufacturer_decoder();               // (offset, len)
 let manufacturer = car.manufacturer_slice(coords);
 
@@ -218,9 +226,10 @@ reading mixed-version streams.
 
 `try_*` returns `Result` on short buffers (and identity mismatches). Bare
 `wrap` panics if short. Bare `decode` is a hybrid: panics if short, but
-still returns `Err` on wrong template/schema. `decode_unchecked` is unchecked
-extent + checked identity. After a safe constructor succeeds, fixed-field
-accessors are branch-free. Full detail:
+still returns `Err` on wrong template/schema. `decode_unchecked` checks
+nothing and returns the decoder: the caller proves the extent and the identity.
+After a safe constructor succeeds, fixed-field accessors are branch-free. Full
+detail:
 [Trust Boundary](../core-concepts/trust-boundary.md).
 
 ## Further reading

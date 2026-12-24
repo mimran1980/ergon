@@ -33,9 +33,9 @@ have every field; use `raw_fixed()` when you want a dedicated writer:
 `raw_fixed()` writes into the buffer you already sized. It does not mark
 the message complete: omitted required setters leave stale bytes, and
 `as_bytes_with_header` / `encoded_length*` / `into_remaining_mut` stay locked.
-Set every required field, then call `fixed(&FixedFields)` for the
-complete-message views. Slicing `&buf[..ENCODED_LENGTH]` yourself is possible
-but is not the completeness-checked path.
+It takes the encoder with it, so there is no `fixed()` to call afterwards: set
+every required field and slice `&buf[..ENCODED_LENGTH]` yourself. For the
+complete-message views or for tails, use `fixed(&FixedFields)` instead.
 
 ## Optional fields and `apply_nulls`
 
@@ -70,14 +70,16 @@ declare at least one optional field, and it is the counterpart to sbe-tool's
 your setters run, so a reused buffer cannot leak a previous entry's value. It
 is the image `fixed()` writes for a `None`, for every shape: scalars and enums
 take their null value, a fixed array takes the element null in every slot, and
-an optional composite is zeroed and its optional members nulled.
+an optional composite is zeroed and its optional members nulled. A set has no
+null, so an optional set gets no flags.
 
 See [Why NullVal Instead of Option](../design-notes/nullval.md) and, when
 porting, [Coming from sbe-tool](from-sbe-tool.md#optional-fields-nullify_optional_fields-and-apply_nulls).
 
 Fixed-width `char` fields become `[u8; N]`. Pass a shorter
 `&str` via the `_str` setter, which pads with NULs. On decode, `copy_*`
-copies the raw bytes into your buffer, or read the slice with `vehicle_code()`:
+copies the raw bytes into your buffer. `vehicle_code()` returns the array, and
+`vehicle_code_as_str()` the text without its padding:
 
 ```rust,no_run
 {{#include ../../../examples/fixed-char-arrays.rs:char_arrays}}

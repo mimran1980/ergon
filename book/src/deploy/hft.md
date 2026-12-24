@@ -11,8 +11,8 @@ Terms: [deployment glossary](overview.md#glossary).
 
 This chapter is the list. It is not an image and it is not a second chart.
 The shared-CPU grant is [Shared CPUs](shared-cpus.md): public image
-`ghcr.io/mimran1980/ergon-shared-cpus:0.1.6` and chart
-`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6`
+`ghcr.io/mimran1980/ergon-shared-cpus:0.1.7` and chart
+`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7`
 (EKS AL2023 hot pods need `kubeletConfigDir`:
 [EKS install](shared-cpus.md#use-the-public-chart)).
 The refusal of an exec probe on a pod labelled `ergon.io/latency: hot` is
@@ -22,8 +22,8 @@ grants in that same image. The chart writes `seccomp` and `ptp` as
 `"off"`. The kind sample
 `k8s/nri-shared-cpus/examples/try` installs the public chart, prints the
 shared-CPU grant on an unlabelled pod, and shows the two hot-pod refusals:
-the plugin's (no `isolcpus` on kind) and the admission policy's. Not yet
-run on kind. It does not measure the rows below.
+the plugin's (no `isolcpus` on kind) and the admission policy's. Last run on
+kind against chart 0.1.6 (2026-12-01). It does not measure the rows below.
 
 ## Settings
 
@@ -42,9 +42,9 @@ run on kind. It does not measure the rows below.
 | transparent hugepages `never` | no `khugepaged` (it runs under `madvise` too), whose `lru_add_drain_all` runs a kworker on every CPU with queued pages | node | traced: it was an isolated CPU's only context switch and its 16.25 µs max ([nri-shared-cpus](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix)) | `transparent_hugepage=never` on the boot line, or `never` into `/sys/kernel/mm/transparent_hugepage/enabled` at boot |
 | fair server off on the isolated CPUs | no 1 s deadline-server timer kicking them (a nohz kick and a reschedule IPI) and keeping their tick on | node | traced, kernel 6.12: 56 kicks a minute with gaps to 14.1 µs, then 0 after ([nri-shared-cpus](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix)) | `echo 0 > /sys/kernel/debug/sched/fair_server/cpu<N>/runtime` for each isolated N, at every boot after debugfs is mounted (not persistent; kernel 6.12+). Only where nothing real-time runs on those CPUs: not with `SCHED_FIFO` |
 | node events out of trading hours | `lru_add_drain_all` callers (block-device ioctls, `systemctl daemon-reload` and generators, `mlock`, page migration) and BPF loads (systemd units, container starts with seccomp, SSH logins) reach every isolated CPU | node (operations) | traced: a systemd daily timer gave a 40.60 µs max and one context switch ([nri-shared-cpus](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#remaining-risk-node-events)) | systemd timers moved off trading hours, no pod churn and no SSH logins on the node during trading |
-| Aeron directory on a sized 2 MiB hugetlbfs, `AERON_FILE_PAGE_SIZE=2097152`, `AERON_TERM_BUFFER_SPARSE_FILE=false` | no 4 KiB page faults on the log buffers | node (pool, mount) + driver pod | [hugetlbpage](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html); not measured here. An unsized hugetlbfs reports no free space, which Aeron's storage check refuses (`aeron_fileutil.c:952-959` in rusteron-media-driver 0.2.11) | [hosts](hosts.md#memory); the three variables in the driver pod's env |
-| `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true` | a client faults its mapped terms in at start | pod (client) | `aeronc.h:170` (rusteron-client 0.2.11); not measured here | [pod block](#copy-paste) |
-| `net.core.rmem_max`, `wmem_max` ≥ Aeron's socket buffers | lets the kernel grant `AERON_SOCKET_SO_RCVBUF` | node | functional, not latency: the driver refuses a window larger than the granted `SO_RCVBUF` (`aeron_driver.c:407-456`, rusteron-media-driver 0.2.11). Aeron's default is 128 KiB (`aeron_driver_context.c:191`); only a raised buffer, such as 2 MiB, needs it | `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` |
+| Aeron directory on a sized 2 MiB hugetlbfs, `AERON_FILE_PAGE_SIZE=2097152`, `AERON_TERM_BUFFER_SPARSE_FILE=false` | no 4 KiB page faults on the log buffers | node (pool, mount) + driver pod | [hugetlbpage](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html); not measured here. An unsized hugetlbfs reports no free space, which Aeron's storage check refuses (`aeron_fileutil.c:952-959`, Aeron 1.54.4) | [hosts](hosts.md#memory); the three variables in the driver pod's env |
+| `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true` | a client faults its mapped terms in at start | pod (client) | `aeronc.h:173` (Aeron 1.54.4); not measured here | [pod block](#copy-paste) |
+| `net.core.rmem_max`, `wmem_max` ≥ Aeron's socket buffers | lets the kernel grant `AERON_SOCKET_SO_RCVBUF` | node | functional, not latency: the driver refuses a window larger than the granted `SO_RCVBUF` (`aeron_driver.c:385-475`, Aeron 1.54.4). Aeron's default is 128 KiB (`aeron_driver_context.c:191`); only a raised buffer, such as 2 MiB, needs it | `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` |
 | automatic NUMA balancing off | no balancing page faults on pinned threads | node | not measured here | `sysctl -w kernel.numa_balancing=0` |
 | topology manager `single-numa-node` | a pod's CPUs and devices on one NUMA node | node | Kubernetes topology manager docs; not measured here | [kubelet block](#copy-paste) |
 | the CPU that takes the NIC interrupts capped at C1 (`intel_idle`) | an interrupt does not wait for that CPU to wake from C6 | node | [cpuidle](https://docs.kernel.org/admin-guide/pm/cpuidle.html); not measured here. `acpi_idle` (AWS c7a): nothing deeper than C1 to cap. ergon-tune T20 | per CPU `echo 1 > /sys/devices/system/cpu/cpu<N>/cpuidle/state<i>/disable` for every state past C1, or `pm_qos_resume_latency_us` 1; `intel_idle.max_cstate=1` caps every CPU. Write it at every boot |
@@ -61,7 +61,8 @@ run on kind. It does not measure the rows below.
 
 ## Copy-paste
 
-**Kubelet** (EKS `NodeConfig`; k3s: [Kubernetes](kubernetes.md#no-cpu-quota)):
+**Kubelet** config file (the EKS `NodeConfig` and k3s forms:
+[Kubernetes](kubernetes.md#no-cpu-quota)):
 
 ```yaml
 apiVersion: kubelet.config.k8s.io/v1beta1
@@ -75,20 +76,27 @@ topologyManagerPolicy: single-numa-node
 ```
 
 **App pod**: Guaranteed, whole cores, Aeron's directory on the node's
-hugetlbfs. `AERON_FILE_PAGE_SIZE` and `AERON_TERM_BUFFER_SPARSE_FILE` are
-read only by the media driver: set them on the driver's pod.
+hugetlbfs. `AERON_DIR` has the same value as on the driver's pod, or the
+client does not find the driver. `AERON_FILE_PAGE_SIZE` and
+`AERON_TERM_BUFFER_SPARSE_FILE` are read only by the media driver: set them
+on the [driver's pod](shared-cpus.md#worked-example-an-aeron-media-driver),
+which also shows what a pod labelled `ergon.io/latency: hot` needs.
 
 ```yaml
 apiVersion: v1
 kind: Pod
+metadata:
+  name: app
 spec:
   priorityClassName: <your latency class>
   containers:
   - name: app
+    image: <your image>
     resources:
       requests: { cpu: "2", memory: 1Gi, hugepages-2Mi: 1Gi }
       limits:   { cpu: "2", memory: 1Gi, hugepages-2Mi: 1Gi }
     env:
+    - { name: AERON_DIR, value: /mnt/huge-aeron/aeron }
     - { name: AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY, value: "true" }
     volumeMounts:
     - { name: huge, mountPath: /mnt/huge-aeron }
@@ -116,8 +124,8 @@ ergon-tune --hot <busy CPUs>         # on the node
 
 Under `ERGON_HOST_CHECKS=require` a caller of ergon-tune refuses to start
 while any check warns or a proof check stays unproven
-([ergon-tune](../tune/overview.md#where-the-checks-run)). In a stock
-static-CPU-manager pod K2 stays unproven, so `require` refuses it
+([ergon-tune](../tune/overview.md#where-the-checks-run)). In an ordinary pod
+K1 and K2 stay unproven, so use `require` on the node, not in the pod
 ([checks inside a pod](kubernetes.md#checks-inside-a-pod)).
 
 - A pod that uses the shared-CPU plugin: check the node with

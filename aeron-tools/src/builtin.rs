@@ -3,8 +3,8 @@
 //!
 //! The files in `schemas/` are Aeron's (Apache-2.0,
 //! <https://github.com/aeron-io/aeron>), copied unchanged: the Cluster
-//! schemas of Aeron 1.54.3 and the Archive schema of the same release, as
-//! `rusteron-archive` bundles it. A test compares each with its source.
+//! schemas of Aeron 1.54.4 and the Archive schema of the same release, as
+//! `ergo-aeron-src` bundles it. A test compares each with its source.
 
 use ergo_sbe_inspect::{Catalogue, CatalogueError};
 

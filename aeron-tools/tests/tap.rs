@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use common::TestResult;
 use common::driver::{Fixture, now_ms};
+use ergo_aeron::{AeronOfferError, AeronPublication, AeronSubscription};
 use ergo_aeron_tools::read;
 use ergo_aeron_tools::tap::{Batch, Kind, Start, Tap, TapError};
-use rusteron_client::{AeronOfferError, AeronPublication, AeronSubscription, Handlers};
 
 const IPC: &std::ffi::CStr = c"aeron:ipc?term-length=65536";
 const TERM: i64 = 64 * 1024;
@@ -30,17 +30,11 @@ fn intact(bytes: &[u8]) -> Option<u64> {
 }
 
 fn subscribe(
-    aeron: &rusteron_client::Aeron,
+    aeron: &ergo_aeron::Aeron,
     uri: &std::ffi::CStr,
     stream: i32,
 ) -> Result<AeronSubscription, Box<dyn std::error::Error>> {
-    Ok(aeron.add_subscription(
-        uri,
-        stream,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?)
+    Ok(aeron.add_subscription(uri, stream, Duration::from_secs(5))?)
 }
 
 /// Offer until accepted or `within` passes; polls `consumer` between tries.
@@ -56,7 +50,7 @@ fn offer(
             Ok(_) => return Ok(true),
             Err(e) if Instant::now() < until && e.is_retryable() => {
                 if let Some(c) = consumer {
-                    c.poll_fn(|_, _| {}, 100)?;
+                    c.poll_fragments(|_, _| {}, 100)?;
                 }
             }
             Err(AeronOfferError::BackPressured) => return Ok(false),
@@ -225,7 +219,7 @@ fn a_tap_left_behind_skips_what_was_cleaned_and_reads_only_intact_messages() -> 
             Some(&consumer),
             Duration::from_secs(2)
         )?);
-        consumer.poll_fn(|_, _| {}, 100)?;
+        consumer.poll_fragments(|_, _| {}, 100)?;
         seq += 1;
     }
     let got = tap.poll(1 << 20)?;
@@ -276,7 +270,7 @@ fn messages_read_while_the_driver_cleans_behind_a_fast_consumer_are_intact() -> 
             )? {
                 seq += 1;
             }
-            consumer.poll_fn(|_, _| {}, 100)?;
+            consumer.poll_fragments(|_, _| {}, 100)?;
         }
         for m in tap.poll(1 << 20)?.messages {
             let got = intact(&m.bytes).ok_or("a torn message")?;
@@ -552,6 +546,50 @@ fn an_ipc_tap_reads_behind_its_subscriber_within_the_trip_gain() -> TestResult {
 }
 
 #[test]
+fn an_ipc_tap_ignores_a_reused_subscriber_slot_between_scans() -> TestResult {
+    use std::os::unix::fs::FileExt;
+
+    let fx = Fixture::start("tap-ipc-reuse")?;
+    let (_ctx, aeron) = fx.client()?;
+    let _sub = subscribe(&aeron, IPC, 2016)?;
+    let p = aeron.add_publication(IPC, 2016, Duration::from_secs(5))?;
+    assert!(offer(&p, &message(0, 100), None, Duration::from_secs(2))?);
+    fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12 && c.value >= 160))?;
+    let (copy, _) = frozen_log(&fx, "tap-ipc-reuse-copy", p.registration_id()?)?;
+    let frozen = read(&copy, now_ms())?;
+    let subscriber = frozen
+        .counters
+        .iter()
+        .find(|c| c.type_id == 4)
+        .ok_or("no subscriber position")?;
+    // An unrelated counter is allowed to have a negative value.
+    let values = std::fs::File::options()
+        .write(true)
+        .open(copy.join("cnc.dat"))?;
+    let records = 128
+        + u64::try_from(frozen.driver.to_driver_buffer)?
+        + u64::try_from(frozen.driver.to_clients_buffer)?;
+    let slot = u64::try_from(subscriber.id)?;
+    let value_at = records + u64::try_from(frozen.driver.counter_metadata_buffer)? + slot * 128;
+    let mut tap = Tap::open(&copy, &frozen, 2016, None, Start::Retained)?;
+    values.write_all_at(&0_i32.to_le_bytes(), records + slot * 512 + 4)?;
+    // Aeron's reuse resets the registration, owner and reference ids.
+    values.write_all_at(&[0; 24], value_at + 8)?;
+    values.write_all_at(&(-1_i64).to_le_bytes(), value_at)?;
+
+    let batch = tap.poll(1 << 20)?;
+    assert!(
+        batch.messages.is_empty(),
+        "the IPC publication has no subscriber"
+    );
+    assert!(
+        batch.skipped >= 160,
+        "the tap did not advance to the publisher limit"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_stream_joined_mid_term_is_read_from_its_first_frame_with_nothing_skipped() -> TestResult {
     let fx = Fixture::start("tap-join")?;
     let (_ctx, aeron) = fx.client()?;
@@ -682,7 +720,7 @@ fn a_network_and_an_exclusive_publication_are_tapped() -> TestResult {
             Some(&consumer),
             Duration::from_secs(2)
         )?);
-        consumer.poll_fn(|_, _| {}, 100)?;
+        consumer.poll_fragments(|_, _| {}, 100)?;
         seq += 1;
     }
     let got = tap.poll(1 << 20)?;

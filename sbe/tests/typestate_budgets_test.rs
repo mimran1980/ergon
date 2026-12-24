@@ -279,7 +279,17 @@ fn car_full_generated_source_size_budget() -> Result<(), Box<dyn Error>> {
     // Full Car has historically been hundreds of KiB of pretty source. Bound
     // growth without inventing a tiny number that fails on every docstring.
     // 460 KB since `sbe_rt::ValidateError` (~3.2 KB) joined the runtime.
-    const MAX_BYTES: usize = 460_000;
+    // On the decoder-fix branch, 467,700 covered private decoder fields, the
+    // composite constructors and their safety docs, and past-the-end offset
+    // checks (467,620 bytes measured on that branch).
+    // Iterator stack budget history:
+    // 465,000: owner 2026-12-08, +4.6 KB for the unchecked tier's CHECKED parameter
+    // 468,500: owner 2026-12-09: Step 2 task 6 (`<group>_from`), measured 468,076.
+    // 469,500: owner 2026-12-09: Step 2, review fixes R2 to R6 of Step 1, measured 469,266.
+    // 477,500: owner 2026-12-09: Step 2 tasks 8 and 9 (`try_from_raw`, `VarData`, `<vd>_from`), measured 477,323.
+    // 485,000: owner 2026-12-10: security fixes F1/F2/F5 (composite decoder `try_wrap` and
+    // `wrap_unchecked`, private decoder fields), measured 484,179.
+    const MAX_BYTES: usize = 485_000;
     const MIN_BYTES: usize = 20_000;
     assert!(
         bytes <= MAX_BYTES,

@@ -71,6 +71,11 @@
 //! | T30 | [`t30_irqbalance`] | io, md |
 //! | T31 | [`t31_ena_allowance`] (info) | io, md |
 //! | T32 | [`t32_mtu`] | md |
+//! | T33 | [`t33_tcp_slow_start_after_idle`] | a caller that sends over TCP after idle gaps (a warning for latency-sensitive TCP, information otherwise) |
+//! | T34 | [`t34_fair_server`] (info) | a node check on isolated CPUs |
+//! | T35 | [`t35_stat_interval`] (info) | a node check on VM statistics updates |
+//! | T36 | [`t36_host_stalls`] (info) | io, md, rt with a stopped osnoise capture |
+//! | T37 | [`t37_shared_stops`] (info; spins on two hot CPUs for a second) | io, md, rt, before their loops start |
 //! | K1-K6 | [`k8s_checks`] (with T7 and T9), inside a pod only | io |
 //! | K7, K8 | [`k8s_checks`] with [`Needs::with_nic`] | a caller that names its NIC |
 //! | N1 (`nic`) | `n1_adaptive_rx` | io, md (kernel sockets) |
@@ -93,7 +98,8 @@
 //!   `/proc` and waits at most 50 ms for chronyd; [`ClockWatch::check`]
 //!   never waits and allocates only when a finding changes. T15 reads two
 //!   files per task on the host; [`FaultWatch::check`] reads one open file
-//!   and allocates only when it reports.
+//!   and allocates only when it reports. T37 alone takes CPU time: a second
+//!   of two threads spinning on two hot CPUs.
 //! - **Evidence**: each finding's `evidence` names its source: the
 //!   kernel's, Kubernetes' or a vendor's documentation, marked "not
 //!   measured here".
@@ -123,6 +129,8 @@ mod platform;
 mod ports;
 mod quota;
 mod report;
+mod stalls;
+mod stops;
 mod tcp;
 mod time;
 
@@ -166,7 +174,9 @@ pub use report::{
     HOST_CHECKS_ENV, HostCheckError, HostCheckPolicy, SILENCE, host_check_line,
     unknown_stops_require, warn_line,
 };
-pub use tcp::t21_tcp_autocorking;
+pub use stalls::{t34_fair_server, t35_stat_interval, t36_host_stalls};
+pub use stops::t37_shared_stops;
+pub use tcp::{t21_tcp_autocorking, t33_tcp_slow_start_after_idle};
 pub use time::{
     Bound, BoundSource, ChronyAnswer, ChronyError, ChronyReference, ChronyTracking,
     ClockBoundAnswer, ClockBoundError, ClockBoundReading, ClockBoundStatus, ClockSample,

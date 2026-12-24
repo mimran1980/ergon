@@ -1,6 +1,6 @@
 [package]
 name = "ergon-tune"
-description = "Start-up and housekeeping checks of a host's low-latency settings (CPU isolation, NIC interrupts, transparent hugepages, the Aeron directory, NUMA, scheduling policy, SMT siblings, a CPU quota and its throttling, how CLOCK_REALTIME is kept and the kernel's clock source, background noise on the hot CPUs (unbound workqueues, compaction, other processes' tasks, kernel instrumentation, KSM, steal), a hot thread's page faults, the IRQ CPUs' idle depth and TCP autocorking, and with `nic` the NIC's moderation, deferral, VF and ring): pure functions returning findings, with no threads or statics, and one audited unsafe call (a read-only adjtimex)"
+description = "Start-up and housekeeping checks of a host's low-latency settings (CPU isolation, NIC interrupts, transparent hugepages, the Aeron directory, NUMA, scheduling policy, SMT siblings, a CPU quota and its throttling, how CLOCK_REALTIME is kept and the kernel's clock source, background noise on the hot CPUs (unbound workqueues, compaction, other processes' tasks, kernel instrumentation, KSM, steal, and on request stops two of them share), a hot thread's page faults, the IRQ CPUs' idle depth and TCP autocorking, and with `nic` the NIC's moderation, deferral, VF and ring): functions returning findings, with no statics, no threads but that probe's two, and one audited unsafe call (a read-only adjtimex)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -31,13 +31,14 @@ nic = ["rustix/net"]
 
 # rustix is already in the workspace's lock (tempfile, terminal_size). It is
 # the only dependency: `statfs` for the Aeron directory's filesystem (T4),
-# the netlink socket (N1, N4) and `CLOCK_MONOTONIC_COARSE` (T11's ClockBound
-# age) without `unsafe` here. rustix has no `adjtimex` yet, so T11 declares
+# the netlink socket (N1, N4), `CLOCK_MONOTONIC_COARSE` (T11's ClockBound
+# age) and the affinity and CPU time of T37's probe threads, without `unsafe`
+# here. rustix has no `adjtimex` yet, so T11 declares
 # the C library's itself: the crate's one `unsafe` call, in
 # src/time/kernel.rs, removed once rustix wraps it. Linux only: elsewhere
 # every reader reports unknown ("not Linux").
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "time"] }
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "thread", "time"] }
 
 # The NIC checks on docs.rs too.
 [package.metadata.docs.rs]

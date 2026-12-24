@@ -52,7 +52,7 @@
 # [must_use = "discarding this value is almost always a mistake"] Side::const fn as_option (self) -> Option < Self >
 # [must_use = "discarding this value is almost always a mistake"] Side::const fn as_str (self) -> & 'static str
 # [must_use = "discarding this value is almost always a mistake"] Side::const fn raw (self) -> u8
-# [must_use = "encoder must be consumed to write the message"] struct CommonMessageEncoder< 'a , H : sbe_rt :: HeaderState = sbe_rt :: HeaderPresent , F : sbe_rt :: FieldsState = sbe_rt :: FieldsUnfixed , > {  }
+# [must_use = "encoder must be consumed to write the message"] struct CommonMessageEncoder< 'a , H : sbe_rt :: HeaderState = sbe_rt :: HeaderPresent , F : sbe_rt :: FieldsState = sbe_rt :: FieldsUnfixed , const CHECKED : bool = true , > {  }
 # [must_use = "ordered stage must be advanced or remaining tails are skipped"] sbe_rt::struct Ordered< S > {  }
 # [must_use = "ordered stage must be advanced or remaining tails are skipped"] sbe_rt::struct OrderedFixed< S > {  }
 # [must_use = "raw fixed writer must be embedded in FixedFields"] struct CommonMessageRawFixedWriter< 'a > {  }
@@ -63,13 +63,15 @@
 # [must_use = "the slice after this message is unused; ignoring it skips payload framing"] CommonMessageDecoder::fn after_this_message (frame : & [u8]) -> Option < & [u8] >
 # [must_use = "this extent is the minimum readable body size; ignoring it skips a bounds check"] CommonMessageDecoder::const fn min_readable_fixed_extent (acting_version : u16) -> usize
 # [must_use] AnyMessage::const fn into_common_message (self) -> Option < CommonMessageDecoder < 'a > >
-# [must_use] CommonMessageEncoder::fn fixed (mut self , fixed : & CommonMessageFixedFields ,) -> CommonMessageEncoder < 'a , H , sbe_rt :: FieldsFixed >
+# [must_use] CommonMessageEncoder::fn fixed (mut self , fixed : & CommonMessageFixedFields ,) -> CommonMessageEncoder < 'a , H , sbe_rt :: FieldsFixed , CHECKED >
 # [must_use] CommonMessageEncoder::fn raw_fixed (self) -> CommonMessageRawFixedWriter < 'a >
+# [must_use] CommonMessageMessage::fn len (& self) -> usize
 # [must_use] sbe_rt::EntryInfo::const fn is_first (& self) -> bool
 # [must_use] sbe_rt::EntryInfo::const fn is_last (& self) -> bool
 # [must_use] sbe_rt::EntryInfo::const fn remaining (& self) -> usize
 # [must_use] sbe_rt::FieldPath::const fn field (& self) -> & 'static str
 # [must_use] sbe_rt::FieldPath::fn entries (& self) -> & [u32]
+# [must_use] sbe_rt::Lazy::const fn new (len : usize , f : F) -> Self
 # [non_exhaustive] enum AnyMessage< 'a >
 # [repr (transparent)] struct Decimal { 0: [u8 ; 9] }
 # [repr (transparent)] struct GroupSizeEncoding { 0: [u8 ; 4] }
@@ -105,7 +107,7 @@ CommonMessageDecoder::fn decode (buf : & 'a [u8] , offset : usize) -> Result < S
 CommonMessageDecoder::fn try_decode (buf : & 'a [u8] , offset : usize ,) -> Result < Self , sbe_rt :: DecodeError >
 CommonMessageDecoder::fn verify (buf : & [u8]) -> Result < () , sbe_rt :: VerifyError >
 CommonMessageDecoder::fn wrap (buf : & 'a [u8] , message_offset : usize , acting_block_length : usize , acting_version : u16 ,) -> Self
-CommonMessageDecoder::unsafe fn decode_unchecked (buf : & 'a [u8] , offset : usize ,) -> Result < Self , sbe_rt :: DecodeError >
+CommonMessageDecoder::unsafe fn decode_unchecked (buf : & 'a [u8] , offset : usize) -> Self
 CommonMessageEncoder::const BLOCK_LENGTH: usize
 CommonMessageEncoder::const ENCODED_LENGTH: usize
 CommonMessageEncoder::const HEADER_LENGTH: usize
@@ -127,8 +129,8 @@ CommonMessageEncoder::const fn price_meta_attribute (attr : sbe_rt :: MetaAttrib
 CommonMessageEncoder::const fn side_meta_attribute (attr : sbe_rt :: MetaAttribute ,) -> Option < & 'static str >
 CommonMessageEncoder::const fn try_wrap (buf : & 'a mut [u8] , msg_offset : usize ,) -> Result < CommonMessageEncoder < 'a , sbe_rt :: HeaderAbsent > , sbe_rt :: EncodeError >
 CommonMessageEncoder::const fn try_wrap_and_apply_header (buf : & 'a mut [u8] , offset : usize ,) -> Result < CommonMessageEncoder < 'a , sbe_rt :: HeaderPresent > , sbe_rt :: EncodeError >
-CommonMessageEncoder::const unsafe fn wrap_and_apply_header_unchecked (buf : & 'a mut [u8] , offset : usize ,) -> CommonMessageEncoder < 'a , sbe_rt :: HeaderPresent >
-CommonMessageEncoder::const unsafe fn wrap_unchecked (buf : & 'a mut [u8] , msg_offset : usize ,) -> CommonMessageEncoder < 'a , sbe_rt :: HeaderAbsent >
+CommonMessageEncoder::const unsafe fn wrap_and_apply_header_unchecked (buf : & 'a mut [u8] , offset : usize ,) -> CommonMessageEncoder < 'a , sbe_rt :: HeaderPresent , sbe_rt :: FieldsUnfixed , false >
+CommonMessageEncoder::const unsafe fn wrap_unchecked (buf : & 'a mut [u8] , msg_offset : usize ,) -> CommonMessageEncoder < 'a , sbe_rt :: HeaderAbsent , sbe_rt :: FieldsUnfixed , false >
 CommonMessageEncoder::fn into_remaining_mut (self) -> & 'a mut [u8]
 CommonMessageEncoder::fn price (& mut self , val : Decimal) -> & mut Self
 CommonMessageEncoder::fn send < C , W > (claim : C , encode : W) -> Result < () , sbe_rt :: SendError < C :: Error > > where C : sbe_rt :: Claim , W : for < 'b > FnOnce (CommonMessageEncoder < 'b > ,) -> Result < CommonMessageEncoder < 'b , sbe_rt :: HeaderPresent , sbe_rt :: FieldsFixed > , sbe_rt :: EncodeError , > ,
@@ -137,6 +139,8 @@ CommonMessageEncoder::fn side (& mut self , val : Side) -> & mut Self
 CommonMessageEncoder::fn wrap (buf : & 'a mut [u8] , msg_offset : usize ,) -> CommonMessageEncoder < 'a , sbe_rt :: HeaderAbsent >
 CommonMessageEncoder::fn wrap_and_apply_header (buf : & 'a mut [u8] , offset : usize ,) -> CommonMessageEncoder < 'a , sbe_rt :: HeaderPresent >
 CommonMessageEncoder::fn wrap_into_claim (buf : & 'a mut [u8] ,) -> Result < CommonMessageEncoder < 'a , sbe_rt :: HeaderPresent > , sbe_rt :: EncodeError >
+CommonMessageMessage::fn encode (self , buf : & mut [u8]) -> Result < usize , sbe_rt :: EncodeError >
+CommonMessageMessage::unsafe fn encode_unchecked (self , buf : & mut [u8] ,) -> Result < usize , sbe_rt :: EncodeError >
 CommonMessageRawFixedWriter::fn price (& mut self , val : Decimal) -> & mut Self
 CommonMessageRawFixedWriter::fn side (& mut self , val : Side) -> & mut Self
 CommonMessageSchema::const BLOCK_LENGTH: usize
@@ -146,10 +150,18 @@ CommonMessageSchema::const SCHEMA_VERSION: u16
 CommonMessageSchema::const TEMPLATE_ID: u16
 CommonMessageSchema::fn verify (buf : & [u8]) -> Result < () , sbe_rt :: VerifyError >
 Decimal::fn new (mantissa : i64 , exponent : i8) -> Self
+DecimalDecoder::const fn try_wrap (buf : & 'a [u8] , offset : usize ,) -> Result < Self , sbe_rt :: DecodeError >
+DecimalDecoder::const unsafe fn wrap_unchecked (buf : & 'a [u8] , offset : usize) -> Self
+DecodedFrame::fn as_bytes (& self) -> & 'a [u8]
 FrameCursor::const fn new (buf : & 'a [u8] , framing : FramingPolicy) -> Self
 GroupSizeEncoding::fn new (block_length : u16 , num_in_group : u16) -> Self
+GroupSizeEncodingDecoder::const fn try_wrap (buf : & 'a [u8] , offset : usize ,) -> Result < Self , sbe_rt :: DecodeError >
+GroupSizeEncodingDecoder::const unsafe fn wrap_unchecked (buf : & 'a [u8] , offset : usize) -> Self
 MessageHeader::fn new (block_length : u16 , template_id : u16 , schema_id : u16 , version : u16 ,) -> Self
+MessageHeaderDecoder::const fn try_wrap (buf : & 'a [u8] , offset : usize ,) -> Result < Self , sbe_rt :: DecodeError >
+MessageHeaderDecoder::const unsafe fn wrap_unchecked (buf : & 'a [u8] , offset : usize) -> Self
 Side::const fn from_raw (val : u8) -> Self
+Side::const fn try_from_raw (val : u8) -> Result < Self , sbe_rt :: UnknownEnum >
 common_message_field_meta::const FIELDS: & [FieldInfo]
 common_message_field_meta::struct FieldInfo { name: & 'static str, id: u16, offset: usize, since_version: u16, field_type: & 'static str, presence: & 'static str, null_value: Option < & 'static str >, semantic_type: Option < & 'static str >, description: Option < & 'static str > }
 const MESSAGE_HEADER_ENCODED_LENGTH: usize
@@ -208,6 +220,7 @@ sbe_rt::enum EncodeError::GroupCountMismatch(declared: u32, actual: u32)
 sbe_rt::enum EncodeError::GroupCountOverflow(maximum: u32, actual: u32)
 sbe_rt::enum EncodeError::GroupFull(declared: u32, attempted: u32)
 sbe_rt::enum EncodeError::InvalidAscii(field: & 'static str)
+sbe_rt::enum EncodeError::MissingRequiredField(at: FieldPath)
 sbe_rt::enum EncodeError::SomeNullValue(at: FieldPath)
 sbe_rt::enum EncodeError::ValueOutOfRange(field: & 'static str, min: i128, max: i128, actual: i128)
 sbe_rt::enum EncodeError::VarDataTooLong(field: & 'static str, max_length: usize, actual: usize)
@@ -249,8 +262,10 @@ sbe_rt::struct FieldsFixed {  }
 sbe_rt::struct FieldsUnfixed {  }
 sbe_rt::struct HeaderAbsent {  }
 sbe_rt::struct HeaderPresent {  }
+sbe_rt::struct Lazy< F > {  }
 sbe_rt::struct OfferClaim< 'a , F > {  }
 sbe_rt::struct TailBoundaryCache< const N : usize > {  }
+sbe_rt::struct UnknownEnum { discriminant: i128 }
 sbe_rt::trait Claim
 sbe_rt::trait Claim::fn abort (self)
 sbe_rt::trait Claim::fn commit (self) -> Result < () , Self :: Error >
@@ -268,10 +283,15 @@ sbe_rt::trait SbeMessage::const BLOCK_LENGTH: usize
 sbe_rt::trait SbeMessage::const SCHEMA_ID: u16
 sbe_rt::trait SbeMessage::const SCHEMA_VERSION: u16
 sbe_rt::trait SbeMessage::const TEMPLATE_ID: u16
+sbe_rt::trait VarData
+sbe_rt::trait VarData::fn is_empty (& self) -> bool
+sbe_rt::trait VarData::fn len (& self) -> usize
+sbe_rt::trait VarData::fn write (self , dst : & mut [u8]) -> Result < () , EncodeError >
 sbe_rt::type GroupResult = Result < () , EncodeError >
 struct CommonMessageDecoderMetadata< 'm , 'a > {  }
 struct CommonMessageEncoderMetadata< 'm , H : sbe_rt :: HeaderState = sbe_rt :: HeaderPresent , F : sbe_rt :: FieldsState = sbe_rt :: FieldsUnfixed , > {  }
 struct CommonMessageFixedFields { price: Decimal, side: Side }
+struct CommonMessageMessage { fixed: CommonMessageFixedFields }
 struct CommonMessageSchema {  }
 struct DecimalDecoder< 'a > {  }
 struct DecodedFrame< 'a > { message: AnyMessage < 'a >, range: core :: ops :: Range < usize >, len: usize }
@@ -315,14 +335,15 @@ type CommonMessageUnfixedEncoder< 'a , H = sbe_rt :: HeaderPresent > = CommonMes
 # [must_use = "discarding this value is almost always a mistake"] QuoteEncoderMetadata::const fn message_offset (& self) -> usize
 # [must_use = "discarding this value is almost always a mistake"] QuoteEncoderMetadata::fn as_body_bytes (& self) -> & [u8]
 # [must_use = "discarding this value is almost always a mistake"] QuoteEncoderMetadata::fn as_bytes_with_header (& self) -> & [u8]
-# [must_use = "encoder must be consumed to write the message"] struct QuoteEncoder< 'a , H : sbe_rt :: HeaderState = sbe_rt :: HeaderPresent , F : sbe_rt :: FieldsState = sbe_rt :: FieldsUnfixed , > {  }
+# [must_use = "encoder must be consumed to write the message"] struct QuoteEncoder< 'a , H : sbe_rt :: HeaderState = sbe_rt :: HeaderPresent , F : sbe_rt :: FieldsState = sbe_rt :: FieldsUnfixed , const CHECKED : bool = true , > {  }
 # [must_use = "raw fixed writer must be embedded in FixedFields"] struct QuoteRawFixedWriter< 'a > {  }
 # [must_use = "the header schema id is unused; ignoring it skips dispatch"] fn fn schema_id_from_header (buf : & [u8]) -> Option < u16 >
 # [must_use = "the slice after this message is unused; ignoring it skips payload framing"] QuoteDecoder::fn after_this_message (frame : & [u8]) -> Option < & [u8] >
 # [must_use = "this extent is the minimum readable body size; ignoring it skips a bounds check"] QuoteDecoder::const fn min_readable_fixed_extent (acting_version : u16) -> usize
 # [must_use] AnyMessage::const fn into_quote (self) -> Option < QuoteDecoder < 'a > >
-# [must_use] QuoteEncoder::fn fixed (mut self , fixed : & QuoteFixedFields ,) -> QuoteEncoder < 'a , H , sbe_rt :: FieldsFixed >
+# [must_use] QuoteEncoder::fn fixed (mut self , fixed : & QuoteFixedFields ,) -> QuoteEncoder < 'a , H , sbe_rt :: FieldsFixed , CHECKED >
 # [must_use] QuoteEncoder::fn raw_fixed (self) -> QuoteRawFixedWriter < 'a >
+# [must_use] QuoteMessage::fn len (& self) -> usize
 # [non_exhaustive] enum AnyMessage< 'a >
 AnyMessage::fn as_bytes (& self) -> Result < & 'a [u8] , sbe_rt :: DecodeError >
 AnyMessage::fn decode (buf : & 'a [u8] , offset : usize) -> Result < Self , sbe_rt :: DecodeError >
@@ -331,6 +352,7 @@ AnyMessage::fn encode (& self , buf : & mut [u8]) -> Result < usize , sbe_rt :: 
 AnyMessage::fn encoded_length_with_header (& self) -> Result < usize , sbe_rt :: DecodeError >
 AnyMessage::fn try_decode (buf : & 'a [u8] , offset : usize ,) -> Result < Self , sbe_rt :: DecodeError >
 AnyMessage::fn visit < V : MessageVisitor > (& self , visitor : & mut V) -> V :: Output
+DecodedFrame::fn as_bytes (& self) -> & 'a [u8]
 FrameCursor::const fn new (buf : & 'a [u8] , framing : FramingPolicy) -> Self
 QuoteDecoder::const ASK_MANTISSA_ENCODING_LENGTH: usize
 QuoteDecoder::const ASK_MANTISSA_ENCODING_OFFSET: usize
@@ -366,7 +388,7 @@ QuoteDecoder::fn decode (buf : & 'a [u8] , offset : usize) -> Result < Self , sb
 QuoteDecoder::fn try_decode (buf : & 'a [u8] , offset : usize ,) -> Result < Self , sbe_rt :: DecodeError >
 QuoteDecoder::fn verify (buf : & [u8]) -> Result < () , sbe_rt :: VerifyError >
 QuoteDecoder::fn wrap (buf : & 'a [u8] , message_offset : usize , acting_block_length : usize , acting_version : u16 ,) -> Self
-QuoteDecoder::unsafe fn decode_unchecked (buf : & 'a [u8] , offset : usize ,) -> Result < Self , sbe_rt :: DecodeError >
+QuoteDecoder::unsafe fn decode_unchecked (buf : & 'a [u8] , offset : usize) -> Self
 QuoteEncoder::const ASK_MANTISSA_ENCODING_LENGTH: usize
 QuoteEncoder::const ASK_MANTISSA_ENCODING_OFFSET: usize
 QuoteEncoder::const ASK_MANTISSA_ID: u16
@@ -399,8 +421,8 @@ QuoteEncoder::const fn bid_side_meta_attribute (attr : sbe_rt :: MetaAttribute ,
 QuoteEncoder::const fn compute_length_with_header () -> usize
 QuoteEncoder::const fn try_wrap (buf : & 'a mut [u8] , msg_offset : usize ,) -> Result < QuoteEncoder < 'a , sbe_rt :: HeaderAbsent > , sbe_rt :: EncodeError >
 QuoteEncoder::const fn try_wrap_and_apply_header (buf : & 'a mut [u8] , offset : usize ,) -> Result < QuoteEncoder < 'a , sbe_rt :: HeaderPresent > , sbe_rt :: EncodeError >
-QuoteEncoder::const unsafe fn wrap_and_apply_header_unchecked (buf : & 'a mut [u8] , offset : usize ,) -> QuoteEncoder < 'a , sbe_rt :: HeaderPresent >
-QuoteEncoder::const unsafe fn wrap_unchecked (buf : & 'a mut [u8] , msg_offset : usize ,) -> QuoteEncoder < 'a , sbe_rt :: HeaderAbsent >
+QuoteEncoder::const unsafe fn wrap_and_apply_header_unchecked (buf : & 'a mut [u8] , offset : usize ,) -> QuoteEncoder < 'a , sbe_rt :: HeaderPresent , sbe_rt :: FieldsUnfixed , false >
+QuoteEncoder::const unsafe fn wrap_unchecked (buf : & 'a mut [u8] , msg_offset : usize ,) -> QuoteEncoder < 'a , sbe_rt :: HeaderAbsent , sbe_rt :: FieldsUnfixed , false >
 QuoteEncoder::fn ask_mantissa (& mut self , val : i64) -> & mut Self
 QuoteEncoder::fn bid_mantissa (& mut self , val : i64) -> & mut Self
 QuoteEncoder::fn bid_side (& mut self , val : Side) -> & mut Self
@@ -410,6 +432,8 @@ QuoteEncoder::fn send_fixed < C : sbe_rt :: Claim > (claim : C , fixed : & Quote
 QuoteEncoder::fn wrap (buf : & 'a mut [u8] , msg_offset : usize ,) -> QuoteEncoder < 'a , sbe_rt :: HeaderAbsent >
 QuoteEncoder::fn wrap_and_apply_header (buf : & 'a mut [u8] , offset : usize ,) -> QuoteEncoder < 'a , sbe_rt :: HeaderPresent >
 QuoteEncoder::fn wrap_into_claim (buf : & 'a mut [u8] ,) -> Result < QuoteEncoder < 'a , sbe_rt :: HeaderPresent > , sbe_rt :: EncodeError >
+QuoteMessage::fn encode (self , buf : & mut [u8]) -> Result < usize , sbe_rt :: EncodeError >
+QuoteMessage::unsafe fn encode_unchecked (self , buf : & mut [u8] ,) -> Result < usize , sbe_rt :: EncodeError >
 QuoteRawFixedWriter::fn ask_mantissa (& mut self , val : i64) -> & mut Self
 QuoteRawFixedWriter::fn bid_mantissa (& mut self , val : i64) -> & mut Self
 QuoteRawFixedWriter::fn bid_side (& mut self , val : Side) -> & mut Self
@@ -442,6 +466,7 @@ struct FrameCursor< 'a > {  }
 struct QuoteDecoderMetadata< 'm , 'a > {  }
 struct QuoteEncoderMetadata< 'm , H : sbe_rt :: HeaderState = sbe_rt :: HeaderPresent , F : sbe_rt :: FieldsState = sbe_rt :: FieldsUnfixed , > {  }
 struct QuoteFixedFields { bid_mantissa: i64, ask_mantissa: i64, bid_side: Side }
+struct QuoteMessage { fixed: QuoteFixedFields }
 struct QuoteSchema {  }
 trait MessageVisitor
 trait MessageVisitor::fn visit_quote (& mut self , decoder : & QuoteDecoder < '_ >) -> Self :: Output

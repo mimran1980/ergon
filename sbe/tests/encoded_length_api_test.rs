@@ -394,3 +394,232 @@ fn production_schemas_generate_valid_rust() -> Result<(), Box<dyn std::error::Er
     }
     Ok(())
 }
+
+const UNIFORM_BOOKS: &str = r#"
+<messageSchema package="uniform" id="91" version="0" byteOrder="littleEndian">
+<types>
+  <composite name="messageHeader">
+    <type name="blockLength" primitiveType="uint16"/>
+    <type name="templateId" primitiveType="uint16"/>
+    <type name="schemaId" primitiveType="uint16"/>
+    <type name="version" primitiveType="uint16"/>
+  </composite>
+  <composite name="groupSizeEncoding">
+    <type name="blockLength" primitiveType="uint16"/>
+    <type name="numInGroup" primitiveType="uint16"/>
+  </composite>
+  <composite name="varString">
+    <type name="length" primitiveType="uint16"/>
+    <type name="varData" primitiveType="uint8" length="0"/>
+  </composite>
+</types>
+<message name="Book" id="1">
+  <field name="seq" id="1" type="uint64"/>
+  <group name="bids" id="2">
+    <field name="price" id="3" type="uint64"/>
+    <group name="orders" id="4"><field name="orderId" id="5" type="uint32"/></group>
+  </group>
+  <group name="asks" id="6">
+    <field name="price" id="7" type="uint64"/>
+    <group name="orders" id="8"><field name="orderId" id="9" type="uint32"/></group>
+  </group>
+  <data name="symbol" id="10" type="varString"/>
+</message>
+</messageSchema>"#;
+
+fn generate_xml(xml: &str, module: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let schema = ergo_sbe::Schema::from_ir(ergo_sbe::parse(ergo_sbe::SchemaSource::xml(xml))?);
+    let set =
+        ergo_sbe::Generator::new(ergo_sbe::GenerationConfig::new(module)).generate(&schema)?;
+    Ok(set.modules().next().ok_or("one module")?.source.clone())
+}
+
+/// Each group's uniform size uses its own counts, never an earlier group's.
+#[test]
+fn uniform_sizing_of_sibling_nested_groups_matches_the_encoder()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = generate_xml(UNIFORM_BOOKS, "uniform_books")?;
+    compile_and_run(
+        "uniform_books",
+        &src,
+        r#"
+        for (bids, bid_orders, asks, ask_orders) in
+            [(2u16, 1u16, 1u16, 1u16), (3, 2, 1, 4), (0, 0, 2, 3), (2, 0, 3, 1), (2, 3, 0, 0), (1, 1, 1, 1)]
+        {
+            let sized = BookEncodedLength::new()
+                .bids(bids).orders(bid_orders)?
+                .asks(asks).orders(ask_orders)?
+                .symbol(4)?
+                .encoded_length_with_header();
+            let mut buf = [0u8; 1024];
+            let written = BookEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+                .fixed(&BookFixedFields { seq: 1 })
+                .bids(bids, |g| {
+                    for _ in 0..bids {
+                        g.add(|mut level| {
+                            level.price(1);
+                            level.orders(bid_orders, |o| {
+                                for _ in 0..bid_orders {
+                                    o.add(|e| { e.order_id(1); Ok(()) })?;
+                                }
+                                Ok(())
+                            })
+                        })?;
+                    }
+                    Ok(())
+                })?
+                .asks(asks, |g| {
+                    for _ in 0..asks {
+                        g.add(|mut level| {
+                            level.price(1);
+                            level.orders(ask_orders, |o| {
+                                for _ in 0..ask_orders {
+                                    o.add(|e| { e.order_id(1); Ok(()) })?;
+                                }
+                                Ok(())
+                            })
+                        })?;
+                    }
+                    Ok(())
+                })?
+                .symbol(b"ABCD")?
+                .encoded_length_with_header();
+            assert_eq!(sized, written, "bids {bids} x {bid_orders}, asks {asks} x {ask_orders}");
+        }
+        "#,
+    );
+    Ok(())
+}
+
+/// Uniform sizing of an entry with several tails visits each one, at any depth.
+#[test]
+fn uniform_sizing_counts_every_entry_tail() -> Result<(), Box<dyn std::error::Error>> {
+    let deep = UNIFORM_BOOKS.replace(
+        "</messageSchema>",
+        r#"
+<message name="Deep" id="2">
+  <field name="seq" id="1" type="uint64"/>
+  <group name="rows" id="2">
+    <field name="x" id="3" type="uint8"/>
+    <group name="cells" id="4">
+      <field name="y" id="5" type="uint16"/>
+      <group name="marks" id="6">
+        <field name="z" id="7" type="uint32"/>
+        <data name="note" id="8" type="varString"/>
+        <data name="tag" id="9" type="varString"/>
+      </group>
+      <group name="wide" id="10"><field name="w" id="11" type="uint64"/></group>
+    </group>
+    <group name="flat" id="12"><field name="v" id="13" type="uint32"/></group>
+    <data name="memo" id="14" type="varString"/>
+    <data name="label" id="15" type="varString"/>
+  </group>
+  <data name="end" id="16" type="varString"/>
+</message>
+</messageSchema>"#,
+    );
+    let src = generate_xml(&deep, "uniform_deep")?;
+    compile_and_run(
+        "uniform_deep",
+        &src,
+        r#"
+        for (rows, cells, marks, wide, flat) in [
+            (2u16, 3u16, 2u16, 1u16, 4u16),
+            (1, 1, 1, 1, 1),
+            (3, 0, 2, 2, 1),
+            (2, 2, 0, 3, 0),
+            (0, 1, 1, 1, 1),
+        ] {
+            let sized = DeepEncodedLength::new()
+                .rows(rows)
+                .cells(cells)
+                .marks(marks).note(1)?.tag(2)?
+                .wide(wide)?
+                .flat(flat)?
+                .memo(3)?
+                .label(4)?
+                .end(5)?
+                .encoded_length_with_header();
+            let mut buf = [0u8; 2048];
+            let written = DeepEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+                .fixed(&DeepFixedFields { seq: 1 })
+                .rows(rows, |g| {
+                    for _ in 0..rows {
+                        g.add(|mut row| {
+                            row.x(1);
+                            row.cells(cells, |g| {
+                                for _ in 0..cells {
+                                    g.add(|mut cell| {
+                                        cell.y(1);
+                                        cell.marks(marks, |g| {
+                                            for _ in 0..marks {
+                                                g.add(|mut mark| {
+                                                    mark.z(1);
+                                                    mark.note(b"1")?.tag(b"22")
+                                                })?;
+                                            }
+                                            Ok(())
+                                        })?
+                                        .wide(wide, |g| {
+                                            for _ in 0..wide {
+                                                g.add(|e| { e.w(1); Ok(()) })?;
+                                            }
+                                            Ok(())
+                                        })
+                                    })?;
+                                }
+                                Ok(())
+                            })?
+                            .flat(flat, |g| {
+                                for _ in 0..flat {
+                                    g.add(|e| { e.v(1); Ok(()) })?;
+                                }
+                                Ok(())
+                            })?
+                            .memo(b"333")?
+                            .label(b"4444")
+                        })?;
+                    }
+                    Ok(())
+                })?
+                .end(b"55555")?
+                .encoded_length_with_header();
+            assert_eq!(sized, written, "{rows} {cells} {marks} {wide} {flat}");
+        }
+
+        // An empty group at either level needs none of its tails sized.
+        let empty = DeepEncodedLength::new().rows(0).finish_empty()?.end(5)?;
+        assert_eq!(empty.encoded_length(), 8 + 4 + 2 + 5);
+        let nested = DeepEncodedLength::new()
+            .rows(1).cells(0).finish_empty()?.flat(0)?.memo(0)?.label(0)?.end(0)?;
+        assert_eq!(nested.encoded_length(), 8 + 4 + 1 + 4 + 4 + 2 + 2 + 2);
+        "#,
+    );
+    Ok(())
+}
+
+/// A uniform chain that leaves out an entry's later tails has no length.
+#[test]
+fn uniform_sizing_with_a_missing_entry_tail_does_not_compile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_schema, src) = generate(&fixture("multi-nested-group-schema.xml"), "uniform_short");
+    compile_and_run(
+        "uniform_full",
+        &src,
+        r#"
+        let full = MultiNestedEncodedLength::new()
+            .parent(1).child_a(1)?.child_b(2)?.note1(5)?.note2(5)?;
+        assert_eq!(full.encoded_length(), 4 + 4 + 3 + (4 + 4) + (4 + 16) + (4 + 5) + (4 + 5));
+        "#,
+    );
+    common::compile_fails_with_diagnostics(
+        "uniform_short",
+        &src,
+        r#"
+        let short = MultiNestedEncodedLength::new().parent(1).child_a(1).unwrap();
+        let _ = short.encoded_length_with_header();
+        "#,
+        &["no method named `encoded_length_with_header`"],
+    );
+    Ok(())
+}

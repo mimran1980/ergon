@@ -64,7 +64,7 @@ The bytes do not change between the two. `NullVal` is the default because
 the schema's null is a value of the enum, and because a caller who does
 not care about null should not have to match.
 
-For an optional enum field (schema `presence="optional"`) the accessor returns
+For an optional enum field (by its own `presence`, else its `<enum>`'s) the accessor returns
 `EventCode`, with `NullVal` for null; it returns `Option<EventCode>` for a
 `sinceVersion` field or with `with_null_as_option`. Neither form allocates.
 
@@ -122,7 +122,9 @@ pub fn available(&self) -> BooleanType { … }
 pub fn available_bool(&self) -> Result<bool, DecodeError> { … }
 
 // A `sinceVersion > 0` field can also be absent, so its getter adds the
-// `Option` layer, the only shape difference, at message and group level:
+// `Option` layer, at message and group level. The null of an optional field
+// is Ok(None) too; an undeclared value is Err (Ok(None) under
+// `with_null_as_option` or `with_all_enums_as_option`):
 pub fn added_later_bool(&self) -> Result<Option<bool>, DecodeError> { … }
 ```
 
@@ -139,3 +141,5 @@ There, `NullVal` is never turned into a variant: it decodes as
 `sbe_rt::MappingError::NullEnum`, or as `None` when the enum is also under
 `with_null_as_option`. Because the decoder folds an undeclared discriminant
 into `NullVal`, an unknown value reaches the mapping as that same `NullVal`.
+`Enum::try_from_raw` keeps the two apart: see
+[Unknown enum values](../recipes.md#unknown-enum-values).

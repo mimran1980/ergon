@@ -941,3 +941,64 @@ fn with_shared_consumer_redeclaring_a_shared_type_is_rejected()
     }
     Ok(())
 }
+
+/// The payload after a fixed message starts where the sender's block ends, so
+/// `after_this_message` finds it in frames from older and newer versions.
+#[test]
+fn payload_after_a_fixed_message_is_found_across_versions() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fields = [
+        r#"<field name="a" id="1" type="uint32"/>"#,
+        r#"<field name="b" id="2" type="uint32" sinceVersion="1"/>"#,
+        r#"<field name="c" id="3" type="uint64" sinceVersion="2"/>"#,
+    ];
+    let mut modules = Vec::new();
+    for version in 0..fields.len() {
+        let xml = format!(
+            r#"<messageSchema package="framing" id="7" version="{version}" byteOrder="littleEndian">
+            <types><composite name="messageHeader">
+              <type name="blockLength" primitiveType="uint16"/>
+              <type name="templateId" primitiveType="uint16"/>
+              <type name="schemaId" primitiveType="uint16"/>
+              <type name="version" primitiveType="uint16"/>
+            </composite></types>
+            <message name="Envelope" id="1">{}</message>
+            </messageSchema>"#,
+            fields[..=version].concat()
+        );
+        let schema = Schema::from_ir(parse(SchemaSource::xml(&xml))?);
+        let name = format!("v{version}");
+        let set = Generator::new(GenerationConfig::new(&name)).generate(&schema)?;
+        modules.push((
+            name,
+            set.modules().next().ok_or("one module")?.source.clone(),
+        ));
+    }
+    let modules: Vec<_> = modules
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    common::compile_and_run_modules(
+        "after_message_versions",
+        &modules,
+        r#"
+        let mut from_v0 = [0u8; v0::EnvelopeEncoder::compute_length_with_header()];
+        v0::EnvelopeEncoder::wrap_and_apply_header(&mut from_v0, 0).a(1);
+        let mut from_v1 = [0u8; v1::EnvelopeEncoder::compute_length_with_header()];
+        v1::EnvelopeEncoder::wrap_and_apply_header(&mut from_v1, 0).a(1).b(2);
+        let mut from_v2 = [0u8; v2::EnvelopeEncoder::compute_length_with_header()];
+        v2::EnvelopeEncoder::wrap_and_apply_header(&mut from_v2, 0).a(1).b(2).c(3);
+        for (sender, message) in [&from_v0[..], &from_v1, &from_v2].into_iter().enumerate() {
+            let frame = [message, b"payload"].concat();
+            assert_eq!(
+                v1::EnvelopeDecoder::after_this_message(&frame),
+                Some(&b"payload"[..]),
+                "sent by v{sender}",
+            );
+            assert_eq!(v1::EnvelopeDecoder::after_this_message(message), Some(&[][..]));
+            assert_eq!(v1::EnvelopeDecoder::after_this_message(&message[..message.len() - 1]), None);
+        }
+        "#,
+    );
+    Ok(())
+}

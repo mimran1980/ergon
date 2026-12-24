@@ -146,11 +146,11 @@ impl EgressListener for NullListener {
 #[must_use = "the controlled poll action decides whether Aeron commits, continues, breaks or aborts the fragment"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ControlledAction {
-    /// Do not advance position for the current fragment and stop polling
-    /// immediately. The fragment will be redelivered on the next poll.
+    /// Leave the current fragment unconsumed and stop polling its image for
+    /// this call. The fragment is available to a later poll.
     Abort,
     /// Consume the current fragment, commit position up to the end of this
-    /// fragment, and stop polling immediately.
+    /// fragment, and stop polling its image for this call.
     Break,
     /// Commit position to the end of the current fragment and continue
     /// polling.
@@ -161,8 +161,8 @@ pub enum ControlledAction {
 
 impl ControlledAction {
     #[inline]
-    pub(crate) const fn to_aeron(self) -> rusteron_client::bindings::aeron_controlled_fragment_handler_action_t {
-        use rusteron_client::bindings::aeron_controlled_fragment_handler_action_t as Action;
+    pub(crate) const fn to_aeron(self) -> ergo_aeron::AeronControlledFragmentHandlerAction {
+        use ergo_aeron::AeronControlledFragmentHandlerAction as Action;
         match self {
             Self::Abort => Action::AERON_ACTION_ABORT,
             Self::Break => Action::AERON_ACTION_BREAK,
@@ -186,10 +186,9 @@ impl ControlledAction {
 ///
 /// Only this session's messages reach the listener; an event carrying another
 /// `cluster_session_id` is skipped with [`ControlledAction::Continue`]. Text
-/// fields are validated before they reach a callback. A decode error or a
-/// listener panic stops the current poll and returns a [`ClusterError`]
-/// ([`ClusterError::ListenerPanicked`] on panic) while leaving the client
-/// usable in its current session state.
+/// fields are validated before they reach a callback. A decode or callback
+/// error consumes the failing message and leaves later messages for another
+/// poll. A listener panic returns [`ClusterError::ListenerPanicked`].
 ///
 /// # Examples
 ///

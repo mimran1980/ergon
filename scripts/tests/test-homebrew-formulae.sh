@@ -10,7 +10,7 @@ fill() { bash "$root/scripts/fill-homebrew-formulae.sh" "$tmp/assets" "$1" "$tmp
 fail() { echo "test-homebrew-formulae: FAIL: $1" >&2; exit 1; }
 
 mkdir "$tmp/assets"
-for tool in ergo-aeron sbe-inspect; do
+for tool in ergo-aeron-tools sbe-inspect; do
     for triple in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
         file=$tool-$triple.tar.gz
         echo "$file" >"$tmp/assets/$file"
@@ -19,7 +19,7 @@ for tool in ergo-aeron sbe-inspect; do
 done
 
 fill 1.2.3 || fail "a complete asset directory was refused"
-for tool in ergo-aeron sbe-inspect; do
+for tool in ergo-aeron-tools sbe-inspect; do
     grep -qF 'version "1.2.3"' "$tmp/out/$tool.rb" || fail "$tool: version not filled"
     for triple in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
         sum=$(cut -d' ' -f1 "$tmp/assets/$tool-$triple.tar.gz.sha256")

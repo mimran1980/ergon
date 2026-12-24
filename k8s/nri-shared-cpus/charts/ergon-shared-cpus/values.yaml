@@ -4,7 +4,7 @@
 # the nodes the DaemonSet runs on. It must be inside the kubelet's
 # reservedSystemCPUs, minus the CPU(s) kept for NIC IRQs.
 
-# Empty tag means the chart appVersion (image 0.1.6).
+# Empty tag means the chart appVersion (image 0.1.7).
 # image.digest, when set, wins and the pod uses repository@digest.
 image:
   repository: ghcr.io/mimran1980/ergon-shared-cpus
@@ -101,12 +101,14 @@ config:
   # The grant needs containerd 2.3 or later (older runtimes are refused).
   seccomp:
     ioUring: "off"
+  # No effect: accepted, nothing reads it.
   seccompProfilePath: /etc/ergon-shared-cpus/ergon-io-uring.json
   # off, auto, or a /dev/ptp* path. Kept off. Quote off. off refuses every
   # ptp.ergon.io ask; a path allows only that device. Granted read-only, which
   # needs containerd 2.2 or later (older runtimes are refused).
   ptp: "off"
-  # Absolute AERON_DIR, or empty to omit a directory.
+  # No effect: must be absolute or empty, nothing uses it. The app sets
+  # AERON_DIR itself.
   hugepagesAeronDir: ""
   # Named layouts. Leave this unset for the flat sharedCpus file. When
   # profiles is set, the chart writes profiles and nodeProfileLabel and omits
@@ -130,7 +132,7 @@ config:
 # kubeletConfig.path is the kubeadm and kind path. kubeletConfigDir is the
 # kubelet's --config-dir: its *.conf drop-ins are merged over the file as
 # the kubelet merges them. Set it only when the kubelet runs with
-# --config-dir at that path. EKS AL2023 (nodeadm, not verified):
+# --config-dir at that path. EKS AL2023 (nodeadm, verified with chart 0.1.2):
 #   --set hostContract.kubeletConfig.path=/etc/kubernetes/kubelet/config.json
 #   --set hostContract.kubeletConfigDir.enabled=true
 # configz and overrides are optional and off: a stock kubeadm node has

@@ -17,6 +17,11 @@ mod messages {
 use messages::*;
 ```
 
+Give the generated file a module of its own, with no hand-written code in it.
+The decoders read their fields without bounds checks, trusting the offsets
+their checked constructors proved. Code in the same module could reach their
+private fields and build or move one past the buffer.
+
 `sbe_mod!` is optional and needs `ergo-sbe` as a normal dependency
 (for macro expansion only, not for encode or decode):
 
@@ -24,7 +29,6 @@ use messages::*;
 // Cargo.toml: [dependencies] ergo-sbe = "0.1"
 ergo_sbe::sbe_mod!(messages);
 use messages::*;
-// Or only the include: ergo_sbe::include_sbe!("messages");
 ```
 
 See [Samples](../../samples/overview.md)

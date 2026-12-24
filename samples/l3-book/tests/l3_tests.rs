@@ -936,8 +936,8 @@ fn large_book_exceeds_64kb_and_roundtrips() -> Result<(), Box<dyn std::error::Er
     // 3. Decode and spot-check.
     let book = L3BookDecoder::try_decode(&buf[..actual], 0)?;
     assert_eq!(
-        book.exchange_timestamp()?.timestamp_nanos_opt(),
-        Some(1_720_000_000_000_000_000)
+        book.exchange_timestamp()?.as_nanosecond(),
+        1_720_000_000_000_000_000
     );
     let mut bids = book.bids()?;
     let first = bids.next().transpose()?.unwrap();
@@ -963,7 +963,7 @@ fn large_book_exceeds_64kb_and_roundtrips() -> Result<(), Box<dyn std::error::Er
 /// types, not its wire types.
 ///
 /// This sample generates with `with_domain_type`, so `price` is
-/// `rust_decimal::Decimal`, `exchangeTimestamp` is `DateTime<Utc>` and
+/// `rust_decimal::Decimal`, `exchangeTimestamp` is `jiff::Timestamp` and
 /// `isActive` is `bool`. Comparing at that level is what proves the
 /// conversions round-trip; comparing raw mantissas would pass even if the
 /// domain layer were broken.
@@ -975,7 +975,7 @@ fn large_book_exceeds_64kb_and_roundtrips() -> Result<(), Box<dyn std::error::Er
 /// nothing.
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshot<'a> {
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: jiff::Timestamp,
     sequence: u64,
     is_active: bool,
     /// `(price, size, [(order_id, quantity)])` per level.
@@ -1393,7 +1393,7 @@ fn best_bid_compares_prices_across_scales() -> Result<(), Box<dyn std::error::Er
 fn remaining_lanes_decode_the_same_nested_book() -> Result<(), Box<dyn std::error::Error>> {
     let (wire, exp_bids, exp_asks) = fixture();
     let expected = Snapshot {
-        timestamp: chrono::DateTime::from_timestamp_nanos(1_720_000_000_000_000_000),
+        timestamp: jiff::Timestamp::from_nanosecond(1_720_000_000_000_000_000)?,
         sequence: 42,
         is_active: true,
         bids: exp_bids,

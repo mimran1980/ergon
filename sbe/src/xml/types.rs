@@ -350,6 +350,7 @@ pub(crate) fn parse_type_element(
         primitive_type,
         offset,
         presence,
+        own_presence: Presence::Required,
         since_version,
         null_value,
         character_encoding,
@@ -433,6 +434,7 @@ pub(crate) fn parse_composite(
                 None,
             ) {
                 if let Some(first) = resolved.first_mut() {
+                    first.encoding.offset = opt_usize_attr(child, "offset", "offset")?;
                     first.extensions = extension_content(child);
                 }
                 composite_tokens.extend(resolved);
@@ -455,6 +457,7 @@ pub(crate) fn parse_composite(
                 None,
             ) {
                 if let Some(first) = resolved.first_mut() {
+                    first.encoding.offset = opt_usize_attr(child, "offset", "offset")?;
                     first.extensions = extension_content(child);
                 }
                 composite_tokens.extend(resolved);
@@ -820,10 +823,13 @@ pub(crate) fn parse_enum(
         .get(&encoding_type_name)
         .and_then(|e| e.null_value);
 
+    let own_presence = node
+        .grammar_attr("presence")
+        .map_or(Ok(Presence::Required), |p| parse_presence(node, p))?;
     // sbe-tool 1.42 (`IrGenerator`): an enum is optional when it, or its
     // encodingType typedef, is. Only composite members read this; a message or
-    // group field takes its presence from the field.
-    let optional = node.grammar_attr("presence") == Some("optional")
+    // group field takes its own presence, else `own_presence`.
+    let optional = own_presence == Presence::Optional
         || registry
             .encodings
             .get(&encoding_type_name)
@@ -863,6 +869,7 @@ pub(crate) fn parse_enum(
             } else {
                 Presence::Required
             },
+            own_presence,
             since_version,
             deprecated: parse_deprecated_attr(node)?,
             description: collect_description(node),

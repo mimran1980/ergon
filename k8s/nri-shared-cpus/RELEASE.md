@@ -47,9 +47,9 @@ adjustment in, as the runtime does), not on the create request.
 
 | lane | command | state |
 |---|---|---|
-| unit, vet, static amd64+arm64 | `scripts/check.sh --local` | green 2026-10-18 over the whole tree |
-| cgroup kernel lane (real cgroup v2, partition a real kernel will accept) | `scripts/check-cgroup.sh` | green 2026-10-18 over the whole tree |
-| kind e2e, 22 steps | `test/e2e.sh` | green 2026-12-01 at the merged 0.1.6 candidate, `fails: 0`, on an x86 host with SMT and on Graviton |
+| unit, vet, static amd64+arm64 | `scripts/check.sh --local` | green 2026-12-24 at the 0.1.7 source |
+| cgroup kernel lane (real cgroup v2, partition a real kernel will accept) | `scripts/check-cgroup.sh` | green 2026-12-24 at the 0.1.7 source |
+| kind e2e, 23 steps | `test/e2e.sh` | green 2026-12-24 at the 0.1.7 source, `fails: 0`, on an x86 host with SMT. Graviton last run at 0.1.6 (2026-12-01) |
 | EKS | a two-node EKS run | **verified** on both nodes of runs `eks-nri-20261025-070515` and `eks-nri-20261025-082023` ([`lab/results/`](lab/results/)): NRI socket (`ergon_shared_cpus_nri_connected 1`), nodeadm TOML merge (`containerd config dump` shows `default_validator enable = true`), kubelet drop-in merge (`--config-dir` on the kubelet; `ergon_shared_cpus_contract_ok 1` on node b, and on node a, where it was 0, a node-contract warning naming only the late ENI's IRQs, which the plugin checks only after the merged kubelet config passes), `/opt/ergon/bin/ergon-cpus` installed, `system-node-critical` Running in `ergon-system`, device plugin registered, `ergon-quiet-cpus.service` active with `--check` rc 0 |
 | AKS | — | not supported (no NRI enablement, no `reservedSystemCPUs`) |
 | CRI-O | — | not supported; use its own `shared_cpuset` |
@@ -66,10 +66,10 @@ quiet. A figure without its max is not a result.
 | helpers on shared CPUs do not disturb the hot thread | hot-thread latency p50 / p90 / p99 / p99.9 / p99.99 / **max** with the plugin, helpers loaded | measured (run 20261024234841, [BENCHMARKS.md](BENCHMARKS.md)): p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs over 3 reps, no interrupt on the spin's CPU during the spin; the gaps left have no guest event (the hypervisor) |
 | the exclusive CPU takes no context switch | 0 involuntary switches of the hot thread a 60 s rep, every remaining max named | reached in steady state: 0 in each of 3 reps (run 20261024234841), with THP `never` and the fair server off. A traced rep at a systemd daily timer took 1 (40.60 µs, a block-device ioctl's `lru_add_drain_all`), named in its `trace-cpu3.md`: node events stay a risk, kept out of trading hours |
 | a pod's helpers scale to its shared CPUs and idle near zero | per-CPU busy time, cgroup usage and throttling at 100 and 1,001 millicpus, idle, and two pods on one shared CPU | measured (run 20261024230400 `scale.md`): 0.99 cores at 100 millicpus, 1.99 at 1,001, 0.04 idle, 0.33 : 0.66 by `cpu.weight` on one shared CPU, `nr_throttled` 0 |
-| a wake-up on a shared CPU can wait milliseconds under node load | distribution of that wait under a load the node is meant to carry | not measured |
-| the CPU env and the pin do not cost the hot path | cost of `pin_isolated` and of reading `ERGON_*` | not measured; a start-up cost, once a thread |
+| a wake-up on a shared CPU can wait milliseconds under node load | distribution of that wait under a load the node is meant to carry | not measured; waived for 0.1.7 (section 6) |
+| the CPU env and the pin do not cost the hot path | cost of `pin_isolated` and of reading `ERGON_*` | not measured; a start-up cost, once a thread; waived for 0.1.7 (section 6) |
 | capacity accounting is honest | scheduler sees `len(sharedCpus) x 1000 x oversubscription`, and a pod that asks for more is refused | covered by unit tests; on the lab node allocatable 2000 and a pod asking 2,100 stayed Pending (run 20261024230400 `scale/accounting.txt`) |
-| the layout refusal fires | a split core is named and refused, with the core id | covered by unit tests, not measured on hardware |
+| the layout refusal fires | a split core is named and refused, with the core id | on an SMT x86 host (`c7i.4xlarge`, kind, 2026-12-24) a one-CPU pod from a kubelet without `full-pcpus-only` is refused: `core 3,11 is not its own: CPU 3 is exclusive and CPU 11 is neither exclusive nor shared`, the siblings sysfs lists (`test/e2e.sh` step 21) |
 
 "Covered by all scenarios" means: a split core, an unknown NUMA node, a
 missing `thread_siblings_list`, an incomplete topology, a kubelet restart
@@ -107,7 +107,13 @@ written "not measured", never invented.
 
 ## 6. How to publish
 
-A benchmark row still open blocks a tag. Order for a tag:
+A benchmark row still open blocks a tag, unless the owner waives it for that
+tag. On 2026-12-24 the owner waived two rows for 0.1.7, the wake-up wait on a
+shared CPU and the cost of the pin and the CPU env: 0.1.7 carries the
+`ptp: "off"` security fix, and neither row concerns that change. Both stay
+"not measured" and block the next tag again.
+
+Order for a tag:
 
 1. Keep sections 1 and 2 green.
 2. Run the benchmarks in section 3 and put the numbers in a

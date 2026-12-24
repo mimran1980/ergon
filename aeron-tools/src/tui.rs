@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Sparkline, Table, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::archive::ArchiveFeed;
 use crate::archive::replay::{MAX_TAIL, REPLAY_TAIL, ReplayFrom, Wanted};
 use crate::history::{Entry, History, Kind};
 use crate::keys::{Hint, Key};
@@ -25,7 +26,7 @@ use crate::monitor::{Action, MATCH_LIMIT, Monitor, PickKind, Posture, Preview, S
 use crate::snapshot::{now_ms, read};
 use crate::style::{Icon, Look, Role, cell_role, decoded_roles, row_look, verdict_look};
 use crate::tables::{TABS, Tab, clean, columns, printable};
-use crate::tap::{Closing, Feed, Start, Tap};
+use crate::tap::{Closing, Feed, Start, Tap, TapRequest};
 use crate::writer::{InFlight, View};
 
 /// Where things were drawn, for mouse hit-testing.
@@ -457,7 +458,8 @@ fn drawn_tabs(screen: &Screen) -> Vec<usize> {
 }
 
 /// The screen's rows: top line, health, tabs, filter, the tab's status line
-/// (Messages and the archive tabs), body, and the sparkline or type counts.
+/// (Messages, the archive tabs, and Streams with archive streams to report),
+/// body, and the sparkline or type counts.
 fn rows(area: Rect, screen: &Screen) -> [Rect; 7] {
     let types = u16::try_from(screen.types.rows.len().min(4)).unwrap_or(0);
     // The control channel prompt says what it will do on this line.
@@ -465,7 +467,9 @@ fn rows(area: Rect, screen: &Screen) -> [Rect; 7] {
         || matches!(
             screen.tab,
             Some(Tab::Messages | Tab::Recordings | Tab::Payload | Tab::ArchiveDir)
-        );
+        )
+        // Streams has one only when it has something to say.
+        || (screen.tab == Some(Tab::Streams) && !screen.messages.is_empty());
     let bottom = if !screen.history.is_empty() {
         3
     } else if types > 0 {
@@ -750,7 +754,10 @@ fn picker(frame: &mut Frame<'_>, area: Rect, p: &crate::monitor::Picker) {
     } else {
         Vec::new()
     };
-    let mut lines = vec![Line::from(format!("/{}_", clean(&p.filter)))];
+    let notice = p.hidden_notice();
+    let reserved = 5 + u16::from(notice.is_some());
+    let mut lines: Vec<_> = notice.into_iter().map(Line::from).collect();
+    lines.push(Line::from(format!("/{}_", clean(&p.filter))));
     if p.table.rows.is_empty() {
         lines.push(Line::from(empty));
     } else if !widths.is_empty() {
@@ -758,7 +765,7 @@ fn picker(frame: &mut Frame<'_>, area: Rect, p: &crate::monitor::Picker) {
         let names: Vec<String> = names.map(|(n, &w)| format!("{n:<w$}")).collect();
         lines.push(Line::from(names.join("  ")));
     }
-    let room = usize::from(area.height.saturating_sub(5)).max(1);
+    let room = usize::from(area.height.saturating_sub(reserved)).max(1);
     let first = p.selected.saturating_sub(room.saturating_sub(1));
     for (i, row) in p.table.rows.iter().enumerate().skip(first).take(room) {
         let hits = p.hits.get(i);
@@ -869,13 +876,33 @@ fn popup(frame: &mut Frame<'_>, area: Rect, text: &str, look: Look) {
     );
 }
 
-/// The status, health, tab and filter lines; returns each tab's column range.
-fn bars(
-    frame: &mut Frame<'_>,
-    screen: &Screen,
-    look: Look,
-    [top, health, tabs, filter]: [Rect; 4],
-) -> Vec<(u16, u16)> {
+fn health_bar(frame: &mut Frame<'_>, screen: &Screen, look: Look, health: Rect) {
+    let first = screen.health.reasons.first().map_or("", String::as_str);
+    let others = screen.health.reasons.len().saturating_sub(1);
+    let tail = if others > 0 {
+        format!("  (+{others} more: `ergo-aeron-tools health`)")
+    } else {
+        String::new()
+    };
+    let (role, icon) = verdict_look(screen.health.verdict);
+    let mut verdict = look.style(role);
+    if role == Role::Error {
+        verdict = verdict.add_modifier(Modifier::BOLD);
+    }
+    let mut line = Vec::new();
+    if let Some(set) = look.icons {
+        line.push(Span::styled(set.cell(icon), verdict));
+        line.push(Span::raw(" "));
+    }
+    line.push(Span::styled(screen.health.verdict.to_string(), verdict));
+    if !screen.partial.is_empty() {
+        line.push(Span::styled("  [PARTIAL DATA]", look.style(Role::Warn)));
+    }
+    line.push(Span::raw(format!("  {}{tail}", clean(first))));
+    frame.render_widget(Paragraph::new(Line::from(line)), health);
+}
+
+fn status_bar(frame: &mut Frame<'_>, screen: &Screen, look: Look, top: Rect) {
     // A mark's text, with its icon in front when icons are on.
     let mark = |icon: Icon, text: &str| {
         look.icons.map_or_else(
@@ -887,9 +914,15 @@ fn bars(
     // receiver and paused marks come first, so a narrow terminal keeps them.
     let head = |posture: &str| {
         let mut head = vec![
-            Span::styled("ergo-aeron", look.style(Role::Header)),
+            Span::styled("ergo-aeron-tools", look.style(Role::Header)),
             Span::raw("  "),
         ];
+        if let Some(age) = screen.snapshot_age {
+            head.push(Span::styled(
+                format!("SNAPSHOT {age}s  "),
+                look.style(Role::Header),
+            ));
+        }
         // Safe mode first, at the left, so a narrow terminal keeps it.
         if let Some(safe) = &screen.safe {
             head.push(Span::styled(
@@ -941,26 +974,17 @@ fn bars(
         line
     };
     frame.render_widget(Paragraph::new(line), top);
-    let first = screen.health.reasons.first().map_or("", String::as_str);
-    let others = screen.health.reasons.len().saturating_sub(1);
-    let tail = if others > 0 {
-        format!("  (+{others} more: `ergo-aeron health`)")
-    } else {
-        String::new()
-    };
-    let (role, icon) = verdict_look(screen.health.verdict);
-    let mut verdict = look.style(role);
-    if role == Role::Error {
-        verdict = verdict.add_modifier(Modifier::BOLD);
-    }
-    let mut line = Vec::new();
-    if let Some(set) = look.icons {
-        line.push(Span::styled(set.cell(icon), verdict));
-        line.push(Span::raw(" "));
-    }
-    line.push(Span::styled(screen.health.verdict.to_string(), verdict));
-    line.push(Span::raw(format!("  {}{tail}", clean(first))));
-    frame.render_widget(Paragraph::new(Line::from(line)), health);
+}
+
+/// The status, health, tab and filter lines; returns each tab's column range.
+fn bars(
+    frame: &mut Frame<'_>,
+    screen: &Screen,
+    look: Look,
+    [top, health, tabs, filter]: [Rect; 4],
+) -> Vec<(u16, u16)> {
+    status_bar(frame, screen, look, top);
+    health_bar(frame, screen, look, health);
     let mut spans = Vec::new();
     let mut ranges = Vec::new();
     let mut x = tabs.x;
@@ -1117,17 +1141,32 @@ fn help(frame: &mut Frame<'_>, area: Rect, screen: &Screen) -> usize {
 
 /// Open a passive tap on `stream` (and `session`) for the Messages tab, on
 /// its own reader thread; a stream that cannot be tapped is shown there.
-fn tap(dir: &Path, monitor: &mut Monitor, stream: i32, session: Option<i32>) -> Option<Feed> {
+fn tap(
+    dir: &Path,
+    monitor: &mut Monitor,
+    stream: i32,
+    session: Option<i32>,
+    channel: Option<&str>,
+) -> Option<Feed> {
+    let start = if monitor.is_snapshot() {
+        Start::Snapshot
+    } else {
+        Start::Retained
+    };
     let opened = read(dir, now_ms())
         .map_err(|e| e.to_string())
         .and_then(|s| {
-            Tap::open(dir, &s, stream, session, Start::Retained).map_err(|e| e.to_string())
+            Tap::open_matching(dir, &s, stream, session, channel, start).map_err(|e| e.to_string())
         });
     match opened {
         Ok(t) => {
             monitor.tapped(t.label().to_owned());
             let (stream_id, session_id) = t.ids();
-            monitor.tapped_stream(stream_id, session_id);
+            monitor.tapped_request(TapRequest {
+                stream_id,
+                session_id,
+                channel: channel.map(str::to_owned),
+            });
             Some(Feed::spawn(t))
         }
         Err(why) => {
@@ -1144,6 +1183,8 @@ fn tap(dir: &Path, monitor: &mut Monitor, stream: i32, session: Option<i32>) -> 
 pub enum Open {
     /// A stream of the attached driver, read passively: stream, session.
     Stream(i32, Option<i32>),
+    /// A passive stream tap from a row selected in the terminal UI.
+    Selected(TapRequest),
     /// Embedded mode: a channel joined through the tool's own driver.
     Channel {
         /// The channel URI as typed (guarded when joined).
@@ -1180,6 +1221,18 @@ pub struct Session<'a> {
     pub look: Look,
 }
 
+struct RunningSession<'a> {
+    dir: PathBuf,
+    embedded: Option<&'a Path>,
+    interval: Duration,
+    open: Option<Open>,
+    schemas: Vec<String>,
+    history: &'a mut History,
+    control: Option<crate::archive::Control>,
+    archive_dir: Option<PathBuf>,
+    look: Look,
+}
+
 /// Run the terminal UI until the user quits (or the process is
 /// interrupted). The terminal is restored on every exit.
 ///
@@ -1187,6 +1240,31 @@ pub struct Session<'a> {
 ///
 /// A terminal I/O error.
 pub fn run(session: Session<'_>, monitor: Monitor) -> io::Result<()> {
+    run_refreshing(session, monitor, None).map(|_| ())
+}
+
+/// Run the passive screen, optionally accepting completed Kubernetes snapshots.
+/// Returns the last directory the screen opened.
+///
+/// # Errors
+///
+/// A terminal I/O error.
+pub fn run_refreshing(
+    session: Session<'_>,
+    monitor: Monitor,
+    refresh: Option<crate::k8s::Refresh>,
+) -> io::Result<PathBuf> {
+    let session = RunningSession {
+        dir: session.dir.to_owned(),
+        embedded: session.embedded,
+        interval: session.interval,
+        open: session.open,
+        schemas: session.schemas,
+        history: session.history,
+        control: session.control,
+        archive_dir: session.archive_dir.map(Path::to_owned),
+        look: session.look,
+    };
     let mut terminal = hold_screen(ratatui::try_init)?;
     // At once, before anything that can panic: the event loop makes its own
     // (see there) so that it drops before the feeds, and this one covers the
@@ -1208,9 +1286,17 @@ pub fn run(session: Session<'_>, monitor: Monitor) -> io::Result<()> {
         });
     }
     let mut writes = InFlight::default();
-    let result = capture(monitor.mouse())
-        .and_then(|()| event_loop(&mut terminal, session, monitor, &mut writes));
+    let result = capture(monitor.mouse()).and_then(|()| {
+        event_loop(
+            &mut terminal,
+            session,
+            monitor,
+            &mut writes,
+            refresh.as_ref(),
+        )
+    });
     give_back_screen();
+    drop(refresh);
     // A write still waiting when the screen closed: say how it ended.
     if let Some(line) = writes.finish() {
         crate::cli::report(line);
@@ -1410,7 +1496,7 @@ pub fn osc52(text: &str) -> String {
 /// the start, the Streams tab, the history and any picker to come. The
 /// reader of the tap before keeps running until the answer is yes.
 fn open(
-    s: &mut Session<'_>,
+    s: &mut RunningSession<'_>,
     monitor: &mut Monitor,
     feed: &mut Option<Feed>,
     waiting: &mut Option<Open>,
@@ -1421,6 +1507,16 @@ fn open(
             "stream {n}{} of the driver in {}",
             session.map_or_else(String::new, |x| format!(" session {x}")),
             s.dir.display()
+        ),
+        Open::Selected(request) => format!(
+            "stream {} session {}{} of the driver in {}",
+            request.stream_id,
+            request.session_id,
+            request
+                .channel
+                .as_ref()
+                .map_or_else(String::new, |ch| format!(" on {ch}")),
+            s.dir.display(),
         ),
         Open::Channel { uri, stream, .. } => format!("stream {stream} on channel {uri}"),
     };
@@ -1436,13 +1532,13 @@ fn open(
 /// then the answer to a warning that was up. The old reader thread stops when
 /// its feed drops.
 fn taps(
-    s: &mut Session<'_>,
+    s: &mut RunningSession<'_>,
     monitor: &mut Monitor,
     feed: &mut Option<Feed>,
     waiting: &mut Option<Open>,
 ) {
-    if let Some((n, session)) = monitor.take_tap_request() {
-        open(s, monitor, feed, waiting, Open::Stream(n, Some(session)));
+    if let Some(request) = monitor.take_selected_tap_request() {
+        open(s, monitor, feed, waiting, Open::Selected(request));
     }
     if let Some(e) = monitor.take_pick() {
         picked(s, monitor, feed, waiting, e);
@@ -1452,7 +1548,7 @@ fn taps(
 
 /// What the tap warning was answered: `Enter` opens what waited, `Esc` drops it.
 fn answered(
-    s: &mut Session<'_>,
+    s: &mut RunningSession<'_>,
     monitor: &mut Monitor,
     feed: &mut Option<Feed>,
     waiting: &mut Option<Open>,
@@ -1470,7 +1566,7 @@ fn answered(
 }
 
 /// Open `what` on the Messages tab and remember it with the schemas loaded.
-fn start_tap(s: &mut Session<'_>, monitor: &mut Monitor, what: &Open) -> Option<Feed> {
+fn start_tap(s: &mut RunningSession<'_>, monitor: &mut Monitor, what: &Open) -> Option<Feed> {
     if let Some(at) = TABS.iter().position(|t| t.tab == Tab::Messages) {
         monitor.apply(Action::SelectTab(at));
     }
@@ -1479,7 +1575,19 @@ fn start_tap(s: &mut Session<'_>, monitor: &mut Monitor, what: &Open) -> Option<
             Kind::Stream,
             s.dir.display().to_string(),
             *n,
-            tap(s.dir, monitor, *n, *session),
+            tap(&s.dir, monitor, *n, *session, None),
+        ),
+        Open::Selected(request) => (
+            Kind::Stream,
+            s.dir.display().to_string(),
+            request.stream_id,
+            tap(
+                &s.dir,
+                monitor,
+                request.stream_id,
+                Some(request.session_id),
+                request.channel.as_deref(),
+            ),
         ),
         Open::Channel {
             uri,
@@ -1513,7 +1621,7 @@ fn start_tap(s: &mut Session<'_>, monitor: &mut Monitor, what: &Open) -> Option<
 
 /// Load the schema sources `more` as well. Files and directories only: a
 /// URL is fetched before the screen opens, never while it is drawn.
-fn load(s: &mut Session<'_>, monitor: &mut Monitor, more: &[String]) {
+fn load(s: &mut RunningSession<'_>, monitor: &mut Monitor, more: &[String]) {
     let mut sources = s.schemas.clone();
     let mut gone = Vec::new();
     for m in more {
@@ -1558,10 +1666,10 @@ fn load(s: &mut Session<'_>, monitor: &mut Monitor, more: &[String]) {
 
 /// The archive tabs' readers. They run on threads of their own: a slow archive
 /// never stalls the screen.
-fn archive_feed(s: &Session<'_>) -> crate::archive::ArchiveFeed {
+fn archive_feed(s: &RunningSession<'_>) -> crate::archive::ArchiveFeed {
     // Through the tool's own driver when there is one (spec 8.7).
-    let via = s.embedded.unwrap_or(s.dir);
-    crate::archive::ArchiveFeed::start(via, s.control.clone(), s.archive_dir, s.interval)
+    let via = s.embedded.unwrap_or(&s.dir);
+    crate::archive::ArchiveFeed::start(via, s.control.clone(), s.archive_dir.as_deref(), s.interval)
 }
 
 /// When the client was detached, tell the archive's readers and any replay
@@ -1572,7 +1680,7 @@ fn archive_feed(s: &Session<'_>) -> crate::archive::ArchiveFeed {
 /// first (it makes no replay and lists nothing after it), so its thread goes
 /// to `closing`, and the top line says CLIENT until `closing` is empty.
 fn detach(
-    s: &mut Session<'_>,
+    s: &mut RunningSession<'_>,
     monitor: &mut Monitor,
     archive: &mut Option<crate::archive::ArchiveFeed>,
     replay: &mut Option<Feed>,
@@ -1598,7 +1706,7 @@ fn detach(
 /// Open the control session `control`: a replay from the session before goes
 /// with it, as does its reader.
 fn reconnect(
-    s: &mut Session<'_>,
+    s: &mut RunningSession<'_>,
     control: crate::archive::Control,
     archive: &mut Option<crate::archive::ArchiveFeed>,
     replay: &mut Option<Feed>,
@@ -1629,7 +1737,7 @@ fn drain_replay(replay: &mut Option<Feed>, monitor: &mut Monitor) {
 
 /// Start the replay the screen asked for, closing the one before it.
 fn restart_replay(
-    s: &Session<'_>,
+    s: &RunningSession<'_>,
     monitor: &mut Monitor,
     replay: &mut Option<Feed>,
     closing: &mut Closing,
@@ -1643,7 +1751,10 @@ fn restart_replay(
 }
 
 /// Remember `control` and read the archive tabs again through it.
-fn connect(s: &mut Session<'_>, control: crate::archive::Control) -> crate::archive::ArchiveFeed {
+fn connect(
+    s: &mut RunningSession<'_>,
+    control: crate::archive::Control,
+) -> crate::archive::ArchiveFeed {
     s.history.remember(Entry {
         kind: Kind::Control,
         value: control.channel.clone(),
@@ -1658,7 +1769,7 @@ fn connect(s: &mut Session<'_>, control: crate::archive::Control) -> crate::arch
 
 /// Replay recording `id` onto the Payload tab: its tail, then live while it
 /// records.
-fn open_replay(s: &Session<'_>, monitor: &mut Monitor, id: i64) -> Option<Feed> {
+fn open_replay(s: &RunningSession<'_>, monitor: &mut Monitor, id: i64) -> Option<Feed> {
     let control = s.control.clone()?;
     // At most MAX_TAIL is replayed before the feed follows (when the term's
     // start is further back than that, an active recording starts at the end
@@ -1670,7 +1781,7 @@ fn open_replay(s: &Session<'_>, monitor: &mut Monitor, id: i64) -> Option<Feed> 
         follow: true,
     };
     // Through the tool's own driver when there is one, as the listing goes.
-    let feed = Feed::replay(s.embedded.unwrap_or(s.dir), control, id, wanted);
+    let feed = Feed::replay(s.embedded.unwrap_or(&s.dir), control, id, wanted);
     monitor.replaying(replay_note(feed.label()));
     Some(feed)
 }
@@ -1709,7 +1820,7 @@ fn drain(feed: &Feed) -> (crate::tap::Batch, Option<String>) {
 
 /// Act on the history picker's entry: load its schemas, open its stream.
 fn picked(
-    s: &mut Session<'_>,
+    s: &mut RunningSession<'_>,
     monitor: &mut Monitor,
     feed: &mut Option<Feed>,
     waiting: &mut Option<Open>,
@@ -1735,12 +1846,46 @@ fn picked(
     }
 }
 
+fn poll_snapshot(
+    refresh: Option<&crate::k8s::Refresh>,
+    s: &mut RunningSession<'_>,
+    monitor: &mut Monitor,
+    feed: &mut Option<Feed>,
+    archive: &mut Option<crate::archive::ArchiveFeed>,
+) -> bool {
+    let Some(refresh) = refresh else { return false };
+    refresh
+        .poll(|next| match next {
+            Ok(snapshot) => {
+                let tapped = monitor.snapshot_stream().cloned();
+                s.dir = snapshot.dir;
+                s.archive_dir = snapshot.archive;
+                monitor.set_snapshot(snapshot.taken_ms);
+                monitor.snapshot_note(snapshot.notes.join(" "));
+                drop(feed.take());
+                if let Some(request) = tapped {
+                    *feed = tap(
+                        &s.dir,
+                        monitor,
+                        request.stream_id,
+                        Some(request.session_id),
+                        request.channel.as_deref(),
+                    );
+                }
+                *archive = s.archive_dir.is_some().then(|| archive_feed(s));
+            }
+            Err(why) => monitor.snapshot_note(format!("snapshot refresh failed: {why}")),
+        })
+        .is_some()
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
-    mut s: Session<'_>,
+    mut s: RunningSession<'_>,
     mut monitor: Monitor,
     writes: &mut InFlight,
-) -> io::Result<()> {
+    refresh: Option<&crate::k8s::Refresh>,
+) -> io::Result<PathBuf> {
     let mut next_read = Instant::now();
     let mut regions = Regions::default();
     let start = s.open.take();
@@ -1774,8 +1919,11 @@ fn event_loop(
     // screen stops being a terminal.
     let began = Instant::now();
     while !monitor.quit() && !crate::embedded::interrupted() && terminal_up(began) {
+        if poll_snapshot(refresh, &mut s, &mut monitor, &mut feed, &mut archive) {
+            next_read = Instant::now();
+        }
         if Instant::now() >= next_read {
-            monitor.poll(s.dir);
+            monitor.poll(&s.dir);
             next_read = Instant::now() + s.interval;
         }
         // The key on an archive seen in the counters: the only way a session
@@ -1791,8 +1939,8 @@ fn event_loop(
             &mut replay,
             &mut closing,
         );
-        for (tab, table, status) in archive.iter().flat_map(crate::archive::ArchiveFeed::drain) {
-            monitor.take_archive(tab, table, status);
+        if let Some(update) = archive.as_ref().and_then(ArchiveFeed::take_update) {
+            monitor.take_archive_with_notes(update);
         }
         restart_replay(&s, &mut monitor, &mut replay, &mut closing);
         drain_replay(&mut replay, &mut monitor);
@@ -1852,7 +2000,7 @@ fn event_loop(
             out.flush()?;
         }
     }
-    Ok(())
+    Ok(s.dir)
 }
 
 #[cfg(test)]
@@ -2026,9 +2174,9 @@ mod tests {
         );
         let mut monitor = Monitor::new(Built::linked()).with_safe(safe);
         let mut history = History::off();
-        let dir = Path::new("/nonexistent-ergo-aeron-test-dir");
-        let mut s = Session {
-            dir,
+        let dir = Path::new("/nonexistent-ergo-aeron-tools-test-dir");
+        let mut s = RunningSession {
+            dir: dir.to_owned(),
             embedded: None,
             interval: Duration::from_millis(50),
             open: None,
@@ -2173,8 +2321,8 @@ mod tests {
             response: None,
         };
         let mut history = History::off();
-        let mut s = Session {
-            dir: &dir,
+        let mut s = RunningSession {
+            dir: dir.clone(),
             embedded: None,
             interval: Duration::from_millis(50),
             open: None,

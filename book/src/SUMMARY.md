@@ -4,6 +4,7 @@
 
 # ergo-sbe: start here
 
+- [What changed in 0.1.47](./sbe/whats-new.md)
 - [Getting started](./sbe/getting-started.md)
   - [Depend on the generator](./sbe/getting-started/depend.md)
   - [Generate in build.rs](./sbe/getting-started/generate.md)
@@ -16,11 +17,13 @@
 - [Feature tour](./sbe/feature-tour.md)
   - [Exact sizing](./sbe/feature-tour/exact-sizing.md)
   - [Bulk arrays](./sbe/feature-tour/bulk-arrays.md)
+  - [Iterator groups and message holders](./sbe/feature-tour/iterator-groups.md)
   - [Decoder lanes](./sbe/feature-tour/decode-stages.md)
   - [What generated code looks like](./sbe/feature-tour/generated-code.md)
   - [Trust boundaries](./sbe/feature-tour/trust-boundaries.md)
   - [Domain objects (DTOs)](./sbe/feature-tour/domain-objects.md)
   - [Multi-template dispatch](./sbe/feature-tour/multi-template.md)
+
 # ergo-sbe: in depth
 
 - [Core concepts](./sbe/core-concepts.md)
@@ -49,6 +52,8 @@
   - [Feature matrix](./sbe/design-notes/feature-matrix.md)
 - [Benchmarks](./sbe/benchmarks.md)
   - [Methodology](./sbe/benchmarks/methodology.md)
+  - [Reading part of a message](./sbe/benchmarks/partial-reads.md)
+  - [Short text and whole groups](./sbe/benchmarks/text-and-groups.md)
 - [Samples: teaching path](./samples/overview.md)
   - [SBE feature tour](./samples/sbe-feature-tour.md)
   - [L3 order book](./samples/l3-book.md)
@@ -67,21 +72,22 @@
 - [How a reading is chosen](./inspect/ranking.md)
 - [Framing detection](./inspect/framing.md)
 
-# ergo-aeron: start here
+# ergo-aeron-tools: start here
 
-- [ergo-aeron](./ergo-aeron/overview.md)
-- [Live messages](./ergo-aeron/messages.md)
-- [In scripts and pipes](./ergo-aeron/cli.md)
+- [ergo-aeron-tools](./ergo-aeron-tools/overview.md)
+- [Live messages](./ergo-aeron-tools/messages.md)
+- [In scripts and pipes](./ergo-aeron-tools/cli.md)
+- [Debugging with the command line: for developers and AI agents](./debugging.md)
 
-# ergo-aeron: in depth
+# ergo-aeron-tools: in depth
 
-- [Driver tabs and Aeron's own tools](./ergo-aeron/driver.md)
-- [What each counter means](./ergo-aeron/counters.md)
-- [Why the viewer is passive](./ergo-aeron/passive-tap.md)
-- [Attached or embedded](./ergo-aeron/modes.md)
-- [Archive tabs](./ergo-aeron/archive.md)
-- [In Kubernetes](./ergo-aeron/kubernetes.md)
-- [One core, two front ends](./ergo-aeron/architecture.md)
+- [Driver tabs and Aeron's own tools](./ergo-aeron-tools/driver.md)
+- [What each counter means](./ergo-aeron-tools/counters.md)
+- [Why the viewer is passive](./ergo-aeron-tools/passive-tap.md)
+- [Attached or embedded](./ergo-aeron-tools/modes.md)
+- [Archive tabs](./ergo-aeron-tools/archive.md)
+- [In Kubernetes](./ergo-aeron-tools/kubernetes.md)
+- [One core, two front ends](./ergo-aeron-tools/architecture.md)
 
 # ergo-aeron-cluster: start here
 
@@ -101,6 +107,7 @@
 
 - [Host checks](./tune/overview.md)
 - [Using ergon-tune](./tune/usage.md)
+- [Stalls on isolated CPUs](./tune/stalls.md)
 
 # Kubernetes: start here
 

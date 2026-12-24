@@ -189,7 +189,7 @@ pub fn scan(dir: &Path) -> Resolved {
 /// every file a second time under `..data`), sorted, from at most
 /// [`MAX_ENTRIES`] entries looked at (chosen before the cut, not after it),
 /// and whether there were more.
-fn list(dir: &Path) -> Result<(Vec<PathBuf>, bool), String> {
+pub(crate) fn list(dir: &Path) -> Result<(Vec<PathBuf>, bool), String> {
     let mut entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read it: {e}"))?;
     let mut files: Vec<PathBuf> = entries
         .by_ref()

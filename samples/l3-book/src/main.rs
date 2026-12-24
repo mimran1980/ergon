@@ -6,7 +6,7 @@
 //!
 //! Run: `cargo run`
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::dec;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -80,7 +80,7 @@ fn example_2_ragged() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(len, actual);
 
     let dec = l3_book::L3BookDecoder::try_from(&buf[..actual])?;
-    let _ts: DateTime<Utc> = dec.exchange_timestamp()?;
+    let _ts: Timestamp = dec.exchange_timestamp()?;
     println!("  {dec}");
 
     // DTO round-trip is byte-identical.

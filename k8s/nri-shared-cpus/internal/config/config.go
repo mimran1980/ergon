@@ -25,8 +25,8 @@ const (
 	DefaultHookPath = "/opt/ergon/bin/ergon-cpus"
 	// DefaultMetricsAddress serves /metrics, /healthz and /readyz.
 	DefaultMetricsAddress = ":9466"
-	// DefaultSeccompProfilePath is where the DaemonSet installs the shipped
-	// io_uring profile on the node (the Localhost fallback).
+	// DefaultSeccompProfilePath is the default of seccompProfilePath, which
+	// has no effect: nothing reads it or installs a profile there.
 	DefaultSeccompProfilePath = "/etc/ergon-shared-cpus/ergon-io-uring.json"
 	// DefaultCgroupRoot is the cgroup v2 mount point.
 	DefaultCgroupRoot = "/sys/fs/cgroup"
@@ -77,8 +77,7 @@ type File struct {
 	Rlimits *RlimitsFile `json:"rlimits,omitempty"`
 	// Seccomp turns the io_uring widening on or off.
 	Seccomp *SeccompFile `json:"seccomp,omitempty"`
-	// SeccompProfilePath is where the shipped io_uring profile lives on the
-	// node (the Localhost fallback for pods that cannot take the NRI grant).
+	// SeccompProfilePath is accepted and checked; nothing reads it.
 	SeccompProfilePath string `json:"seccompProfilePath,omitempty"`
 	// DevRoot is where this process can see the host's /dev. The DaemonSet
 	// mounts the host's /dev at /host/dev so the plugin can stat the PHC and
@@ -87,7 +86,7 @@ type File struct {
 	DevRoot string `json:"devRoot,omitempty"`
 	// Ptp is "off", "auto" or a /dev/ptp* path the node has.
 	Ptp string `json:"ptp,omitempty"`
-	// HugepagesAeronDir is the AERON_DIR on hugetlbfs when the pod mounts one.
+	// HugepagesAeronDir is accepted and checked; nothing uses it.
 	HugepagesAeronDir string `json:"hugepagesAeronDir,omitempty"`
 	// Profiles is a set of complete named configurations. It cannot be
 	// combined with the legacy fields above. The process picks one at
@@ -177,15 +176,14 @@ type Config struct {
 	Rlimits latency.RlimitConfig
 	// SeccompIOUring enables the io_uring widening.
 	SeccompIOUring bool
-	// SeccompProfilePath is where the shipped io_uring profile lives on the
-	// node. Default DefaultSeccompProfilePath.
+	// SeccompProfilePath has no effect. Default DefaultSeccompProfilePath.
 	SeccompProfilePath string
 	// DevRoot is where this process can see the host's /dev. Default "/dev";
 	// the DaemonSet mounts the host's /dev at /host/dev and sets that.
 	DevRoot string
 	// Ptp is "off", "auto" or a /dev/ptp* path.
 	Ptp string
-	// HugepagesAeronDir is the AERON_DIR to export when a pod mounts hugetlbfs.
+	// HugepagesAeronDir has no effect: the app sets AERON_DIR itself.
 	HugepagesAeronDir string
 
 	// NodeNumaNodes is every NUMA node on the machine, as DiscoverHostNuma

@@ -16,9 +16,9 @@ flags default to the value shown.
 | `with_validate(enable: bool)` | `false` | Opt-in `validate()` on message decoders, group entries and `AnyMessage`: declared value ranges, enum discriminants, set bits (`sbe_rt::ValidateError`; [Trust Boundary](../core-concepts/trust-boundary.md#value-validation-opt-in)) |
 | `with_domain_objects(var_data)` | off | Owned `*Domain` + `encode`; `Strings` → `String` (bad UTF-8 → `InvalidUtf8`), `Bytes` → `Vec<u8>` |
 | `with_display_debug(enable: bool)` | `true` | Emit `Debug`/`Display` impls on generated types |
-| `with_meta_attributes(enable: bool)` | `true` | Emit `*_ENCODING_OFFSET`, `*_ID`, `*_META_ATTRIBUTE` etc. |
+| `with_meta_attributes(enable: bool)` | `true` | Emit `*_ENCODING_OFFSET`, `*_ID`, `<field>_meta_attribute()` etc. |
 | `with_dispatch(enable: bool)` | `true` | Emit `AnyMessage`/`FrameCursor`/`MessageVisitor` dispatch |
-| `with_bool_domain_type(enable: bool)` | `false` | Auto-register `bool` converters for every boolean enum (name, `semanticType`, or `{0,1}` value pair) |
+| `with_bool_domain_type(enable: bool)` | `false` | Auto-register `bool` converters for every boolean enum (name, `semanticType`, or two values named like true and false, or yes and no, with the values 0 and 1) |
 | `with_null_as_option(selector)` | none | `NullVal` → `None` for the enum's fields; getter returns `Option<Enum>`. Only `named_type(<enum>)`; any other selector is `InvalidConfiguration` |
 | `with_all_enums_as_option()` | `false` | All enums → `Option<Enum>`; blanket form of `with_null_as_option` |
 | `profile(GenerationProfile)` | `Full` | Preset: `Full` (default conveniences) or `Lean` (off: Display/Debug, meta attrs, dispatch; domains stay off unless re-enabled). Individual `with_*` overrides still apply after `profile`. |

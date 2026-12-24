@@ -16,16 +16,17 @@
 # Env knobs (all optional):
 #   RMEM_MAX / WMEM_MAX     default 16777216 (16 MiB)
 #   NETDEV                  default eth0
-#   GRO_FLUSH_TIMEOUT       default 200000 (ns)
-#   NAPI_DEFER_HARD_IRQS    default 1
+#   GRO_FLUSH_TIMEOUT       default 0 (ns)
+#   NAPI_DEFER_HARD_IRQS    default 0 (both above 0 defers interrupts: only with a
+#                           busy-polling socket, or packets wait for the timer)
 #   BUSY_POLL               default 0 (keep off on Graviton)
 set -euo pipefail
 
 rmem_max=${RMEM_MAX:-16777216}
 wmem_max=${WMEM_MAX:-16777216}
 netdev=${NETDEV:-eth0}
-gro_flush_timeout=${GRO_FLUSH_TIMEOUT:-200000}
-napi_defer=${NAPI_DEFER_HARD_IRQS:-1}
+gro_flush_timeout=${GRO_FLUSH_TIMEOUT:-0}
+napi_defer=${NAPI_DEFER_HARD_IRQS:-0}
 busy_poll=${BUSY_POLL:-0}
 
 say() { printf '%s\n' "$*"; }

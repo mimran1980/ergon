@@ -99,14 +99,24 @@ fn every_way_to_the_live_system_is_refused_once_safe_mode_is_on() -> TestResult 
 }
 
 /// The calls that attach to the live system or act on it.
-const CALLS: [&str; 8] = [
+/// `add_` also catches the `async_add_` form.
+const CALLS: [&str; 16] = [
     "request_driver_termination(",
     "Aeron::new(",
+    "Aeron::connect_default(",
+    "Aeron::connect_dir(",
     "AeronDriver::new(",
+    "AeronDriver::launch_embedded(",
     "add_subscription(",
+    "add_subscription_with_handlers(",
     "add_publication(",
     "add_exclusive_publication(",
-    "AeronArchiveAsyncConnect::new",
+    "add_counter(",
+    "add_static_counter(",
+    // `AeronArchiveContext`'s two ways to connect.
+    "async_connect(",
+    ".connect(",
+    "AeronArchiveContext::connect(",
     "AeronArchive::connect(",
 ];
 
@@ -155,6 +165,50 @@ fn the_scan_counts_per_call_and_per_function() {
         ungated(text),
         [(7, "Aeron::new("), (8, "add_subscription(")]
     );
+}
+
+/// A control for the list of calls: each spelling that attaches is found once,
+/// unless its function asked first, and a name that only looks like one is not.
+#[test]
+fn the_scan_finds_every_spelling_that_attaches() {
+    for line in [
+        "AeronContext::request_driver_termination(&d, &[])",
+        "Aeron::new(&ctx)",
+        "ergo_aeron::Aeron::connect_default()",
+        "Aeron::connect_dir(dir)",
+        "AeronDriver::new(&ctx)",
+        "AeronDriver::launch_embedded(ctx)",
+        "aeron.add_subscription(uri, 1, wait)",
+        "aeron.async_add_subscription(uri, 1)",
+        "aeron.add_subscription_with_handlers(uri, 1, a, b, wait)",
+        "aeron.async_add_subscription_with_handlers(uri, 1, a, b)",
+        "aeron.async_add_publication(uri, 1)",
+        "aeron.async_add_exclusive_publication(uri, 1)",
+        "aeron.add_counter(1, key, label, wait)",
+        "aeron.async_add_counter(1, key, label)",
+        "aeron.add_static_counter(1, key, label, 2, wait)",
+        "aeron.async_add_static_counter(1, key, label, 2)",
+        "ctx.async_connect()",
+        "ctx.connect(timeout)",
+        "AeronArchiveContext::connect(&ctx, timeout)",
+        "AeronArchive::connect(&aeron, a, b, wait)",
+    ] {
+        let bare = format!("fn a() {{\n    {line}?;\n}}\n");
+        assert_eq!(ungated(&bare).len(), 1, "{line}");
+        let asked = format!("fn a() {{\n    safe::allow(\"x\")?;\n    {line}?;\n}}\n");
+        assert!(ungated(&asked).is_empty(), "{line}");
+    }
+    for line in [
+        "p.is_connected()",
+        "self.reconnect(timeout)",
+        "Online::connect(dir)",
+        "s.connected(1)",
+        "s.remove_subscription(id)",
+        "ctx.add_available_counter_handler(f)",
+    ] {
+        let text = format!("fn a() {{\n    {line};\n}}\n");
+        assert!(ungated(&text).is_empty(), "{line}");
+    }
 }
 
 /// A new call to Aeron that attaches or acts must ask [`safe::allow`] first

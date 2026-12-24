@@ -3,20 +3,19 @@
 // Sources:
 //   cluster/src/config.rs:298    ingress_endpoints validates the map at the call site
 //   cluster/src/endpoints.rs:23  parse_ingress_endpoints: entries sorted by member id
-//   cluster/src/client.rs:311    the request lands once: a second copy at the leader leaves a session
-//   cluster/src/client.rs:369    offer_connect: `sent` stops a second copy
-//   cluster/src/client.rs:392    on_redirect clears the correlation id, request bytes and `sent`
-//   cluster/src/client.rs:400    on_challenge mints a new id for the challenge response
-//   cluster/src/client.rs:531    redirect_members keeps only the leader's member
-//   cluster/src/client.rs:545    open_member: async add of one exclusive publication
-//   cluster/src/client.rs:591    take_connected: first connected member (or the preferred one)
-//   cluster/src/client.rs:786    connect_single: one channel, blocking add, reconnect_ingress on redirect
-//   cluster/src/client.rs:814    connect_fanout: the loop drawn here
-//   cluster/src/client.rs:861    the one request is offered on the held ingress only
-//   cluster/src/client.rs:870    classify_handshake on each egress event
-//   cluster/src/client.rs:901    drop(members) closes every publication but the leader's
-//   cluster/src/client.rs:935    accept only the SessionEvent or Challenge that echoes the id
-//   cluster/src/client.rs:2077   AsyncClusterConnect opens the same per-member publications
+//   cluster/src/client.rs:340    the request lands once: a second copy at the leader leaves a session
+//   cluster/src/client.rs:405    ConnectAttempt::offer: `sent` stops a second copy
+//   cluster/src/client.rs:427    on_redirect clears the correlation id, request bytes and `sent`
+//   cluster/src/client.rs:435    on_challenge mints a new id for the challenge response
+//   cluster/src/client.rs:575    redirect_members keeps only the leader's member
+//   cluster/src/client.rs:591    open_member: async add of one exclusive publication
+//   cluster/src/client.rs:636    take_connected: the first connected member
+//   cluster/src/client.rs:819    connect_single: one channel, blocking add, reconnect_ingress on redirect
+//   cluster/src/client.rs:845    connect_fanout: the loop drawn here
+//   cluster/src/client.rs:885    the one request is offered on the held ingress only
+//   cluster/src/client.rs:894    classify_handshake on each egress event
+//   cluster/src/client.rs:927    drop(members) closes every publication but the leader's
+//   cluster/src/client.rs:2014   AsyncClusterConnect opens the same per-member publications
 //   cluster/src/protocol.rs:168  SessionEvent with another correlation id -> Ignore (:206 Challenge)
 //   cluster/src/poller.rs:129    parse_leader_endpoint: leader_member_id looked up in the detail map
 // Illustrative: which member connects first, that it is a follower, that
@@ -72,14 +71,14 @@ Anim.register('fanout-connect', (stage, api) => {
 
     client = el('rect', { x: 0, y: Y.client, width: W, height: Y.clientH, rx: 5, class: 'ea-box' }, svg);
     el('text', { x: 8, y: Y.client + 15, 'font-size': g.font, class: 'ea-strong' }, svg, 'client');
-    const rows = ['preferred', 'ingress', 'correlation id', 'request', 'session'];
-    // Three fields in the left column, two in the right; value x per column.
+    const rows = ['ingress', 'correlation id', 'request', 'session'];
+    // Two fields per column; value x per column.
     const valueDx = narrow ? [72, 40] : [90, 56];
     fields = {};
     rows.forEach((name, i) => {
-      const col = i < 3 ? 0 : 1;
+      const col = i < 2 ? 0 : 1;
       const x0 = 8 + col * (W / 2);
-      const y = Y.client + 30 + (i % 3) * 14;
+      const y = Y.client + 36 + (i % 2) * 18;
       el('text', { x: x0, y, 'font-size': g.small, class: 'ea-muted' }, svg, name);
       fields[name] = el('text', { x: x0 + valueDx[col], y, 'font-size': g.small, class: 'ea-mono' }, svg, '');
     });
@@ -154,7 +153,7 @@ Anim.register('fanout-connect', (stage, api) => {
   }
 
   const NONE = ['none', 'none', 'none'];
-  const UNSENT = { preferred: '–', ingress: '–', 'correlation id': '–', request: '–', session: 'Closed' };
+  const UNSENT = { ingress: '–', 'correlation id': '–', request: '–', session: 'Closed' };
   const states = [
     {
       ms: 6000, heading: 'Three members, leader unknown', call: '.ingress_endpoints("0=host-a:9010,1=…,2=…")?',
@@ -167,13 +166,13 @@ Anim.register('fanout-connect', (stage, api) => {
       caption: 'With ingress_endpoints set, connect() takes connect_fanout (connect_async does the same). It starts an async add of the egress subscription and of one exclusive publication per member, then polls them all in one loop under one message-timeout deadline. No request is sent yet.',
     },
     {
-      ms: 5500, heading: 'Take the first publication that connects', call: 'take_connected(&mut members, None)',
+      ms: 5500, heading: 'Take the first publication that connects', call: 'take_connected(&mut members)',
       links: ['ingress', 'open', 'adding'], tokens: {}, after: [], count: [3, 0, 0], changed: ['ingress'], focus: 0,
       fields: { ...UNSENT, ingress: 'member 0' },
       caption: 'Members 0 and 1 have connected; member 2 is still adding (or added but not yet connected). take_connected takes the first connected one in member-id order. Connected only means the member is listening: it says nothing about who leads.',
     },
     {
-      ms: 6500, heading: 'One request, on one publication', call: 'attempt.prepare(..); attempt.offer_connect(member 0)',
+      ms: 6500, heading: 'One request, on one publication', call: 'attempt.prepare(..); attempt.offer(member 0)',
       links: ['ingress', 'open', 'adding'], tokens: { req7: 'hot' }, after: [], count: [3, 1, 0], changed: ['correlation id', 'request'], focus: 0,
       fields: { ...UNSENT, ingress: 'member 0', 'correlation id': '7', request: 'sent' },
       caption: 'Once the egress port resolves, prepare mints id 7 and encodes SessionConnectRequest once. It goes to member 0 only, and the sent flag stops a second copy: the request lands once, as Java\'s client sends it, because a second copy reaching the leader would leave a session behind.',
@@ -185,33 +184,33 @@ Anim.register('fanout-connect', (stage, api) => {
       caption: 'Member 0 is a follower: it opens no session. It answers SessionEvent(REDIRECT) echoing id 7, with leader_member_id 2 and the endpoints map in its detail. One i64 comparison accepts it; parse_leader_endpoint looks up member 2: host-c:9010.',
     },
     {
-      ms: 6500, heading: 'Keep only the leader\'s member', call: 'redirect_members(..); preferred = host-c; on_redirect()',
-      links: ['closed', 'closed', 'adding'], tokens: {}, after: ['req7', 'redir7'], count: [1, 1, 1], changed: ['preferred', 'ingress', 'correlation id', 'request'], focus: 2,
-      fields: { ...UNSENT, preferred: 'host-c:9010', ingress: '– (waiting)', 'correlation id': '– (cleared)' },
+      ms: 6500, heading: 'Keep only the leader\'s member', call: 'redirect_members(.., "host-c:9010"); on_redirect()',
+      links: ['closed', 'closed', 'adding'], tokens: {}, after: ['req7', 'redir7'], count: [1, 1, 1], changed: ['ingress', 'correlation id', 'request'], focus: 2,
+      fields: { ...UNSENT, ingress: '– (waiting)', 'correlation id': '– (cleared)' },
       caption: 'host-a is not the leader, so the held ingress is dropped. redirect_members keeps only the member whose endpoint matches, closing member 1. on_redirect clears the id, the encoded request and the sent flag; the next poll mints a new id at once, even before member 2 connects.',
     },
     {
-      ms: 6500, heading: 'The leader\'s add is already under way', call: 'take_connected(.., Some("host-c:9010")); offer_connect',
+      ms: 6500, heading: 'The leader\'s add is already under way', call: 'take_connected(&mut members); attempt.offer(member 2)',
       links: ['closed', 'closed', 'ingress'], tokens: { req8: 'hot' }, after: ['req7', 'redir7'], count: [1, 2, 1], changed: ['ingress', 'correlation id', 'request'], focus: 2,
-      fields: { ...UNSENT, preferred: 'host-c:9010', ingress: 'member 2', 'correlation id': '8', request: 'sent' },
+      fields: { ...UNSENT, ingress: 'member 2', 'correlation id': '8', request: 'sent' },
       caption: 'Member 2\'s add began before the loop, with the others, so no new publication is created. This is what fan-out buys: connect_single would block on a fresh add after the redirect. The request with id 8 waits only for member 2 to connect, then lands on it once.',
     },
     {
       ms: 6500, heading: 'The leader answers OK, echoing 8', call: 'classify_handshake(event, 8, ..) -> Established',
       links: ['closed', 'closed', 'ingress'], tokens: { ok8: 'hot' }, after: ['req7', 'redir7', 'req8'], count: [1, 2, 2], changed: ['session'], focus: 2,
-      fields: { ...UNSENT, preferred: 'host-c:9010', ingress: 'member 2', 'correlation id': '8', request: 'sent', session: 'OK accepted' },
+      fields: { ...UNSENT, ingress: 'member 2', 'correlation id': '8', request: 'sent', session: 'OK accepted' },
       caption: 'Member 2 answers SessionEvent(OK) echoing 8, with the cluster session id and leadership term. An event echoing any other id would be ignored. Had it sent a Challenge echoing 8, the client would answer on the same publication under a new id and wait for the OK that echoes that one.',
     },
     {
       ms: 6000, heading: 'Connected through the leader', call: 'drop(members); on_established(..)',
       links: ['none', 'none', 'ingress'], tokens: {}, after: ['req7', 'redir7', 'req8', 'ok8'], count: [1, 2, 2], changed: ['session'], focus: 2,
-      fields: { ...UNSENT, preferred: 'host-c:9010', ingress: 'member 2', 'correlation id': '8', request: 'sent', session: 'Connected' },
+      fields: { ...UNSENT, ingress: 'member 2', 'correlation id': '8', request: 'sent', session: 'Connected' },
       caption: 'The loop ends. drop(members) closes whatever is left, and the client keeps the leader\'s publication and the egress, bound to the OK\'s image. The cluster holds one session: the follower redirected instead of opening one.',
     },
     {
       ms: 8000, heading: 'Why fan-out, and when not', call: 'counts from the code, not timings',
       links: ['none', 'none', 'ingress'], tokens: {}, after: ['req7', 'redir7', 'req8', 'ok8'], count: [1, 2, 2],
-      fields: { ...UNSENT, preferred: 'host-c:9010', ingress: 'member 2', 'correlation id': '8', request: 'sent', session: 'Connected' },
+      fields: { ...UNSENT, ingress: 'member 2', 'correlation id': '8', request: 'sent', session: 'Connected' },
       caption: 'Wins when the leader is unknown: 3 publications start at once, the redirect target is already connecting (when the redirect names the configured endpoint string), and it costs 2 round trips (1 if the first member to connect leads). Loses when the leader is known: 2 of the 3 publications and their log buffers exist only to be closed; one ingress_channel is cheaper. The book records no connect timings.',
     },
   ];

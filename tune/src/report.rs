@@ -30,9 +30,10 @@ pub const SILENCE: &str = "(ERGON_HOST_CHECKS=off silences host-check warnings)"
 /// node-wide noise such as debugfs, other PID
 /// namespaces and steal accounting where the node lets a process see it), so
 /// missing evidence means a host without it, not a gap in a proof.
-const SUBSYSTEM_CHECKS: [&str; 28] = [
+const SUBSYSTEM_CHECKS: [&str; 33] = [
     "T3", "T4", "T5", "T6", "T11", "T13", "T14", "T15", "T16", "T17", "T18", "T19", "T20", "T21",
-    "T25", "T28", "T29", "T30", "T31", "T32", "K6", "K7", "N1", "N2", "N3", "N4", "N5", "M4",
+    "T25", "T28", "T29", "T30", "T31", "T32", "T33", "T34", "T35", "T36", "T37", "K6", "K7", "N1",
+    "N2", "N3", "N4", "N5", "M4",
 ];
 
 /// Whether an unknown result of check `id` stops a
@@ -42,7 +43,7 @@ const SUBSYSTEM_CHECKS: [&str; 28] = [
 /// own and isolated, no CPU quota, its helpers have a core, its pinning map
 /// matches the declared instance family) blocks when it cannot be answered,
 /// because unproven is not fine. A check of a subsystem the node may not
-/// have (T3, T4, T5, T6, T11, T13-T21, T25, T28-T32, K6, K7, N1-N5, M4) does
+/// have (T3, T4, T5, T6, T11, T13-T21, T25, T28-T37, K6, K7, N1-N5, M4) does
 /// not.
 /// Every other id blocks, a caller's own included, so an unclassified id
 /// fails closed.

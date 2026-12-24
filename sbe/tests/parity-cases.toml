@@ -95,10 +95,28 @@ endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
+key = "composite_optional_enums"
+exact_encode = [
+  "composite_optional_enums_have_the_same_null_image",
+  "field_presence_from_its_enum_has_the_same_null_image",
+  "field_presence_from_its_enum_encodes_the_same_frame",
+]
+cross_decode = ["field_presence_from_its_enum_encodes_the_same_frame"]
+endian = ["composite_optional_enums_have_the_same_null_image"]
+versioning = []
+
+[[case]]
 key = "constant_header"
 exact_encode = ["constant_schema_id_header_is_byte_identical_and_cross_decodable"]
 cross_decode = ["constant_schema_id_header_is_byte_identical_and_cross_decodable"]
 endian = ["constant_schema_id_header_is_byte_identical_and_cross_decodable"]
+versioning = []
+
+[[case]]
+key = "custom_header"
+exact_encode = ["custom_named_header_matches_upstream_bytes"]
+cross_decode = ["custom_named_header_matches_upstream_bytes"]
+endian = ["custom_named_header_matches_upstream_bytes"]
 versioning = []
 
 [[case]]
@@ -335,6 +353,13 @@ key = "small_header"
 exact_encode = ["small_width_message_header_is_byte_identical_and_cross_decodable"]
 cross_decode = ["small_width_message_header_is_byte_identical_and_cross_decodable"]
 endian = ["small_width_message_header_is_byte_identical_and_cross_decodable"]
+versioning = []
+
+[[case]]
+key = "uint64_length"
+exact_encode = ["uint64_group_count_and_var_data_length_are_byte_identical"]
+cross_decode = ["uint64_group_count_and_var_data_length_are_byte_identical"]
+endian = ["uint64_group_count_and_var_data_length_are_byte_identical"]
 versioning = []
 
 [[case]]

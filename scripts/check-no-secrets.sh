@@ -9,7 +9,8 @@
 #     OpenAI tokens, "sudo password is ...", a password assigned a literal;
 #   - any literal listed one per line in a local denylist kept outside the
 #     repository (default ~/.config/ergon/secret-denylist, mode 600), so a
-#     known password is caught without the repository ever naming it.
+#     known password is caught without the repository ever naming it. A
+#     missing denylist fails; SECRET_DENYLIST=none opts out (CI, build boxes).
 #   check-no-secrets.sh [--staged] [repo dir]     default: this repository
 set -euo pipefail
 staged=0
@@ -67,6 +68,9 @@ if [[ -n $files ]]; then
                 bad=1
             fi
         done < "$denylist"
+    elif [[ $denylist != none ]]; then
+        echo "check-no-secrets: no denylist at $denylist (create it, mode 600, or set SECRET_DENYLIST=none where none exists)" >&2
+        bad=1
     fi
 fi
 

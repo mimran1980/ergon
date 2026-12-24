@@ -24,13 +24,13 @@ behaviour.
 | `just policy` | test-lane ownership and the suppression rules below, plus their self-tests |
 | `just preflight` | stale-lock check, fmt, clippy, policy self-tests, book fences, golden and reference `--check` |
 | `just check-products` | `ergo-sbe` and `ergo-aeron-cluster` only |
-| `just check-local` | repository hygiene, fmt, clippy, the tests that need no Aeron jars (building `ergo-aeron-tools` still needs a JDK 17 or newer), and the `exchange-example`, `cluster-ha-orderbook` and `cluster-rfq` samples |
+| `just check-local` | repository hygiene, fmt, clippy, the tests that need no Aeron jars, and the `exchange-example`, `cluster-ha-orderbook` and `cluster-rfq` samples |
 | `just test` | the full suite: fetches the pinned Aeron release jars and runs the Java cluster lifecycle, recovery and HA lanes. A missing dependency fails |
 | `just test-all` | `just test` plus Miri and fuzz replay |
 | `just check-coverage` | coverage against the checked-in baseline |
 | `just check-mutation` | mutation testing over parser, resolver, sizing and dynamic-tail code |
 
-`just policy` (so also `just test`), `just preflight` and CI first fail on a stale gitignored `Cargo.lock` (`samples/*`, `sbe/fuzz`, `sbe/miri-fixtures`): one that locks a crate older than the root `Cargo.lock` does, or resolves a crate's dependency to a semver line the root lock does not have. CI resolves those locks fresh, so it never sees them. The message names the lock and the fix, `cargo update --manifest-path <dir>/Cargo.toml`.
+`just policy` (so also `just test`) and `just preflight` fail on a stale gitignored `Cargo.lock` (`samples/*`, `sbe/fuzz`, `sbe/miri-fixtures`): one that locks a crate older than the root `Cargo.lock` does, or resolves a crate's dependency to a semver line the root lock does not have. CI resolves those locks fresh, so it never sees them. The message names the lock and the fix, `cargo update --manifest-path <dir>/Cargo.toml`.
 
 `scripts/check-ignored-locks.sh` is a root-lock parity heuristic, not full Cargo freshness. It does not check crates that exist only in a nested lock, git or path sources, or whether a manifest and its lock agree. A nested lock that resolves fewer dependency lines than the root lock is not stale.
 
@@ -176,8 +176,9 @@ Packages exclude integration tests, fixtures not needed at build time,
 benchmarks, Java harness code, application protocols, samples and internal
 plans. `ergon-tune` ships its library, the `ergon-tune` command and its README.
 `ergo-sbe-inspect` and `ergo-aeron-tools` ship `src/`, their README and the
-licence. Building `ergo-aeron-tools` with its default features (the publish
-verify build does) needs CMake, a C compiler, libclang and a JDK 17 or newer.
+licence. Building `ergo-aeron-tools` (the publish verify build does) links
+ergo-aeron's prebuilt Aeron libraries, so it needs no CMake, C compiler or JDK on a
+supported target.
 
 Publishing, tagging and announcing a release need explicit maintainer
 authorisation. Before an authorised release, a maintainer runs `just release-check`

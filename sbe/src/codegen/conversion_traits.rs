@@ -1,6 +1,7 @@
 //! `TryFromSbe` / `TryToSbe` trait emission and built-in domain-type impls.
 
 use super::runtime::{to_pascal_case, to_snake_case};
+use crate::ir::PrimitiveType;
 use crate::structured_ir::SchemaElements;
 
 /// Emit `TryFromSbe` / `TryToSbe` traits into the generated sbe_rt module.
@@ -73,9 +74,15 @@ fn decimal_impl_tokens(
     // rescaled to it: value = m × 10^-scale = M × 10^exponent. Exact or an
     // error, never rounded. scale == -exponent (the usual case) is a no-op.
     // Kept inline: moving the rescale out of line measured slower.
+    // An optional mantissa is an `Option` argument of the composite constructor.
+    let (zero_arg, mantissa_arg) = if mantissa_is_optional {
+        (quote::quote! { Some(0) }, quote::quote! { Some(mantissa) })
+    } else {
+        (quote::quote! { 0 }, quote::quote! { mantissa })
+    };
     let to_sbe_body: proc_macro2::TokenStream = if exponent_is_constant {
         quote::quote! {
-            let shift = -(self.scale() as i32) - i32::from(#dec_ident::new(0).exponent());
+            let shift = -(self.scale() as i32) - i32::from(#dec_ident::new(#zero_arg).exponent());
             let mantissa = self.mantissa();
             let mantissa = if shift == 0 {
                 mantissa
@@ -95,14 +102,14 @@ fn decimal_impl_tokens(
             let mantissa: i64 = mantissa
                 .try_into()
                 .map_err(|_| "Decimal mantissa overflow i64")?;
-            Ok(#dec_ident::new(mantissa))
+            Ok(#dec_ident::new(#mantissa_arg))
         }
     } else {
         quote::quote! {
             let mantissa: i64 = self.mantissa()
                 .try_into()
                 .map_err(|_| "Decimal mantissa overflow i64")?;
-            Ok(#dec_ident::new(mantissa, -(self.scale() as i8)))
+            Ok(#dec_ident::new(#mantissa_arg, -(self.scale() as i8)))
         }
     };
     // A mantissa with presence="optional" (and a schema nullValue) has a
@@ -149,28 +156,39 @@ fn decimal_impl_tokens(
     }
 }
 
-/// `impl TryFromSbe<u64> for chrono::DateTime<Utc>` / `TryToSbe`. Shared by
-/// the real Generated-mode emission and the Manual-mode doc-comment snippet.
-fn chrono_impl_tokens() -> proc_macro2::TokenStream {
+/// `impl TryFromSbe<wire> for jiff::Timestamp` / `TryToSbe`, nanoseconds since
+/// the Unix epoch in a `u64` or an `i64`. Shared by the real Generated-mode
+/// emission and the Manual-mode doc-comment snippet.
+fn jiff_impl_tokens(wire: PrimitiveType) -> proc_macro2::TokenStream {
+    let (wire_ty, decode, out_of_wire) = if wire == PrimitiveType::Int64 {
+        let decode = quote::quote! {
+            jiff::Timestamp::from_nanosecond(i128::from(wire))
+                .map_err(|_| "timestamp out of range for Timestamp")
+        };
+        (quote::quote!(i64), decode, "timestamp out of i64 range")
+    } else {
+        let decode = quote::quote! {
+            let secs = (wire / 1_000_000_000) as i64;
+            let nsec = (wire % 1_000_000_000) as i32;
+            jiff::Timestamp::new(secs, nsec)
+                .map_err(|_| "timestamp out of range for Timestamp")
+        };
+        (quote::quote!(u64), decode, "timestamp out of u64 range")
+    };
     quote::quote! {
-        impl TryFromSbe<u64> for chrono::DateTime<chrono::Utc> {
+        impl TryFromSbe<#wire_ty> for jiff::Timestamp {
             type Error = &'static str;
             #[inline]
-            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
-                let secs = (wire / 1_000_000_000) as i64;
-                let nsec = (wire % 1_000_000_000) as u32;
-                chrono::DateTime::from_timestamp(secs, nsec)
-                    .ok_or("timestamp out of range for DateTime<Utc>")
+            fn try_from_sbe(wire: #wire_ty) -> Result<Self, Self::Error> {
+                #decode
             }
         }
-        impl TryToSbe<u64> for chrono::DateTime<chrono::Utc> {
+        impl TryToSbe<#wire_ty> for jiff::Timestamp {
             type Error = &'static str;
             #[inline]
-            fn try_to_sbe(&self) -> Result<u64, Self::Error> {
-                let total_nanos = self.timestamp_nanos_opt()
-                    .ok_or("timestamp_nanos overflow")?;
-                u64::try_from(total_nanos)
-                    .map_err(|_| "timestamp out of u64 range")
+            fn try_to_sbe(&self) -> Result<#wire_ty, Self::Error> {
+                #wire_ty::try_from(self.as_nanosecond())
+                    .map_err(|_| #out_of_wire)
             }
         }
     }
@@ -186,8 +204,42 @@ fn pretty_print(ts: &proc_macro2::TokenStream) -> String {
         .unwrap_or_else(|_| ts.to_string())
 }
 
+/// The enums, by schema name, whose `bool` conversion ergo-sbe writes: every
+/// one mapped to `bool` by name, not only `BooleanType`. For any other mapping
+/// to `bool` ([`crate::DomainImpl::Manual`], a field path) the caller supplies
+/// the impl, and it decides what the null means.
+pub(crate) fn generated_bool_enums(
+    domain_types: &[(crate::ConversionSelector, String)],
+    manual_impl_selectors: &[crate::ConversionSelector],
+) -> Vec<String> {
+    domain_types
+        .iter()
+        .filter(|(sel, ty)| ty == "bool" && !manual_impl_selectors.contains(sel))
+        .filter_map(|(sel, _)| match sel {
+            crate::ConversionSelector::NamedType(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The composites, by schema name, whose `rust_decimal::Decimal` conversion
+/// ergo-sbe writes: every one mapped to it by name, not only `Decimal`.
+pub(crate) fn generated_decimal_composites<'a>(
+    domain_types: &'a [(crate::ConversionSelector, String)],
+    manual_impl_selectors: &'a [crate::ConversionSelector],
+) -> impl Iterator<Item = &'a str> {
+    domain_types
+        .iter()
+        .filter(|(sel, ty)| ty == "rust_decimal::Decimal" && !manual_impl_selectors.contains(sel))
+        .filter_map(|(sel, _)| match sel {
+            crate::ConversionSelector::NamedType(n) => Some(n.as_str()),
+            _ => None,
+        })
+}
+
 /// Emit `TryFromSbe` / `TryToSbe` impls for the well-known domain-type mappings
-/// (bool and BooleanType, rust_decimal and Decimal, chrono and u64/UTCTimestamp).
+/// (bool and BooleanType, rust_decimal and Decimal, jiff and a 64-bit
+/// `UTCTimestamp`).
 ///
 /// These built-in impls are gated on `domain_types`, not bare `conversions`:
 /// `with_conversion` alone keeps the seam dependency-free so callers can plug
@@ -195,9 +247,12 @@ fn pretty_print(ts: &proc_macro2::TokenStream) -> String {
 /// rust_decimal). `with_domain_type` opts into a concrete app type and these
 /// well-known impls, unless the caller chose [`crate::DomainImpl::Manual`];
 /// then [`generate_manual_impl_snippets`] applies instead.
+///
+/// `timestamp_wires` lists the wire types of the fields these impls serve with
+/// the built-in jiff conversion (`builtin_timestamp_wire`).
 pub(crate) fn generate_conversion_impl_blocks(
     elements: &SchemaElements,
-    _conversions: &[crate::ConversionSelector],
+    timestamp_wires: &[PrimitiveType],
     domain_types: &[(crate::ConversionSelector, String)],
     manual_impl_selectors: &[crate::ConversionSelector],
 ) -> String {
@@ -205,39 +260,12 @@ pub(crate) fn generate_conversion_impl_blocks(
     let span = proc_macro2::Span::call_site();
 
     // Built-ins require an explicit domain-type mapping (not conversion-only).
-    // Emit TryFromSbe / TryToSbe for every boolean enum mapped to "bool",
-    // not only the one named BooleanType. Skip selectors opted into
-    // DomainImpl::Manual: the caller supplies this impl.
-    for (sel, ty) in domain_types {
-        if ty != "bool" || manual_impl_selectors.contains(sel) {
-            continue;
-        }
-        let bt_name = match sel {
-            crate::ConversionSelector::NamedType(n) => to_pascal_case(n),
-            _ => continue,
-        };
-        let bt_ident = syn::Ident::new(&bt_name, span);
+    for name in generated_bool_enums(domain_types, manual_impl_selectors) {
+        let bt_ident = syn::Ident::new(&to_pascal_case(&name), span);
         out.push_str(&bool_impl_tokens(&bt_ident).to_string());
     }
 
-    let has_chrono_conv = domain_types.iter().any(|(sel, _)| {
-        matches!(sel, crate::ConversionSelector::SemanticType(st) if st == "UTCTimestamp")
-            && !manual_impl_selectors.contains(sel)
-    });
-
-    // Emit rust_decimal TryFromSbe/TryToSbe for every composite mapped to
-    // "rust_decimal::Decimal", not only one named "Decimal". A
-    // schema with Decimal64 / Decimal128 (or any other decimal composite)
-    // gets one impl per composite, keyed to that composite's ident. Skip
-    // selectors opted into DomainImpl::Manual.
-    for (sel, ty) in domain_types {
-        if ty != "rust_decimal::Decimal" || manual_impl_selectors.contains(sel) {
-            continue;
-        }
-        let comp_name = match sel {
-            crate::ConversionSelector::NamedType(n) => n.as_str(),
-            _ => continue,
-        };
+    for comp_name in generated_decimal_composites(domain_types, manual_impl_selectors) {
         let Some(dec_composite) = elements.composites.iter().find(|c| c[0].name == comp_name)
         else {
             continue;
@@ -249,32 +277,78 @@ pub(crate) fn generate_conversion_impl_blocks(
         out.push_str(&ts.to_string());
     }
 
-    if has_chrono_conv {
-        out.push_str(&chrono_impl_tokens().to_string());
+    for wire in timestamp_wires {
+        out.push_str(&jiff_impl_tokens(*wire).to_string());
     }
 
     out
 }
 
-fn composite_exponent_is_constant(dec_composite: &[crate::ir::Token]) -> bool {
-    dec_composite
+/// A compile error for each type in `domain_types` that is `jiff::Timestamp` under
+/// a path the generator does not know, such as a re-export. Its fields in
+/// `fields` would find the built-in conversion of a `timestamp_wires` type, which
+/// reads nanoseconds, where the generator emitted no `timeUnit` rescale and
+/// checked no `semanticType`. Two impls of one trait conflict only when the two
+/// types are one, so a type of your own passes.
+pub(crate) fn jiff_alias_guards(
+    fields: &[crate::structured_ir::MessageField],
+    timestamp_wires: &[PrimitiveType],
+    domain_types: &[(crate::ConversionSelector, String)],
+) -> String {
+    let mut paths: Vec<&str> = fields
         .iter()
-        .find(|t| t.name == "exponent")
-        .map(|t| t.encoding.presence == crate::ir::Presence::Constant)
-        .unwrap_or(false)
+        .filter(|f| match f.field_type {
+            crate::structured_ir::FieldType::Primitive(wire, None) => {
+                timestamp_wires.contains(&wire)
+            }
+            _ => false,
+        })
+        .filter(|f| {
+            super::converter_impls::ns_per_tick(f).is_some()
+                || f.semantic_type.as_deref() != Some("UTCTimestamp")
+        })
+        .filter_map(|f| super::find_domain_type(f, domain_types))
+        .filter(|path| *path != "jiff::Timestamp")
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let guard = |path: &str| {
+        let ty: syn::Type = syn::parse_str(path).expect("validated by validate_selectors");
+        quote::quote! {
+            const _: () = {
+                #[allow(dead_code)]
+                trait MapToJiffTimestampByItsOwnPath {}
+                impl MapToJiffTimestampByItsOwnPath for jiff::Timestamp {}
+                impl MapToJiffTimestampByItsOwnPath for #ty {}
+            };
+        }
+        .to_string()
+    };
+    paths.into_iter().map(guard).collect()
+}
+
+/// The composite's own member token named `name`, by position: a nested type's
+/// token (an enum value, an inner member) can share the name.
+fn member_token<'t>(composite: &'t [crate::ir::Token], name: &str) -> Option<&'t crate::ir::Token> {
+    crate::structured_ir::parse_composite_members(composite)
+        .into_iter()
+        .find(|m| m.name == name)
+        .and_then(|m| composite.get(m.token_index))
+}
+
+fn composite_exponent_is_constant(dec_composite: &[crate::ir::Token]) -> bool {
+    member_token(dec_composite, "exponent")
+        .is_some_and(|t| t.encoding.presence == crate::ir::Presence::Constant)
 }
 
 fn composite_mantissa_is_optional(dec_composite: &[crate::ir::Token]) -> bool {
-    dec_composite
-        .iter()
-        .find(|t| t.name == "mantissa")
-        .map(|t| t.encoding.presence == crate::ir::Presence::Optional)
-        .unwrap_or(false)
+    member_token(dec_composite, "mantissa")
+        .is_some_and(|t| t.encoding.presence == crate::ir::Presence::Optional)
 }
 
 /// For every selector opted into [`crate::DomainImpl::Manual`] on one of the
 /// three well-known built-in type paths (`bool` / `rust_decimal::Decimal` /
-/// `chrono::DateTime<Utc>`), render the exact impl ergo-sbe would otherwise
+/// `jiff::Timestamp`), render the exact impl ergo-sbe would otherwise
 /// have generated as pretty-printed Rust source: a copy-paste starting
 /// point for the doc comment on the field's generated domain accessor (see
 /// `converter_impls.rs`).
@@ -317,8 +391,16 @@ pub(crate) fn generate_manual_impl_snippets(
                     composite_mantissa_is_optional(dec_composite),
                 )
             }
-            "chrono::DateTime<chrono::Utc>" if matches!(sel, crate::ConversionSelector::SemanticType(st) if st == "UTCTimestamp") => {
-                chrono_impl_tokens()
+            "jiff::Timestamp" if matches!(sel, crate::ConversionSelector::SemanticType(st) if st == "UTCTimestamp") =>
+            {
+                // What the built-in would emit for this selector's fields.
+                let mut fields = super::selector_fields(&[elements]);
+                fields.retain(|f| super::find_domain_selector(f, domain_types) == Some(sel));
+                let wires = super::builtin_timestamp_wires(&fields, domain_types, &[]);
+                if wires.is_empty() {
+                    continue;
+                }
+                wires.into_iter().map(jiff_impl_tokens).collect()
             }
             _ => continue,
         };
@@ -337,11 +419,7 @@ pub(crate) fn generate_manual_impl_snippets(
 
 /// Domain types with a built-in impl (`generate_conversion_impl_blocks`); a
 /// mapping onto one would emit a second, conflicting impl.
-const BUILT_IN_DOMAIN_TYPES: &[&str] = &[
-    "bool",
-    "rust_decimal::Decimal",
-    "chrono::DateTime<chrono::Utc>",
-];
+const BUILT_IN_DOMAIN_TYPES: &[&str] = &["bool", "rust_decimal::Decimal", "jiff::Timestamp"];
 
 fn mapping_error(option: &str, value: &str, reason: String) -> crate::GenerateError {
     crate::GenerateError::InvalidConfiguration {
@@ -700,29 +778,13 @@ pub(crate) fn composite_mapping_impl_tokens(
                 null_value,
                 ..
             } => {
-                let ty = syn::Ident::new(crate::structured_ir::rust_type(*prim), span);
                 let is_null = super::runtime::composite_member_null_check(*prim, *null_value);
-                let null: proc_macro2::TokenStream = if matches!(
-                    prim,
-                    crate::ir::PrimitiveType::Float | crate::ir::PrimitiveType::Double
-                ) {
-                    match null_value {
-                        Some(bits) => syn::parse_str::<syn::Expr>(
-                            &super::runtime::field_const_value_expr(*bits, *prim),
-                        )
-                        .map(|expr| quote::quote! { #expr })
-                        .unwrap_or_else(|_| quote::quote! { #ty::NAN }),
-                        None => quote::quote! { #ty::NAN },
-                    }
-                } else {
-                    // The getter's own null test: `nullValue`, else 0.
-                    let lit = syn::LitInt::new(&format!("{}_u64", null_value.unwrap_or(0)), span);
-                    quote::quote! { #lit as #ty }
-                };
                 let member_lit = syn::LitStr::new(&member.name, span);
+                // `None` is the composite constructor's own null; a `Some` that
+                // equals the null value would read back as `None`, so it is refused.
                 args.extend(quote::quote! {
                     match self.#field {
-                        None => #null,
+                        None => None,
                         Some(val) => {
                             if #is_null {
                                 sbe_rt::cold();
@@ -731,7 +793,7 @@ pub(crate) fn composite_mapping_impl_tokens(
                                     member: #member_lit,
                                 });
                             }
-                            val
+                            Some(val)
                         }
                     },
                 });

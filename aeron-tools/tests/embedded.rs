@@ -23,12 +23,12 @@ use std::time::{Duration, Instant};
 
 use common::TestResult;
 use common::driver::{Fixture, now_ms};
+use ergo_aeron::{Aeron, AeronPublication, AeronSubscription, ChannelStatus, NativeIdleStrategy};
 use ergo_aeron_tools::embedded::{
-    Embedded, EmbeddedError, IDLE_SLEEP, IDLE_STRATEGY, REJOIN_ATTEMPTS, RESTING_TIMEOUT, Viewer,
+    Embedded, EmbeddedError, IDLE_STRATEGY, REJOIN_ATTEMPTS, RESTING_TIMEOUT, Viewer,
     WINDOW_LIMIT_TIMEOUT, retry_later, viewer_channel,
 };
 use ergo_aeron_tools::{Snapshot, read};
-use rusteron_client::{Aeron, AeronPublication, AeronSubscription, Handlers};
 
 /// A path under the test scratch that does not exist yet.
 fn scratch(name: &str) -> PathBuf {
@@ -184,9 +184,11 @@ fn the_embedded_driver_sleeps_in_shared_mode_on_small_terms_and_cleans_up() -> T
         let e = Embedded::start(&dir)?;
         let s = e.settings();
         assert_eq!(s.threading_mode, "SHARED");
-        assert_eq!(s.idle_strategy, IDLE_STRATEGY);
-        assert_eq!(s.idle_strategy, "sleep-ns");
-        assert_eq!(s.idle_sleep, IDLE_SLEEP);
+        assert_eq!(s.idle_strategy, Some(IDLE_STRATEGY));
+        assert_eq!(
+            s.idle_strategy,
+            Some(NativeIdleStrategy::Sleeping(Duration::from_millis(1)))
+        );
         assert_eq!(s.term_length, 64 * 1024);
         assert_eq!(s.ipc_term_length, 64 * 1024);
         assert!(s.sparse);
@@ -268,7 +270,7 @@ fn text(b: &[u8]) -> String {
 fn the_binary_removes_its_directory_on_exit_and_names_it() -> TestResult {
     let dir = scratch("exit");
     let d = dir.display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .args([
             "--embedded",
             "--embedded-dir",
@@ -301,7 +303,7 @@ fn a_failed_start_removes_its_directory() -> TestResult {
     let dir = scratch("failed");
     let d = dir.display().to_string();
     // Accepted by the context, refused by the driver after it made the files.
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("AERON_PUBLICATION_UNBLOCK_TIMEOUT", "1000")
         .args(["--embedded", "--embedded-dir", &d, "driver"])
         .output()?;
@@ -322,7 +324,7 @@ fn the_environment_cannot_aim_it_at_a_live_driver() -> TestResult {
     let files = listing(&fx.dir);
     let dir = scratch("env");
     let d = dir.display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("AERON_DIR", &fx.dir)
         .env("AERON_DIR_DELETE_ON_START", "true")
         .env("AERON_DIR_DELETE_ON_SHUTDOWN", "true")
@@ -344,7 +346,7 @@ fn the_environment_cannot_aim_it_at_a_live_driver() -> TestResult {
     assert!(!dir.exists());
     // Pointed at the live directory itself: refused, nothing touched.
     let fd = fx.dir.display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .args(["--embedded", "--embedded-dir", &fd, "driver"])
         .output()?;
     assert_eq!(out.status.code(), Some(2));
@@ -402,7 +404,7 @@ fn fc_min_ipc_and_a_channel_without_embedded_are_refused_before_any_driver() -> 
         let d = dir.display().to_string();
         let mut all = vec!["--embedded-dir", d.as_str()];
         all.extend_from_slice(args);
-        let out = common::ergo_aeron().args(&all).output()?;
+        let out = common::ergo_aeron_tools().args(&all).output()?;
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(
             text(&out.stderr).contains(why),
@@ -413,7 +415,7 @@ fn fc_min_ipc_and_a_channel_without_embedded_are_refused_before_any_driver() -> 
     }
     // With no live driver, attached mode names the flag that starts one.
     let none = scratch("none").display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .args(["--aeron-dir", &none, "counters"])
         .output()?;
     assert_eq!(out.status.code(), Some(2));
@@ -504,7 +506,7 @@ fn an_interrupt_removes_its_directory_and_the_idle_driver_never_spins() -> TestR
         let d = dir.display().to_string();
         let channel = format!("aeron:udp?endpoint=localhost:{}", port()?);
         let mut child = Running(
-            common::ergo_aeron()
+            common::ergo_aeron_tools()
                 .args([
                     "--embedded",
                     "--embedded-dir",
@@ -549,17 +551,11 @@ fn seq_of(bytes: &[u8]) -> Option<u64> {
 }
 
 fn subscribe(
-    aeron: &rusteron_client::Aeron,
+    aeron: &ergo_aeron::Aeron,
     uri: &str,
     stream: i32,
 ) -> Result<AeronSubscription, Box<dyn std::error::Error>> {
-    Ok(aeron.add_subscription(
-        &CString::new(uri)?,
-        stream,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?)
+    Ok(aeron.add_subscription(&CString::new(uri)?, stream, Duration::from_secs(5))?)
 }
 
 /// Offer within `within`, polling `fast` between tries; how long it took,
@@ -572,7 +568,7 @@ fn offer(
 ) -> Result<Option<Duration>, Box<dyn std::error::Error>> {
     let t = Instant::now();
     loop {
-        fast.poll_fn(|_, _| {}, 100)?;
+        fast.poll_fragments(|_, _| {}, 100)?;
         match p.offer(bytes) {
             Ok(_) => return Ok(Some(t.elapsed())),
             Err(e) if e.is_retryable() && t.elapsed() < within => {}
@@ -588,8 +584,8 @@ struct Feed {
     publication: AeronPublication,
     fast: AeronSubscription,
     control: u16,
-    _aeron: rusteron_client::Aeron,
-    _ctx: rusteron_client::AeronContext,
+    _aeron: ergo_aeron::Aeron,
+    _ctx: ergo_aeron::AeronContext,
     fx: Fixture,
 }
 
@@ -945,7 +941,7 @@ fn wait_for_send_window(f: &Feed, viewer: &mut Viewer, stream: i32, bytes: i64) 
     let end = f.publication.position() + bytes;
     let until = Instant::now() + Duration::from_secs(10);
     loop {
-        f.fast.poll_fn(|_, _| {}, 100)?;
+        f.fast.poll_fragments(|_, _| {}, 100)?;
         let b = viewer.poll(1 << 20)?;
         assert!(b.left.is_empty(), "left between bursts: {:?}", b.left);
         let s = read(&f.fx.dir, now_ms())?;
@@ -1018,6 +1014,30 @@ fn a_short_lag_on_a_small_term_is_caught_up_not_left() -> TestResult {
 /// must go on to the term after it, not return an empty batch with 20 messages
 /// waiting (seen on a busy host, where the join took longer, so the burst
 /// landed with the viewer exactly there).
+#[test]
+fn f03_short_messages_charge_frame_and_batch_storage() -> TestResult {
+    let f = feed("emb-poll-budget", 3341)?;
+    let e = Embedded::start(&scratch("poll-budget"))?;
+    let typed = format!(
+        "aeron:udp?endpoint=localhost:{}|control=localhost:{}",
+        port()?,
+        f.control
+    );
+    let mut viewer = Viewer::open(e.dir(), &typed, 3341, None)?;
+    join(&f, &mut viewer)?;
+    for _ in 0..16 {
+        offer(&f.publication, &[7], &f.fast, Duration::from_secs(1))?.ok_or("held")?;
+    }
+    wait_for_lag(e.dir(), 3341, 16 * 64)?;
+    let batch = viewer.poll(128)?;
+    assert!(
+        (1..=2).contains(&batch.messages.len()),
+        "{} messages",
+        batch.messages.len()
+    );
+    Ok(())
+}
+
 #[test]
 fn a_padding_frame_ahead_of_the_backlog_does_not_end_the_poll() -> TestResult {
     const TERM: i64 = 64 * 1024;
@@ -1453,7 +1473,7 @@ fn a_stalled_pipe_never_stalls_the_receiver_and_a_closed_one_ends_it_cleanly() -
     let said = PathBuf::from(format!("{d}.stderr"));
     // Stdout is a pipe nobody reads: the command's writes block once it is full.
     let mut child = Running(
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             // raw: every message's 1 KiB, so the pipe fills after a few dozen.
             .args([
                 "--embedded",
@@ -1536,7 +1556,7 @@ fn the_default_directory_sits_beside_aerons_and_is_removed() -> TestResult {
     // beside it, here under the test scratch.
     let base = scratch("default-base");
     std::fs::create_dir_all(&base)?;
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("AERON_DIR", base.join("aeron"))
         .args(["--embedded", "driver", "--format", "json"])
         .output()?;
@@ -1573,7 +1593,7 @@ fn under_loss_the_viewer_sends_no_nak_and_its_subscription_carries_every_option(
         f.control
     );
     let mut child = Running(
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             // Data frames (type 1, mask bit 1 << 1) dropped at the viewer's driver.
             .env("AERON_UDP_CHANNEL_INCOMING_INTERCEPTORS", "loss")
             .env(
@@ -1694,7 +1714,7 @@ fn gapped_follow(
     let own = dir.display().to_string();
     let typed = format!("aeron:udp?endpoint=localhost:{port}");
     let child = Running(
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             // Data frames of the named term and region are dropped at the
             // viewer's driver.
             .env("AERON_UDP_CHANNEL_INCOMING_INTERCEPTORS", "fixed-loss")
@@ -1837,7 +1857,7 @@ fn an_interrupt_does_not_swallow_the_bytes_the_driver_gap_filled() -> TestResult
     let fx = Fixture::start("emb-gapstop")?;
     let (ctx, aeron) = fx.client()?;
     let (p, _dir, mut child) = gapped_follow(&aeron, "gapstop")?;
-    let mut printed = BufReader::new(child.0.stdout.take().ok_or("no stdout")?).lines();
+    let mut printed = BufReader::new(child.0.stdout.take().ok_or("no stdout")?);
     let stderr = child.0.stderr.take().ok_or("no stderr")?;
     let said = std::thread::spawn(move || {
         BufReader::new(stderr)
@@ -1846,9 +1866,16 @@ fn an_interrupt_does_not_swallow_the_bytes_the_driver_gap_filled() -> TestResult
             .collect::<Vec<_>>()
     });
     // Interrupted as soon as the first message after the gap is out.
-    let first = printed.next().ok_or("printed nothing")??;
+    let mut first = String::new();
+    if printed.read_line(&mut first)? == 0 {
+        return Err("printed nothing".into());
+    }
+    // The rest is read too: a pipe nobody reads fills (it may hold only 512
+    // bytes) and the run would be stuck in a write, never saying its loss.
+    let rest = common::discard(printed);
     signal(&child.0, "INT")?;
     let status = wait_exit(&mut child.0)?;
+    rest.join().map_err(|_| "stdout thread")??;
     let said = said.join().map_err(|_| "stderr thread")?;
     // `64 bytes  38 00 ..`: its sequence number is the count of the frames
     // lost before it.
@@ -1871,7 +1898,7 @@ fn an_interrupt_does_not_swallow_the_bytes_the_driver_gap_filled() -> TestResult
 /// A receive channel in error (Aeron's channel status -1) is a dead
 /// subscription: it never gets another frame, and the viewer would return
 /// empty batches for ever. The poll names it and ends the stream, which the
-/// command line reports with exit status 2. Aeron 1.54.3's C driver never
+/// command line reports with exit status 2. Aeron 1.54.4's C driver never
 /// sets that status, so the test reads it through a seam; a healthy channel
 /// (status 1, active) is not an error.
 #[test]
@@ -1881,12 +1908,12 @@ fn a_receive_channel_in_error_ends_the_stream_with_the_reason() -> TestResult {
     let mut viewer = Viewer::open(e.dir(), &typed, 3332, None)?;
     viewer.check_every(Duration::from_millis(1));
     std::thread::sleep(Duration::from_millis(5));
-    viewer.pretend_channel_status(Some(1));
+    viewer.pretend_channel_status(Some(ChannelStatus::Active));
     assert!(
         viewer.poll(1 << 20).is_ok(),
         "an active channel ended the stream"
     );
-    viewer.pretend_channel_status(Some(-1));
+    viewer.pretend_channel_status(Some(ChannelStatus::NoStatus));
     std::thread::sleep(Duration::from_millis(5));
     let said = viewer
         .poll(1 << 20)
@@ -2085,7 +2112,7 @@ fn a_process_suspended_past_the_client_timeout_ends_with_the_reason_and_removes_
     let said = PathBuf::from(format!("{d}.stderr"));
     let typed = format!("aeron:udp?endpoint=localhost:{}", port()?);
     let mut child = Running(
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             .env("AERON_CLIENT_LIVENESS_TIMEOUT", "2s")
             .args([
                 "--embedded",
@@ -2145,7 +2172,7 @@ fn interrupted_run(
     let mut all = vec!["--embedded", "--embedded-dir", d.as_str()];
     all.extend_from_slice(args);
     let mut child = Running(
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             .args(&all)
             .stdout(std::fs::File::create(&out)?)
             .stderr(std::fs::File::create(&said)?)
@@ -2291,7 +2318,7 @@ fn no_aeron_variable_moves_a_setting_the_guards_rest_on() -> TestResult {
 fn a_congestion_control_in_the_environment_refuses_the_start() -> TestResult {
     let dir = scratch("cc-env");
     let d = dir.display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("AERON_CONGESTIONCONTROL_SUPPLIER", "cubic")
         .args(["--embedded", "--embedded-dir", &d, "driver"])
         .output()?;
@@ -2319,7 +2346,7 @@ fn a_stock_congestion_control_in_the_environment_starts_and_any_other_is_refused
     for value in stock {
         let dir = scratch("cc-stock");
         let d = dir.display().to_string();
-        let out = common::ergo_aeron()
+        let out = common::ergo_aeron_tools()
             .env("AERON_CONGESTIONCONTROL_SUPPLIER", value)
             .args(["--embedded", "--embedded-dir", &d, "driver"])
             .output()?;
@@ -2334,7 +2361,7 @@ fn a_stock_congestion_control_in_the_environment_starts_and_any_other_is_refused
     ] {
         let dir = scratch("cc-other");
         let d = dir.display().to_string();
-        let out = common::ergo_aeron()
+        let out = common::ergo_aeron_tools()
             .env("AERON_CONGESTIONCONTROL_SUPPLIER", value)
             .args(["--embedded", "--embedded-dir", &d, "driver"])
             .output()?;
@@ -2365,7 +2392,7 @@ fn a_group_tag_in_the_environment_never_makes_the_viewer_hold_a_tagged_publisher
     );
     let said = PathBuf::from(format!("{d}.stderr"));
     let mut child = Running(
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             .env("AERON_RECEIVER_GROUP_TAG", "7")
             .args([
                 "--embedded",
@@ -2459,24 +2486,30 @@ fn with_both_modes_the_archive_session_goes_through_the_embedded_driver() -> Tes
     let attached = Fixture::start("both-attached")?;
     let own = scratch("both-own");
     let control = format!("aeron:udp?endpoint=localhost:{}", port()?);
-    let mut child = common::ergo_aeron()
-        .arg("--aeron-dir")
-        .arg(&attached.dir)
-        .arg("--embedded")
-        .arg("--embedded-dir")
-        .arg(&own)
-        .args(["--control", &control, "recordings"])
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut run = common::spawn_drained(
+        common::ergo_aeron_tools()
+            .arg("--aeron-dir")
+            .arg(&attached.dir)
+            .arg("--embedded")
+            .arg("--embedded-dir")
+            .arg(&own)
+            .args(["--control", &control, "recordings"]),
+    )?;
     let (mut on_attached, mut on_own) = (0, 0);
     let until = Instant::now() + Duration::from_secs(30);
-    while child.try_wait()?.is_none() {
-        assert!(Instant::now() < until, "the command did not end in 30 s");
+    while run.child.try_wait()?.is_none() {
+        if Instant::now() >= until {
+            // Ended and reaped, so it cannot outlive the test.
+            run.child.kill()?;
+            run.child.wait()?;
+            return Err("the command did not end in 30 s".into());
+        }
         on_attached = on_attached.max(clients(&attached.dir));
         on_own = on_own.max(clients(&own));
         std::thread::sleep(Duration::from_millis(25));
     }
-    let out = child.wait_with_output()?;
+    let status = run.child.wait()?;
+    let out = run.output(status)?;
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     assert_eq!(on_attached, 0, "the attached driver gained a client");
     assert!(on_own >= 1, "the tool's own driver never had a client");
@@ -2494,7 +2527,7 @@ fn an_ipc_control_channel_is_refused_with_embedded_before_any_driver() -> TestRe
     let dir = attached.dir.display().to_string();
     for args in [vec!["--aeron-dir", dir.as_str()], vec![]] {
         let start = Instant::now();
-        let out = common::ergo_aeron()
+        let out = common::ergo_aeron_tools()
             .args(&args)
             .arg("--embedded")
             .arg("--embedded-dir")

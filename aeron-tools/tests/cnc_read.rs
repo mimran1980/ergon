@@ -8,20 +8,15 @@ use std::time::Duration;
 
 use common::TestResult;
 use common::driver::Fixture;
+use common::loss_entry;
+use ergo_aeron::AeronCnc;
 use ergo_aeron_tools::{now_ms, read};
-use rusteron_client::AeronCnc;
 
 #[test]
 fn the_offset_reader_agrees_with_aerons_mapped_reader_on_a_live_driver() -> TestResult {
     let fx = Fixture::start("cnc-parity")?;
     let (_ctx, aeron) = fx.client()?;
-    let sub = aeron.add_subscription(
-        c"aeron:ipc?term-length=64k",
-        4101,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let sub = aeron.add_subscription(c"aeron:ipc?term-length=64k", 4101, Duration::from_secs(5))?;
     let publication =
         aeron.add_publication(c"aeron:ipc?term-length=64k", 4101, Duration::from_secs(5))?;
     fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
@@ -34,12 +29,13 @@ fn the_offset_reader_agrees_with_aerons_mapped_reader_on_a_live_driver() -> Test
     assert_eq!(ours.driver.cnc_version, cnc.cnc_version()?);
     assert_eq!(
         ours.driver.client_liveness_timeout_ns,
-        cnc.client_liveness_timeout()?
+        cnc.client_liveness_timeout_ns()?
     );
     assert_eq!(ours.driver.to_driver_buffer, cnc.to_driver_buffer_length()?);
     assert_eq!(ours.driver.error_log_buffer, cnc.error_log_buffer_length()?);
     // The driver beats every ten ms or so: the two reads are close.
-    assert!((cnc.to_driver_heartbeat() - ours.driver.heartbeat_ms).abs() < 2_000);
+    let beat = cnc.driver_heartbeat_ms().ok_or("no driver heartbeat")?;
+    assert!((beat - ours.driver.heartbeat_ms).abs() < 2_000);
 
     let mut theirs = Vec::new();
     let reader = cnc.counters_reader();
@@ -87,24 +83,6 @@ fn the_offset_reader_agrees_with_aerons_mapped_reader_on_a_live_driver() -> Test
     assert_eq!(ours.notes, Vec::<String>::new());
     drop((sub, publication));
     Ok(())
-}
-
-/// A loss report entry for session 7 and stream 9 as the driver lays it out.
-fn loss_entry(channel: &[u8], source: &[u8]) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut e = Vec::new();
-    for v in [5_i64, 640, 10, 20] {
-        e.extend_from_slice(&v.to_le_bytes());
-    }
-    e.extend_from_slice(&7_i32.to_le_bytes());
-    e.extend_from_slice(&9_i32.to_le_bytes());
-    e.extend_from_slice(&i32::try_from(channel.len())?.to_le_bytes());
-    e.extend_from_slice(channel);
-    while e.len() % 4 != 0 {
-        e.push(0);
-    }
-    e.extend_from_slice(&i32::try_from(source.len())?.to_le_bytes());
-    e.extend_from_slice(source);
-    Ok(e)
 }
 
 /// An error entry and a loss entry written by hand read the same by both

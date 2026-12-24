@@ -5,7 +5,7 @@
 //! thread-safe: each publishing thread keeps its own. Each offer builds the
 //! header on the stack.
 
-use rusteron_client::{AeronExclusivePublication, AeronPublication};
+use ergo_aeron::{AeronExclusivePublication, AeronPublication};
 
 use crate::codecs::session::SessionMessageHeaderEncoder;
 use crate::error::ClusterError;
@@ -78,7 +78,7 @@ impl IngressSessionDecorator {
     fn offer_with(
         &self,
         payload: &[u8],
-        offer: impl FnOnce(&[&[u8]]) -> Result<i64, rusteron_client::AeronOfferError>,
+        offer: impl FnOnce(&[&[u8]]) -> Result<i64, ergo_aeron::AeronOfferError>,
     ) -> Result<i64, ClusterError> {
         let mut header = [0u8; Self::HEADER_LENGTH];
         SessionMessageHeaderEncoder::wrap_and_apply_header(&mut header, 0)

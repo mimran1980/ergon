@@ -7,10 +7,10 @@ For a schema with one message (`Car`), `ergo-sbe` emits a single Rust module wit
 ```rust,ignore
 // Each message gets a zero-allocation decoder.
 pub struct CarDecoder<'a> {
-    pub(crate) buf: &'a [u8],
-    pub(crate) offset: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    buf: &'a [u8], // private: the getters read without bounds checks
+    offset: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 
 impl<'a> CarDecoder<'a> {
@@ -31,6 +31,7 @@ impl<'a> CarDecoder<'a> {
         -> Self { ... }
 
     // Full dynamic-tail structural check (associated, not `car.verify()`).
+    // It does not compare the template or schema id: `try_decode` does.
     pub fn verify(buf: &[u8]) -> Result<(), sbe_rt::VerifyError> { ... }
 
     // Fixed fields are random-access: zero-copy reads after a checked wrap.
@@ -47,36 +48,57 @@ impl<'a> CarDecoder<'a> {
 ```rust,ignore
 // Wire order is enforced by named stage types. The root encoder also carries a
 // fields-state parameter: tails are reachable only after `fixed()`.
+// `CHECKED` is `false` only on an encoder from `unsafe wrap_*_unchecked`.
 pub struct CarEncoder<
     'a,
     H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
     F: sbe_rt::FieldsState = sbe_rt::FieldsUnfixed,
+    const CHECKED: bool = true,
 > { ... }
-pub struct CarAfterFuelFigures<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent> { ... }
-pub struct CarAfterPerformanceFigures<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent> { ... }
-pub struct CarComplete<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent> { ... }
+pub struct CarAfterFuelFigures<
+    'a,
+    H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
+    const CHECKED: bool = true,
+> { ... }
+pub struct CarAfterPerformanceFigures<
+    'a,
+    H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
+    const CHECKED: bool = true,
+> { ... }
+pub struct CarComplete<
+    'a,
+    H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
+    const CHECKED: bool = true,
+> { ... }
 
 // `fixed()` moves FieldsUnfixed -> FieldsFixed; the tail methods exist only on
 // the fixed phase, so `wrap(...).fuel_figures(...)` is a compile error.
 pub type CarUnfixedEncoder<'a, H = sbe_rt::HeaderPresent> =
     CarEncoder<'a, H, sbe_rt::FieldsUnfixed>;
 
-impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed> {
-    pub fn fixed(self, fixed: &CarFixedFields) -> CarEncoder<'a, H, sbe_rt::FieldsFixed> { ... }
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool>
+    CarEncoder<'a, H, sbe_rt::FieldsUnfixed, CHECKED>
+{
+    pub fn fixed(self, fixed: &CarFixedFields)
+        -> CarEncoder<'a, H, sbe_rt::FieldsFixed, CHECKED> { ... }
 }
 
 // Calling stages out of order is a type error: `CarEncoder` has no `asks()`.
-impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
-    pub fn fuel_figures(self, count: u16, f: impl FnOnce(...) -> ...) -> Result<CarAfterFuelFigures> { ... }
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool>
+    CarEncoder<'a, H, sbe_rt::FieldsFixed, CHECKED>
+{
+    pub fn fuel_figures(self, count: u16, f: impl FnOnce(...) -> ...)
+        -> Result<CarAfterFuelFigures<'a, H, CHECKED>, sbe_rt::EncodeError> { ... }
 }
-impl<'a, H: sbe_rt::HeaderState> CarAfterFuelFigures<'a, H> {
-    pub fn performance_figures(self, ...) -> Result<CarAfterPerformanceFigures> { ... }
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> CarAfterFuelFigures<'a, H, CHECKED> {
+    pub fn performance_figures(self, ...)
+        -> Result<CarAfterPerformanceFigures<'a, H, CHECKED>, sbe_rt::EncodeError> { ... }
 }
-impl<'a, H: sbe_rt::HeaderState> CarComplete<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> CarComplete<'a, H, CHECKED> {
     pub fn encoded_length_with_header(&self) -> usize { ... }
 }
 // Only when the header is in the buffer:
-impl<'a> CarComplete<'a, sbe_rt::HeaderPresent> {
+impl<'a, const CHECKED: bool> CarComplete<'a, sbe_rt::HeaderPresent, CHECKED> {
     pub fn as_bytes_with_header(&self) -> &[u8] { ... }
 }
 ```
@@ -105,7 +127,7 @@ reserved list), so `orders_count` beside a group `orders` stays the field.
 | Receiver | `remaining()` means |
 |----------|---------------------|
 | Group decoder (e.g. `FuelFiguresDecoder`) | Entry count left (`usize`), not bytes |
-| `dec.get_metadata()` / `enc.get_metadata()` | Byte slice after the acting fixed block (`&[u8]`) |
+| `dec.get_metadata()` | Byte slice after the acting fixed block (`&[u8]`). `enc.get_metadata()` has no `remaining()`: a finished encoder has `into_remaining_mut()` |
 | Schema field named `remaining` | Ordinary field accessor (natural name, no rename) |
 
 Session framing (header then app payload) must use

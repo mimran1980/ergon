@@ -1,9 +1,16 @@
 //! Performance parity: ergon vs sbe-tool (Java reference) head-to-head.
 //!
-//! Both codecs generated from the same Car schema, decoding the same
-//! Java-produced binary fixture. Every maintained ratio must remain at or below
+//! Both codecs decode the same Java-produced Car fixture. The partial-read
+//! cases also use the TestMessage1 fixture from the group-with-data schema.
+//! Every maintained ratio must remain at or below
 //! 1.00; a repeatable sbe-tool win is investigated as either a benchmark defect
 //! or an ergon regression.
+//!
+//! The four `parity/partial_read/*` pairs (`car_header`, `car_fields`,
+//! `test_message1_header`, `test_message1_fields`) are not read by
+//! `scripts/check-bench-gate.sh`, so their wall-clock ratios are ungated
+//! diagnostics. `scripts/compare-sbe-probe-pairs.py` grades the same pairs on
+//! Ir/op, strictly, when the Linux probe runner first records them.
 //!
 //! Performance benchmarking generated codecs is notoriously difficult and
 //! easy to get wrong. Treat surprising ratios as suspected benchmark bugs
@@ -48,6 +55,9 @@
 
 // ergon generated code
 
+use ergo_sbe_benchmarks::partial_read::{
+    CarBody, TestMessage1Body, ergo_header, header_prefix, test_message1_fixture, tool_header,
+};
 use ergo_sbe_benchmarks::{
     THROUGHPUT_SLOT, assert_baseline_wrap_extent, assert_stream_wrap_extent, ergo_car::*,
     sample_decode_throughput, sample_encode_throughput, sbe_tool_car_body_decoder,
@@ -97,6 +107,15 @@ fn clobber_memory() {
 const unsafe fn slot_slice<'a>(base: *mut u8, off: usize, len: usize) -> &'a mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(base.add(off), len) }
 }
+
+/// Stack slot for a decoder that a timed loop passes to `black_box` by value.
+///
+/// Left to itself the compiler put ergon's 40-byte decoder 8 bytes past a
+/// 16-byte boundary and sbe-tool's 48-byte one on it. Neoverse N1 then took
+/// 3.23 ns for ergon's stores against 2.56 ns when aligned, for the same
+/// instructions, so the ratio read the stack layout and not the codec.
+#[repr(align(64))]
+struct StackSlot<T>(T);
 
 const SCALAR_FRAME_SIZE: usize = CarEncoder::HEADER_LENGTH + CarEncoder::BLOCK_LENGTH;
 
@@ -366,7 +385,7 @@ fn bench_decode_entry_point(c: &mut Criterion) {
             for _ in 0..MICRO_BATCH_SIZE {
                 let car =
                     unsafe { CarDecoder::wrap_unchecked(black_box(BASELINE), 0, bl_e, ver_e) };
-                black_box(car);
+                black_box(StackSlot(car));
             }
         });
     });
@@ -376,7 +395,7 @@ fn bench_decode_entry_point(c: &mut Criterion) {
         b.iter(|| {
             for _ in 0..MICRO_BATCH_SIZE {
                 let car = CarDecoder::try_from(black_box(BASELINE)).unwrap();
-                black_box(car);
+                black_box(StackSlot(car));
             }
         });
     });
@@ -385,7 +404,7 @@ fn bench_decode_entry_point(c: &mut Criterion) {
         b.iter(|| {
             for _ in 0..MICRO_BATCH_SIZE {
                 let car = sbe_tool_car_body_decoder(black_box(BASELINE), 0, bl, ver);
-                black_box(car);
+                black_box(StackSlot(car));
             }
         });
     });
@@ -1468,6 +1487,80 @@ fn bench_wire_parity_encode_full_message(c: &mut Criterion) {
     group.finish();
 }
 
+fn partial_read_pair<Input: Copy, Output: Eq + std::fmt::Debug>(
+    c: &mut Criterion,
+    name: &str,
+    input: Input,
+    expected: Output,
+    ergo: impl Fn(Input) -> Output,
+    tool: impl Fn(Input) -> Output,
+) {
+    assert_eq!(ergo(input), expected, "{name} ergo-sbe");
+    assert_eq!(tool(input), expected, "{name} sbe-tool");
+
+    let mut group = parity_group(c, name);
+    group.throughput(Throughput::Elements(MICRO_BATCH_SIZE as u64));
+    group.bench_function("ergo-sbe", |b| {
+        b.iter(|| {
+            for _ in 0..MICRO_BATCH_SIZE {
+                black_box(ergo(black_box(input)));
+            }
+        });
+    });
+    group.bench_function("sbe-tool", |b| {
+        b.iter(|| {
+            for _ in 0..MICRO_BATCH_SIZE {
+                black_box(tool(black_box(input)));
+            }
+        });
+    });
+    group.finish();
+}
+
+fn register_partial_reads(c: &mut Criterion) -> Result<(), Box<dyn std::error::Error>> {
+    let grouped = test_message1_fixture()?;
+    partial_read_pair(
+        c,
+        "parity/partial_read/car_header",
+        header_prefix(BASELINE)?,
+        (1, 1, 0),
+        ergo_header,
+        tool_header,
+    );
+    partial_read_pair(
+        c,
+        "parity/partial_read/car_fields",
+        CarBody::try_from(BASELINE)?,
+        (1234, 2013),
+        CarBody::ergo_fields,
+        CarBody::tool_fields,
+    );
+    partial_read_pair(
+        c,
+        "parity/partial_read/test_message1_header",
+        header_prefix(&grouped)?,
+        (1, 1, 0),
+        ergo_header,
+        tool_header,
+    );
+    partial_read_pair(
+        c,
+        "parity/partial_read/test_message1_fields",
+        TestMessage1Body::try_from(grouped.as_slice())?,
+        42,
+        TestMessage1Body::ergo_fields,
+        TestMessage1Body::tool_fields,
+    );
+    Ok(())
+}
+
+fn bench_partial_reads(c: &mut Criterion) {
+    if let Err(error) = register_partial_reads(c) {
+        eprintln!("partial-read fixture: {error}");
+        std::process::exit(1);
+    }
+}
+
 /// Sampling for the parity suite.
 ///
 /// Criterion's default `Linear` mode ramps each sample up to tens of
@@ -1519,6 +1612,7 @@ criterion_group! {
         bench_aa_control_encode_throughput,
         bench_decode_consuming_full,
         bench_encode_full_stage_transition,
-        bench_wire_parity_encode_full_message
+        bench_wire_parity_encode_full_message,
+        bench_partial_reads
 }
 criterion_main!(benches);

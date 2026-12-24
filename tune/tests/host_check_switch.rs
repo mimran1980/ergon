@@ -281,7 +281,7 @@ fn unknown_stops_require_classifies_every_built_in_check() {
     // this pod. N1-N5: ethtool answers a node may not give.
     let allowed = [
         "T3", "T4", "T5", "T6", "T11", "T13", "T14", "T15", "T16", "T17", "T18", "T19", "T20",
-        "T21", "T25", "K6", "K7", "N1", "N2", "N3", "N4", "N5", "M4",
+        "T21", "T25", "T33", "T34", "T35", "T36", "K6", "K7", "N1", "N2", "N3", "N4", "N5", "M4",
     ];
     for id in blocks {
         assert!(unknown_stops_require(id), "{id} must block when unknown");

@@ -7,7 +7,7 @@ description = "L3 order book sample: nested groups encoded and decoded with dumm
 
 # Build-dep only: generated codecs embed sbe_rt; no runtime ergo-sbe link.
 [dependencies]
-chrono = "0.4"
+jiff = { version = "1", default-features = false, features = ["std"] }
 rust_decimal = { version = "1", features = ["macros"] }
 
 [dev-dependencies]

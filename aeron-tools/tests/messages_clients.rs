@@ -52,8 +52,8 @@ fn driver(publisher: &str) -> Snapshot {
     for (counter, client) in [(100, 7), (101, 7), (102, 9), (103, 3)] {
         owner(&mut s, counter, client);
     }
-    heartbeat(&mut s, 200, 7, &format!(" name={publisher} version=1.54.3"));
-    heartbeat(&mut s, 201, 9, " name=recorder version=1.54.3");
+    heartbeat(&mut s, 200, 7, &format!(" name={publisher} version=1.54.4"));
+    heartbeat(&mut s, 201, 9, " name=recorder version=1.54.4");
     heartbeat(&mut s, 202, 3, "");
     s
 }

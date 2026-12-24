@@ -21,3 +21,11 @@ tool_probe_wire_parity_encode_full	sbe-tool	wire_parity_encode_full	encode	10000
 ergo_probe_encode_composite	ergon	encode_composite	symmetry	10000
 ergo_probe_encode_group_entry	ergon	encode_group_entry	symmetry	10000
 ergo_probe_decode_vardata	ergon	decode_vardata	symmetry	10000
+ergo_probe_car_header	ergon	car_header	partial-read	10000
+tool_probe_car_header	sbe-tool	car_header	partial-read	10000
+ergo_probe_car_fields	ergon	car_fields	partial-read	10000
+tool_probe_car_fields	sbe-tool	car_fields	partial-read	10000
+ergo_probe_test_message1_header	ergon	test_message1_header	partial-read	10000
+tool_probe_test_message1_header	sbe-tool	test_message1_header	partial-read	10000
+ergo_probe_test_message1_fields	ergon	test_message1_fields	partial-read	10000
+tool_probe_test_message1_fields	sbe-tool	test_message1_fields	partial-read	10000

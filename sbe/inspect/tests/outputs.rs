@@ -86,10 +86,9 @@ fn a_long_char_literal_is_not_read_as_a_value_ref() -> TestResult {
     Ok(())
 }
 
-/// A numeric constant prints as a wire value of its type does. These are the
-/// values where that is not what `JsonPrinter` prints for the constant (`-2`,
-/// `0.10000000149011612`, `"1/0"`), so `sbe_tool_json`'s constants case leaves
-/// them out.
+/// A numeric constant prints as a wire value of its type does. The
+/// `sbe_tool_json` constants case also checks the wide uint64 and binary32 0.1
+/// against sbe-tool 1.42.1. This test pins inspect's non-finite spellings.
 #[test]
 fn a_numeric_constant_prints_as_a_wire_value_of_its_type() -> TestResult {
     let xml = common::tiny_schema(

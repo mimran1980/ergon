@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Step 21, SMT only: one exclusive CPU from a kubelet without full-pcpus-only is
+# one thread of a core, so the plugin refuses it (core-layout). Written 1000m so
+# the generated SMT manifests do not double it. The annotation opts in without
+# the device plugin, which is re-registering after the kubelet restart.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: split-core
+  namespace: ergon-e2e
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+    cpu-shared.ergon.io/app: "250"
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: 1000m
+          memory: 32Mi
+        limits:
+          cpu: 1000m
+          memory: 32Mi

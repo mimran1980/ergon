@@ -61,7 +61,7 @@ cargo run --manifest-path samples/sbe-codegen-examples/Cargo.toml --example dump
 |---------|-------------|
 | `flyweight` | `Generator::generate()` with default config, giving zero-copy flyweights |
 | `domain_objects` | `with_domain_objects(DomainVarData::Strings)`: owned DTOs (`String` var-data) + `try_from_decoder` |
-| `l3_nested` | The full type graph for 3-level nested groups (L1, L2 and L3 entry types) |
+| `l3_nested` | The types generated for the Car schema's groups, one of them nested |
 | `dump_gen` | The complete generated Rust source for inspection |
 
 All examples parse the canonical car schema.

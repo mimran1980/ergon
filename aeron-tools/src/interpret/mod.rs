@@ -475,7 +475,7 @@ impl Interpreter {
         }
         // 5. the range.
         let unit = rules::unit_for(raw.as_integer()?)?;
-        epoch_of(unit)(raw.clone()).map(|mut i| {
+        builtin::epoch(unit)(raw.clone()).map(|mut i| {
             i.how = How::Range;
             i
         })
@@ -531,11 +531,11 @@ impl Interpreter {
             return Some((converter.clone(), How::Converter));
         }
         let converter = match rules::by_name(name)? {
-            NameRule::Timestamp(Some(unit)) => epoch_of(unit),
+            NameRule::Timestamp(Some(unit)) => builtin::epoch(unit),
             NameRule::Timestamp(None) => {
                 // The name says it is a timestamp; the value says in what
                 // unit.
-                epoch_of(rules::unit_for(raw.as_integer()?)?)
+                builtin::epoch(rules::unit_for(raw.as_integer()?)?)
             }
             NameRule::Bps => bps(),
             NameRule::Percent => percent(),
@@ -810,16 +810,6 @@ fn schema_converter(hints: &Hints) -> Option<Converter> {
         return Some(converter);
     }
     by_description(hints.description.as_deref())
-}
-
-/// The timestamp converter for a unit.
-fn epoch_of(unit: Unit) -> Converter {
-    match unit {
-        Unit::Seconds => epoch_s(),
-        Unit::Millis => epoch_ms(),
-        Unit::Micros => epoch_us(),
-        Unit::Nanos => epoch_ns(),
-    }
 }
 
 #[cfg(test)]

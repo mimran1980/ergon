@@ -2,10 +2,10 @@
 //! Egress fragmentation tests: message reassembly through
 //! `AeronCluster::poll` against a Java Echo service.
 
+use ergo_aeron::cformat;
 use ergo_aeron_cluster::egress::EgressListener;
 use ergo_aeron_cluster::{AeronCluster, SessionBuilder};
 use ergo_aeron_cluster_test_harness::TestCluster;
-use rusteron_client::cformat;
 use serial_test::serial;
 use std::time::Duration;
 

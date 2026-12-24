@@ -6,7 +6,7 @@
 [![Book](https://img.shields.io/badge/book-mimran1980.github.io%2Fergon-blue)](https://mimran1980.github.io/ergon/)
 
 `ergo-aeron-cluster` is an experimental Rust client for Aeron Cluster. It uses
-rusteron for transport and ergo-sbe-generated codecs for Aeron's Cluster
+ergo-aeron for transport and ergo-sbe-generated codecs for Aeron's Cluster
 protocol.
 
 > Hobby project. Do not use it as a production substitute for official Aeron
@@ -90,13 +90,12 @@ fn connect(aeron_dir: &str) -> Result<ergo_aeron_cluster::AeronCluster, ergo_aer
 Drive `poll` / `step` yourself when you need to inspect connect steps or plug
 in a custom idle strategy.
 
-No poll waits on the media driver. `AsyncClusterConnect::poll` adds the egress
-subscription and ingress publication, and the publication a REDIRECT asks
-for, with Aeron's async add and picks them up on later polls. `poll`
-handles a `NewLeaderEvent` the same way: the session stays `AwaitingNewLeader`
-until the new leader's publication has connected, for up to the message
-timeout. Only the first `poll`, which creates the Aeron client, can wait, and
-only while the media driver is not running yet.
+The first `AsyncClusterConnect::poll` can wait for the media driver while
+creating the Aeron client. It uses Aeron's async adds for the egress subscription
+and the ingress publications, including any publication a REDIRECT asks for.
+After a `NewLeaderEvent`, the established client's `poll` also uses an async
+add. It adopts the connected publication before `message_timeout` expires
+only while the new leader's egress image is open.
 
 Check message sizes once, at start-up: `offer` takes payloads up to
 `ingress_max_message_length()` and `try_claim` up to
@@ -112,10 +111,13 @@ Implement `EgressListener` (only `on_message` is required) and call
 `AeronCluster::poll` every loop iteration. One call reads egress, passes this
 session's messages to the listener (other sessions' are dropped), and drives
 the session state: failover to a new leader, the leader and message timeouts,
-close. A `fragment_limit` of 0 drives the state alone.
+close. A `fragment_limit` of 0 drives the state alone. An accepted
+`SessionEvent(CLOSED)` closes the session directly, including when it arrives
+from a newer term before that leader announces itself. Both poll methods
+return zero once the session is closed.
 
 ```rust,no_run
-use ergo_aeron_cluster::{AeronCluster, ClusterError, EgressListener};
+use ergo_aeron_cluster::{AeronCluster, ClusterError, EgressListener, SessionState};
 
 struct Fills(usize);
 
@@ -127,12 +129,22 @@ impl EgressListener for Fills {
 
 fn run(client: &mut AeronCluster) -> Result<(), ClusterError> {
     let mut fills = Fills(0);
-    loop {
+    while client.state() != SessionState::Closed {
         client.poll(&mut fills, 10)?;
-        client.keep_alive_if_due()?;
+        match client.keep_alive_if_due() {
+            Err(error) if !error.is_retryable() => return Err(error),
+            _ => {}
+        }
     }
+    Ok(())
 }
 ```
+
+Test for `Closed`, because a poll of a closed session returns zero, not an error. A
+retryable keep-alive error means back pressure or a lost leader. Give your own
+`offer` retries a deadline. A lost leader ends in a new one or a closed
+session, but back pressure lasts as long as the cluster stops reading. Add an
+idle strategy when `poll` returns zero, unless the thread may spin.
 
 | Callback | Default | Override to |
 |---|---|---|
@@ -150,9 +162,11 @@ Aeron's `ControlledFragmentHandler.Action`.
 A payload slice is valid only inside the callback: copy what you keep.
 
 Protocol errors, listener panics, keep-alive failures, publication failures, and
-reconnect failures are returned as `ClusterError`. Application payloads,
-credentials, challenges, and binary response data remain byte slices. Text
-fields declared by the protocol are validated before being exposed as `&str`.
+reconnect failures are returned as `ClusterError`. A decode or callback error
+consumes the failing message and leaves later messages for another poll.
+Application payloads, credentials, challenges, and binary response data remain
+byte slices. Text fields declared by the protocol are validated before being
+exposed as `&str`.
 
 The high-level client, configuration, listener, state, error, offer, and claim
 types are the consumer-facing surface. The generated protocol codecs are also
@@ -219,20 +233,13 @@ fn decode_chained() -> Result<(), Box<dyn std::error::Error>> {
 ## Features and harness
 
 <!-- ANCHOR: harness -->
-The published crate has one feature, `static`, on by default. It turns on
-rusteron's `static` feature, which links Aeron's C into your binary, so the binary
-runs with no `libaeron` library on the loader path. To link Aeron dynamically
-instead, depend on the crate with `default-features = false`; then `libaeron` must
-be on the loader path (`cargo run` and `cargo test` put it there):
-
-```toml
-ergo-aeron-cluster = { version = "0.1", default-features = false }
-```
-
-rusteron builds Aeron's C from source either way, so the build needs CMake and a C
-compiler. On Linux, `static` also links `libuuid` (Debian and Ubuntu: `uuid-dev`)
-and `libatomic` (shipped with gcc); `libbsd` (`libbsd-dev`) is needed with or
-without it.
+The published crate has no features. Aeron's C is linked into your binary, so
+it runs with no `libaeron` library on the loader path. On Apple silicon,
+Linux (x86-64 glibc or musl, arm64 glibc) and Windows x86-64 (MSVC, not tested
+here) the build links ergo-aeron's prebuilt static libraries. No other target
+builds. To compile Aeron for your CPU
+instead, set `ERGO_AERON_SYS_C_MARCH=native`, which needs CMake 3.30 or newer, C
+and C++ compilers and `make`.
 
 Java Cluster launch support lives in the unpublished workspace crate
 `ergo-aeron-cluster-test-harness` and requires a JDK (17 or newer; CI runs

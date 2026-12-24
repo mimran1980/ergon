@@ -2,9 +2,8 @@
 //!
 //! The archive reads the recording and publishes it to this tool alone; the
 //! messages are joined from their fragments as the passive tap joins them.
-//! Nothing in the archive changes. A replay is never stopped by request: the
-//! archive ends it at its length, at the end of a recording that stops, or
-//! when the tool's subscription closes.
+//! Dropping an unfinished replay asks the archive to stop that session and
+//! closes its subscription. It leaves the recording intact.
 //!
 //! The subscription always names the replay's session (or, on a UDP response
 //! channel, an endpoint of its own), so it joins no other publisher's stream
@@ -19,7 +18,9 @@ use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "archive")]
-use rusteron_archive::{AeronArchiveReplayParams, AeronImage, AeronSubscription, Handlers};
+use ergo_aeron::{
+    AeronArchiveReplayParams, AeronImage, AeronSubscription, ReplayLimit, ReplaySessionId,
+};
 
 use crate::archive_dir::{Descriptor, NULL_POSITION};
 #[cfg(feature = "archive")]
@@ -181,7 +182,7 @@ impl Online {
         }
         let uri = CString::new(lossless(channel)).map_err(|e| self.fail(&e))?;
         self.aeron
-            .add_subscription(&uri, REPLAY_STREAM, Handlers::NONE, Handlers::NONE, CONNECT)
+            .add_subscription(&uri, REPLAY_STREAM, CONNECT)
             .map_err(|e| self.fail(&e))
     }
 
@@ -194,9 +195,9 @@ impl Online {
         let deadline = Instant::now() + CONNECT;
         loop {
             let got = subscription
-                .try_resolve_channel_endpoint_port_as_string(4096)
+                .resolved_channel_owned()
                 .map_err(|e| self.fail(&e))?;
-            if !got.is_empty() && !picks_its_port(&got) {
+            if let Some(got) = got.filter(|got| !picks_its_port(got)) {
                 return Ok(got);
             }
             if Instant::now() > deadline {
@@ -208,14 +209,31 @@ impl Online {
 
     /// Ask the archive to send `range` of recording `id` to `channel`; the
     /// replay's session id.
-    fn start_replay(&self, id: i64, channel: &str, range: Range) -> Result<i64, ArchiveError> {
+    fn start_replay(
+        &self,
+        id: i64,
+        channel: &str,
+        range: Range,
+    ) -> Result<ReplaySessionId, ArchiveError> {
         let uri = CString::new(channel).map_err(|e| self.fail(&e))?;
-        // -1: no bounding counter, the archive's own file read size, no token.
-        let params = AeronArchiveReplayParams::new(-1, -1, range.position, range.length, -1, -1)
+        // `i64::MAX` bytes follows the recording; an empty range never gets here.
+        let params = AeronArchiveReplayParams::builder()
+            .position(range.position)
+            .limit(ReplayLimit::Bytes(range.length))
+            .build()
             .map_err(|e| self.fail(&e))?;
         self.archive
             .start_replay(id, &uri, REPLAY_STREAM, &params)
             .map_err(|e| self.fail(&e))
+    }
+
+    fn stop_owned_replay(&self, id: ReplaySessionId) {
+        if !self.driver_lost() {
+            // The proxy retries a bounded number of times without awaiting
+            // a reply. The full session id came from start_replay.
+            let correlation = self.aeron.next_correlation_id();
+            let _ = self.archive.proxy().stop_replay(correlation, id);
+        }
     }
 
     /// Why the client is closed, when it is: its images and subscriptions
@@ -269,14 +287,14 @@ impl Online {
         }
         // An empty range asks the archive for nothing.
         let (subscription, session) = if range.length == 0 {
-            (None, 0)
+            (None, None)
         } else if picks_its_port(&channel) {
             // The archive needs the port before it can send, and nobody else
             // sends to a port the driver has just picked.
             let subscription = self.subscribe(&channel)?;
             let to = self.resolved(&subscription, &channel)?;
             let session = self.start_replay(id, &to, range)?;
-            (Some(subscription), session)
+            (Some(subscription), Some(session))
         } else {
             // Subscribed before the archive is asked, to a session id chosen
             // here (the replay's publication takes it): a subscription that
@@ -285,18 +303,20 @@ impl Online {
             let own = with_session(&channel, session_id(random.cast_signed()));
             let subscription = self.subscribe(&own)?;
             let session = self.start_replay(id, &own, range)?;
-            (Some(subscription), session)
+            (Some(subscription), Some(session))
         };
         Ok(Replay {
             image: None,
+            full_session_id: session,
             subscription,
             id,
             recorded: (d.session_id, d.stream_id),
-            session: session_id(session),
+            session: session.map_or(0, ReplaySessionId::image_session_id),
             end: (range.length != i64::MAX).then(|| range.position.saturating_add(range.length)),
             position: range.position,
             assembler: Assembler::default(),
             asked_at: Instant::now(),
+            driver_checked: Instant::now(),
             connected: false,
             gone: false,
             #[cfg(feature = "test-seams")]
@@ -306,11 +326,10 @@ impl Online {
     }
 }
 
-/// The session id of a replay's image: the low 32 bits of its replay session
-/// id.
+/// The low 32 bits of `random`: a session id for a replay's channel.
 #[cfg(feature = "archive")]
-const fn session_id(replay: i64) -> i32 {
-    let [a, b, c, d, ..] = replay.to_le_bytes();
+const fn session_id(random: i64) -> i32 {
+    let [a, b, c, d, ..] = random.to_le_bytes();
     i32::from_le_bytes([a, b, c, d])
 }
 
@@ -321,6 +340,7 @@ pub struct Replay {
     image: Option<AeronImage>,
     // Dropped before the session: it uses the session's client.
     subscription: Option<AeronSubscription>,
+    full_session_id: Option<ReplaySessionId>,
     /// The recording replayed.
     id: i64,
     /// The recording's session and stream: the archive overwrites both in the
@@ -333,6 +353,7 @@ pub struct Replay {
     position: i64,
     assembler: Assembler,
     asked_at: Instant,
+    driver_checked: Instant,
     connected: bool,
     gone: bool,
     /// Test seam: see [`Replay::wait_for_the_image_to_leave`].
@@ -362,16 +383,13 @@ impl Replay {
     /// connects, or ends before the length asked or while the recording it
     /// follows goes on, and when the driver closes the tool's client.
     pub fn poll(&mut self, max_bytes: usize) -> Result<Batch, TapError> {
-        let done = Err(TapError::Replayed(self.position));
-        let Some(subscription) = &self.subscription else {
-            return done;
-        };
         if self.end.is_some_and(|end| self.position >= end) {
-            return done;
+            return Err(self.complete());
         }
-        if let Some(why) = self.online.dead() {
-            return Err(TapError::Replay(why.to_string()));
-        }
+        self.check_driver()?;
+        let Some(subscription) = &self.subscription else {
+            return Err(self.complete());
+        };
         let mut batch = Batch::default();
         let mut read = 0_usize;
         let mut broken = 0_u64;
@@ -386,7 +404,7 @@ impl Replay {
             let session = self.session;
             let (session_id, stream_id) = self.recorded;
             let fragments = subscription
-                .poll_fn(
+                .poll_fragments(
                     |bytes: &[u8], header| {
                         let Ok(values) = header.get_values() else {
                             return;
@@ -471,6 +489,19 @@ impl Replay {
         Ok(batch)
     }
 
+    pub(crate) fn check_driver(&mut self) -> Result<(), TapError> {
+        if let Some(why) = self.online.dead() {
+            return Err(TapError::Replay(why.to_string()));
+        }
+        if self.driver_checked.elapsed() >= super::DRIVER_LOOK {
+            self.driver_checked = Instant::now();
+            if self.online.driver_lost() {
+                return Err(TapError::Replay(super::DRIVER_STOPPED.into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Test seam (feature `test-seams`): each poll that finds the replay's
     /// image waits, after reading, until the image has left.
     #[cfg(feature = "test-seams")]
@@ -479,8 +510,13 @@ impl Replay {
         self.let_image_leave = true;
     }
 
+    const fn complete(&mut self) -> TapError {
+        self.full_session_id = None;
+        TapError::Replayed(self.position)
+    }
+
     /// Why a replay whose image has gone is over.
-    fn ended(&self) -> TapError {
+    fn ended(&mut self) -> TapError {
         if let Some(why) = self.online.dead().or_else(|| self.online.reported()) {
             return TapError::Replay(why.to_string());
         }
@@ -489,7 +525,7 @@ impl Replay {
             Some(end) if at < end => {
                 TapError::Replay(format!("the replay ended at position {at}, before {end}"))
             }
-            Some(_) => TapError::Replayed(at),
+            Some(_) => self.complete(),
             // A followed recording: over only if the recording is, up to here.
             None => match self.online.recording(self.id) {
                 Ok(Some(d)) if d.stop_position == NULL_POSITION => TapError::Replay(format!(
@@ -499,9 +535,18 @@ impl Replay {
                     "the replay was cut off at position {at}, before the recording's end {}",
                     d.stop_position
                 )),
-                Ok(_) => TapError::Replayed(at),
+                Ok(_) => self.complete(),
                 Err(e) => TapError::Replay(e.to_string()),
             },
+        }
+    }
+}
+
+#[cfg(feature = "archive")]
+impl Drop for Replay {
+    fn drop(&mut self) {
+        if let Some(id) = self.full_session_id.take() {
+            self.online.stop_owned_replay(id);
         }
     }
 }

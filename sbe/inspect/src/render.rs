@@ -203,7 +203,7 @@ impl fmt::Display for CompactWith<'_, '_> {
 
 /// What the compact output needs besides the reading: how to interpret a
 /// field, if the caller has an interpreter.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Ctx<'a> {
     interpret: Option<&'a Interpret<'a>>,
 }

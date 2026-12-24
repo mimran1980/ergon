@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Step 22: the sized hugetlbfs grant, limit read from the pod cgroup.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: limit-hugepages
+  namespace: ergon-e2e
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+    hugepages.ergon.io/app: "2M"
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: 100m
+          memory: 32Mi
+          hugepages-2Mi: 32Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+          hugepages-2Mi: 32Mi

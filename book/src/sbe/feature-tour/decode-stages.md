@@ -36,9 +36,10 @@ groups and no var-data has one lane: the base decoder. `memoized()` and
 *Animation, in words:* the [L3 order book](../../samples/l3-book.md) test
 fixture is 307 bytes: fixed block, bids (3 levels, 2/1/3 orders), asks
 (2 levels, 1/2 orders), then `symbol`. Reading `symbol`, `bids`, `asks`,
-`symbol` in that order, random access walks 14 + 0 + 9 + 14 = 37 entries
+`symbol` in that order, random access walks 5 + 0 + 3 + 5 = 13 levels
 only to find where tails start, because every getter re-walks from the fixed
-block. Memoized walks 14 on the first read, publishing the ends of bids
+block. A level's orders have a fixed size, so they are skipped in one
+count × length step. Memoized walks 5 levels on the first read, publishing the ends of bids
 (byte 197) and asks (byte 296) to its cache, then hits the cache. Staged walks
 each entry once as it reads it, but only in wire order: reading `symbol`
 first does not compile. Counts come from the generated code; they are not

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Every Aeron this repo builds or tests against must be the same release:
-#   - the Aeron each rusteron crate in Cargo.lock bundles (its aeron/version.txt,
-#     found through `cargo metadata`, so a [patch] or path source counts), and
-#     in every other Cargo.lock in the tree, such as the samples' (gitignored,
-#     resolved by `just build`),
+#   - the Aeron that ergo-aeron's crates in Cargo.lock bundle (ergo-aeron-src's
+#     aeron/version.txt, found through `cargo metadata`, so a [patch] or path
+#     source counts), and in every other Cargo.lock in the tree, such as the
+#     samples' (gitignored, resolved by `just build`),
 #   - .upstream-pins: its aeron= release, with a sha256 for each of that
 #     release's jars the tests load, and every jar cached under
 #     target/aeron-jars/ must match its pinned sha256.
@@ -18,9 +18,9 @@ import hashlib, json, os, pathlib, re, subprocess, sys, tomllib
 
 root = pathlib.Path(sys.argv[1]).resolve()
 NAME = "check-aeron-version"
-# The rusteron crates that package Aeron's sources. Others (rusteron-code-gen)
-# count only if they carry aeron/version.txt.
-BUNDLING = {"rusteron-client", "rusteron-archive", "rusteron-media-driver"}
+# The ergo-aeron crate that packages Aeron's sources. Its others count only if
+# they carry aeron/version.txt.
+BUNDLING = {"ergo-aeron-src"}
 PIN = ".upstream-pins"
 # The files of the aeron= release that the tests load.
 REQUIRED = (
@@ -33,6 +33,11 @@ REQUIRED = (
 
 versions = []  # (version, source)
 problems = []
+
+
+def is_ergo_aeron(name):
+    # Not ergon's own ergo-aeron-tools and ergo-aeron-cluster*.
+    return name in ("ergo-aeron", "ergo-aeron-src") or name.startswith("ergo-aeron-sys")
 
 
 def show(path):
@@ -81,11 +86,11 @@ if lines is not None:
             if jar not in pins:
                 problems.append(f"{PIN} has no sha256 for {jar}")
 
-# rusteron: every rusteron-* package in Cargo.lock and in every other
+# ergo-aeron: every one of its packages in Cargo.lock and in every other
 # Cargo.lock in the tree (the samples' are gitignored and resolved by
 # `just build`), located by cargo metadata. A crate another lock shares with
 # Cargo.lock (same name, version and registry source) is the same package, so
-# cargo is asked only about a lock resolving a rusteron of its own; a sample
+# cargo is asked only about a lock resolving an ergo-aeron of its own; a sample
 # lock merely stale after a version bump does not fail the check.
 PRUNE = {"target", "aeron", "simple-binary-encoding", "node_modules"}
 root_lock = root / "Cargo.lock"
@@ -121,7 +126,7 @@ def key(name, version, source, lock):
     return (name, version, source or f"path in {show(lock)}")
 
 
-def rusteron_in(lock):
+def ergo_aeron_in(lock):
     try:
         packages = tomllib.loads(lock.read_text()).get("package", [])
     except (OSError, tomllib.TOMLDecodeError) as error:
@@ -130,7 +135,7 @@ def rusteron_in(lock):
     return [
         key(p["name"], p["version"], p.get("source"), lock)
         for p in packages
-        if p["name"].startswith("rusteron-")
+        if is_ergo_aeron(p["name"])
     ]
 
 
@@ -160,15 +165,15 @@ def locate(lock, wanted):
             problems.append(f"cargo metadata did not resolve {crate[0]} {crate[1]} from {show(lock)}")
 
 
-locks = {}  # lock -> the rusteron crates it resolves
+locks = {}  # lock -> the ergo-aeron crates it resolves
 if root_lock.is_file():
-    locks[root_lock] = rusteron_in(root_lock)
+    locks[root_lock] = ergo_aeron_in(root_lock)
     if not locks[root_lock]:
-        problems.append("Cargo.lock lists no rusteron crate")
+        problems.append("Cargo.lock lists no ergo-aeron crate")
 else:
     problems.append("Cargo.lock is missing")
 for lock in other_locks():
-    if crates := rusteron_in(lock):
+    if crates := ergo_aeron_in(lock):
         locks[lock] = crates
 users = {}  # crate key -> the locks resolving it
 for lock, crates in locks.items():
@@ -191,7 +196,7 @@ if (
     and all(crate in located for crate in root_crates)
     and not any((located[crate].parent / "aeron" / "version.txt").is_file() for crate in root_crates)
 ):
-    problems.append("no rusteron crate in Cargo.lock bundles Aeron (aeron/version.txt)")
+    problems.append("no ergo-aeron crate in Cargo.lock bundles Aeron (aeron/version.txt)")
 
 # Cached jars: the tests load these.
 cached = sorted((root / "target" / "aeron-jars").glob("*/*.jar"))

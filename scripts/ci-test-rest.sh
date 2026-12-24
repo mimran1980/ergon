@@ -11,17 +11,19 @@ bash scripts/tests/test-sbe-inspect-json-reference.sh
 ./scripts/regenerate-golden.sh --check
 ./scripts/regenerate-codegen-matrix-fixture.py --check
 cargo test -p ergo-sbe --all-features --lib
+# Without default features every ergo-sbe test target must still build, and the
+# unit tests and domain_objects_test, whose cases differ by feature, also run.
+cargo test -p ergo-sbe --no-default-features --no-run
+cargo test -p ergo-sbe --no-default-features --lib --test domain_objects_test
 cargo test --workspace --all-features \
     --exclude ergo-sbe --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness \
     --exclude ergo-aeron-tools \
     -- --test-threads=2
-# ergo-aeron-tools in its three forms, as `just check-aeron-tools`,
-# `just check-aeron-tools-dynamic` and `just check-aeron-tools-no-archive` run
-# them: a workspace `--all-features` run turns on `static` and would never
-# test the dynamic build or the build without the archive control reader.
+# ergo-aeron-tools in its two forms, as `just check-aeron-tools` and
+# `just check-aeron-tools-no-archive` run them: a workspace `--all-features` run
+# would never test the build without the archive control reader.
 cargo test -p ergo-aeron-tools -- --test-threads=1
-cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,archive -- --test-threads=1
-cargo test -p ergo-aeron-tools --no-default-features --features cli,tui,static -- --test-threads=1
+cargo test -p ergo-aeron-tools --no-default-features --features cli,tui -- --test-threads=1
 # The library with no feature at all (`just check-aeron-tools-core`).
 cargo test -p ergo-aeron-tools --lib --no-default-features -- --test-threads=1
 cargo test -p ergo-aeron-cluster -- --test-threads=1

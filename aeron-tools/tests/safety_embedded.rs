@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use common::TestResult;
 use common::driver::now_ms;
 use ergo_aeron_tools::embedded::{Embedded, OWNER_FILE, owner_stamp, sweep};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
 fn scratch(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -83,17 +85,44 @@ fn only_the_directories_of_processes_that_are_gone_are_swept() -> TestResult {
 #[test]
 fn a_run_ended_because_it_did_not_stop_removes_its_directory() -> TestResult {
     let dir = scratch("stuck");
-    let mut child = common::ergo_aeron()
+    let (reader, mut writer) = io::pipe()?;
+    // Fill stdout before the child inherits it. Pipe capacity varies with
+    // the OS and the load, and --watch has a minimum sampling interval.
+    let flags = fcntl_getfl(&writer)?;
+    fcntl_setfl(&writer, flags | OFlags::NONBLOCK)?;
+    for bytes in [&[0_u8; 512][..], &[0_u8][..]] {
+        loop {
+            match writer.write(bytes) {
+                Ok(0) => return Err("pipe write made no progress".into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    fcntl_setfl(&writer, flags)?;
+    let mut child = common::ergo_aeron_tools()
         .arg("--embedded")
         .arg("--embedded-dir")
         .arg(&dir)
         .args(["counters", "--watch", "0.01"])
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(writer))
         .stderr(Stdio::null())
         .spawn()?;
-    // Long enough for the driver to start and the pipe to fill.
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(dir.join("cnc.dat").exists(), "no driver");
+    let ready_by = Instant::now() + Duration::from_secs(15);
+    while ergo_aeron_tools::read(&dir, now_ms()).is_err() {
+        if let Some(status) = child.try_wait()? {
+            return Err(
+                format!("embedded command exited before the driver was ready: {status}").into(),
+            );
+        }
+        if Instant::now() >= ready_by {
+            child.kill()?;
+            child.wait()?;
+            return Err("embedded driver did not become ready within 15 s".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         Command::new("kill")
             .args(["-INT", &child.id().to_string()])
@@ -112,6 +141,7 @@ fn a_run_ended_because_it_did_not_stop_removes_its_directory() -> TestResult {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    drop(reader);
     assert_eq!(status.code(), Some(130), "it was not stuck");
     assert!(!dir.exists(), "{} was left behind", dir.display());
     Ok(())

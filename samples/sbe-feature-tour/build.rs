@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .with_domain_type(
             ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
-            "chrono::DateTime<chrono::Utc>",
+            "jiff::Timestamp",
         )
         .with_conversion(ergo_sbe::ConversionSelector::named_type("Decimal"))
         // Same shape as Decimal, but the app supplies the impl itself; see

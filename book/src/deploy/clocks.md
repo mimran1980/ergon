@@ -38,8 +38,8 @@ reads `SystemTime`, a wall clock that can go back (minstant-0.1.7
 
 ## Aeron's clocks
 
-Aeron keeps its own clocks (`aeron_clock.c:91-136` in the Aeron tree
-shipped with rusteron-client 0.3.6). The driver's agents read a cached
+Aeron keeps its own clocks (`aeron_clock.c:91-136` in the Aeron 1.54.4 tree
+shipped with ergo-aeron-src). The driver's agents read a cached
 copy (`aeron_clock_cache_t`).
 
 | Aeron API | Linux source | returns |
@@ -48,7 +48,7 @@ copy (`aeron_clock_cache_t`).
 | `aeron_epoch_clock()` | `CLOCK_REALTIME_COARSE` | **ms** since the Unix epoch, one kernel tick resolution |
 | `aeron_clock_cache_t` | both, cached | as of the last refresh |
 
-`Aeron::nano_clock()` and `Aeron::epoch_clock()` read Aeron's time; rusteron
+`Aeron::nano_clock()` and `Aeron::epoch_clock()` read Aeron's time; ergo-aeron
 has no setter for them.
 
 ## Set up time sync

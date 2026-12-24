@@ -8,7 +8,9 @@ ergon-tune --hot 2-7 --nic ens6               # on the node; --tcp, --busy-poll 
 ergon-tune --root /host --hot 2-7 --require   # in a pod with the node's / at /host
 ```
 
-Each finding prints its fix. Latency symptoms the host causes (loop gaps,
+Each finding prints its fix. The command [leaves some checks
+out](../tune/usage.md#what-the-command-does-not-run), N1, T4, T19 and T22 to
+T24 among them: your process calls those. Latency symptoms the host causes (loop gaps,
 timer ticks, interrupts, page faults, quota) map to a check in
 [ergon-tune: symptom, check, fix](../tune/overview.md#symptom-check-fix).
 The rest:
@@ -19,7 +21,7 @@ The rest:
 |---|---|---|
 | `Aeron::new` or `start` fails: no driver | is the driver running; does `$AERON_DIR/cnc.dat` exist in the app's container | the same `AERON_DIR` in both containers, on a volume both mount; retry with a deadline while the driver starts |
 | `offer` returns `NotConnected` and stays there | `publication.is_connected()`; the subscriber's channel and stream id | the same channel and stream id on both sides; on UDP, `endpoint=` is the receiver's address and its UDP port is open between the hosts |
-| `offer` returns `BackPressured` for long | does the subscriber poll every turn; [`ergo-aeron streams`](../ergo-aeron/driver.md#streams) names the subscriber furthest behind | poll it every turn; a larger `term-length` on the channel only buys time |
+| `offer` returns `BackPressured` for long | does the subscriber poll every turn; [`ergo-aeron-tools streams`](../ergo-aeron-tools/driver.md#streams) names the subscriber furthest behind | poll it every turn; a larger `term-length` on the channel only buys time |
 | the driver does not start with `AERON_DIR` on hugetlbfs | T23 | `AERON_FILE_PAGE_SIZE=2097152` and `AERON_TERM_BUFFER_SPARSE_FILE=false` |
 | Aeron's CPU affinity settings have no effect | T22 | the Aeron 1.54 names: `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS`, `AERON_THREAD_AFFINITY_FAIL_ON_VALIDATION_ERRORS` |
 | the Aeron directory is on a disk | T4 | `/dev/shm`, a memory `emptyDir`, or a sized 2 MiB hugetlbfs |
@@ -44,4 +46,4 @@ The rest:
 | the container exits with `SIGILL` at start | the image's CPU tag against the node's CPU | build for a baseline CPU (`x86-64-v2`, `armv8.2-a`), or select nodes by instance family for a CPU-specific image ([build for the CPU](hosts.md#build-for-the-cpu)) |
 | a K check warns (K1–K8) | the finding says pod spec or node | as the finding says ([what it checks](../tune/overview.md#what-it-checks)) |
 | a DPDK process starts without its NIC | T24 | the NIC device plugin (not shipped here) must inject the three `RUSTERON_DPDK_SENDER_*` keys |
-| latency good after boot, worse later (AWS) | T2, N1 | an ENA reset undid them: re-apply from a link-event hook ([interrupts and the NIC](hosts.md#interrupts-and-the-nic)) |
+| latency good after boot, worse later (AWS) | T2, and N1 or `ethtool -c <if>` | an ENA reset undid them: re-apply from a link-event hook ([interrupts and the NIC](hosts.md#interrupts-and-the-nic)) |

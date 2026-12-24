@@ -81,6 +81,24 @@ fn generate_new_order(manifest: &Path) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// Fast-groups fixtures: a fixed-stride group with a composite (`L2Depth`), a
+/// group whose entries hold var-data (`Trades`), and a fixed block plus one
+/// var-data symbol (`BookTicker`, for the `decode_unchecked` assembly check).
+fn generate_fast_groups(manifest: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    for (file, module) in [
+        ("l2-depth", "l2_depth_bench"),
+        ("trades", "trades_bench"),
+        ("book-ticker", "book_ticker_bench"),
+    ] {
+        write(
+            &manifest.join(format!("schemas/{file}.xml")),
+            ergo_sbe::GenerationConfig::new(module),
+        )?;
+        println!("cargo:rerun-if-changed=schemas/{file}.xml");
+    }
+    Ok(())
+}
+
 /// Generate the codecs the Criterion benches compile against.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -173,6 +191,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "rust_decimal::Decimal",
         ),
     )?;
+
+    generate_fast_groups(&manifest)?;
 
     generate_extended_parity(sbe_root)?;
     generate_new_order(&manifest)?;

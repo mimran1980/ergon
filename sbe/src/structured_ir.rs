@@ -636,20 +636,18 @@ pub(crate) fn parse_vardata_structure(tokens: &[Token]) -> MessageVarData {
     let mut character_encoding = begin.encoding.character_encoding.clone();
     if tokens.len() > 2 && tokens[1].signal == Signal::BeginComposite {
         type_name = tokens[1].name.clone();
-        // Scan composite members for the length field's max_value and any
-        // characterEncoding declaration.
+        // The composite's own members (not a nested type's tokens): the length
+        // field's max_value and any characterEncoding declaration.
         let comp_end = find_matching_end(tokens, 1, Signal::BeginComposite, Signal::EndComposite);
-        let mut i = 2;
-        while i < comp_end {
-            if tokens[i].signal == Signal::BeginField {
-                if tokens[i].name == "length" {
-                    max_length = tokens[i].encoding.max_value.map(|v| v as usize);
-                }
-                if character_encoding.is_none() {
-                    character_encoding = tokens[i].encoding.character_encoding.clone();
-                }
+        let comp = &tokens[1..=comp_end];
+        for member in parse_composite_members(comp) {
+            let token = &comp[member.token_index];
+            if member.name == "length" {
+                max_length = token.encoding.max_value.map(|v| v as usize);
             }
-            i += 1;
+            if character_encoding.is_none() {
+                character_encoding = token.encoding.character_encoding.clone();
+            }
         }
     }
 
@@ -683,6 +681,10 @@ pub(crate) const fn rust_type(prim: PrimitiveType) -> &'static str {
 
 pub(crate) struct CompositeMember {
     pub(crate) name: String,
+    /// Index of the member's own `BeginField` in the composite's tokens. Look a
+    /// member's token up here, never by name: a nested type's tokens (an enum
+    /// value, an inner composite's member) can share the name.
+    pub(crate) token_index: usize,
     pub(crate) offset: usize,
     pub(crate) since_version: u16,
     pub(crate) description: Option<String>,
@@ -832,6 +834,7 @@ pub(crate) fn parse_composite_members(tokens: &[Token]) -> Vec<CompositeMember> 
 
             members.push(CompositeMember {
                 name,
+                token_index: i,
                 offset,
                 since_version,
                 description,
@@ -898,6 +901,25 @@ pub(crate) fn get_dim_num_layout(
         }
     }
     (offset, size, prim)
+}
+
+/// The `maxValue` a dimension composite declares for `numInGroup`, when it is
+/// below the count type's own maximum. `None`: the count type's maximum is the
+/// limit (no `maxValue`, or one the type cannot exceed anyway). The resolved
+/// default (`uint16` → 65534) is not a declaration and does not count.
+pub(crate) fn get_dim_num_declared_max(elements: &SchemaElements, dim_type: &str) -> Option<u64> {
+    let (_, _, prim) = get_dim_num_layout(elements, dim_type);
+    let comp = elements.composites.iter().find(|c| c[0].name == dim_type)?;
+    // The member get_dim_num_layout reads, by position: not any token so named.
+    let member = parse_composite_members(comp)
+        .into_iter()
+        .find(|m| m.name == "numInGroup")?;
+    let token = &comp[member.token_index];
+    let max = token
+        .encoding
+        .max_value
+        .filter(|_| token.encoding.max_value_declared)?;
+    (max < prim.unsigned_max()?).then_some(max)
 }
 
 /// Returns (offset, size, primitive) of the blockLength field within a
@@ -1004,6 +1026,20 @@ pub(crate) fn decoder_stage_after_ident(
     }
 }
 
+/// The var-data whose length prefix always follows an entry's block, when
+/// `offset + block length + prefix` cannot overflow: a slice is at most
+/// `isize::MAX` bytes and the block length at most 16 bits, on 32-bit targets
+/// too. Such a group tests the block and that prefix together.
+pub(crate) fn var_data_after_short_block<'g>(
+    g: &'g MessageGroup,
+    elements: &SchemaElements,
+) -> Option<&'g MessageVarData> {
+    let (_, block_length_size, _) = get_dim_block_layout(elements, &g.dimension_type);
+    g.var_data
+        .first()
+        .filter(|vd| g.groups.is_empty() && vd.since_version == 0 && block_length_size <= 2)
+}
+
 /// One tail group component of an owner (message or entry), resolved for codegen.
 pub(crate) struct OwnerTailGroup {
     pub(crate) name: String,
@@ -1015,6 +1051,9 @@ pub(crate) struct OwnerTailGroup {
     /// stride: it decodes entry lengths as it walks, and can therefore be
     /// poisoned by a malformed entry.
     pub(crate) entries_have_tails: bool,
+    /// Size of the length prefix right after an entry's block: see
+    /// [`var_data_after_short_block`].
+    pub(crate) first_prefix_size: Option<usize>,
     /// Schema `sinceVersion`. Below this acting version the group occupies
     /// zero bytes and is immediately complete (empty, no dimension header).
     pub(crate) since_version: u16,

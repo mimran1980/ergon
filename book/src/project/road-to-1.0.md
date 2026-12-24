@@ -45,7 +45,7 @@ as a permanent warning.
 Cluster 1.0 is not tied to sbe 1.0. Additional criteria (illustrative):
 
 - Stable session lifecycle and error types under multi-node test harness
-- Documented Aeron version matrix and rusteron compatibility
+- Documented Aeron version matrix and ergo-aeron compatibility
 - Codec generation locked to a released `ergo-sbe` major
 - Separate performance gate (`just bench-cluster`) with recorded baselines
 

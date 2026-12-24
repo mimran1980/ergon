@@ -15,10 +15,10 @@
 //! Then: RFQ_AERON_DIR=<dir> cargo run --example rfq_roundtrip
 
 use cluster_rfq::rfq_codec::{AddInstrumentEncoder, BooleanType, CreateRfqCommandEncoder, Side};
+use ergo_aeron::cformat;
 use ergo_aeron_cluster::cluster_codec_types::{
     SessionConnectRequestEncoder, SessionConnectRequestFixedFields, SessionMessageHeaderEncoder,
 };
-use rusteron_client::cformat;
 use std::time::{Duration, Instant};
 
 const AERON_DIR_DEFAULT: &str = "/tmp/aeron-rfq-driver";
@@ -38,20 +38,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("ingress   = {INGRESS}\n");
 
     let dir_cstr = cformat!("{dir}");
-    let ctx = rusteron_client::AeronContext::new()?;
+    let ctx = ergo_aeron::AeronContext::new()?;
     ctx.set_dir(&dir_cstr)?;
-    let a = rusteron_client::Aeron::new(&ctx)?;
+    // A client that loses its driver ends the program.
+    ctx.exit_on_error()?;
+    let a = ergo_aeron::Aeron::new(&ctx)?;
     a.start()?;
 
     let ing = cformat!("{INGRESS}");
     let egr = cformat!("{INGRESS}");
-    let egress = a.add_subscription(
-        &egr,
-        102,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let egress = a.add_subscription(&egr, 102, Duration::from_secs(5))?;
     let ingress = a.add_exclusive_publication(&ing, 101, Duration::from_secs(5))?;
 
     // Connect (SessionConnectRequest, schema 111)
@@ -76,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .client_info(b"")
             .unwrap();
         for _ in 0..30 {
-            if ingress.offer_raw(buf, rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(buf).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -87,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut csid, mut ltid) = (-1i64, -1i64);
     for _ in 0..40 {
         egress
-            .poll_fn(
+            .poll_fragments(
                 |data, _h| {
                     if data.len() >= 40 && u16::from_le_bytes([data[2], data[3]]) == 2 {
                         csid = i64::from_le_bytes(data[8..16].try_into().unwrap_or([0; 8]));
@@ -137,7 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .min_size(1);
         }
         for _ in 0..10 {
-            if ingress.offer_raw(&msg, rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(&msg).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -176,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .requester_user_id(500);
         }
         for _ in 0..10 {
-            if ingress.offer_raw(&msg, rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(&msg).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -193,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut got_rfq = false;
     while Instant::now() < deadline {
         egress
-            .poll_fn(
+            .poll_fragments(
                 |data, _h| {
                     // Skip cluster SessionMessageHeader (32 bytes) to reach RFQ payload
                     if data.len() > 32 {

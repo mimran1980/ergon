@@ -23,11 +23,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ergo_aeron::cformat;
 use exchange_example::config::SYMBOL;
 use exchange_example::market::{Level, NormalizedEventRef, WireDec};
 use exchange_example::normalized_app::{AnyMessage, AppMessageDecoder};
 use exchange_example::publication::{AeronPublication, ClaimPublisher, derive_ipc_mtu};
-use rusteron_client::cformat;
 
 const PERIOD: Duration = Duration::from_millis(100);
 const TRADES: &CStr = c"aeron:ipc?alias=trades";
@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let mtu = derive_ipc_mtu();
     let driver_dir = cformat!("{dir}");
-    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch_with(|ctx| {
+    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|ctx| {
         if allow_terminate {
             ctx.set_driver_termination_validator(Some(|_: &mut [u8]| true))?;
             // The request only calls this: the sample winds down, then drops
@@ -113,18 +113,19 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // One client per publisher and consumer, each named, as separate processes
     // would be. Declared after the driver, so they close before it.
     let mut clients = Vec::new();
-    let mut client = |name: &CStr| -> Result<rusteron_client::Aeron, rusteron_client::AeronCError> {
-        let ctx = rusteron_client::AeronContext::new()?;
+    let mut client = |name: &CStr| -> Result<ergo_aeron::Aeron, ergo_aeron::AeronCError> {
+        let ctx = ergo_aeron::AeronContext::new()?;
         ctx.set_dir(&driver_dir)?;
         ctx.set_client_name(name)?;
-        let aeron = rusteron_client::Aeron::new(&ctx)?;
+        // A client that loses its driver ends the sample.
+        ctx.exit_on_error()?;
+        let aeron = ergo_aeron::Aeron::new(&ctx)?;
         aeron.start()?;
         clients.push((aeron.clone(), ctx));
         Ok(aeron)
     };
     // A free port, so a second sample (another checkout) does not collide.
-    let port =
-        rusteron_media_driver::testing::find_unused_udp_port(40456).ok_or("no free UDP port")?;
+    let port = ergo_aeron::testing::find_unused_udp_port(40456).ok_or("no free UDP port")?;
     let udp = cformat!("aeron:udp?endpoint=localhost:{port}|alias=eth-book");
     // One entry per publisher: client name, channel, stream, whether it sends books.
     let publisher_specs: [(&CStr, &CStr, i32, bool); 4] = [
@@ -144,13 +145,9 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Consumers first, so every publication has them from its first message.
     let mut consumers = Vec::new();
     for (name, channel, stream) in consumer_specs {
-        let subscription = client(name)?
-            .async_add_subscription::<
-                rusteron_client::AeronAvailableImageLogger,
-                rusteron_client::AeronUnavailableImageLogger,
-            >(channel, stream, None, None)?
-            .poll_blocking(Duration::from_secs(5))?;
-        let assembler = rusteron_client::AeronFragmentClosureAssembler::new()?;
+        let subscription =
+            client(name)?.add_subscription(channel, stream, Duration::from_secs(5))?;
+        let assembler = ergo_aeron::AeronFragmentClosureAssembler::new()?;
         consumers.push((stream, subscription, assembler, Received::default()));
     }
     let mut publishers = Vec::new();
@@ -174,14 +171,13 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     println!("driver {}", driver.dir());
     // The archive publishes recording events only while someone subscribes.
     #[cfg(feature = "archive")]
-    let events = client(c"events-watcher")?
-        .async_add_subscription::<
-            rusteron_client::AeronAvailableImageLogger,
-            rusteron_client::AeronUnavailableImageLogger,
-        >(c"aeron:ipc?alias=recording-events", 30, None, None)?
-        .poll_blocking(Duration::from_secs(5))?;
+    let events = client(c"events-watcher")?.add_subscription(
+        c"aeron:ipc?alias=recording-events",
+        30,
+        Duration::from_secs(5),
+    )?;
     #[cfg(feature = "archive")]
-    let mut events_assembler = rusteron_client::AeronFragmentClosureAssembler::new()?;
+    let mut events_assembler = ergo_aeron::AeronFragmentClosureAssembler::new()?;
     // Held to the end: the archive client records while it is open.
     #[cfg(feature = "archive")]
     let recording = record(
@@ -192,11 +188,11 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Whether the archive has written data from every publisher.
     #[cfg(feature = "archive")]
     let recorded = || {
-        use rusteron_archive::RecordingPos;
+        use ergo_aeron::RecordingPos;
         let counters = recording.1.counters_reader();
         sessions.iter().all(|&session| {
-            let id = RecordingPos::find_counter_id_by_session(&counters, session);
-            id >= 0 && counters.get_counter_value(id).is_ok_and(|p| p > 0)
+            RecordingPos::find_counter_id_by_session(&counters, session, None)
+                .is_some_and(|id| counters.get_counter_value(id).is_ok_and(|p| p > 0))
         })
     };
     #[cfg(not(feature = "archive"))]
@@ -276,9 +272,9 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 /// An archive control session and the client it runs on, which it needs open.
 #[cfg(feature = "archive")]
 type Session = (
-    rusteron_archive::AeronArchive,
-    rusteron_archive::Aeron,
-    rusteron_archive::AeronContext,
+    ergo_aeron::AeronArchive,
+    ergo_aeron::Aeron,
+    ergo_aeron::AeronContext,
 );
 
 /// Connect to the archive on the driver in `dir`, waiting for it to start, as
@@ -290,11 +286,12 @@ fn connect(
     name: &CStr,
     running: &AtomicBool,
 ) -> Result<Session, Box<dyn Error + Send + Sync>> {
-    use rusteron_archive::{Aeron, AeronArchiveAsyncConnect, AeronArchiveContext, AeronContext};
+    use ergo_aeron::{Aeron, AeronArchiveContext, AeronContext};
 
     let context = AeronContext::new()?;
     context.set_dir(dir)?;
     context.set_client_name(name)?;
+    context.exit_on_error()?;
     let aeron = Aeron::new(&context)?;
     aeron.start()?;
     let archive_context = AeronArchiveContext::new()?;
@@ -302,10 +299,10 @@ fn connect(
     archive_context.set_control_request_channel(c"aeron:ipc?alias=archive-request")?;
     archive_context.set_control_response_channel(c"aeron:ipc?alias=archive-response")?;
     // The JVM may still be starting; Aeron's default gives it only 10 s.
-    archive_context.set_message_timeout_ns(30_000_000_000)?;
+    archive_context.set_message_timeout(Duration::from_secs(30))?;
     // Not `poll_blocking`, which cannot be stopped. `poll` fails at the
     // message timeout.
-    let connecting = AeronArchiveAsyncConnect::new_with_aeron(&archive_context, &aeron)?;
+    let connecting = archive_context.async_connect()?;
     let archive = loop {
         if !running.load(Ordering::SeqCst) {
             return Err("stopped while connecting to the archive".into());
@@ -335,8 +332,8 @@ fn record(
         session.0.start_recording(
             channel,
             stream,
-            rusteron_archive::SOURCE_LOCATION_LOCAL,
-            false,
+            ergo_aeron::SourceLocation::Local,
+            ergo_aeron::AutoStop::Disabled,
         )?;
         println!("recording stream {stream}");
     }

@@ -46,15 +46,18 @@
 
 mod catalogue;
 mod detect;
+mod directory;
 mod error;
 #[cfg(feature = "http")]
 mod fetch;
 pub mod filter;
 mod framing;
 mod inspector;
+mod lenient;
 mod plan;
 mod reading;
 mod render;
+mod schema_xml;
 mod walk;
 
 pub use catalogue::{Catalogue, CatalogueBuilder, Skipped};

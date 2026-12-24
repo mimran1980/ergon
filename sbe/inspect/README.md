@@ -101,6 +101,17 @@ terminal. `--strict` makes that exit status 1:
 | 1 | `--strict`, and some input was not recognised |
 | 2 | bad arguments, a schema that does not load, or an I/O error |
 
+Use `sbe-inspect --schema-dir schemas --recursive --glob '*-sbe.xml' < capture.bin`
+to look for self-contained schemas. The default pattern is `*.xml` and the
+default scan covers one directory. The tool reports loaded and rejected files
+in path order on stderr and silently passes over XML with another root element.
+
+Schema validation is strict by default. Add `--lenient` to recover safe
+duplicates and continue a directory scan past bad files. Later fixed fields
+with a duplicate name can be hidden while their wire slots are preserved.
+Equivalent duplicate templates and types keep the first declaration. Each
+skip names what was kept. Conflicting wire definitions still reject the schema.
+
 `sbe-inspect --help` lists every option; the
 [filter chapter](https://mimran1980.github.io/ergon/inspect/filter.html) covers
 framing, log lines, streaming and schema URLs.

@@ -1,9 +1,9 @@
 //! `ClaimPublisher`, the typed SBE publication seam.
 //!
-//! Hides exact length computation, `try_claim_owned`, direct SBE encoding
+//! Hides exact length computation, `try_claim`, direct SBE encoding
 //! into the claim, commit, and classified drop counters. Backpressure is one
 //! immediate drop with no retry. Two adapters make this a real seam:
-//! [`RecordingPublication`] for tests and [`AeronPublication`] for Rusteron.
+//! [`RecordingPublication`] for tests and [`AeronPublication`] for ergo-aeron.
 
 use crate::config::APP_NAME;
 use crate::market::NormalizedEventRef;
@@ -28,7 +28,6 @@ pub enum PublishOutcome {
     Published,
     Dropped(DropReason),
     EncodeFailed,
-    CommitFailed,
 }
 
 /// One Aeron-publication-shaped claim sink.
@@ -93,23 +92,21 @@ impl Publication for RecordingPublication {
     }
 }
 
-// ── Rusteron adapter ──────────────────────────────────────────────────
-
-/// Rusteron [`Publication`] adapter over an exclusive IPC publication.
-pub struct AeronPublication(pub rusteron_client::AeronExclusivePublication);
+/// ergo-aeron [`Publication`] adapter over an exclusive IPC publication.
+pub struct AeronPublication(pub ergo_aeron::AeronExclusivePublication);
 
 impl Publication for AeronPublication {
     fn try_claim_and_commit<F>(&mut self, len: usize, fill: F) -> PublishOutcome
     where
         F: FnOnce(&mut [u8]) -> Result<(), sbe_rt::EncodeError>,
     {
-        use rusteron_client::AeronOfferError as E;
-        match self.0.try_claim_owned(len) {
+        use ergo_aeron::AeronOfferError as E;
+        match self.0.try_claim(len) {
             Ok(mut claim) => match fill(claim.data()) {
-                Ok(()) => match claim.commit() {
-                    Ok(_) => PublishOutcome::Published,
-                    Err(_) => PublishOutcome::CommitFailed,
-                },
+                Ok(()) => {
+                    claim.commit();
+                    PublishOutcome::Published
+                }
                 Err(_) => PublishOutcome::EncodeFailed,
             },
             Err(E::BackPressured) => PublishOutcome::Dropped(DropReason::Backpressured),
@@ -134,7 +131,6 @@ pub struct Counters {
     pub dropped_closed: u64,
     pub dropped_max_position: u64,
     pub encode_failures: u64,
-    pub commit_failures: u64,
 }
 
 /// Publishes normalized events as SBE messages directly into Aeron claims.
@@ -300,7 +296,6 @@ impl<P: Publication> ClaimPublisher<P> {
                 self.counters.dropped_max_position += 1;
             }
             PublishOutcome::EncodeFailed => self.counters.encode_failures += 1,
-            PublishOutcome::CommitFailed => self.counters.commit_failures += 1,
         }
     }
 }

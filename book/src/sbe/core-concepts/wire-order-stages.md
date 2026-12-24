@@ -42,8 +42,8 @@ buffer writes the 8-byte header, checks once that header and fixed block (53
 bytes) fit, and sets `offset` to 53. The type is `CarEncoder` with
 `F = FieldsUnfixed`, whose only way forward is `fixed()` (its field setters
 return `&mut Self` and never change the type); calling
-`fuel_figures` first fails with rustc's E0599, whose note says the method
-exists on `CarEncoder<'a, H, FieldsFixed>`. `fixed()` writes the 45-byte
+`fuel_figures` first fails with rustc's E0599, whose note says the method was
+found for `CarEncoder<'a, H, FieldsFixed, CHECKED>`. `fixed()` writes the 45-byte
 fixed block with no bounds checks and returns the same struct with
 `F = FieldsFixed`. Calling `performance_figures` before `fuel_figures` also
 fails with E0599, naming the type you hold. `fuel_figures(2, …)` writes a

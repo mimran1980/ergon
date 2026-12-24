@@ -2,11 +2,11 @@
 //
 // Sources:
 //   book/src/deploy/busy-spin-loop.md:11  1. network I/O: receive, run the handlers, flush sends; read burst
-//   book/src/deploy/busy-spin-loop.md:12  2. Aeron in: subscription.poll_fn(handler, FRAGMENT_LIMIT)
+//   book/src/deploy/busy-spin-loop.md:12  2. Aeron in: subscription.poll_fragments(handler, FRAGMENT_LIMIT)
 //   book/src/deploy/busy-spin-loop.md:13  3. Aeron out: offer what the handlers queued; stop at the first retryable error
 //   book/src/deploy/busy-spin-loop.md:14  4. timers: one TSC read (quanta) and a compare
 //   book/src/deploy/busy-spin-loop.md:44-52  never in the loop: blocking calls, connect/TLS, allocation, host checks
-//   samples/cluster-rfq/examples/rfq_client.rs:86  poll_fn(handler, limit) call shape (that loop is a
+//   samples/cluster-rfq/examples/rfq_client.rs:82  poll_fragments(handler, limit) call shape (that loop is a
 //                                          handshake with sleeps, so it is cited for the call only)
 //   cluster/src/client.rs:881   offer: fast path try_claim, copy, commit (:903-:906), no heap; a refusal
 //                               is returned to the caller, which keeps the message and retries
@@ -236,7 +236,7 @@ Anim.register('busy-spin-turn', (stage, api) => {
     });
   }
 
-  const POLL = 'subscription.poll_fn(handler, FRAGMENT_LIMIT)';
+  const POLL = 'subscription.poll_fragments(handler, FRAGMENT_LIMIT)';
   const IMG5 = [['f1', 'on'], ['f2', 'on'], ['f3', 'on'], ['f4', 'on'], ['f5', 'on']];
   const states = [
     {
@@ -256,8 +256,8 @@ Anim.register('busy-spin-turn', (stage, api) => {
       ms: 6500, turn: 1, step: 2, head: 'Turn 1 · Aeron in', call: POLL, limit: true,
       img: [['f1', 'hot'], ['f2', 'hot'], ['f3', 'hot'], ['f4', 'on'], ['f5', 'on']], imgNote: 'limit 3: read 3, 2 stay for turn 2',
       out: [['m1', 'on'], ['m2', 'hot'], ['m3', 'hot']], outNote: 'handler queued m2, m3',
-      cost: [['touches', "the image's term buffer, shared memory mapped from the media driver; the subscriber position moves on"], ['bound', 'FRAGMENT_LIMIT fragments, then poll_fn returns']],
-      caption: "Aeron in: poll_fn(handler, FRAGMENT_LIMIT) reads fragments straight from the image's term buffer. Five wait but the limit is 3, so it reads 3 and returns; the other 2 stay in the log. The handler queues m2 and m3.",
+      cost: [['touches', "the image's term buffer, shared memory mapped from the media driver; the subscriber position moves on"], ['bound', 'FRAGMENT_LIMIT fragments, then poll_fragments returns']],
+      caption: "Aeron in: poll_fragments(handler, FRAGMENT_LIMIT) reads fragments straight from the image's term buffer. Five wait but the limit is 3, so it reads 3 and returns; the other 2 stay in the log. The handler queues m2 and m3.",
     },
     {
       ms: 7000, turn: 1, step: 3, head: 'Turn 1 · Aeron out', call: 'publication.offer(m1) ok; offer(m2) → BackPressured',

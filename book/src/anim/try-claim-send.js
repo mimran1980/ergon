@@ -19,7 +19,7 @@
 //   cluster/src/client.rs:1364        try_claim is one frame (MTU less header); offer fragments
 //   samples/cluster-ha-orderbook/src/publish.rs:144  sized nested encode into the claim
 //   samples/cluster-ha-orderbook/src/publish.rs:112  fill payload_mut, commit, or abort (:118) on encode error
-// Aeron's side (rusteron wraps the Aeron C client, at the pinned Aeron release):
+// Aeron's side (ergo-aeron wraps the Aeron C client, at the pinned Aeron release):
 //   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:323  claim: tail += align(len + 32, 32)
 //   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:40   header written with -frame_length
 //   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:100  offer: memcpy after the header
@@ -237,7 +237,7 @@ Anim.register('try-claim-send', (stage, api) => {
   const CLAIM_COST = ['Log: 32 B header (by Aeron) + 34 B frame, each byte written once.', 'Scratch buffer: none. Copies: none.'];
   const steps = [
     {
-      ms: 6000, layout: 'note', lane: "The publication's log", call: 'try_claim_owned(len) / offer(frame)',
+      ms: 6000, layout: 'note', lane: "The publication's log", call: 'try_claim(len) / offer(frame)',
       reader: 'past', noScratchNote: false, cost: NOTHING,
       caption: "A publication's term buffer holds frames back to back, each a 32-byte Aeron header plus the message, padded to a 32-byte boundary. A subscriber reads frame by frame and stops at the first one whose length field is not yet positive. The earlier frame and the offsets are illustrative.",
     },
@@ -249,8 +249,8 @@ Anim.register('try-claim-send', (stage, api) => {
       caption: 'A claim must be exactly the frame, so the length comes first: message header 8, noteId 4, body length prefix 4, then the 18 body bytes, 34 in all. compute_length_with_header needs only the lengths (EncodedLength does the same for nested groups).',
     },
     {
-      ms: 6000, layout: 'note', lane: '2. Claim exactly 34 bytes', call: 'let claim = publication.try_claim_owned(34)?;',
-      callN: 'publication.try_claim_owned(34)?',
+      ms: 6000, layout: 'note', lane: '2. Claim exactly 34 bytes', call: 'let claim = publication.try_claim(34)?;',
+      callN: 'publication.try_claim(34)?',
       over: { ahdr: 'h', claim: 'g', flen: 'len −66' }, reader: 'stop', seg: ALL_G,
       cost: ['Log: Aeron writes its 32 B header; the 34 B region starts zeroed.', 'Tail moves 96 = align(32 + 34, 32).'],
       caption: 'Aeron moves the tail on by the aligned frame and writes the header with a negative length, −66. Until that length turns positive, subscribers stop in front of this frame, even if later frames commit first.',
@@ -292,8 +292,8 @@ Anim.register('try-claim-send', (stage, api) => {
       caption: 'commit stores the positive length, 66, with release ordering. A subscriber that reads it sees the whole frame and moves past it. The message was written once, in the place subscribers read.',
     },
     {
-      ms: 6500, layout: 'note', lane: 'Failure: a claim of the wrong size', call: 'try_claim_owned(len + 1) → LengthMismatch',
-      callN: 'try_claim_owned(len + 1)',
+      ms: 6500, layout: 'note', lane: 'Failure: a claim of the wrong size', call: 'try_claim(len + 1) → LengthMismatch',
+      callN: 'try_claim(len + 1)',
       over: { ahdr: 'h', claim: 'd', flen: 'PAD 67', claimText: 'padding' }, reader: 'past',
       seg: { mh: 'd', id: 'd', vl: 'd', body: 'd', x: 'g' }, stamp: 'aborted: now a padding frame', noScratchNote: true,
       check: 'frame 34 != claimed 35: SendError::LengthMismatch', checkN: '34 != 35: LengthMismatch',

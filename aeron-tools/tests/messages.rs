@@ -67,6 +67,146 @@ fn type_row(m: &Monitor, name: &str) -> Option<Vec<String>> {
 }
 
 #[test]
+fn f12_compact_decode_has_an_output_byte_budget() -> TestResult {
+    let catalogue = Catalogue::builder()
+        .xml(
+            "samples",
+            r#"
+<messageSchema package="demo" id="3" version="0">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+  </types>
+  <message name="Samples" id="1">
+    <group name="samples" id="2">
+      <field name="correctedTemperatureInDegreesCelsius" id="3" type="uint8"/>
+    </group>
+  </message>
+</messageSchema>"#,
+        )?
+        .build()?;
+    let mut bytes = [0_u16, 1, 3, 0, 1, 2048]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    bytes.extend([20; 2048]);
+    let decoded = messages::decode_with(
+        Some(&catalogue),
+        None,
+        Captured {
+            position: 0,
+            session_id: 7,
+            stream_id: 1,
+            bytes,
+        },
+        0,
+    );
+    assert_eq!(decoded.name, "Samples");
+    assert!(
+        decoded.line.len() <= 64 * 1024,
+        "{} bytes",
+        decoded.line.len()
+    );
+    assert!(decoded.line.contains("output limit"));
+    Ok(())
+}
+
+#[test]
+fn json_payload_is_detected_and_pretty_printed() -> TestResult {
+    let mut m = monitor()?;
+    m.take(batch(&[br#" {"event":[1,2]} "#.to_vec()], 0), 1);
+    assert_eq!(&m.screen().table.rows[0][3..5], ["JSON", "JSON"]);
+    m.apply(Action::Open);
+    let preview = m.screen().preview.ok_or("open")?.lines.join("\n");
+    assert!(
+        preview.contains("{\n  \"event\": [\n    1,\n    2\n  ]\n}"),
+        "{preview}"
+    );
+    Ok(())
+}
+
+#[test]
+fn non_json_payload_is_not_misdetected() -> TestResult {
+    for bytes in [
+        b"12345678".as_slice(),
+        b"{not json}",
+        b"{}\0",
+        b"{\"event\":\"\xff\"}",
+    ] {
+        let mut m = monitor()?;
+        m.take(batch(&[bytes.to_vec()], 0), 1);
+        assert_ne!(m.screen().table.rows[0][3], "JSON");
+        m.apply(Action::Open);
+        let preview = m.screen().preview.ok_or("open")?.lines.join("\n");
+        assert!(preview.contains('|'), "{preview}");
+    }
+    Ok(())
+}
+
+#[test]
+fn oversize_json_payload_stays_raw() -> TestResult {
+    // The complete JSON document is at the start of the payload. Its
+    // trailing whitespace still counts against the input limit.
+    let mut bytes = b"{\"event\":true}".to_vec();
+    bytes.resize(ergo_aeron_tools::budget::DECODE_INPUT + 1, b' ');
+    let mut m = monitor()?;
+    m.take(batch(&[bytes], 0), 1);
+    assert_ne!(m.screen().table.rows[0][3], "JSON");
+    m.apply(Action::Open);
+    let preview = m.screen().preview.ok_or("open")?.lines.join("\n");
+    assert!(preview.contains("[truncated]"), "{preview}");
+    assert!(preview.contains("7b 22 65 76 65 6e 74 22"), "{preview}");
+    Ok(())
+}
+
+#[test]
+fn deeply_nested_json_payload_stays_raw() -> TestResult {
+    let mut m = monitor()?;
+    let input = |depth: usize| format!("{}\"[[]]\"{}", "[".repeat(depth), "]".repeat(depth));
+    m.take(
+        batch(&[input(32).into_bytes(), input(33).into_bytes()], 0),
+        1,
+    );
+    let screen = m.screen();
+    assert_eq!(screen.table.rows[0][3], "JSON");
+    assert_ne!(screen.table.rows[1][3], "JSON");
+    Ok(())
+}
+
+#[test]
+fn raw_preview_toggles_for_json_and_sbe() -> TestResult {
+    for (bytes, decoded_text, raw_text) in [
+        (
+            br#"{"event":1}"#.to_vec(),
+            "\"event\": 1",
+            "7b 22 65 76 65 6e 74 22",
+        ),
+        (car()?, "Civic VTi", "43 69 76 69 63"),
+    ] {
+        let mut m = monitor()?;
+        m.take(batch(&[bytes], 0), 1);
+        m.apply(Action::Open);
+        let decoded = m.screen().preview.ok_or("open")?.lines;
+        m.key(Key::Char('x'));
+        let raw = m.screen().preview.ok_or("open")?.lines.join("\n");
+        assert!(raw.contains(raw_text) && raw.contains('|'), "{raw}");
+        assert!(decoded.join("\n").contains(decoded_text), "{decoded:?}");
+        assert_ne!(raw, decoded.join("\n"));
+        m.key(Key::Char('x'));
+        assert_eq!(m.screen().preview.ok_or("open")?.lines, decoded);
+    }
+    Ok(())
+}
+
+#[test]
 fn messages_are_decoded_with_the_schemas_and_counted_per_type() -> TestResult {
     let mut m = monitor()?;
     let car = car()?;
@@ -310,6 +450,10 @@ fn t19_no_key_changes_the_preview_text() -> TestResult {
         }
         for key in b.plain {
             m.key(*key);
+            if b.action == Action::RawPayload {
+                assert_ne!(m.screen().preview.ok_or("still open")?.lines, text);
+                m.key(*key);
+            }
             let now = m.screen().preview.ok_or("still open")?;
             assert_eq!(now.lines, text, "{key:?} changed the preview");
         }

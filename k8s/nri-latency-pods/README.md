@@ -9,7 +9,7 @@ Latency-pod extensions for Kubernetes. One directory, three kinds of thing:
 | admission | things a policy should refuse or strip | `admission/` here (ValidatingAdmissionPolicy) |
 
 The grants are in the published `ergon-shared-cpus` image
-(`ghcr.io/mimran1980/ergon-shared-cpus:0.1.6`). This directory is not a
+(`ghcr.io/mimran1980/ergon-shared-cpus:0.1.7`). This directory is not a
 second image. Its admission YAML and node units stay in the repo. Experimental.
 On EKS the plugin's install is verified (`k8s/nri-shared-cpus/RELEASE.md`); the five
 grants' latency effect has not been measured there.
@@ -24,7 +24,7 @@ units. The shared-CPU half is the public chart. Apply only
 pod that gets the shared CPU, shows the plugin refusing a hot pod (a kind
 node has no `isolcpus`), and shows this policy denying an exec probe. It
 does not grant hugepages, an isolated cpuset partition, io_uring seccomp,
-or a PHC. Not yet run on kind. The chart writes `seccomp` and `ptp` as `"off"`.
+or a PHC. Last run on kind against chart 0.1.6 (2026-12-01). The chart writes `seccomp` and `ptp` as `"off"`.
 
 ## Why not AKS
 
@@ -294,18 +294,17 @@ test/e2e.sh
 1. Node (nodeadm `NodeConfig` + user data): `cpuManagerPolicy: static`,
    `reservedSystemCPUs: "0,1"` (0 = system/shared, 1 = NIC IRQs),
    `topologyManagerPolicy: single-numa-node`, `topologyManagerScope: pod`,
-   boot `hugepagesz=2M hugepages=256 nohz_full rcu_nocbs isolcpus=managed_irq
-   irqaffinity=1 transparent_hugepage=never` on CPUs 2,3.
+   boot `hugepagesz=2M hugepages=256 nohz_full=2,3 rcu_nocbs=2,3
+   isolcpus=managed_irq,domain,2,3 irqaffinity=1 transparent_hugepage=never`.
    No `full-pcpus-only` (c8g has no SMT), no `strict-cpu-reservation`.
    Ship `admission/profiles/ergon-io-uring.json` to
-   `/var/lib/kubelet/seccomp/` (and to the plugin config's
-   `seccompProfilePath`) if the Localhost fallback is wanted.
+   `/var/lib/kubelet/seccomp/` if the Localhost fallback is wanted.
 2. Install the public plugin. No pull secret. `sharedCpus` is this node's
    housekeeping CPU (inside `reservedSystemCPUs`, not the IRQ CPU).
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.6 \
+     --version 0.1.7 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
@@ -320,13 +319,12 @@ test/e2e.sh
    base `/etc/kubernetes/kubelet/config.json` and the `NodeConfig` kubelet
    settings as the drop-in `config.json.d/40-nodeadm.conf`;
    `kubeletConfigDir` mounts that directory and the hot-pod check merges
-   it as the kubelet does. Without `kubeletConfigDir` every hot pod is refused on AL2023 and unlabelled pods still get the
-   grants.
+   it as the kubelet does. Without `kubeletConfigDir` every hot pod is refused on AL2023.
 
-   Image: `ghcr.io/mimran1980/ergon-shared-cpus:0.1.6` (the chart's
+   Image: `ghcr.io/mimran1980/ergon-shared-cpus:0.1.7` (the chart's
    `appVersion`). The chart writes
-   `seccomp.ioUring` and `ptp` as `"off"`. A node that grants those writes them
-   into the ConfigMap; the keys are in `k8s/nri-shared-cpus/README.md`.
+   `seccomp.ioUring` and `ptp` as `"off"`. A node that grants those sets
+   `config.seccomp.ioUring=allow` and `config.ptp=auto`; the keys are in `k8s/nri-shared-cpus/README.md`.
 3. `kubectl apply -f admission/priority-class.yaml -f admission/validating-admission-policy.yaml`
 4. Label the node `ergon.io/shared-cpus=true`. The label
    `ergon.io/latency: "hot"` is what the admission policy and the plugin's

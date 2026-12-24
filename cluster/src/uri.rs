@@ -1,30 +1,29 @@
 //! Aeron channel URI construction via `AeronUriStringBuilder`.
 //!
-//! Channels bound for rusteron stay **`CString` / `CStr`**. Returning a `String`
+//! Channels bound for Aeron stay **`CString` / `CStr`**. Returning a `String`
 //! and converting it to a C string again costs a UTF-8 view and a second NUL
 //! check, which matters on hot paths.
 //!
 //! | Form | Cost | Use |
 //! |------|------|-----|
-//! | [`AERON_IPC_STREAM`] | none | static IPC channel from rusteron |
-//! | `channel_cstr` / `udp_endpoint_cstr` | one normalise and one `CString` | dynamic channels for rusteron |
+//! | [`AERON_IPC_STREAM`] | none | static IPC channel from ergo-aeron |
+//! | `channel_cstr` / `udp_endpoint_cstr` | one normalise and one `CString` | dynamic channels for ergo-aeron |
 //! | `String` / `&str` | UTF-8 view | only when the text is not going to FFI |
 //!
-//! `AeronUriStringBuilder::build` produces a temporary `String`. It is
-//! converted once to a `CString`, so callers pass `&CStr` to rusteron without a
-//! second `cformat!`.
+//! `AeronUriStringBuilder::build` produces the `CString` itself, so callers pass
+//! `&CStr` on without a second `cformat!`.
 
 use std::ffi::{CStr, CString};
 use std::net::IpAddr;
 
-use rusteron_client::{AeronCError, AeronErrorType, AeronUriStringBuilder, cformat};
+use ergo_aeron::{AeronCError, AeronErrorType, AeronUriStringBuilder};
 
 use crate::ClusterError;
 
-/// The IPC channel, re-exported from rusteron as a static `c"aeron:ipc"`.
+/// The IPC channel, re-exported from ergo-aeron as a static `c"aeron:ipc"`.
 ///
 /// Use it instead of building another `aeron:ipc` string.
-pub use rusteron_client::AERON_IPC_STREAM;
+pub use ergo_aeron::AERON_IPC_STREAM;
 
 fn map_uri(e: AeronCError) -> ClusterError {
     let reason = e.to_string();
@@ -39,18 +38,16 @@ const URI_CAPACITY: usize = 4096;
 /// delimiters, an added `endpoint=` key and the trailing NUL.
 const URI_SLACK: usize = 64;
 
-/// Prints `builder` into a [`URI_CAPACITY`] buffer. Aeron's URI printer writes
-/// past the end of a buffer that is too short, so input that might not fit is
-/// refused first. Aeron would reject such a channel anyway.
+/// Prints `builder`, refusing input that might exceed [`URI_CAPACITY`]: Aeron
+/// would reject such a channel anyway, and this names the reason.
 fn build(builder: &AeronUriStringBuilder, input_len: usize) -> Result<CString, ClusterError> {
     if input_len + URI_SLACK > URI_CAPACITY {
         return Err(ClusterError::ChannelUri {
             reason: format!("a {input_len}-byte channel exceeds Aeron's {URI_CAPACITY}-byte URI limit"),
-            source: AeronCError::from(AeronErrorType::GenericError).into(),
+            source: AeronCError::from(AeronErrorType::Validation).into(),
         });
     }
-    let s = builder.build(URI_CAPACITY).map_err(map_uri)?;
-    Ok(cformat!("{s}"))
+    builder.build().map_err(map_uri)
 }
 
 /// Parses a full Aeron channel URI and returns it normalised as a `CString`.
@@ -73,13 +70,18 @@ pub fn ingress_channel_for_endpoint(template: Option<&CStr>, endpoint: &str) -> 
     let Some(template) = template else {
         return udp_endpoint_cstr(endpoint);
     };
-    if !template.to_bytes().starts_with(b"aeron:udp") || has_multicast_endpoint(template) {
+    if is_shared_ingress_channel(template) {
         return Ok(template.to_owned());
     }
     let builder = AeronUriStringBuilder::default();
     builder.init_on_string(template).map_err(map_uri)?;
     builder.endpoint(endpoint).map_err(map_uri)?;
     build(&builder, template.to_bytes().len() + endpoint.len())
+}
+
+/// Whether every member listens on the same channel, with no endpoint to substitute.
+pub fn is_shared_ingress_channel(channel: &CStr) -> bool {
+    !channel.to_bytes().starts_with(b"aeron:udp") || has_multicast_endpoint(channel)
 }
 
 /// True when the channel's `endpoint` is a multicast group address.
@@ -115,7 +117,7 @@ pub fn egress_channel_disabling_rejoin(channel: &CStr) -> Result<CString, Cluste
     build(&builder, bytes.len() + 16)
 }
 
-/// Build `aeron:udp?endpoint={endpoint}` as `CString` for rusteron.
+/// Build `aeron:udp?endpoint={endpoint}` as `CString` for ergo-aeron.
 ///
 /// `endpoint` is `host:port` (no `aeron:` prefix).
 pub fn udp_endpoint_cstr(endpoint: &str) -> Result<CString, ClusterError> {
@@ -129,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rusteron_ipc_is_aeron_ipc() {
+    fn ergo_aeron_ipc_is_aeron_ipc() {
         assert_eq!(AERON_IPC_STREAM.to_bytes(), b"aeron:ipc");
     }
 

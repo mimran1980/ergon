@@ -1,8 +1,8 @@
 //! Approved runtime configuration constants.
 
-/// Aeron IPC channel for both streams, rusteron's zero-cost `c"aeron:ipc"`.
+/// Aeron IPC channel for both streams, ergo-aeron's static `c"aeron:ipc"`.
 /// Do not invent another local `c"aeron:ipc"` constant.
-pub use rusteron_client::AERON_IPC_STREAM as CHANNEL;
+pub use ergo_aeron::AERON_IPC_STREAM as CHANNEL;
 /// AppMessage-wrapped L2Book/Trade stream.
 pub const STREAM_TYPED: i32 = 1001;
 /// Unwrapped DynamicSchemaV2/DynamicRowV2 stream.

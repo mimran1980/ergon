@@ -31,10 +31,8 @@
 # BENCH_REPEATS invocations (default 5) as `just bench` / `just bench-cluster`
 # do, but runs the arm's bench binaries, copied to bin/<slot>/<profile>/,
 # directly: same cwd and argv, and an env of only HOME, PATH, an equal-length
-# CRITERION_HOME, DYLD_FALLBACK_LIBRARY_PATH and LD_LIBRARY_PATH (the binary's
-# directory, holding the Aeron library a dynamically linked cluster bench loads)
-# and the cluster
-# arm order; arm paths differ only in the equal-length slot name. Neither cargo, the arm's runner nor its gate runs. Each run's
+# CRITERION_HOME and the cluster arm order; arm paths differ only in the
+# equal-length slot name. Neither cargo, the arm's runner nor its gate runs. Each run's
 # Criterion repeats are copied to <out>/runs/<arm>-r<k>/ as soon as it ends,
 # then scripts/bench-ab-judge.py grades the table.
 #
@@ -190,16 +188,11 @@ slot() {
 
 # run_bin OUT BIN CRITERION_HOME [ARM_ORDER]: every arm's binary runs with the
 # same cwd, argv and environment, bar equal-length paths.
-# The binary's own directory also holds the shared Aeron library a dynamically
-# linked cluster bench loads (cargo would point the loader at its build directory
-# instead). The cluster bench links Aeron statically and needs none, so an A/B
-# against a base built before that change compares dynamic against static Aeron
-# calls, not like for like.
+# The cluster bench links Aeron statically; a base from before 0.1.46, which
+# linked it dynamically, is not supported.
 run_bin() {
-    local lib
-    lib=$(dirname "$2")
     (cd "$1" && env -i HOME="$HOME" PATH=/usr/bin:/bin CRITERION_HOME="$3" ${4:+ERGON_BENCH_ARM_ORDER="$4"} \
-        DYLD_FALLBACK_LIBRARY_PATH="$lib" LD_LIBRARY_PATH="$lib" "$2" --bench --noplot)
+        "$2" --bench --noplot)
 }
 
 # One arm-round, called by flock while it holds the bench lock: the suite's
@@ -366,8 +359,7 @@ if [ "$salt_only" = 1 ]; then
 fi
 
 # Copy each arm's executables to bin/<slot>/<profile>/<bench>, the paths
-# run_one runs them from, with the Aeron client library rusteron-client built
-# beside them, if any (none for a statically linked arm).
+# run_one runs them from.
 for arm in "${ARMS[@]}"; do
     log="build-$arm"
     [ "$arm" = base-rebuilt ] && log="build-base-rebuilt-s$salt_size"
@@ -378,9 +370,6 @@ for arm in "${ARMS[@]}"; do
         d="$out/bin/$(slot "$arm")/$p"
         n=${f##*/}
         { mkdir -p "$d" && cp "$wt/$f" "$d/${n%-*}"; } || { echo "bench-ab: cannot copy $wt/$f" >&2 && exit 2; }
-        for l in "$wt/${f%/deps/*}"/build/rusteron-client-*/out/build/lib/libaeron.{dylib,so}; do
-            if [ -f "$l" ]; then cp "$l" "$d/" || { echo "bench-ab: cannot copy $l" >&2 && exit 2; }; fi
-        done
     done < <(bins "$log")
 done
 

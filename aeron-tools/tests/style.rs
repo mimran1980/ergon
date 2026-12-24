@@ -619,13 +619,13 @@ fn health_text_dresses_the_verdict_and_keeps_the_plain_form() {
 
 #[test]
 fn the_command_line_is_plain_unless_colour_is_forced() -> TestResult {
-    let plain = print(&["ergo-aeron", "streams"], streams_snapshot())?;
+    let plain = print(&["ergo-aeron-tools", "streams"], streams_snapshot())?;
     assert!(!escapes(&plain));
     for flags in [
-        vec!["ergo-aeron", "--color", "never", "streams"],
-        vec!["ergo-aeron", "--color", "auto", "streams"],
+        vec!["ergo-aeron-tools", "--color", "never", "streams"],
+        vec!["ergo-aeron-tools", "--color", "auto", "streams"],
         vec![
-            "ergo-aeron",
+            "ergo-aeron-tools",
             "--color",
             "never",
             "--icons",
@@ -652,7 +652,7 @@ fn the_command_line_is_plain_unless_colour_is_forced() -> TestResult {
 fn forced_colour_prints_the_escapes_and_the_icon_tier_asked_for() -> TestResult {
     let coloured = print(
         &[
-            "ergo-aeron",
+            "ergo-aeron-tools",
             "--color",
             "always",
             "--icons",
@@ -676,7 +676,7 @@ fn forced_colour_prints_the_escapes_and_the_icon_tier_asked_for() -> TestResult 
     );
     // Without --icons the library falls back to ASCII tags.
     let ascii = print(
-        &["ergo-aeron", "--color", "always", "streams"],
+        &["ergo-aeron-tools", "--color", "always", "streams"],
         streams_snapshot(),
     )?;
     assert!(
@@ -684,7 +684,7 @@ fn forced_colour_prints_the_escapes_and_the_icon_tier_asked_for() -> TestResult 
         "{ascii}"
     );
     // The same text without the escapes and the icon column is the plain table.
-    let bare = print(&["ergo-aeron", "streams"], streams_snapshot())?;
+    let bare = print(&["ergo-aeron-tools", "streams"], streams_snapshot())?;
     let stripped: Vec<String> = strip(&ascii).lines().map(str::to_owned).collect();
     for (dressed, plain) in stripped.iter().zip(bare.lines()) {
         assert!(dressed.ends_with(plain), "{dressed:?} vs {plain:?}");
@@ -696,7 +696,7 @@ fn forced_colour_prints_the_escapes_and_the_icon_tier_asked_for() -> TestResult 
 fn json_is_never_dressed() -> TestResult {
     let json = print(
         &[
-            "ergo-aeron",
+            "ergo-aeron-tools",
             "--color",
             "always",
             "--format",
@@ -709,7 +709,7 @@ fn json_is_never_dressed() -> TestResult {
     assert_eq!(
         json,
         print(
-            &["ergo-aeron", "--format", "json", "streams"],
+            &["ergo-aeron-tools", "--format", "json", "streams"],
             streams_snapshot()
         )?
     );
@@ -718,13 +718,13 @@ fn json_is_never_dressed() -> TestResult {
 
 #[test]
 fn the_health_command_is_dressed_when_forced() -> TestResult {
-    let plain = print(&["ergo-aeron", "health"], healthy(10_000))?;
+    let plain = print(&["ergo-aeron-tools", "health"], healthy(10_000))?;
     assert!(
         plain.starts_with("OK\n") || plain.trim() == "OK",
         "{plain:?}"
     );
     let coloured = print(
-        &["ergo-aeron", "--color", "always", "health"],
+        &["ergo-aeron-tools", "--color", "always", "health"],
         healthy(10_000),
     )?;
     assert!(coloured.contains("\u{1b}[32mOK\u{1b}[0m"), "{coloured:?}");
@@ -747,7 +747,7 @@ fn the_help_documents_both_flags() {
 fn the_binary_honours_the_flag_no_color_and_clicolor_force() -> TestResult {
     let run =
         |args: &[&str], envs: &[(&str, &str)]| -> Result<String, Box<dyn std::error::Error>> {
-            let mut cmd = common::ergo_aeron();
+            let mut cmd = common::ergo_aeron_tools();
             // The ASCII set from the environment: no run scans the fonts.
             cmd.env("ERGO_AERON_ICONS", "ascii");
             for (k, v) in envs {

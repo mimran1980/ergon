@@ -7,6 +7,111 @@ use serde::Serialize;
 
 use crate::snapshot::Snapshot;
 
+/// What the Streams views do with Aeron Archive streams (`--archive-streams`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum ArchiveStreams {
+    /// Among the others, in their usual place.
+    #[default]
+    Show,
+    /// After all the others.
+    Bottom,
+    /// Identified healthy rows are left out, with a count.
+    Hide,
+}
+
+/// A publisher with less than this share of its window left is lagging.
+pub const LAG_HEADROOM_PCT: f64 = 50.0;
+
+pub(crate) enum StreamWarning {
+    Stopped,
+    Lagging,
+}
+
+pub(crate) fn stream_warning(
+    headroom: Option<f64>,
+    publishes: bool,
+    ipc: bool,
+    alone: bool,
+) -> Option<StreamWarning> {
+    if (ipc && publishes && alone) || headroom.is_some_and(|h| h <= 0.0) {
+        Some(StreamWarning::Stopped)
+    } else if headroom.is_some_and(|h| h < LAG_HEADROOM_PCT) {
+        Some(StreamWarning::Lagging)
+    } else {
+        None
+    }
+}
+
+/// A passive Archive request channel and stream, written `STREAM_ID@CHANNEL`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ArchiveControl {
+    pub(crate) stream_id: i32,
+    pub(crate) channel: String,
+}
+
+impl std::str::FromStr for ArchiveControl {
+    type Err = &'static str;
+
+    fn from_str(pair: &str) -> Result<Self, Self::Err> {
+        let (stream, channel) = pair.split_once('@').ok_or("expected STREAM_ID@CHANNEL")?;
+        Ok(Self {
+            stream_id: stream
+                .parse()
+                .map_err(|_| "expected a signed 32-bit stream id")?,
+            channel: archive_channel(channel)
+                .ok_or("expected an IPC URI or a UDP URI with a nonzero endpoint")?,
+        })
+    }
+}
+
+/// Keep routing parameters for control matching. In particular, a dynamic
+/// MDC or tagged channel cannot borrow evidence from a plain UDP endpoint.
+pub(crate) fn archive_channel(uri: &str) -> Option<String> {
+    if uri
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let (media, params) = uri.split_once('?').unwrap_or((uri, ""));
+    if !matches!(media, IPC_PREFIX | "aeron:udp") {
+        return None;
+    }
+    let mut keep = BTreeMap::new();
+    for param in params.split('|').filter(|_| !params.is_empty()) {
+        let (key, value) = param.split_once('=')?;
+        if key.is_empty() || value.is_empty() || keep.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    if media == "aeron:udp" {
+        let (host, port) = keep.get("endpoint")?.rsplit_once(':')?;
+        if host.is_empty() || port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
+    }
+    for key in [
+        "alias",
+        "sparse",
+        "term-length",
+        "mtu",
+        "init-term-id",
+        "term-id",
+        "term-offset",
+    ] {
+        keep.remove(key);
+    }
+    let mut channel = media.to_owned();
+    for (i, (key, value)) in keep.into_iter().enumerate() {
+        channel.push(if i == 0 { '?' } else { '|' });
+        channel.push_str(key);
+        channel.push('=');
+        channel.push_str(value);
+    }
+    Some(channel)
+}
+
 /// A publisher's position and limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Publisher {
@@ -63,10 +168,7 @@ pub(crate) const IPC_PREFIX: &str = "aeron:ipc";
 /// different endpoints are two streams.
 pub(crate) fn channel_identity(channel: &str) -> String {
     let bare = channel.strip_prefix(SPY_PREFIX).unwrap_or(channel);
-    let (transport, params) = match bare.split_once('?') {
-        Some((t, p)) => (t, p),
-        None => (bare, ""),
-    };
+    let (transport, params) = bare.split_once('?').unwrap_or((bare, ""));
     let endpoint = params.split('|').find_map(|p| {
         let (key, value) = p.split_once('=')?;
         (key == "endpoint").then_some(value)
@@ -204,12 +306,8 @@ fn derive(st: &mut Stream) {
         .subscribers
         .iter()
         .min_by_key(|s| (std::cmp::Reverse(st.behind(s)), s.position));
-    let (slowest, backlog) = (
-        slowest.map(|s| s.registration_id),
-        slowest.and_then(|s| st.behind(s)),
-    );
-    st.slowest = slowest;
-    st.slowest_backlog = backlog;
+    st.slowest = slowest.map(|s| s.registration_id);
+    st.slowest_backlog = slowest.and_then(|s| st.behind(s));
     let lowest = |spies_only: bool| {
         st.subscribers
             .iter()

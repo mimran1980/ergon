@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messageSchema package="bench.trades" id="721" version="0" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <composite name="varStringEncoding">
+      <type name="length" primitiveType="uint16"/>
+      <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
+    </composite>
+  </types>
+
+  <!-- Ten trades per message: a 24-byte block and three var-data strings each. -->
+  <message name="Trades" id="1" blockLength="8">
+    <field name="seq" id="1" type="uint64" offset="0"/>
+    <group name="fills" id="2" dimensionType="groupSizeEncoding">
+      <field name="ts" id="3" type="uint64" offset="0"/>
+      <field name="price" id="4" type="int64" offset="8"/>
+      <field name="qty" id="5" type="int64" offset="16"/>
+      <data name="id" id="6" type="varStringEncoding"/>
+      <data name="buyerOrderId" id="7" type="varStringEncoding"/>
+      <data name="sellerOrderId" id="8" type="varStringEncoding"/>
+    </group>
+  </message>
+</messageSchema>

@@ -12,9 +12,10 @@ Methodology, gate ceilings, measured results, and how to run:
 [`sbe/BENCHMARKS.md`](../BENCHMARKS.md). This file holds the local fairness
 inventory for the suite in this directory.
 
-### Header work: match sbe-tool — both write it, or both skip it — never mix
+### Header work: match sbe-tool
 
-Rule #1. Ergon must **not** always call `wrap_and_apply_header`; mirror the
+Rule #1, for the two arms of a pair: both write it, or both skip it; never mix.
+Ergon must **not** always call `wrap_and_apply_header`; mirror the
 sbe-tool arm. Body-only pairs (the cluster encode gates) leave `[0..8)` zero
 on both arms. sbe-tool `encoded_length()` is body-only: never assert
 `8 + encoded_length()` as if that proved a header write. Invalid: ergon
@@ -64,6 +65,10 @@ just bench-groups
 
 # Expanded non-gating diagnostics
 just bench-diagnostics
+
+# Group encode/decode fixtures (L2Depth, Trades, a primitive-only group): not gated;
+# FAST_GROUPS_PERCENTILES=1 prints n, min, p50, p99, p99.99 and max per arm
+cargo bench -p ergo-sbe-benchmarks --bench fast_groups_bench
 ```
 
 `cargo test -p ergo-sbe-benchmarks --test fairness_policy_test` is the

@@ -1,4 +1,4 @@
-//! `ergo-aeron counters --explain`: the counters table or JSON, each counter
+//! `ergo-aeron-tools counters --explain`: the counters table or JSON, each counter
 //! with what it counts, what its value means and what support should check,
 //! resolved against the whole read even when a filter keeps few counters.
 //! Without the flag no explain field is added; the resolved names stay.
@@ -53,7 +53,8 @@ fn read() -> Snapshot {
 }
 
 fn run(words: &[&str], s: Snapshot) -> Result<String, Box<dyn std::error::Error>> {
-    let args = Args::try_parse_from(std::iter::once("ergo-aeron").chain(words.iter().copied()))?;
+    let args =
+        Args::try_parse_from(std::iter::once("ergo-aeron-tools").chain(words.iter().copied()))?;
     let command = args.command.as_ref().ok_or("no subcommand")?;
     let mut out = Vec::new();
     let mut reads = vec![s].into_iter();
@@ -68,6 +69,25 @@ fn run(words: &[&str], s: Snapshot) -> Result<String, Box<dyn std::error::Error>
 
 fn objects(text: &str) -> Result<Vec<Value>, serde_json::Error> {
     text.lines().map(serde_json::from_str).collect()
+}
+
+#[test]
+fn f02_counter_explanation_bounds_sibling_output() -> TestResult {
+    let mut s = healthy(10_000);
+    s.counters.extend(
+        (100..228).map(|id| position(id, 4, i64::from(id), (77, 1001), "aeron:ipc", 65_536)),
+    );
+    let out = run(
+        &["--format", "table", "counters", "--explain", "--type", "4"],
+        s,
+    )?;
+    assert!(
+        out.len() < 512 * 1024,
+        "explanation was {} bytes",
+        out.len()
+    );
+    assert!(out.contains("links omitted"));
+    Ok(())
 }
 
 #[test]
@@ -249,7 +269,7 @@ fn the_binary_explains_a_live_drivers_counters() -> TestResult {
     let (_ctx, aeron) = fx.client()?;
     let _publication = aeron.add_publication(c"aeron:ipc", 1001, Duration::from_secs(3))?;
     fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .args(["counters", "--explain", "--format", "json", "--aeron-dir"])
         .arg(&fx.dir)
         .output()?;
@@ -280,7 +300,7 @@ fn the_binary_explains_a_live_drivers_counters() -> TestResult {
 
 #[test]
 fn explain_is_only_for_counters() {
-    assert!(Args::try_parse_from(["ergo-aeron", "streams", "--explain"]).is_err());
+    assert!(Args::try_parse_from(["ergo-aeron-tools", "streams", "--explain"]).is_err());
 }
 
 /// Row 9: `--explain` on a driver with very many counters is bounded in work

@@ -38,19 +38,21 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use rusteron_client::{Aeron, AeronContext, AeronSubscription, Handlers};
-use rusteron_media_driver::bindings::aeron_inferable_boolean_t as AeronInferableBoolean;
-use rusteron_media_driver::{AeronDriver, AeronDriverContext, AeronThreadingMode};
+use ergo_aeron::AeronControlledFragmentHandlerAction::{AERON_ACTION_ABORT, AERON_ACTION_CONTINUE};
+use ergo_aeron::{
+    Aeron, AeronCError, AeronContext, AeronDriver, AeronDriverContext, AeronInferableBoolean,
+    AeronSubscription, AeronThreadingMode, ChannelStatus, DriverIdleStrategies, IdleStrategyRole,
+    NativeIdleStrategy, RunningAeronDriver,
+};
 
-use crate::snapshot::{default_dir, now_ms, read, stream_key};
+use crate::snapshot::{Pulse, default_dir, now_ms, pulse, stream_key};
 use crate::tables::clean;
 use crate::tap::{Assemblers, Batch, Captured, TapError};
 
-/// The embedded driver's idle strategy (`aeron_agent.c`): it sleeps when
-/// there is no work, so it never needs a CPU of its own.
-pub const IDLE_STRATEGY: &str = "sleep-ns";
-/// How long it sleeps (Aeron's own default for `sleep-ns` is 1 ns).
-pub const IDLE_SLEEP: &str = "1ms";
+/// The embedded driver's idle strategy: it sleeps 1 ms when there is no work,
+/// so it never needs a CPU of its own.
+pub const IDLE_STRATEGY: NativeIdleStrategy =
+    NativeIdleStrategy::Sleeping(Duration::from_millis(1));
 /// The embedded driver's term length for its own logs, the smallest Aeron allows.
 pub const TERM_LENGTH: usize = 64 * 1024;
 /// `untethered-window-limit-timeout` on every viewer subscription.
@@ -177,6 +179,8 @@ const LAG_CHECK: Duration = Duration::from_millis(10);
 pub const LEAVE_AFTER_CHECKS: u32 = 3;
 /// Fragments one viewer poll takes at most.
 const FRAGMENTS: usize = 256;
+/// The owned batch entry and spare Vec capacity during growth.
+const CAPTURE_ENTRY_BYTES: usize = 2 * size_of::<Captured>();
 /// Counter types (`aeron_counters.h`): subscriber position, and receiver
 /// position (the end of the gap-free data: what a subscriber could read).
 const SUBSCRIBER_POSITION: i32 = 4;
@@ -185,16 +189,14 @@ const RECEIVER_POSITION: i32 = 5;
 /// frames a receiver dropped for lying beyond its window
 /// (`aeron_system_counters.c`).
 const SYSTEM_COUNTER: i32 = 0;
-/// A receive channel endpoint's status when it failed
-/// (`AERON_COUNTER_CHANNEL_ENDPOINT_STATUS_ERRORED`).
-const CHANNEL_ENDPOINT_ERRORED: i64 = -1;
 const OVER_RUNS_LABEL: &str = "Flow control over runs";
 /// The system counter of gaps a receiver filled with padding instead of
 /// getting them (`reliable=false`): the only sign of that loss, besides the
 /// bytes in the driver's loss report.
 const GAP_FILLS_LABEL: &str = "Loss gap fills";
 /// Frame alignment and the smallest term (`aeron_logbuffer_descriptor.h`).
-const ALIGN: i64 = 32;
+const ALIGN: u16 = 32;
+const FRAME_HEADER_BYTES: usize = 32;
 const MIN_TERM: i64 = 64 * 1024;
 /// Three quarters of the receiver window: where a lag was measured to stay
 /// stuck (the receiver takes frames only up to its last status message plus
@@ -266,9 +268,7 @@ pub struct Settings {
     /// Aeron's name for the threading mode (`SHARED`).
     pub threading_mode: String,
     /// The shared agent's idle strategy.
-    pub idle_strategy: String,
-    /// The idle strategy's argument (its sleep).
-    pub idle_sleep: String,
+    pub idle_strategy: Option<NativeIdleStrategy>,
     /// Term length of network publications.
     pub term_length: usize,
     /// Term length of IPC publications.
@@ -321,38 +321,140 @@ pub fn fresh_dir(base: Option<&Path>) -> Result<PathBuf, crate::Error> {
 /// Whether a live driver is in `dir`: its heartbeat is within the client
 /// liveness timeout (a driver that closed writes -1, so it is not).
 fn live_driver(dir: &Path) -> bool {
-    read(dir, now_ms())
-        .is_ok_and(|s| s.heartbeat_age_ms() < s.driver.client_liveness_timeout_ns / 1_000_000)
+    pulse(dir).map_or_else(
+        |_| !matches!(dir.join("cnc.dat").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        |p| p.heartbeat_ms >= 0 && p.heartbeat_age_ms(now_ms()) < p.liveness_ms(),
+    )
 }
 
-/// Remove `dir`, which this process created, unless a live driver is in it
-/// now: a live directory is never deleted, even one that should be ours.
-fn remove(dir: &Path) {
-    if dir.exists() && !live_driver(dir) {
-        let _ = std::fs::remove_dir_all(dir);
+fn dir_identity(dir: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::other(
+            "expected a driver directory owned by this user",
+        ));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[derive(Debug)]
+struct OwnedDriver {
+    dir: PathBuf,
+    identity: (u64, u64),
+    pulse: Pulse,
+}
+
+impl OwnedDriver {
+    fn remove(&self, abandoning: bool) {
+        let matches = |p: Pulse| {
+            p.pid == self.pulse.pid
+                && p.start_ms == self.pulse.start_ms
+                && (abandoning || p.heartbeat_ms < 0)
+        };
+        if pulse(&self.dir).is_ok_and(matches)
+            && dir_identity(&self.dir).is_ok_and(|id| id == self.identity)
+        {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
-/// The directories of the embedded drivers running in this process: what
-/// [`abandon`] removes when the process is ended with them still open.
-static OWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static OWN: Mutex<Vec<Arc<OwnedDriver>>> = Mutex::new(Vec::new());
+
+/// Aeron recreates its directory during init. Until it publishes a pulse,
+/// accept the original empty reservation or an unready `CnC` with this
+/// process's PID and a start time within this reservation.
+#[derive(Debug)]
+struct StartingDriver {
+    dir: PathBuf,
+    identity: (u64, u64),
+    since_ms: i64,
+}
+
+impl StartingDriver {
+    fn matches(&self, pid: i64, started: i64) -> bool {
+        pid == i64::from(std::process::id()) && (self.since_ms..=now_ms()).contains(&started)
+    }
+
+    fn remove(&self, abandoning: bool) {
+        let Ok(identity) = dir_identity(&self.dir) else {
+            return;
+        };
+        let owned = pulse(&self.dir).map_or_else(
+            |_| {
+                crate::cnc::Cnc::initializing_driver(&self.dir)
+                    .is_ok_and(|(pid, started)| self.matches(pid, started))
+            },
+            |p| (abandoning || p.heartbeat_ms < 0) && self.matches(p.pid, p.start_ms),
+        );
+        if dir_identity(&self.dir).is_ok_and(|current| current == identity) {
+            if owned {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            } else if identity == self.identity {
+                let _ = std::fs::remove_dir(&self.dir);
+            }
+        }
+    }
+}
+
+static STARTING: Mutex<Vec<Arc<StartingDriver>>> = Mutex::new(Vec::new());
+
+struct Reservation {
+    pending: Arc<StartingDriver>,
+    started: bool,
+}
+
+impl Reservation {
+    fn register(dir: &Path) -> std::io::Result<Self> {
+        let pending = Arc::new(StartingDriver {
+            dir: dir.to_path_buf(),
+            identity: dir_identity(dir)?,
+            // The clock Aeron stamps the start with: the wall clock can read
+            // ahead of it, which made our own driver look like an older one.
+            since_ms: Aeron::epoch_clock(),
+        });
+        STARTING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&pending));
+        Ok(Self {
+            pending,
+            started: false,
+        })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.started {
+            self.pending.remove(false);
+        }
+        STARTING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|other| !Arc::ptr_eq(&self.pending, other));
+    }
+}
 
 fn forget(dir: &Path) {
     OWN.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .retain(|d| d != dir);
+        .retain(|d| d.dir != dir);
 }
 
 /// Remove the directories of this process's embedded drivers, running or
 /// not. Only for a process about to end without closing them.
 pub fn abandon() {
-    for dir in OWN.lock().unwrap_or_else(PoisonError::into_inner).iter() {
-        // A driver still running may add a file during the removal.
-        for _ in 0..3 {
-            if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
-                break;
-            }
-        }
+    for owned in OWN.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        owned.remove(true);
+    }
+    for pending in STARTING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+    {
+        pending.remove(true);
     }
 }
 
@@ -361,8 +463,7 @@ const PREFIX: &str = "ergo-aeron-embedded-";
 /// How old a directory must be before [`sweep`] takes it for left behind: a
 /// driver just starting has no heartbeat yet.
 const SWEEP_AGE_MS: i64 = 60_000;
-/// Free space the embedded driver's own files (`CnC`, loss report) and a
-/// small stream need before it starts.
+/// Space left free on the filesystem after accounting for driver files.
 const MIN_FREE: u64 = 64 << 20;
 /// Free space a running viewer leaves in the driver's shared memory: an image
 /// of a large term fills it as the stream is read, and a full file system
@@ -371,6 +472,7 @@ const RUN_FREE: u64 = 32 << 20;
 /// The terms an image of a joined stream can take of the driver's shared
 /// memory (Aeron's log has three), on top of [`RUN_FREE`].
 const IMAGE_TERMS: u64 = 3;
+const MAX_IMAGES: usize = 16;
 /// How often a running viewer checks the free space.
 const SPACE_CHECK: Duration = Duration::from_secs(1);
 
@@ -408,12 +510,10 @@ fn named(name: &str) -> Option<(i32, i64)> {
 fn owned_here(dir: &Path) -> bool {
     use std::io::Read as _;
     let file = dir.join(OWNER_FILE);
-    let is_file = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
     let mut said = String::new();
-    is_file
-        && std::fs::File::open(&file)
-            .and_then(|f| f.take(256).read_to_string(&mut said))
-            .is_ok()
+    crate::tap::open_regular(&file)
+        .and_then(|f| f.take(256).read_to_string(&mut said))
+        .is_ok()
         && same_namespace(&said, &owner_stamp(), cfg!(target_os = "linux"))
 }
 
@@ -463,7 +563,8 @@ pub fn sweep(base: &Path) -> Vec<PathBuf> {
                 && now_ms().saturating_sub(ms) > SWEEP_AGE_MS
                 && owned_here(&path)
                 && gone(pid)
-                && !live_driver(&path);
+                && !live_driver(&path)
+                && dir_identity(&path).is_ok_and(|id| id == (meta.dev(), meta.ino()));
             (left && std::fs::remove_dir_all(&path).is_ok()).then_some(path)
         })
         .collect()
@@ -476,13 +577,30 @@ pub fn sweep(_base: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Why `dir`'s file system has less than `need` bytes free; `None` when it
-/// has them, or cannot say.
+/// Verify free space on the driver's actual filesystem or, for a new
+/// directory, on the filesystem that will contain it.
 #[cfg(unix)]
 fn short_of_space(dir: &Path, need: u64) -> Option<String> {
+    match dir.metadata() {
+        Ok(meta) if meta.is_dir() => return filesystem_short(dir, need),
+        Ok(_) => return Some(format!("{} is not a driver directory", dir.display())),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(dir.symlink_metadata(), Err(absent) if absent.kind() == std::io::ErrorKind::NotFound) =>
+            {}
+        Err(e) => return Some(format!("cannot check free space at {}: {e}", dir.display())),
+    }
     let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
     let at = parent.unwrap_or_else(|| Path::new("."));
-    let fs = crate::tap::retry_bounded(|| rustix::fs::statvfs(at)).ok()?;
+    filesystem_short(at, need)
+}
+
+#[cfg(unix)]
+fn filesystem_short(at: &Path, need: u64) -> Option<String> {
+    let fs = match rustix::fs::statvfs(at) {
+        Ok(fs) => fs,
+        Err(e) => return Some(format!("cannot check free space at {}: {e}", at.display())),
+    };
     let free = fs.f_bavail.saturating_mul(fs.f_frsize);
     (free < need).then(|| {
         format!(
@@ -498,13 +616,19 @@ fn short_of_space(_dir: &Path, _need: u64) -> Option<String> {
     None
 }
 
+#[cfg(not(unix))]
+fn filesystem_short(_at: &Path, _need: u64) -> Option<String> {
+    None
+}
+
 /// A media driver of the tool's own (spec 8.7). Dropping it closes the
 /// driver and removes its directory.
 pub struct Embedded {
     dir: PathBuf,
     settings: Settings,
-    driver: Option<AeronDriver>,
+    driver: Option<RunningAeronDriver>,
     _context: AeronDriverContext,
+    owned: Arc<OwnedDriver>,
 }
 
 impl std::fmt::Debug for Embedded {
@@ -529,13 +653,15 @@ impl Embedded {
     /// [`EmbeddedError::Start`] when Aeron refuses a setting or the start,
     /// after removing what it made.
     pub fn start(dir: &Path) -> Result<Self, EmbeddedError> {
+        Self::start_notifying(dir, || {})
+    }
+
+    pub(crate) fn start_notifying(
+        dir: &Path,
+        notice: impl FnOnce(),
+    ) -> Result<Self, EmbeddedError> {
         let shown = dir.display().to_string();
         if let Err(reason) = crate::safe::allow("--embedded (a driver of the tool's own)") {
-            return Err(EmbeddedError::Create { dir: shown, reason });
-        }
-        if !dir.exists()
-            && let Some(reason) = short_of_space(dir, MIN_FREE)
-        {
             return Err(EmbeddedError::Create { dir: shown, reason });
         }
         match std::fs::create_dir(dir) {
@@ -553,29 +679,23 @@ impl Embedded {
                 });
             }
         }
-        OWN.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(dir.to_path_buf());
-        let failed = |reason: String| {
-            remove(dir);
-            forget(dir);
-            EmbeddedError::Start {
-                dir: shown.clone(),
-                reason,
-            }
+        let failed = |reason: String| EmbeddedError::Start {
+            dir: shown.clone(),
+            reason,
         };
+        let mut reservation = Reservation::register(dir).map_err(|e| failed(e.to_string()))?;
         let context = configure(dir).map_err(|e| failed(e.to_string()))?;
+        if let Some(reason) = filesystem_short(dir, startup_space(&context)) {
+            return Err(EmbeddedError::Create { dir: shown, reason });
+        }
         let settings = Settings {
             threading_mode: AeronDriver::threading_mode_to_string(context.get_threading_mode())
                 .to_owned(),
-            idle_strategy: context.get_shared_idle_strategy_owned(),
-            idle_sleep: context.get_shared_idle_strategy_init_args_owned(),
+            idle_strategy: context.get_idle_strategy(IdleStrategyRole::Shared),
             term_length: context.get_term_buffer_length(),
             ipc_term_length: context.get_ipc_term_buffer_length(),
             sparse: context.get_term_buffer_sparse_file(),
-            receiver_group_tag: context
-                .get_receiver_group_tag_is_present()
-                .then(|| context.get_receiver_group_tag_value()),
+            receiver_group_tag: context.get_receiver_group_tag(),
             reliable: context.get_reliable_stream(),
             tether: context.get_tether_subscriptions(),
             rejoin: context.get_rejoin_stream(),
@@ -583,27 +703,51 @@ impl Embedded {
                 == AeronInferableBoolean::AERON_FORCE_FALSE,
             status_message_timeout: context.get_rcv_status_message_timeout(),
             image_liveness_timeout: context.get_image_liveness_timeout(),
-            untethered_linger_timeout: Duration::from_nanos(
-                u64::try_from(context.get_untethered_linger_timeout_ns()).unwrap_or(0),
-            ),
+            untethered_linger_timeout: context.get_untethered_linger_timeout().unwrap_or_default(),
         };
-        let driver = AeronDriver::new(&context).map_err(|e| failed(e.to_string()))?;
-        if let Err(e) = driver.start(false) {
-            drop(driver);
-            return Err(failed(e.to_string()));
+        notice();
+        if !dir_identity(dir).is_ok_and(|id| id == reservation.pending.identity) {
+            return Err(failed(
+                "the driver directory reservation disappeared during startup".into(),
+            ));
         }
-        // After the start: the driver makes its directory anew and drops
-        // what was put there before. A run killed before this line leaves a
-        // directory no sweep takes, which is the safe way to be wrong.
+        let driver = AeronDriver::new(&context).map_err(|e| failed(e.to_string()))?;
+        let identity = dir_identity(dir).map_err(|e| failed(e.to_string()))?;
+        let p = pulse(dir).map_err(|e| failed(e.to_string()))?;
+        if !reservation.pending.matches(p.pid, p.start_ms) {
+            return Err(failed("driver identity changed during startup".into()));
+        }
+        let owned = Arc::new(OwnedDriver {
+            dir: dir.to_path_buf(),
+            identity,
+            pulse: p,
+        });
+        // Aeron has recreated the directory. Mark the new directory before
+        // starting its thread and keep the reservation registered until then.
         if let Err(e) = std::fs::write(dir.join(OWNER_FILE), owner_stamp()) {
             drop(driver);
+            owned.remove(true);
             return Err(failed(format!("cannot write {OWNER_FILE}: {e}")));
         }
+        OWN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&owned));
+        // A failed start has closed the driver before it returns.
+        let driver = match driver.start() {
+            Ok(driver) => driver,
+            Err(e) => {
+                owned.remove(true);
+                forget(dir);
+                return Err(failed(e.to_string()));
+            }
+        };
+        reservation.started = true;
         Ok(Self {
             dir: dir.to_path_buf(),
             settings,
             driver: Some(driver),
             _context: context,
+            owned,
         })
     }
 
@@ -620,30 +764,45 @@ impl Embedded {
     }
 }
 
-/// The driver context: the directory, never deleted on start (it is new and
-/// empty) and deleted on shutdown; shared threading with a sleeping idle
+/// The driver context: a new directory and explicit storage limits,
+/// shared threading with a sleeping idle
 /// strategy; small sparse terms; short untethered timeouts as defaults too
 /// (they never act on a sole subscriber: the viewer's own leave is the guard).
-fn configure(dir: &Path) -> Result<AeronDriverContext, rusteron_media_driver::AeronCError> {
-    let context = AeronDriverContext::new()?;
-    let cdir = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| {
-        rusteron_media_driver::AeronCError::with_message(-1, "the path holds a NUL byte")
-    })?;
+fn configure(dir: &Path) -> Result<AeronDriverContext, AeronCError> {
+    let context = AeronDriverContext::with_idle_strategies(
+        DriverIdleStrategies::default().with(IdleStrategyRole::Shared, IDLE_STRATEGY),
+    )?;
+    let cdir = CString::new(dir.as_os_str().as_encoded_bytes())
+        .map_err(|_| AeronCError::with_message(-1, "the path holds a NUL byte"))?;
     context.set_dir(&cdir)?;
     context.set_dir_delete_on_start(false)?;
-    context.set_dir_delete_on_shutdown(true)?;
+    context.set_dir_delete_on_shutdown(false)?;
     context.set_dir_warn_if_exists(false)?;
     context.set_print_configuration(false)?;
+    // The channel lengths include Aeron's ring and broadcast trailers.
+    context.set_to_conductor_buffer_length((1 << 20) + 768)?;
+    context.set_to_clients_buffer_length((1 << 20) + 128)?;
+    context.set_counters_buffer_length(1 << 20)?;
+    context.set_error_buffer_length(4 << 20)?;
+    context.set_loss_report_buffer_length(1 << 20)?;
+    context.set_file_page_size(4096)?;
+    context.set_perform_storage_checks(true)?;
     context.set_threading_mode(AeronThreadingMode::Shared)?;
-    // The argument first: setting the strategy loads it with the argument
-    // set at that moment (`aeron_driver_context_set_shared_idle_strategy`).
-    context.set_shared_idle_strategy_init_args(&CString::new(IDLE_SLEEP).unwrap_or_default())?;
-    context.set_shared_idle_strategy(&CString::new(IDLE_STRATEGY).unwrap_or_default())?;
     context.set_term_buffer_length(TERM_LENGTH)?;
     context.set_ipc_term_buffer_length(TERM_LENGTH)?;
     context.set_term_buffer_sparse_file(true)?;
     // The same timeouts as the viewer's URI, as the driver's defaults too.
     context.set_timer_interval(TIMER_INTERVAL)?;
+    // Validate these before the native init recreates the directory and
+    // allocates the files. Aeron checks them after those operations.
+    let unblock = context.get_publication_unblock_timeout();
+    let liveness = context.get_client_liveness_timeout();
+    if unblock <= liveness || liveness <= context.get_timer_interval() {
+        return Err(AeronCError::with_message(
+            -1,
+            "publication unblock timeout must exceed client liveness timeout, which must exceed the driver timer interval",
+        ));
+    }
     context.set_untethered_window_limit_timeout(Duration::from_millis(500))?;
     context.set_untethered_resting_timeout(Duration::from_secs(1))?;
     // Aeron's own default, set so that no environment variable moves the
@@ -654,14 +813,14 @@ fn configure(dir: &Path) -> Result<AeronDriverContext, rusteron_media_driver::Ae
     // changes how the receiver talks to the publisher. Each is set over the
     // environment, so the viewer is never a member of a tagged flow-control
     // group and its stall timers are the ones the leave rules assume.
-    context.set_receiver_group_tag(false, -1)?;
+    context.set_receiver_group_tag(None)?;
     context.set_receiver_group_consideration(AeronInferableBoolean::AERON_FORCE_FALSE)?;
     context.set_reliable_stream(false)?;
     context.set_tether_subscriptions(false)?;
     context.set_rejoin_stream(true)?;
     context.set_rcv_status_message_timeout(Duration::from_millis(200))?;
     context.set_image_liveness_timeout(Duration::from_secs(10))?;
-    context.set_untethered_linger_timeout_ns(500_000_000)?;
+    context.set_untethered_linger_timeout(Some(Duration::from_millis(500)))?;
     // The congestion control supplier cannot be set without `unsafe`: a
     // variable that names one (cubic probes the round trip and changes the
     // window) is refused instead.
@@ -670,7 +829,7 @@ fn configure(dir: &Path) -> Result<AeronDriverContext, rusteron_media_driver::Ae
             .to_str()
             .is_some_and(|v| STOCK_CONGESTION_CONTROL.contains(&v))
     {
-        return Err(rusteron_media_driver::AeronCError::with_message(
+        return Err(AeronCError::with_message(
             -1,
             format!(
                 "{CONGESTION_CONTROL_VARIABLE} names a supplier other than Aeron's default or static window, which the viewer's receiver window assumes; unset it"
@@ -680,19 +839,86 @@ fn configure(dir: &Path) -> Result<AeronDriverContext, rusteron_media_driver::Ae
     Ok(context)
 }
 
+fn startup_space(context: &AeronDriverContext) -> u64 {
+    // Aeron aligns the 128-byte CnC header and five buffers to the configured
+    // file page size. A 128-byte counter value has 512 bytes of metadata.
+    let values = context.get_counters_buffer_length();
+    let cnc = (128
+        + context.get_to_conductor_buffer_length()
+        + context.get_to_clients_buffer_length()
+        + 5 * values
+        + context.get_error_buffer_length())
+    .next_multiple_of(context.get_file_page_size());
+    MIN_FREE
+        + (cnc
+            + context.get_loss_report_buffer_length()
+            + 3 * context.get_term_buffer_length()
+            + context.get_file_page_size()) as u64
+}
+
 impl Drop for Embedded {
     fn drop(&mut self) {
-        // Closing the driver joins its thread and deletes its directory.
+        // Closing the driver joins its thread and publishes its final pulse.
         drop(self.driver.take());
-        remove(&self.dir);
+        self.owned.remove(false);
         forget(&self.dir);
     }
 }
+
+// These fixtures share fresh_dir's PID-and-millisecond names. Keep the lock
+// until cleanup finishes because abandon() also sweeps process-wide reservations
+// and drivers, even at different paths.
+#[cfg(test)]
+static EMBEDDED_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, unix))]
 mod space_tests {
     use super::short_of_space;
     use std::path::Path;
+
+    #[test]
+    fn f10_unknown_free_space_refuses_a_join() {
+        let missing = Path::new("/dev/null/missing/new-driver");
+        assert!(short_of_space(missing, 1).is_some());
+    }
+
+    #[test]
+    fn a_linked_driver_is_checked_on_its_actual_filesystem()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = super::EMBEDDED_TESTS.lock()?;
+        let dir = super::fresh_dir(Some(&std::env::temp_dir()))?;
+        std::fs::create_dir(&dir)?;
+        let link = dir.join("alias");
+        std::os::unix::fs::symlink(&dir, &link)?;
+        let refused = short_of_space(&link, 1);
+        std::fs::remove_dir_all(dir)?;
+        assert_eq!(refused, None);
+        Ok(())
+    }
+
+    #[test]
+    fn f24_native_storage_config_is_bounded_independently_of_the_environment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "ERGO_F24_CONFIG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let ctx = super::configure(Path::new("unused-driver-dir"))?;
+            assert_eq!(ctx.get_counters_buffer_length(), 1 << 20);
+            assert!(ctx.get_perform_storage_checks());
+        } else {
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args(["f24_", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("AERON_COUNTERS_BUFFER_LENGTH", "2m")
+                .env("AERON_PERFORM_STORAGE_CHECKS", "false")
+                .output()?;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_file_system_without_the_room_is_refused() {
@@ -817,12 +1043,14 @@ pub struct Viewer {
     keep_free: u64,
     space_every: Duration,
     space_checked: Option<Instant>,
-    /// How many images' terms were known at the last check.
-    space_terms: usize,
+    /// Sum of the known terms at the last space check.
+    space_terms: u64,
+    /// Sum sampled at the lag-check cadence.
+    term_bytes: u64,
     /// The test seam of `Viewer::pretend_channel_status` (feature
     /// `test-seams`; not in a normal build).
     #[cfg(feature = "test-seams")]
-    channel_status_seam: Option<i64>,
+    channel_status_seam: Option<ChannelStatus>,
     rejoin_at: Option<Instant>,
     /// How long the next leave waits before it joins again, and since when
     /// the subscription it has now was made.
@@ -856,7 +1084,7 @@ pub struct Viewer {
 /// its own work fails (an image that cannot be mapped, say), after which the
 /// subscription would be silent. The driver's replies to a command (an
 /// invalid channel, an unknown subscription, an endpoint error, no storage
-/// space) never reach the handler in Aeron 1.54.3's C client: they are the
+/// space) never reach the handler in Aeron 1.54.4's C client: they are the
 /// `Err` of `add_subscription`. Anything else (a full buffer to the driver)
 /// is counted and not fatal.
 const FATAL_CLIENT_ERRORS: std::ops::RangeInclusive<i32> = 1000..=1002;
@@ -924,13 +1152,13 @@ impl ClientErrors {
     }
 }
 
-/// Whether a subscription's channel `status` says its endpoint failed. -1
-/// is `ERRORED` for a UDP subscription that has a status counter, and also
-/// `NO_ID_ALLOCATED` (`aeron_subscription_channel_status` with no counter,
-/// which is what the C driver gives every IPC and spy subscription): that one
-/// is not an error.
-const fn errored_channel(status: i64, has_counter: bool, udp: bool) -> bool {
-    status == CHANNEL_ENDPOINT_ERRORED && has_counter && udp
+/// Whether a subscription's channel `status` says its endpoint failed.
+/// `NoStatus` (-1) is `ERRORED` for a UDP subscription that has a status
+/// counter, and also `NO_ID_ALLOCATED` (`aeron_subscription_channel_status`
+/// with no counter, which is what the C driver gives every IPC and spy
+/// subscription): that one is not an error.
+const fn errored_channel(status: ChannelStatus, has_counter: bool, udp: bool) -> bool {
+    matches!(status, ChannelStatus::NoStatus) && has_counter && udp
 }
 
 /// The directories of the embedded drivers a viewer is open on, in this
@@ -949,14 +1177,14 @@ type DirId = (u64, u64);
 type DirId = PathBuf;
 
 #[cfg(unix)]
-fn dir_id(dir: &Path) -> std::io::Result<DirId> {
+pub(crate) fn dir_id(dir: &Path) -> std::io::Result<DirId> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(dir)?;
     Ok((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn dir_id(dir: &Path) -> std::io::Result<DirId> {
+pub(crate) fn dir_id(dir: &Path) -> std::io::Result<DirId> {
     std::fs::canonicalize(dir)
 }
 
@@ -1045,6 +1273,25 @@ impl Viewer {
         let claim = Claim::take(dir)?;
         let label = clean(&format!("stream {stream} {channel} (embedded receiver)"));
         let channel = CString::new(channel).map_err(aeron_error)?;
+        let mut viewer = Self::attach(dir, channel, stream, label, claim)?;
+        viewer.gap_fills_seen = viewer.system_counter(GAP_FILLS_LABEL);
+        viewer.lost_seen = viewer.lost_bytes().unwrap_or(0);
+        viewer.subscription = Some(viewer.subscribe()?);
+        Ok(viewer)
+    }
+
+    /// A viewer with a started client on the driver in `dir`, not yet joined.
+    fn attach(
+        dir: &Path,
+        channel: CString,
+        stream_id: i32,
+        label: String,
+        claim: Claim,
+    ) -> Result<Self, TapError> {
+        // [`Self::open`] asked before it claimed the directory; the function
+        // that makes the client asks too.
+        crate::safe::allow("joining a channel (a client and a subscription)")
+            .map_err(TapError::Viewer)?;
         let context = AeronContext::new().map_err(aeron_error)?;
         // Aeron's default handler calls `exit()` from the conductor's thread
         // (after a suspend longer than the driver timeout, say), which skips
@@ -1060,14 +1307,14 @@ impl Viewer {
         let cdir = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(aeron_error)?;
         context.set_dir(&cdir).map_err(aeron_error)?;
         context
-            .set_client_name(c"ergo-aeron viewer")
+            .set_client_name(c"ergo-aeron-tools viewer")
             .map_err(aeron_error)?;
         let aeron = Aeron::new(&context).map_err(aeron_error)?;
         aeron.start().map_err(aeron_error)?;
-        let mut viewer = Self {
+        Ok(Self {
             dir: dir.to_path_buf(),
             channel,
-            stream_id: stream,
+            stream_id,
             label,
             subscription: None,
             aeron,
@@ -1080,6 +1327,7 @@ impl Viewer {
             space_every: SPACE_CHECK,
             space_checked: None,
             space_terms: 0,
+            term_bytes: 0,
             #[cfg(feature = "test-seams")]
             channel_status_seam: None,
             rejoin_at: None,
@@ -1092,11 +1340,7 @@ impl Viewer {
             refusals: VecDeque::new(),
             terms: HashMap::new(),
             _claim: claim,
-        };
-        viewer.gap_fills_seen = viewer.system_counter(GAP_FILLS_LABEL);
-        viewer.lost_seen = viewer.lost_bytes().unwrap_or(0);
-        viewer.subscription = Some(viewer.subscribe()?);
-        Ok(viewer)
+        })
     }
 
     /// Test seam: leave the stream now, and refuse the next joins with
@@ -1141,7 +1385,7 @@ impl Viewer {
     /// sets the errored status, so a test cannot make a real driver do it).
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
-    pub const fn pretend_channel_status(&mut self, status: Option<i64>) {
+    pub const fn pretend_channel_status(&mut self, status: Option<ChannelStatus>) {
         self.channel_status_seam = status;
     }
 
@@ -1175,15 +1419,12 @@ impl Viewer {
         if let Some(why) = self.refusals.pop_front() {
             return Err(TapError::Viewer(why));
         }
+        if let Some(why) = short_of_space(&self.dir, self.keep_free) {
+            return Err(TapError::Viewer(why));
+        }
         let subscription = self
             .aeron
-            .add_subscription(
-                &self.channel,
-                self.stream_id,
-                Handlers::NONE,
-                Handlers::NONE,
-                Duration::from_secs(5),
-            )
+            .add_subscription(&self.channel, self.stream_id, Duration::from_secs(5))
             .map_err(aeron_error)?;
         // The count belongs to the driver and outlives a subscription (an
         // earlier viewer's, the image this one left, still dropping): only
@@ -1269,7 +1510,7 @@ impl Viewer {
     ///
     /// The second value is the driver's count of frames its receivers
     /// dropped for lying beyond what they will take.
-    fn behind(&mut self) -> (Option<Lag>, i64) {
+    fn behind(&mut self) -> Result<(Option<Lag>, i64), TapError> {
         let mut ready: HashMap<i32, (i64, i64)> = HashMap::new();
         let mut subscribers: Vec<(i32, i64)> = Vec::new();
         let mut overruns = 0;
@@ -1290,7 +1531,7 @@ impl Viewer {
                         let newer = ready
                             .get(&k.session_id)
                             .is_none_or(|&(image, _)| k.registration_id > image);
-                        if newer {
+                        if newer && ready.len() <= MAX_IMAGES {
                             ready.insert(k.session_id, (k.registration_id, value));
                         }
                     }
@@ -1299,6 +1540,19 @@ impl Viewer {
                 }
             },
         );
+        if ready.len() > MAX_IMAGES {
+            return Err(TapError::Viewer(format!(
+                "more than {MAX_IMAGES} active images"
+            )));
+        }
+        self.terms
+            .retain(|id, _| ready.values().any(|(image, _)| image == id));
+        for &(image, _) in ready.values() {
+            let _ = self.term_length(image);
+        }
+        self.term_bytes = self.terms.values().fold(0_u64, |total, t| {
+            total.saturating_add(u64::try_from(*t).unwrap_or(0))
+        });
         let mut worst: Option<Lag> = None;
         let mut at_edge = false;
         for (session, position) in subscribers {
@@ -1307,7 +1561,7 @@ impl Viewer {
             };
             // A log that cannot be read is judged on the smallest term
             // Aeron allows, so the guard never switches off.
-            let term = self.term_length(image).unwrap_or(MIN_TERM);
+            let term = self.terms.get(&image).copied().unwrap_or(MIN_TERM);
             let bytes = head.saturating_sub(position);
             let window = receiver_window(term);
             let bound = window / BEHIND_WINDOW_SHARE;
@@ -1332,13 +1586,13 @@ impl Viewer {
                 });
             }
         }
-        (worst.map(|w| Lag { at_edge, ..w }), overruns)
+        Ok((worst.map(|w| Lag { at_edge, ..w }), overruns))
     }
 
     /// Why the subscription's receive channel is dead, if it is: Aeron's
     /// channel status -1 (`AERON_COUNTER_CHANNEL_ENDPOINT_STATUS_ERRORED`)
     /// means its endpoint failed and no frame will ever arrive. (The C driver
-    /// of Aeron 1.54.3 never sets it, the Java driver does; the check is one
+    /// of Aeron 1.54.4 never sets it, the Java driver does; the check is one
     /// counter read per lag check.)
     fn channel_failure(&self) -> Option<String> {
         let subscription = self.subscription.as_ref()?;
@@ -1368,15 +1622,15 @@ impl Viewer {
 
     /// One lag check: the reason to leave, from the lag, or else from the
     /// receiver having dropped frames.
-    fn lagging(&mut self) -> Option<String> {
-        let (lag, overruns) = self.behind();
+    fn lagging(&mut self) -> Result<Option<String>, TapError> {
+        let (lag, overruns) = self.behind()?;
         let reason = self
             .lag_reason(lag)
             .or_else(|| self.overrun_reason(overruns));
         if reason.is_some() {
             self.overruns_seen = overruns;
         }
-        reason
+        Ok(reason)
     }
 
     /// The reason to leave when the receiver dropped frames since the last
@@ -1461,8 +1715,8 @@ impl Viewer {
     fn space_failure(&mut self) -> Option<String> {
         // An image seen for the first time is checked at once: its term is the
         // publisher's to choose, and it can take three of them.
-        let new_image = self.terms.len() != self.space_terms;
-        if !new_image
+        let term = self.term_bytes;
+        if term == self.space_terms
             && self
                 .space_checked
                 .is_some_and(|c| c.elapsed() < self.space_every)
@@ -1470,20 +1724,14 @@ impl Viewer {
             return None;
         }
         self.space_checked = Some(Instant::now());
-        self.space_terms = self.terms.len();
-        // The newest image's term (registration ids only grow).
-        let term = self
-            .terms
-            .iter()
-            .max_by_key(|(id, _)| **id)
-            .map_or(0, |(_, t)| u64::try_from(*t).unwrap_or(0));
+        self.space_terms = term;
         let need = self
             .keep_free
             .saturating_add(IMAGE_TERMS.saturating_mul(term));
         short_of_space(&self.dir, need).map(|why| {
             let terms = if term > 0 {
                 format!(
-                    ", the margin of {} MiB and {IMAGE_TERMS} terms of {} MiB",
+                    ", the margin of {} MiB and {IMAGE_TERMS} terms of {} MiB across active images",
                     self.keep_free >> 20,
                     term >> 20
                 )
@@ -1542,32 +1790,58 @@ impl Viewer {
                 return Err(TapError::Viewer(why));
             }
             self.backoff.settle(Instant::now());
-            if let Some(why) = self.lagging() {
+            if let Some(why) = self.lagging()? {
                 self.leave(why, &mut batch)?;
                 return Ok(batch);
+            }
+            if let Some(why) = self.space_failure() {
+                return Err(TapError::Viewer(why));
             }
         }
         let Some(subscription) = &self.subscription else {
             return Ok(batch);
         };
+        Self::receive_fragments(subscription, &mut self.assemblers, max_bytes, &mut batch)?;
+        Ok(batch)
+    }
+
+    fn receive_fragments(
+        subscription: &AeronSubscription,
+        assemblers: &mut Assemblers,
+        max_bytes: usize,
+        batch: &mut Batch,
+    ) -> Result<(), TapError> {
+        let max_bytes = max_bytes.min(crate::budget::POLL);
         let mut read = 0_usize;
-        let assemblers = &mut self.assemblers;
+        let mut fragments = 0;
         let mut broken = 0_u64;
         let mut out: Vec<Captured> = Vec::new();
         let mut empty = 0_u8;
-        while read < max_bytes {
+        while read < max_bytes && fragments < FRAGMENTS {
             let before = read;
+            let remaining = (max_bytes - read).div_ceil(usize::from(ALIGN) + CAPTURE_ENTRY_BYTES);
+            let limit = (FRAGMENTS - fragments).min(remaining);
+            let mut full = false;
             subscription
-                .poll_fn(
+                .controlled_poll_fragments(
                     |bytes: &[u8], header| {
+                        let span =
+                            (bytes.len() + FRAME_HEADER_BYTES).next_multiple_of(usize::from(ALIGN));
+                        let cost = span + CAPTURE_ENTRY_BYTES;
+                        if read > 0 && cost > max_bytes.saturating_sub(read) {
+                            full = true;
+                            return AERON_ACTION_ABORT;
+                        }
+                        read += cost;
+                        fragments += 1;
                         let Ok(values) = header.get_values() else {
-                            return;
+                            return AERON_ACTION_CONTINUE;
                         };
                         let frame = values.frame();
                         let length = i64::from(frame.frame_length());
                         let next = header.position();
-                        let at = next - ((length + ALIGN - 1) & !(ALIGN - 1));
-                        read = read.saturating_add(bytes.len());
+                        let mask = i64::from(ALIGN) - 1;
+                        let at = next - ((length + mask) & !mask);
                         let session = frame.session_id();
                         if let Some((position, whole)) = assemblers.push(
                             session,
@@ -1576,6 +1850,8 @@ impl Viewer {
                             bytes.to_vec(),
                             &mut broken,
                         ) {
+                            read =
+                                read.saturating_add(whole.capacity().saturating_sub(bytes.len()));
                             out.push(Captured {
                                 position,
                                 session_id: session,
@@ -1583,10 +1859,14 @@ impl Viewer {
                                 bytes: whole,
                             });
                         }
+                        AERON_ACTION_CONTINUE
                     },
-                    FRAGMENTS,
+                    limit,
                 )
                 .map_err(aeron_error)?;
+            if full {
+                break;
+            }
             // A poll that only crosses the padding frame a publisher writes at
             // the end of a term delivers nothing, with the next term's frames
             // waiting: one empty poll is not the end, two in a row are.
@@ -1601,8 +1881,8 @@ impl Viewer {
         }
         batch.messages = out;
         batch.broken = batch.broken.saturating_add(broken);
-        batch.oversize += self.assemblers.take_oversize();
-        Ok(batch)
+        batch.oversize += assemblers.take_oversize();
+        Ok(())
     }
 }
 
@@ -1611,9 +1891,124 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Backoff, ClientErrors, REJOIN_AFTER, REJOIN_AFTER_MOST, SETTLED, errored_channel,
-        same_namespace,
+        Backoff, ChannelStatus, ClientErrors, REJOIN_AFTER, REJOIN_AFTER_MOST, SETTLED,
+        errored_channel, same_namespace,
     };
+
+    #[test]
+    fn failed_native_start_removes_its_unready_cnc() -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = super::EMBEDDED_TESTS.lock()?;
+        let dir = super::fresh_dir(Some(&std::env::temp_dir()))?;
+        std::fs::create_dir(&dir)?;
+        let start = super::Reservation::register(&dir)?;
+        let mut header = [0; 48];
+        header[32..40].copy_from_slice(&super::now_ms().to_le_bytes());
+        header[40..48].copy_from_slice(&i64::from(std::process::id()).to_le_bytes());
+        std::fs::write(dir.join("cnc.dat"), header)?;
+        drop(start);
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    /// Aeron stamps a driver's start with its own clock, which on Linux reads
+    /// up to two kernel ticks behind the wall clock.
+    #[test]
+    fn a_driver_that_starts_at_once_is_ours_and_an_older_or_foreign_one_is_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = super::EMBEDDED_TESTS.lock()?;
+        let dir = super::fresh_dir(Some(&std::env::temp_dir()))?;
+        let pid = i64::from(std::process::id());
+        for _ in 0..1_000 {
+            std::fs::create_dir(&dir)?;
+            let start = super::Reservation::register(&dir)?;
+            let stamped = super::Aeron::epoch_clock();
+            let since = start.pending.since_ms;
+            assert!(
+                start.pending.matches(pid, stamped),
+                "stamped {} ms before the reservation",
+                since - stamped
+            );
+            assert!(!start.pending.matches(pid, since - 1));
+            assert!(!start.pending.matches(pid + 1, stamped));
+        }
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn forced_shutdown_sees_the_reservation_before_native_init()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = super::EMBEDDED_TESTS.lock()?;
+        let dir = super::fresh_dir(Some(&std::env::temp_dir()))?;
+        let result = super::Embedded::start_notifying(&dir, super::abandon);
+        assert!(result.is_err_and(|e| e.to_string().contains("reservation disappeared")));
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn f03_ipc_backlog_respects_the_viewer_frame_budget() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use super::*;
+
+        let _serial = EMBEDDED_TESTS.lock()?;
+        let dir = fresh_dir(Some(&std::env::temp_dir()))?;
+        let driver = Embedded::start(&dir)?;
+        crate::safe::allow("the isolated IPC viewer fixture")?;
+        let claim = Claim::take(&dir)?;
+        let channel = c"aeron:ipc".to_owned();
+        let mut viewer = Viewer::attach(&dir, channel, 123, String::new(), claim)?;
+        viewer.subscription = Some(viewer.subscribe()?);
+        let publication =
+            viewer
+                .aeron
+                .add_publication(&viewer.channel, 123, Duration::from_secs(5))?;
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut sent = 0;
+        while Instant::now() < until && sent < 16 {
+            if publication.offer(&[7]).is_ok() {
+                sent += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(sent, 16);
+        let batch = viewer.receive(128)?;
+        drop(publication);
+        drop(viewer);
+        drop(driver);
+        assert!(
+            (1..=2).contains(&batch.messages.len()),
+            "{} messages",
+            batch.messages.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f07_live_heartbeat_survives_a_failed_counter_read() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = std::env::temp_dir().join(format!("ergo-pulse-test-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let now = super::now_ms();
+        let mut bytes = vec![0; 128 + 8192 + 768 + 513];
+        bytes[..4].copy_from_slice(&512_i32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&(8192_i32 + 768).to_le_bytes());
+        bytes[12..16].copy_from_slice(&513_i32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&10_000_000_000_i64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&now.to_le_bytes());
+        bytes[40..48].copy_from_slice(&i64::from(std::process::id()).to_le_bytes());
+        bytes[8960..8968].copy_from_slice(&now.to_le_bytes());
+        std::fs::write(dir.join("cnc.dat"), bytes)?;
+        let pulse = crate::snapshot::pulse(&dir);
+        let full = crate::snapshot::read(&dir, now);
+        let live = super::live_driver(&dir);
+        std::fs::remove_dir_all(dir)?;
+        assert_eq!(pulse?.heartbeat_ms, now);
+        assert!(full.is_err());
+        assert!(live, "cleanup classified a fresh driver as inactive");
+        Ok(())
+    }
 
     /// On Linux a process that cannot read its namespace (no `/proc`) stamps
     /// `none`, the same for every process, so `none` proves nothing there; a
@@ -1703,19 +2098,27 @@ mod tests {
     /// counter, is an error.
     #[test]
     fn minus_one_without_a_counter_or_off_udp_is_not_an_errored_channel() {
-        assert!(errored_channel(-1, true, true));
+        let none = ChannelStatus::NoStatus;
+        assert!(errored_channel(none, true, true));
         assert!(
-            !errored_channel(-1, false, true),
+            !errored_channel(none, false, true),
             "no counter: NO_ID_ALLOCATED"
         );
-        assert!(!errored_channel(-1, true, false), "not a UDP subscription");
-        assert!(!errored_channel(-1, false, false));
-        for ok in [0, 1, 2] {
-            assert!(!errored_channel(ok, true, true), "status {ok}");
+        assert!(
+            !errored_channel(none, true, false),
+            "not a UDP subscription"
+        );
+        assert!(!errored_channel(none, false, false));
+        for ok in [
+            ChannelStatus::Initialising,
+            ChannelStatus::Active,
+            ChannelStatus::Closing,
+        ] {
+            assert!(!errored_channel(ok, true, true), "status {ok:?}");
         }
     }
 
-    /// What Aeron 1.54.3's C client sends to the error handler is the
+    /// What Aeron 1.54.4's C client sends to the error handler is the
     /// conductor's own failures: 11 (generic: its work failed, an image that
     /// cannot be mapped for one) and 1000 to 1002 (finished). The driver's
     /// replies to a command (invalid channel 1, unknown subscription 2,

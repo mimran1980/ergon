@@ -1,5 +1,6 @@
 //! Top-level `<messageSchema>` walk, `xi:include` loading, and header validation.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -50,23 +51,32 @@ pub(crate) fn check_nesting_depth(root: Node<'_, '_>) -> Result<(), Fault> {
 
 /// DFS include graph: the stack is the in-flight visit path; `finished` files
 /// are skipped (diamond/shared includes), not treated as cycles.
-pub(crate) struct IncludeWalk {
+pub(crate) struct IncludeWalk<'a> {
     stack: Vec<PathBuf>,
     finished: HashSet<PathBuf>,
+    files: Option<&'a HashMap<PathBuf, (PathBuf, String)>>,
 }
 
-impl IncludeWalk {
+impl<'a> IncludeWalk<'a> {
     pub(crate) fn new() -> Self {
         Self {
             stack: Vec::new(),
             finished: HashSet::new(),
+            files: None,
         }
     }
 
     pub(crate) fn with_root(root: PathBuf) -> Self {
         Self {
             stack: vec![root],
-            finished: HashSet::new(),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn preloaded(root: &Path, files: &'a HashMap<PathBuf, (PathBuf, String)>) -> Self {
+        Self {
+            files: Some(files),
+            ..Self::with_root(root.to_path_buf())
         }
     }
 
@@ -84,15 +94,15 @@ impl IncludeWalk {
     }
 }
 
-enum IncludeHit {
-    Loaded(PathBuf, String),
+enum IncludeHit<'a> {
+    Loaded(PathBuf, Cow<'a, str>),
     Skip,
 }
 
 pub(crate) fn parse_schema(
     root: Node<'_, '_>,
     base_dir: Option<&Path>,
-    walk: &mut IncludeWalk,
+    walk: &mut IncludeWalk<'_>,
     initial_registry: TypeRegistry,
     warn_state: &WarnState,
     dependencies: &mut Vec<PathBuf>,
@@ -316,7 +326,7 @@ fn ingest_include(
     href: &str,
     span: Option<std::ops::Range<usize>>,
     base_dir: Option<&Path>,
-    walk: &mut IncludeWalk,
+    walk: &mut IncludeWalk<'_>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
     warn_state: &WarnState,
@@ -359,7 +369,7 @@ fn ingest_included_document(
     span: Option<std::ops::Range<usize>>,
     inc_base: Option<&Path>,
     included_content: &str,
-    walk: &mut IncludeWalk,
+    walk: &mut IncludeWalk<'_>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
     warn_state: &WarnState,
@@ -436,11 +446,11 @@ fn ingest_included_document(
 /// Returns the resolved path and file contents, or `Err(Fault)` if a cycle
 /// is detected or the file cannot be found. A file already fully ingested
 /// in this walk is [`IncludeHit::Skip`] (shared/diamond include).
-fn read_include_file(
+fn read_include_file<'a>(
     href: &str,
     base_dir: Option<&Path>,
-    walk: &IncludeWalk,
-) -> Result<IncludeHit, Fault> {
+    walk: &IncludeWalk<'a>,
+) -> Result<IncludeHit<'a>, Fault> {
     const fn is_not_found(f: &Fault) -> bool {
         matches!(
             &f.kind,
@@ -460,6 +470,17 @@ fn read_include_file(
         )
     }
 
+    if let Some(files) = walk.files {
+        let path = base_dir.map_or_else(|| PathBuf::from(href), |dir| dir.join(href));
+        let (resolved, text) = files
+            .get(&path)
+            .ok_or_else(|| Fault::include(href, vec![path.clone()], IncludeCause::NotFound))?;
+        return match walk.classify(resolved) {
+            Ok(true) => Ok(IncludeHit::Loaded(resolved.clone(), Cow::Borrowed(text))),
+            Ok(false) => Ok(IncludeHit::Skip),
+            Err(cause) => Err(Fault::include(href, vec![path], cause)),
+        };
+    }
     let mut attempted = Vec::new();
     let mut try_one = |raw: PathBuf| -> Result<IncludeHit, Fault> {
         attempted.push(raw.clone());
@@ -468,7 +489,7 @@ fn read_include_file(
                 Err(cause) => Err(Fault::include(href, attempted.clone(), cause)),
                 Ok(false) => Ok(IncludeHit::Skip),
                 Ok(true) => match std::fs::read_to_string(&canon) {
-                    Ok(content) => Ok(IncludeHit::Loaded(canon, content)),
+                    Ok(content) => Ok(IncludeHit::Loaded(canon, Cow::Owned(content))),
                     Err(source) => Err(Fault::include(
                         href,
                         attempted.clone(),
@@ -480,7 +501,7 @@ fn read_include_file(
                 },
             },
             Err(_) => match std::fs::read_to_string(&raw) {
-                Ok(content) => Ok(IncludeHit::Loaded(raw, content)),
+                Ok(content) => Ok(IncludeHit::Loaded(raw, Cow::Owned(content))),
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => Err(
                     Fault::include(href, attempted.clone(), IncludeCause::NotFound),
                 ),

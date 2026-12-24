@@ -320,12 +320,12 @@ fn marks_never_reach_the_wire() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A hook method that collides with a generated accessor fails loudly in
-/// the consumer's crate (E0592), never silently shadows it.
+/// A hook method that collides with a generated accessor fails loudly, never
+/// silently shadows it: generation refuses it (E0592 in the consumer's crate
+/// before associated fns joined the duplicate check).
 #[test]
-fn hook_method_colliding_with_an_accessor_fails_to_compile()
--> Result<(), Box<dyn std::error::Error>> {
-    let src = generate(
+fn hook_method_colliding_with_an_accessor_fails_to_compile() {
+    let err = generate(
         WIRE_MARKED,
         GenerationConfig::new("ext_clash").with_hook(|ctx: &ergo_sbe::ItemContext| match ctx {
             ergo_sbe::ItemContext::MessageDecoder { name, .. } => {
@@ -336,9 +336,13 @@ fn hook_method_colliding_with_an_accessor_fails_to_compile()
             }
             _ => vec![],
         }),
-    )?;
-    common::compile_fails_with_diagnostics("ext_clash", &src, "", &["E0592"]);
-    Ok(())
+    )
+    .map(drop)
+    .expect_err("a hook method repeating an accessor must fail generation");
+    assert!(
+        matches!(&err, GenerateError::NameClash { name, .. } if name == "QuoteDecoder::price"),
+        "{err:?}"
+    );
 }
 
 /// `WIRE_MARKED` with its marks removed but the `x` namespace still declared.

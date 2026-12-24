@@ -4,26 +4,31 @@
 //!
 //! ```text
 //! ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--tcp] [--busy-poll]
-//!            [--component io|md|rt] [--root DIR] [--all] [--require]
+//!            [--component io|md|rt] [--shared-stops] [--root DIR] [--all]
+//!            [--require]
 //! ```
 //!
 //! - `--hot`: the busy-spinning CPUs (default: the node's isolated ones).
+//!   T13 also checks all isolated CPUs. T34 checks only isolated CPUs.
 //! - `--nic`: a data NIC, a kernel interface (`ens6`) or a DPDK port's PCI
 //!   address (`0000:00:06.0`); adds T2, T6 and T20, and for an interface T31
 //!   (which runs `ethtool -S`) and T32; the first one is K8's. Repeatable.
 //! - `--family`: the instance family (`c7i`, `c7a`, `c8g`, `c9g`); adds T26.
-//! - `--tcp`: the app sends latency-sensitive TCP (T21 warns, not informs;
-//!   under `--root` T21 is not read: the tree's `/proc/sys/net` need not be the
-//!   application's network namespace).
+//! - `--tcp`: the app sends latency-sensitive TCP. T21 and T33 warn when
+//!   their settings are enabled. Without this flag, they report info.
+//!   Under `--root`, both are unknown because the tree's `/proc/sys/net`
+//!   may refer to a different network namespace.
 //! - `--busy-poll`: sockets busy-poll (K5 asks for `CAP_NET_ADMIN`).
 //! - `--component`: who runs on the hot CPUs, for T3's severity (default md).
+//! - `--shared-stops`: adds T37, which spins on the first two hot CPUs for a
+//!   second. Only while nothing else runs there.
 //! - `--root`: check a tree mounted from a node (`/host`), not `/`.
 //! - `--all`: print the checks that passed too.
 //! - `--require`: exit 1 when a start under `ERGON_HOST_CHECKS=require`
 //!   would refuse, or when there are no hot CPUs to check.
 //!
 //! Under `--root`, T9 is not run (`/proc/self` there is this process, not an
-//! app's), nor are T21, T29 and T31: a mounted tree's `/proc/sys/net` and
+//! app's), nor are T21, T29, T31 and T33: a mounted tree's `/proc/sys/net` and
 //! `/proc/net` answer for this process's network namespace, a captured one's
 //! for the one it was captured in, and `ethtool` never reads a tree.
 //!
@@ -42,10 +47,13 @@ use ergon_tune::{
     t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm, t18_steal, t20_irq_idle,
     t21_tcp_autocorking, t25_frequency, t26_family_layout, t28_socket_buffers,
     t29_udp_rcvbuf_errors, t30_irqbalance, t31_ena_allowance, t32_mtu,
+    t33_tcp_slow_start_after_idle, t34_fair_server, t35_stat_interval, t36_host_stalls,
+    t37_shared_stops,
 };
 
 const USAGE: &str = "usage: ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--family NAME] [--tcp] \
-                     [--busy-poll] [--component io|md|rt] [--root DIR] [--all] [--require]";
+                     [--busy-poll] [--component io|md|rt] [--shared-stops] [--root DIR] [--all] \
+                     [--require]";
 
 #[allow(clippy::struct_excessive_bools)] // independent switches from the command line
 struct Args {
@@ -54,6 +62,7 @@ struct Args {
     family: Option<String>,
     tcp: bool,
     busy_poll: bool,
+    shared_stops: bool,
     component: Component,
     root: Option<String>,
     all: bool,
@@ -67,6 +76,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         family: None,
         tcp: false,
         busy_poll: false,
+        shared_stops: false,
         component: Component::Md,
         root: None,
         all: false,
@@ -101,6 +111,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--root" => a.root = Some(value("--root")?),
             "--tcp" => a.tcp = true,
             "--busy-poll" => a.busy_poll = true,
+            "--shared-stops" => a.shared_stops = true,
             "--all" => a.all = true,
             "--require" => a.require = true,
             other => return Err(format!("unknown argument {other}")),
@@ -109,12 +120,12 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
-/// T21 under `--root`: `<root>/proc/sys/net/ipv4` need not be the
+/// TCP sysctls under `--root`: `<root>/proc/sys/net/ipv4` need not be the
 /// application's. A mounted procfs answers for the reader's network
 /// namespace; a captured tree for the one it was captured in.
-fn t21_not_checked() -> Finding {
+fn tcp_sysctl_not_checked(id: &'static str, message: &str) -> Finding {
     Finding {
-        id: "T21",
+        id,
         severity: Severity::Info,
         status: Status::Unknown(
             "/proc/sys/net there need not be the application's network namespace (a mounted \
@@ -122,7 +133,7 @@ fn t21_not_checked() -> Finding {
              in): run it without --root in the namespace the application sends from"
                 .to_owned(),
         ),
-        message: "TCP autocorking not checked under --root".to_owned(),
+        message: message.to_owned(),
         evidence: "network_namespaces(7) (files under /proc/sys/net are per network namespace)",
     }
 }
@@ -213,10 +224,21 @@ fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
     f.push(t16_instrumentation(host));
     f.push(t17_ksm(host));
     f.push(t18_steal(host, spin));
+    f.extend(t34_fair_server(host));
+    f.push(t35_stat_interval(host));
+    f.extend(t36_host_stalls(host, spin));
+    if a.shared_stops {
+        f.push(t37_shared_stops(host, spin));
+    }
     f.push(if host.is_live() {
         t21_tcp_autocorking(host, a.tcp)
     } else {
-        t21_not_checked()
+        tcp_sysctl_not_checked("T21", "TCP autocorking not checked under --root")
+    });
+    f.push(if host.is_live() {
+        t33_tcp_slow_start_after_idle(host, a.tcp)
+    } else {
+        tcp_sysctl_not_checked("T33", "TCP slow start after idle not checked under --root")
     });
     f.push(t25_frequency(host));
     f.extend(t28_socket_buffers(host, env_var));
@@ -323,4 +345,25 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t33_live_cli_uses_tcp_flag() -> Result<(), Box<dyn std::error::Error>> {
+        let host = Host::system();
+        let spin = HotSet::new();
+        for (flag, expected) in [(None, Severity::Info), (Some("--tcp"), Severity::Warn)] {
+            let args = parse(flag.into_iter().map(str::to_owned))?;
+            let all = findings(&host, &args, &spin);
+            let t33 = all
+                .iter()
+                .find(|finding| finding.id == "T33")
+                .ok_or("missing T33")?;
+            assert_eq!(t33.severity, expected, "flag {flag:?}: {t33}");
+        }
+        Ok(())
+    }
 }

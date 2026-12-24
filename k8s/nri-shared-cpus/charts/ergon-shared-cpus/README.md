@@ -33,7 +33,7 @@ merged with its drop-in directory when `kubeletConfigDir` is set.
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.6 \
+  --version 0.1.7 \
   --namespace ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set 'config.namespaces={trading}' \
@@ -49,7 +49,7 @@ kubelet with `--config-dir` on that directory:
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.6 \
+  --version 0.1.7 \
   --namespace ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set 'config.namespaces={trading}' \
@@ -87,13 +87,16 @@ SKIP per check, exit 1 on a failure):
 ```sh
 kubectl -n ergon-system exec pod/<plugin pod> -- /ergon-cpus explain \
   --config /etc/ergon-shared-cpus/config.yaml \
-  --kubelet-config /host/kubelet-config --host-sys /host/sys --host-proc /host/proc
+  --kubelet-config /host/kubelet-config \
+  --kubelet-config-host-path /var/lib/kubelet/config.yaml \
+  --host-sys /host/sys --host-proc /host/proc
 ```
 
 Give `explain` the same flags the plugin has, or it reads other files than
 the plugin does and can disagree with it. `helm install` prints this command
 in its notes, rendered from `hostContract.*`: it adds
-`--kubelet-config-dir /host/kubelet-config-dir` when `kubeletConfigDir` is on
+`--kubelet-config-dir /host/kubelet-config-dir` and
+`--kubelet-config-dir-host-path` when `kubeletConfigDir` is on
 (EKS AL2023: without it `explain` reads only `config.json`), and likewise
 `--kubelet-configz` and `--kubelet-overrides`. The same flags are the plugin
 pod's own arguments: `kubectl get ds ergon-shared-cpus -o yaml`.

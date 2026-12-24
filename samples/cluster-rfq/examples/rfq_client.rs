@@ -12,11 +12,11 @@
 use cluster_rfq::rfq_codec::{
     AcceptRfqCommandEncoder, CreateRfqCommandEncoder, QuoteRfqCommandEncoder, Side,
 };
+use ergo_aeron::cformat;
 use ergo_aeron_cluster::cluster_codec_types::{
     SessionConnectRequestEncoder, SessionConnectRequestFixedFields, SessionMessageHeaderEncoder,
 };
 use ergo_aeron_cluster_test_harness::TestCluster;
-use rusteron_client::cformat;
 use std::time::Duration;
 
 fn pad36(s: &str) -> [u8; 36] {
@@ -33,20 +33,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cluster = TestCluster::single_node()?;
     let dir = cformat!("{}", cluster.aeron_dir().display());
-    let ctx = rusteron_client::AeronContext::new()?;
+    let ctx = ergo_aeron::AeronContext::new()?;
     ctx.set_dir(&dir)?;
-    let a = rusteron_client::Aeron::new(&ctx)?;
+    // A client that loses its driver ends the program.
+    ctx.exit_on_error()?;
+    let a = ergo_aeron::Aeron::new(&ctx)?;
     a.start()?;
 
     let ing = cformat!("{}", cluster.ingress_channel);
     let egr = cformat!("{}", cluster.egress_channel);
-    let egress = a.add_subscription(
-        &egr,
-        102,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let egress = a.add_subscription(&egr, 102, Duration::from_secs(5))?;
     let ingress = a.add_publication(&ing, 101, Duration::from_secs(5))?;
 
     // Connect
@@ -71,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .client_info(b"")
             .unwrap();
         for _ in 0..20 {
-            if ingress.offer_raw(buf, rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(buf).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -83,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (mut i, mut t) = (-1i64, -1i64);
         for _ in 0..30 {
             egress
-                .poll_fn(
+                .poll_fragments(
                     |data, _h| {
                         if data.len() >= 40 && u16::from_le_bytes([data[2], data[3]]) == 2 {
                             i = i64::from_le_bytes(data[8..16].try_into().unwrap());
@@ -135,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .requester_user_id(500);
         }
         for _ in 0..10 {
-            if ingress.offer_raw(&msg, rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(&msg).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -174,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .price(100_000);
         }
         for _ in 0..10 {
-            if ingress.offer_raw(&msg, rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(&msg).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -207,7 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = enc.correlation(accept_corr).rfq_id(1).accept_user_id(500);
         }
         for _ in 0..10 {
-            if ingress.offer_raw(&msg, rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(&msg).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -227,9 +223,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn drain_egress(egress: &rusteron_client::AeronSubscription) {
+fn drain_egress(egress: &ergo_aeron::AeronSubscription) {
     for _ in 0..10 {
-        egress.poll_fn(|_, _| {}, 10).ok();
+        egress.poll_fragments(|_, _| {}, 10).ok();
         std::thread::sleep(Duration::from_millis(50));
     }
 }

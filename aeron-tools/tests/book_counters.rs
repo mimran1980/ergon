@@ -1,4 +1,4 @@
-//! The counters reference page (`book/src/ergo-aeron/counters.md`) includes
+//! The counters reference page (`book/src/ergo-aeron-tools/counters.md`) includes
 //! `tests/book/counters-reference.md`, which this test rebuilds from the
 //! counter catalogue ([`ergo_aeron_tools::counter_docs`]) and compares with
 //! the checked-in copy, so the page cannot drift from the code. A change to

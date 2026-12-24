@@ -1,24 +1,24 @@
 # Feature integrations
 
-Optional Cargo features. Enable them on both `[build-dependencies]` and
-`[dependencies]`; the generator decides what to emit from its own feature set.
+Optional Cargo features. Enable the first three on both `[build-dependencies]` and
+`[dependencies]`. `jiff` only adds helpers your code calls, so `[dependencies]` alone.
 
 | Feature | Best for |
 |---------|----------|
 | `compact_str` | Tickers / symbols / venue codes in DTOs (≤24 B inline) |
 | `smol_str` | Long-lived DTOs that clone often |
 | `bytes` | Relay / forwarding, shared buffers |
-| `chrono` | Typed timestamps on encode/decode |
+| `jiff` | Helpers between raw `i64` timestamps and `jiff::Timestamp` |
 
 ```toml
 [build-dependencies]
-ergo-sbe = { version = "0.1", features = ["compact_str", "chrono"] }
+ergo-sbe = { version = "0.1", features = ["compact_str"] }
 
 [dependencies]
-ergo-sbe = { version = "0.1", features = ["compact_str", "chrono"] }
+ergo-sbe = { version = "0.1", features = ["compact_str", "jiff"] }
 ```
 
-Measure with `var_data_types_bench` / `chrono_converter_bench` rather than
+Measure with `var_data_types_bench` / `jiff_converter_bench` rather than
 quoting numbers from this page. DTO materialisation is never the hot path.
 
 ## CompactString
@@ -79,10 +79,12 @@ let sub = original.slice(4..);
 let (payload, next) = stage.into_payload_as_bytes()?;
 ```
 
-## Chrono
+## jiff
 
-Schema fields are typically `uint64` with a timestamp `semanticType`. The
-converters take `i64`. Map them with `with_domain_type` (only `DateTime<Utc>` is built in; for `NaiveDateTime` you write `TryFromSbe<u64>` and `TryToSbe<u64>`):
+Timestamp fields are usually `uint64` or `int64` with
+`semanticType="UTCTimestamp"`. Map them to `jiff::Timestamp` with
+`with_domain_type`. This needs no ergo-sbe feature, only `jiff = "1"` in your own
+`[dependencies]`:
 
 ```rust,ignore
 use ergo_sbe::{GenerationConfig, ConversionSelector};
@@ -90,43 +92,38 @@ use ergo_sbe::{GenerationConfig, ConversionSelector};
 let config = GenerationConfig::new("msgs")
     .with_domain_type(
         ConversionSelector::semantic_type("UTCTimestamp"),
-        "chrono::DateTime<chrono::Utc>",
-    )
-    .with_domain_type(
-        ConversionSelector::semantic_type("UTCTimestampMicros"),
-        "chrono::NaiveDateTime",
+        "jiff::Timestamp",
     );
 ```
 
 ```rust,ignore
-let created: chrono::DateTime<chrono::Utc> = dec.created_at()?;
-let updated: chrono::NaiveDateTime = dec.updated_at()?;
-enc.created_at(chrono::Utc::now())?;
-enc.updated_at(chrono::DateTime::from_timestamp(1_720_000_000, 0).unwrap().naive_utc())?;
+let created: jiff::Timestamp = dec.created_at()?;
+enc.created_at(jiff::Timestamp::now())?;
 ```
 
 One `semantic_type("UTCTimestamp")` covers every field with that attribute.
 Worked example: [Timestamps](../recipes/timestamps.md#one-selector-many-fields).
 
-Direct converters (`chrono` feature):
+The `jiff` feature adds helpers for raw `i64` nanoseconds and microseconds:
 
-```rust,ignore
-use ergo_sbe::chrono_converters::*;
+```rust,no_run
+use ergo_sbe::jiff_converters::*;
 
-let dt = i64_nanos_to_datetime(1_720_000_000_000_000_000);
-let ns = datetime_to_i64_nanos(dt);
-let naive = i64_micros_to_naive(1_720_000_000_000_000);
-assert_eq!(naive_to_i64_micros(naive), 1_720_000_000_000_000);
+let ts = i64_nanos_to_timestamp(1_720_000_000_000_000_000);
+let ns = timestamp_to_i64_nanos(ts);
+let micros = i64_micros_to_timestamp(1_720_000_000_000_000);
+assert_eq!(timestamp_to_i64_micros(micros), 1_720_000_000_000_000);
 ```
 
 ## Combining
 
 ```toml
 [build-dependencies]
-ergo-sbe = { version = "0.1", features = ["compact_str", "bytes", "chrono"] }
+ergo-sbe = { version = "0.1", features = ["compact_str", "bytes"] }
 
 [dependencies]
-ergo-sbe = { version = "0.1", features = ["compact_str", "bytes", "chrono"] }
+ergo-sbe = { version = "0.1", features = ["compact_str", "bytes"] }
+jiff = "1"
 ```
 
 ```rust,ignore
@@ -134,6 +131,6 @@ let config = GenerationConfig::new("msgs")
     .with_domain_objects(DomainVarData::CompactStrings)
     .with_domain_type(
         ConversionSelector::semantic_type("UTCTimestamp"),
-        "chrono::DateTime<chrono::Utc>",
+        "jiff::Timestamp",
     );
 ```

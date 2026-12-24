@@ -240,9 +240,9 @@ fn a_cluster_session_headers_payload_is_read_with_the_users_schema() -> TestResu
 
 #[test]
 fn the_flag_turns_the_built_in_schemas_off() -> TestResult {
-    let args = Args::try_parse_from(["ergo-aeron", "streams"])?;
+    let args = Args::try_parse_from(["ergo-aeron-tools", "streams"])?;
     assert!(ergo_aeron_tools::cli::builtin(&args)?.is_some());
-    let args = Args::try_parse_from(["ergo-aeron", "--no-builtin-schemas", "streams"])?;
+    let args = Args::try_parse_from(["ergo-aeron-tools", "--no-builtin-schemas", "streams"])?;
     assert!(ergo_aeron_tools::cli::builtin(&args)?.is_none());
     Ok(())
 }
@@ -254,19 +254,13 @@ fn the_binary_names_an_archive_message_unless_told_not_to() -> TestResult {
     let fx = Fixture::start("builtin-schemas")?;
     let (_ctx, aeron) = fx.client()?;
     let publication = aeron.add_publication(c"aeron:ipc", 10, Duration::from_secs(3))?;
-    let _sub = aeron.add_subscription(
-        c"aeron:ipc",
-        10,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(3),
-    )?;
+    let _sub = aeron.add_subscription(c"aeron:ipc", 10, Duration::from_secs(3))?;
     let bytes = archive(61, &longs(&[41, 42]), &[]);
     let until = std::time::Instant::now() + Duration::from_secs(3);
     while publication.offer(&bytes).is_err() && std::time::Instant::now() < until {}
     fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12 && c.value > 0))?;
     let run = |more: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
-        let out = common::ergo_aeron()
+        let out = common::ergo_aeron_tools()
             .args([
                 "messages",
                 "--stream",
@@ -333,11 +327,11 @@ fn the_cluster_schema_copies_match_the_workspace_schemas() {
     }
 }
 
-/// The archive schema is the one in the pinned rusteron-archive crate, which
-/// only the `archive` feature's dependency tree holds.
+/// The archive schema is the one in the pinned ergo-aeron-src crate, which
+/// Aeron's C sources ship in.
 #[cfg(feature = "archive")]
 #[test]
-fn the_archive_schema_copy_matches_the_pinned_rusteron_archive() -> TestResult {
+fn the_archive_schema_copy_matches_the_pinned_ergo_aeron_src() -> TestResult {
     let out = std::process::Command::new(env!("CARGO"))
         .args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
@@ -350,9 +344,9 @@ fn the_archive_schema_copy_matches_the_pinned_rusteron_archive() -> TestResult {
     let metadata: serde_json::Value = serde_json::from_slice(&out.stdout)?;
     let manifest = metadata["packages"]
         .as_array()
-        .and_then(|all| all.iter().find(|p| p["name"] == "rusteron-archive"))
+        .and_then(|all| all.iter().find(|p| p["name"] == "ergo-aeron-src"))
         .and_then(|p| p["manifest_path"].as_str())
-        .ok_or("no rusteron-archive in cargo metadata")?;
+        .ok_or("no ergo-aeron-src in cargo metadata")?;
     let source = std::path::Path::new(manifest)
         .parent()
         .ok_or("no crate directory")?
@@ -361,7 +355,7 @@ fn the_archive_schema_copy_matches_the_pinned_rusteron_archive() -> TestResult {
     assert_eq!(
         without_header(include_str!("../schemas/aeron-archive-codecs.xml")),
         Some(source),
-        "the archive schema copy has no header or differs from rusteron-archive's"
+        "the archive schema copy has no header or differs from ergo-aeron-src's"
     );
     Ok(())
 }

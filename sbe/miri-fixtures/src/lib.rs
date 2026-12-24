@@ -28,6 +28,258 @@ mod optional_tail {
     include!(concat!(env!("OUT_DIR"), "/optional_tail.rs"));
 }
 
+mod l2_depth {
+    include!(concat!(env!("OUT_DIR"), "/l2_depth.rs"));
+}
+
+mod book_ticker {
+    include!(concat!(env!("OUT_DIR"), "/book_ticker.rs"));
+}
+
+mod short_lengths {
+    include!(concat!(env!("OUT_DIR"), "/short_lengths.rs"));
+}
+
+#[cfg(test)]
+mod short_length_tests {
+    use super::l2_depth::{L2DepthDecoder, Side};
+    use super::short_lengths::{FillsDecoder, sbe_rt::DecodeError};
+
+    /// Reads every string on each lane; returns how many were read.
+    fn read_all(buf: &[u8]) -> usize {
+        let mut read = 0;
+        let Ok(decoder) = FillsDecoder::try_decode(buf, 0) else {
+            return 0;
+        };
+        if let Ok(group) = decoder.trades() {
+            for entry in group.flatten() {
+                let texts = [entry.trade_id(), entry.buyer(), entry.seller()];
+                read += texts.iter().flatten().map(|t| t.to_vec()).count();
+            }
+        }
+        read += usize::from(decoder.memo().is_ok_and(|t| t.to_vec() == b"c"));
+        let staged = decoder.into_trades(|e| -> Result<_, DecodeError> {
+            let (id, e) = e.into_trade_id()?;
+            let (buyer, e) = e.into_buyer()?;
+            let (seller, e) = e.into_seller()?;
+            read += [id.to_vec(), buyer.to_vec(), seller.to_vec()].len();
+            Ok(e)
+        });
+        let note = staged.and_then(|after| after.into_note_text());
+        read + usize::from(note.is_ok_and(|(t, _)| t.to_vec() == b"ab"))
+    }
+
+    /// Neighbouring tails share one bounds test and are then read unchecked.
+    /// Every truncation, on a heap buffer of exactly that size.
+    #[test]
+    fn truncated_strings_stay_in_bounds() {
+        let mut frame = Vec::new();
+        for v in [8u16, 1, 78, 0, 7, 0, 0, 0, 4, 2] {
+            frame.extend_from_slice(&v.to_le_bytes());
+        }
+        // Each entry's 4-byte block, spelled as a string: length 2, "\0\0".
+        let entries: [&[u8]; 8] = [b"\0\0", b"T", b"", b"abc", b"\0\0", b"T-42", b"de", b""];
+        for text in entries.into_iter().chain([&b"ab"[..], b"c"]) {
+            frame.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            frame.extend_from_slice(text);
+        }
+        for end in 0..=frame.len() {
+            let exact: Box<[u8]> = frame[..end].into();
+            let read = read_all(&exact);
+            assert_eq!(read == 14, end == frame.len(), "{read} strings of {end} bytes");
+        }
+    }
+
+    /// `entry_at` tests the index only: the last entry ends with the buffer.
+    #[test]
+    fn entry_at_stays_in_bounds() -> Result<(), DecodeErrorOfL2> {
+        let mut frame = Vec::new();
+        for v in [18u16, 1, 720, 0] {
+            frame.extend_from_slice(&v.to_le_bytes());
+        }
+        frame.extend_from_slice(&[0; 18]);
+        for v in [21u16, 3] {
+            frame.extend_from_slice(&v.to_le_bytes());
+        }
+        frame.extend_from_slice(&[1; 3 * 21]);
+        let exact: Box<[u8]> = frame.into();
+        let levels = L2DepthDecoder::try_decode(&exact, 0)?.levels()?;
+        for i in 0..3 {
+            assert_eq!(levels.entry_at(i)?.level().side(), Side::Ask);
+        }
+        assert!(levels.entry_at(3).is_err());
+        assert!(levels.entry_at(usize::MAX).is_err());
+        Ok(())
+    }
+    type DecodeErrorOfL2 = super::l2_depth::sbe_rt::DecodeError;
+
+    /// `from_raw` copies a value it has range-tested.
+    #[test]
+    fn two_value_enum_reads_every_byte() {
+        for raw in 0..=u8::MAX {
+            let want = match raw {
+                0 => Side::Bid,
+                1 => Side::Ask,
+                _ => Side::NullVal,
+            };
+            assert_eq!(Side::from_raw(raw), want);
+        }
+    }
+}
+
+#[cfg(test)]
+mod unchecked_tier {
+    use super::{book_ticker::*, l2_depth::*};
+
+    const FRAME: usize = 450;
+    const LEVELS: u16 = 20;
+
+    fn fixed() -> L2DepthFixedFields {
+        L2DepthFixedFields {
+            isn: 7,
+            esn: Some(9),
+            event_source: EventSource::Replay,
+            increment_type: IncrementType::Delta,
+        }
+    }
+
+    fn level(i: u64) -> L2PriceLevel {
+        L2PriceLevel::new(
+            Decimal64U::new(100_000 + i * 7, -2),
+            Decimal64U::new(1_000 + i * 13, -4),
+            if i % 5 == 0 { None } else { Some(i as u16 + 1) },
+            if i % 2 == 0 { Side::Bid } else { Side::Ask },
+        )
+    }
+
+    /// Every unchecked group method (`add`, `add_struct`, `bulk_add`,
+    /// `start_entry`) carves its blocks with `unwrap_unchecked`,
+    /// `split_at_mut_unchecked` or `get_unchecked_mut`: each must write the
+    /// bytes the checked chain writes, with no out-of-bounds access, on a
+    /// buffer that is exactly the frame.
+    #[test]
+    fn unchecked_group_chain_matches_checked() -> Result<(), Box<dyn std::error::Error>> {
+        let entries: Vec<LevelsEntry> = (0..u64::from(LEVELS))
+            .map(|i| LevelsEntry { level: level(i) })
+            .collect();
+        let mut checked = [0x5Au8; FRAME];
+        L2DepthEncoder::wrap_and_apply_header(&mut checked, 0)
+            .fixed(&fixed())
+            .levels(LEVELS, |g| g.bulk_add(&entries))?;
+
+        let mut a = [0x5Au8; FRAME];
+        // SAFETY: FRAME bytes hold the whole frame; each closure adds exactly LEVELS entries.
+        unsafe { L2DepthEncoder::wrap_and_apply_header_unchecked(&mut a, 0) }
+            .fixed(&fixed())
+            .levels(LEVELS, |g| {
+                for i in 0..u64::from(LEVELS) {
+                    g.add(|e| {
+                        e.level(level(i));
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?;
+        assert_eq!(a, checked, "add");
+
+        let mut b = [0x5Au8; FRAME];
+        // SAFETY: as above.
+        unsafe { L2DepthEncoder::wrap_and_apply_header_unchecked(&mut b, 0) }
+            .fixed(&fixed())
+            .levels(LEVELS, |g| {
+                for e in &entries {
+                    g.add_struct(e)?;
+                }
+                Ok(())
+            })?;
+        assert_eq!(b, checked, "add_struct");
+
+        let mut c = [0x5Au8; FRAME];
+        // SAFETY: as above.
+        unsafe { L2DepthEncoder::wrap_and_apply_header_unchecked(&mut c, 0) }
+            .fixed(&fixed())
+            .levels(LEVELS, |g| g.bulk_add(&entries))?;
+        assert_eq!(c, checked, "bulk_add");
+
+        let mut d = [0x5Au8; FRAME];
+        // SAFETY: as above.
+        unsafe { L2DepthEncoder::wrap_and_apply_header_unchecked(&mut d, 0) }
+            .fixed(&fixed())
+            .levels(LEVELS, |g| {
+                for i in 0..u64::from(LEVELS) {
+                    g.start_entry()?.level(level(i));
+                }
+                Ok(())
+            })?;
+        assert_eq!(d, checked, "start_entry");
+        Ok(())
+    }
+
+    #[test]
+    fn unchecked_fixed_group_stops_after_failed_add() -> Result<(), Box<dyn std::error::Error>> {
+        use super::l2_depth::sbe_rt::EncodeError;
+
+        let mut buf = [0u8; FRAME];
+        // SAFETY: FRAME bytes hold the entire group and fixed message. The
+        // closure propagates the entry error instead of completing the frame.
+        let result = unsafe { L2DepthEncoder::wrap_and_apply_header_unchecked(&mut buf, 0) }
+            .fixed(&fixed())
+            .levels(LEVELS, |g| {
+                let failed = g.add(|_entry| Err(EncodeError::EncodedLengthOverflow));
+                assert!(matches!(failed, Err(EncodeError::EncodedLengthOverflow)));
+                assert_eq!(g.written(), 0);
+                assert!(g.start_entry().is_err(), "entry accepted after failure");
+                assert!(g.bulk_add(&[LevelsEntry { level: level(0) }]).is_err());
+                assert_eq!(g.written(), 0);
+                failed
+            });
+        assert!(matches!(result, Err(EncodeError::EncodedLengthOverflow)));
+        Ok(())
+    }
+
+    /// `decode_unchecked` reads the header and the fixed block through
+    /// `read_bytes_unchecked` and `wrap_unchecked`; on a buffer that is exactly
+    /// the frame every field and the group must read back.
+    #[test]
+    fn decode_unchecked_reads_whole_frame() -> Result<(), Box<dyn std::error::Error>> {
+        let mut buf = [0u8; FRAME];
+        L2DepthEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&fixed())
+            .levels(LEVELS, |g| {
+                for i in 0..u64::from(LEVELS) {
+                    g.add(|e| {
+                        e.level(level(i));
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?;
+        // SAFETY: `buf` is one complete L2Depth frame.
+        let d = unsafe { L2DepthDecoder::decode_unchecked(&buf, 0) };
+        assert_eq!(d.isn(), 7);
+        assert_eq!(d.levels()?.count(), usize::from(LEVELS));
+
+        let mut frame = [0u8; 128];
+        let len = BookTickerEncoder::wrap_and_apply_header(&mut frame, 0)
+            .fixed(&BookTickerFixedFields {
+                book_update_id: 7,
+                bid_price: 6_500_012,
+                bid_qty: 3,
+                ask_price: 6_500_013,
+                ask_qty: 9,
+                price_exponent: -2,
+                qty_exponent: -4,
+            })
+            .symbol(b"BTCUSDT")?
+            .encoded_length_with_header();
+        // SAFETY: `frame[..len]` is one complete BookTicker frame.
+        let t = unsafe { BookTickerDecoder::decode_unchecked(&frame[..len], 0) };
+        assert_eq!(t.bid_price(), 6_500_012);
+        assert_eq!(t.symbol()?, b"BTCUSDT");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{big_endian, little_endian, nested, setters, zero_length_header};
@@ -111,6 +363,37 @@ mod tests {
         AnyMessage::try_decode(&buf, 4)?;
         AnyMessage::decode_frame(&buf, 4, 0)?;
         Ok(())
+    }
+
+    #[test]
+    fn zero_extent_try_wrap_rejects_offset_past_buffer() -> Result<(), Box<dyn std::error::Error>> {
+        use zero_length_header::{EmptyDecoder, sbe_rt::DecodeError};
+
+        let buf = [0u8; 4];
+        for offset in [5, usize::MAX] {
+            assert!(matches!(
+                EmptyDecoder::try_wrap(&buf, offset, 0, 0),
+                Err(DecodeError::BufferTooShort { .. })
+            ));
+        }
+        let decoder = EmptyDecoder::try_wrap(&buf, buf.len(), 0, 0)?;
+        assert!(decoder.get_metadata().remaining().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_extent_wrap_panics_past_buffer() {
+        use zero_length_header::EmptyDecoder;
+
+        let buf = [0u8; 4];
+        let decoder = EmptyDecoder::wrap(&buf, buf.len(), 0, 0);
+        assert!(decoder.get_metadata().remaining().is_empty());
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _ = EmptyDecoder::wrap(&buf, buf.len() + 1, 0, 0);
+            })
+            .is_err()
+        );
     }
 
     #[test]

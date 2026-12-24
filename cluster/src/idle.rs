@@ -3,7 +3,7 @@
 //! Drive [`crate::AsyncClusterConnect::poll`] from your event loop and call
 //! `IdleStrategy::idle` with the work count.
 
-use rusteron_client::{BackoffIdleStrategy, IdleStrategy};
+use ergo_aeron::{BackoffIdleStrategy, IdleStrategy};
 
 use crate::ClusterError;
 use crate::client::AsyncClusterConnect;

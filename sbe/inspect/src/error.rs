@@ -5,9 +5,8 @@ use std::path::PathBuf;
 /// Why a schema could not be loaded into a [`crate::Catalogue`].
 ///
 /// Each variant names the file (or the name given to inline XML) and the
-/// reason. Inside a directory, a file that fails is skipped and listed
-/// ([`crate::Catalogue::skipped`]), never fatal; a file named directly fails
-/// the build.
+/// reason. See [`crate::CatalogueBuilder::add_directory`] for how a scan
+/// handles errors.
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogueError {
     /// A file or directory could not be read.
@@ -25,6 +24,14 @@ pub enum CatalogueError {
         name: String,
         /// The parser's error.
         source: Box<ergo_sbe::ParseError>,
+    },
+    /// The XML could not be parsed during bounded schema loading.
+    #[error("{name}: invalid XML: {source}")]
+    Xml {
+        /// The file or inline schema name.
+        name: String,
+        /// The XML parser's error.
+        source: roxmltree::Error,
     },
     /// The schema parsed, but its shape is beyond what the inspector walks
     /// (for example, deeper nesting than it allows).

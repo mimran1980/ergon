@@ -52,7 +52,9 @@ faster than the flyweight `mov`.
 | You need… | Use |
 |-----------|-----|
 | One or a few fields on the hot path | Flyweight |
+| One composite in raw bytes, with no message decoder | `EngineDecoder::try_wrap(buf, offset)?`: checks that the whole composite fits, then reads in place |
 | Whole composite as an owned wire blob | Value `Engine([u8; N])` / `*_value()`; pay `N` once |
+| Build a composite value | `Engine::new(..)`: each optional number or `char` takes `Option<T>` (`None` writes the schema's null value), matching its accessor. An enum member takes the enum, `NullVal` for null |
 | Hand-rolled `repr(C, packed)` for speed | Skip it: same cost, extra UB/layout risk |
 
 We do not generate packed field structs: packing, unaligned references,

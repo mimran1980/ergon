@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
@@ -50,7 +50,7 @@ impl Drop for Killed {
 fn lets_go(args: &[&str], dir: &Path) -> TestResult {
     let dir = dir.canonicalize()?.display().to_string();
     let mut child = Killed(
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -129,13 +129,7 @@ fn messages_holds_no_file_while_its_output_is_stalled() -> TestResult {
     let fx = Fixture::start("safety-held")?;
     let (_ctx, aeron) = fx.client()?;
     // A subscriber that never polls keeps what is published retained.
-    let _sub = aeron.add_subscription(
-        URI,
-        3001,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let _sub = aeron.add_subscription(URI, 3001, Duration::from_secs(5))?;
     let p = aeron.add_publication(URI, 3001, Duration::from_secs(5))?;
     let mut sent = 0;
     let until = Instant::now() + Duration::from_secs(5);
@@ -186,34 +180,61 @@ fn held_under(pid: u32, dir: &str) -> std::io::Result<Vec<String>> {
         .collect())
 }
 
+/// Fill stderr without a filler thread that could resume writing when the
+/// test drains it. Return the byte count so the real diagnostic can be read.
+fn full_pipe() -> io::Result<(io::PipeReader, io::PipeWriter, u64)> {
+    let (read, mut write) = io::pipe()?;
+    let flags = rustix::fs::fcntl_getfl(&write)?;
+    rustix::fs::fcntl_setfl(&write, flags | rustix::fs::OFlags::NONBLOCK)?;
+    let mut filled = 0;
+    for bytes in [&[b'x'; 4096][..], b"x"] {
+        loop {
+            match write.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => filled += u64::try_from(n).unwrap_or(0),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    rustix::fs::fcntl_setfl(&write, flags)?;
+    Ok((read, write, filled))
+}
+
+fn wait_for_message(child: &mut Child) -> TestResult {
+    let stdout = child.stdout.as_mut().ok_or("no stdout")?;
+    let flags = rustix::fs::fcntl_getfl(&stdout)?;
+    rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)?;
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match stdout.read_exact(&mut [0]) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("the tap did not print a message: {e}").into()),
+        }
+    }
+}
+
 /// A report on a stderr nobody reads (a full pipe) blocks the tool: when the
 /// stream ends, it holds no file of the driver while it waits there.
 #[test]
 fn messages_holds_no_file_while_its_report_that_the_stream_closed_is_stalled() -> TestResult {
-    use std::io::Write;
     const URI: &std::ffi::CStr = c"aeron:ipc?term-length=1m";
     let fx = Fixture::start("safety-closed")?;
     let (ctx, aeron) = fx.client()?;
-    let sub = aeron.add_subscription(
-        URI,
-        3003,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let sub = aeron.add_subscription(URI, 3003, Duration::from_secs(5))?;
     let p = aeron.add_publication(URI, 3003, Duration::from_secs(5))?;
     let until = Instant::now() + Duration::from_secs(5);
     while p.offer(&[7_u8; 100]).is_err() {
         assert!(Instant::now() < until, "offer");
     }
-    // A pipe that is full, so that whatever the tool writes to it blocks.
-    let (unread, mut filler) = std::io::pipe()?;
-    let stderr = filler.try_clone()?;
-    let fill = std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
-    std::thread::sleep(Duration::from_millis(500));
+    fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12 && c.value > 0))?;
+    let (mut unread, stderr, filled) = full_pipe()?;
     let dir = fx.dir.display().to_string();
     let mut child = Killed(
-        common::ergo_aeron()
+        common::ergo_aeron_tools()
             .args([
                 "--aeron-dir",
                 &dir,
@@ -221,33 +242,54 @@ fn messages_holds_no_file_while_its_report_that_the_stream_closed_is_stalled() -
                 "--stream",
                 "3003",
                 "--follow",
+                "--no-history",
             ])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(stderr)
             .spawn()?,
     );
     let canonical = fx.dir.canonicalize()?.display().to_string();
-    // It follows the stream, holding the driver's files while it waits.
+    // A printed message proves the tap is following. Its idle polls close
+    // their files, so observing an open descriptor cannot signal readiness.
+    wait_for_message(&mut child.0)?;
+    std::thread::sleep(Duration::from_millis(100));
     let until = Instant::now() + Duration::from_secs(10);
-    while held_under(child.0.id(), &canonical)?.is_empty() {
-        assert!(Instant::now() < until, "it never held a file of the driver");
+    while !held_under(child.0.id(), &canonical)?.is_empty() {
+        assert!(
+            Instant::now() < until,
+            "the idle tap kept the driver's files"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    // The stream ends; its report blocks on the full pipe.
     drop((p, sub, aeron, ctx));
-    let until = Instant::now() + Duration::from_secs(20);
-    let outcome = loop {
+    fx.wait_for(|s| !s.counters.iter().any(|c| c.type_id == 12))?;
+    // Long enough for many idle polls (50 ms apart at most) to notice the
+    // closure and reach the report, which cannot finish into the full pipe.
+    // There is no portable way to see a process blocked in `write`, so it is
+    // held to this: alive and holding no file for the whole window, and the
+    // report appears only once the pipe is drained.
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        assert!(child.0.try_wait()?.is_none(), "it ended with a full stderr");
         let open = held_under(child.0.id(), &canonical)?;
-        if open.is_empty() || Instant::now() > until {
-            break open;
+        assert!(open.is_empty(), "still held at its report: {open:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        io::copy(&mut (&mut unread).take(filled), &mut io::sink())?,
+        filled
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait()? {
+            break status;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(Instant::now() < until, "did not exit after draining stderr");
+        std::thread::sleep(Duration::from_millis(20));
     };
-    // Still there, blocked in its report, not ended without one.
-    let blocked = child.0.try_wait()?.is_none();
-    drop(unread);
-    let _ = fill.join();
-    assert!(blocked, "it ended: its report did not block");
-    assert!(outcome.is_empty(), "still held at its report: {outcome:?}");
+    let mut report = String::new();
+    unread.read_to_string(&mut report)?;
+    assert!(status.success(), "{status}: {report}");
+    assert!(report.contains("the stream has closed"), "{report}");
     Ok(())
 }

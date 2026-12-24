@@ -1,6 +1,7 @@
 //! The tab table, and each tab as a text table and as JSON: one source for
 //! the terminal, the command line and the book.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -8,10 +9,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthChar as _;
 
-use crate::clients::{Channel, Names};
-use crate::health::{Built, judge};
-use crate::snapshot::{Counter, LossEntry, Snapshot};
-use crate::streams::{IPC_PREFIX, Stream, streams};
+use crate::budget::{self, Allowance};
+use crate::clients::{ArchiveClass, Channel, ClassifiedStreams, Names, archive_order};
+use crate::health::{Built, Health, driver_liveness, judge_delta};
+use crate::snapshot::{Counter, Delta, LossEntry, Snapshot};
+use crate::streams::{ArchiveStreams, IPC_PREFIX, Stream, streams};
 
 /// A tab of the driver view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -65,7 +67,7 @@ pub struct TabInfo {
     pub title: &'static str,
     /// Its subcommand.
     pub subcommand: &'static str,
-    /// The Aeron 1.54.3 tool it stands in for.
+    /// The Aeron 1.54.4 tool it stands in for.
     pub aeron_tool: &'static str,
     /// What it shows.
     pub about: &'static str,
@@ -200,28 +202,21 @@ pub struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// The previous read's values by counter id, built once per table so a
-    /// rate is a lookup rather than a scan.
-    fn before(&self) -> HashMap<i32, i64> {
-        self.previous
-            .map(|p| p.counters.iter().map(|c| (c.id, c.value)).collect())
-            .unwrap_or_default()
+    fn delta(&self) -> Option<Delta> {
+        self.previous.map(Delta::from)
     }
+}
 
-    /// Change per second of counter `id` since the previous read, given
-    /// that read's values from [`Self::before`].
-    fn rate(&self, before: &HashMap<i32, i64>, id: i32, value: i64) -> Option<f64> {
-        let p = self.previous?;
-        let dt = self.now.taken_ms.saturating_sub(p.taken_ms);
-        let before = *before.get(&id)?;
-        #[allow(clippy::cast_precision_loss)] // a rate for display
-        (dt > 0).then(|| value.saturating_sub(before) as f64 * 1000.0 / dt as f64)
-    }
+fn rate(now: &Snapshot, previous: Option<&Delta>, id: i32, value: i64) -> Option<f64> {
+    let p = previous?;
+    let dt = now.taken_ms.saturating_sub(p.taken_ms);
+    let before = *p.values.get(&id)?;
+    #[allow(clippy::cast_precision_loss)] // a rate for display
+    (dt > 0).then(|| value.saturating_sub(before) as f64 * 1000.0 / dt as f64)
+}
 
-    fn since_mark(&self, id: i32, value: i64) -> Option<i64> {
-        self.mark
-            .map(|m| value.saturating_sub(m.get(&id).copied().unwrap_or(0)))
-    }
+fn since_mark(mark: &HashMap<i32, i64>, id: i32, value: i64) -> i64 {
+    value.saturating_sub(mark.get(&id).copied().unwrap_or(0))
 }
 
 /// The UTC calendar parts of `ms` since the epoch: the year, month, day,
@@ -357,212 +352,620 @@ pub fn row_key(tab: Tab, row: &[String]) -> String {
     key
 }
 
-/// `tab` as a text table, every cell [`clean`].
+/// `tab` as a bounded text table, every cell [`clean`].
 #[must_use]
 pub fn table(tab: Tab, src: Source<'_>) -> Table {
-    let mut t = raw_table(tab, src);
-    for cell in t.rows.iter_mut().flatten() {
-        *cell = clean(cell);
-    }
-    t
+    bounded_table(
+        tab,
+        src.now,
+        src.delta().as_ref(),
+        src.mark,
+        &Wanted::default(),
+    )
+    .0
 }
 
-fn stream_table(s: &Snapshot, who: &Names<'_>) -> Table {
-    Table {
-        columns: STREAM_COLUMNS.to_vec(),
-        numeric: (0..STREAM_COLUMNS.len())
-            .map(|i| i != SUBSCRIBERS_COLUMN && i < TEXT_FROM)
-            .collect(),
-        rows: streams(s)
-            .iter()
-            .map(|st| {
-                vec![
-                    st.stream_id.to_string(),
-                    st.session_id.to_string(),
-                    opt(st.publisher.and_then(|p| p.position)),
-                    opt(st.publisher.and_then(|p| p.limit)),
-                    opt(st.sender.and_then(|p| p.position)),
-                    opt(st.sender.and_then(|p| p.limit)),
-                    opt(st.receiver.and_then(|r| r.hwm)),
-                    opt(st.receiver.and_then(|r| r.position)),
-                    st.subscribers
-                        .iter()
-                        .map(|s| format!("{}@{}", s.registration_id, s.position))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    opt(st.slowest),
-                    opt(st.slowest_backlog),
-                    opt(st.headroom_pct.map(|h| format!("{h:.1}"))),
-                    opt(who.channel_of(st).alias()),
-                    opt(st.publisher.map(|_| who.client(who.publisher(st)))),
-                    if st.subscribers.is_empty() {
-                        "-".into()
-                    } else {
-                        who.subscribers(st)
-                    },
-                    st.channel.clone(),
-                ]
-            })
-            .collect(),
+/// Whether a view wants a row.
+pub(crate) type RowTest<'a> = dyn Fn(&[String]) -> bool + 'a;
+
+/// What a view asks of a table before it is cut: which rows it wants and how
+/// they are ordered, so the budget keeps the rows a filter and a sort would
+/// show, not the first rows by id.
+#[derive(Default)]
+pub(crate) struct Wanted<'a> {
+    /// Whether a row is wanted (`None`: all).
+    pub(crate) keep: Option<&'a RowTest<'a>>,
+    /// The column and direction rows are sorted by.
+    pub(crate) sort: Option<(usize, bool)>,
+    /// Streams tab: the shown sample's classification and how to arrange it.
+    pub(crate) archive: Option<(&'a ClassifiedStreams, ArchiveStreams)>,
+    /// Told how many identified Archive rows survived the filter and budget.
+    pub(crate) archive_visible: Option<&'a std::cell::Cell<usize>>,
+}
+
+/// A row ranked for a cut sorted table: the worst row is the greatest.
+struct Ranked {
+    /// Ranked after every other row, whatever the sort.
+    last: bool,
+    archive: ArchiveClass,
+    num: Option<f64>,
+    text_col: Option<usize>,
+    desc: bool,
+    seq: usize,
+    bytes: usize,
+    row: Vec<String>,
+}
+
+impl Ranked {
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        let by_value = self.text_col.map_or_else(
+            || match (self.num, other.num) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
+            |col| {
+                let a = self.row.get(col).map_or("", String::as_str);
+                let b = other.row.get(col).map_or("", String::as_str);
+                a.cmp(b)
+            },
+        );
+        let by_value = if self.desc {
+            by_value.reverse()
+        } else {
+            by_value
+        };
+        self.last
+            .cmp(&other.last)
+            .then(by_value)
+            .then(self.seq.cmp(&other.seq))
     }
 }
 
-fn raw_table(tab: Tab, src: Source<'_>) -> Table {
-    let s = src.now;
-    let names = Names::new(s);
-    match tab {
-        Tab::Counters => {
-            let before = src.before();
-            // What the counter's ids stand for leads its label, so a narrow
-            // screen shows it and the filter finds it.
-            let label = |c: &crate::snapshot::Counter| {
-                let context = names.context(c);
-                if context.is_empty() {
-                    c.label.clone()
-                } else {
-                    format!("{context} | {}", c.label)
-                }
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.order(other).is_eq()
+    }
+}
+
+impl Eq for Ranked {}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order(other)
+    }
+}
+
+pub(crate) fn bounded_table(
+    tab: Tab,
+    now: &Snapshot,
+    previous: Option<&Delta>,
+    mark: Option<&HashMap<i32, i64>>,
+    view: &Wanted<'_>,
+) -> (Table, bool) {
+    let data = Output::with_archive(now, Some(tab), previous, mark, view.archive).for_screen();
+    let mut t = headers(tab);
+    // The TUI can build several views and their filter/sort indexes.
+    let mut room = Allowance::new(budget::TABLE / 4);
+    let mut cut = false;
+    let mut partial = false;
+    let mut archive_visible = 0;
+    let rows = data.tagged_rows(tab).enumerate().filter(|(_, (_, row))| {
+        let row_partial = data.partial.replace(false);
+        let wanted = view.keep.is_none_or(|keep| keep(row));
+        partial |= wanted && row_partial;
+        wanted
+    });
+    if let Some((col, desc)) = view.sort {
+        let numeric = t.numeric.get(col).copied().unwrap_or(false);
+        let mut kept = std::collections::BinaryHeap::new();
+        // Remember the best omitted rank. No later row ranked below it can
+        // enter the prefix, even if there is room for that smaller row.
+        let mut omitted = None;
+        'rows: for (seq, (archive, row)) in rows {
+            let cell = row.get(col);
+            let bytes = budget::row_bytes(&row);
+            let ranked = Ranked {
+                last: data.archive_mode == ArchiveStreams::Bottom && archive.identified(),
+                archive,
+                num: numeric
+                    .then(|| cell.and_then(|c| c.parse::<f64>().ok()))
+                    .flatten(),
+                text_col: (!numeric).then_some(col),
+                desc,
+                seq,
+                bytes,
+                row,
             };
-            Table {
-                columns: vec!["id", "type", "value", "per s", "since mark", "label"],
-                numeric: vec![true, true, true, true, true, false],
-                rows: s
-                    .counters
-                    .iter()
-                    .map(|c| {
+            if omitted.as_ref().is_some_and(|first| ranked >= *first) {
+                continue;
+            }
+            // Make room by dropping the worst rows, if the new one beats them.
+            while !room.fits(bytes) {
+                match kept.peek() {
+                    Some(worst) if ranked < *worst => {
+                        room.give(worst.bytes);
+                        omitted = kept.pop();
+                    }
+                    _ => {
+                        omitted = Some(ranked);
+                        continue 'rows;
+                    }
+                }
+            }
+            room.take(bytes);
+            kept.push(ranked);
+        }
+        cut = omitted.is_some();
+        t.rows = kept
+            .into_sorted_vec()
+            .into_iter()
+            .map(|r| {
+                archive_visible += usize::from(r.archive.identified());
+                r.row
+            })
+            .collect();
+    } else {
+        for (_, (archive, row)) in rows {
+            if !room.take(budget::row_bytes(&row)) {
+                cut = true;
+                break;
+            }
+            archive_visible += usize::from(archive.identified());
+            t.rows.push(row);
+        }
+    }
+    if let Some(cell) = view.archive_visible {
+        cell.set(archive_visible);
+    }
+    (t, cut || partial)
+}
+
+pub(crate) fn headers(tab: Tab) -> Table {
+    let (columns, numeric) = match tab {
+        Tab::Counters => (
+            vec!["id", "type", "value", "per s", "since mark", "label"],
+            vec![true, true, true, true, true, false],
+        ),
+        Tab::Streams => (
+            STREAM_COLUMNS.to_vec(),
+            (0..STREAM_COLUMNS.len())
+                .map(|i| i != SUBSCRIBERS_COLUMN && i < TEXT_FROM)
+                .collect(),
+        ),
+        Tab::Errors => (
+            vec!["count", "first (UTC)", "last (UTC)", "error", "context"],
+            vec![true, false, false, false, false],
+        ),
+        Tab::Loss => (
+            vec![
+                "gaps",
+                "bytes lost",
+                "first (UTC)",
+                "last (UTC)",
+                "session",
+                "stream",
+                "channel",
+                "source",
+                "alias",
+                "clients",
+            ],
+            vec![
+                true, true, false, false, true, true, false, false, false, false,
+            ],
+        ),
+        Tab::Driver => (vec!["field", "value"], vec![false, false]),
+        Tab::Messages | Tab::Payload => return crate::messages::table(std::iter::empty()),
+        Tab::Recordings | Tab::ArchiveDir => (
+            crate::archive_dir::RECORDING_COLUMNS
+                .iter()
+                .map(|c| c.0)
+                .collect(),
+            crate::archive_dir::RECORDING_COLUMNS
+                .iter()
+                .map(|c| c.2)
+                .collect(),
+        ),
+    };
+    Table {
+        columns,
+        numeric,
+        rows: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn sorted_cut_keeps_a_prefix_of_ranked_rows() -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = Snapshot::default();
+        for id in 0..10_000 {
+            snapshot.counters.push(crate::Counter {
+                id,
+                label: "x".into(),
+                type_id: 0,
+                value: 0,
+                stream: None,
+            });
+        }
+        let data = Output::new(&snapshot, Some(Tab::Counters), None, None).for_screen();
+        let mut room = Allowance::new(budget::TABLE / 4);
+        let first_unaffordable = data
+            .rows(Tab::Counters)
+            .position(|row| !room.take(budget::row_bytes(&row)))
+            .ok_or("fixture fits the table")?;
+        drop(data);
+        let wide = first_unaffordable - 1;
+        snapshot.counters[wide].label = "界".repeat(160);
+        let (table, cut) = bounded_table(
+            Tab::Counters,
+            &snapshot,
+            None,
+            None,
+            &Wanted {
+                sort: Some((0, false)),
+                ..Wanted::default()
+            },
+        );
+        assert!(cut);
+        assert_eq!(table.rows.len(), wide);
+        assert_eq!(
+            table.rows.last().ok_or("empty table")?[0],
+            (wide - 1).to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_out_enrichment_does_not_make_table_partial() {
+        let snapshot = Snapshot {
+            errors: vec![
+                crate::snapshot::ErrorEntry {
+                    count: 1,
+                    first_ms: 0,
+                    last_ms: 0,
+                    message: "excluded".repeat(500),
+                },
+                crate::snapshot::ErrorEntry {
+                    count: 1,
+                    first_ms: 0,
+                    last_ms: 0,
+                    message: "included".into(),
+                },
+            ],
+            ..Snapshot::default()
+        };
+        let (table, cut) = bounded_table(
+            Tab::Errors,
+            &snapshot,
+            None,
+            None,
+            &Wanted {
+                keep: Some(&|cells| cells[3] == "included"),
+                ..Wanted::default()
+            },
+        );
+        assert_eq!(table.rows.len(), 1);
+        assert!(!cut);
+    }
+}
+
+pub(crate) struct Output<'a> {
+    now: &'a Snapshot,
+    previous: Option<&'a Delta>,
+    mark: Option<&'a HashMap<i32, i64>>,
+    names: Names<'a>,
+    streams: Cow<'a, [Stream]>,
+    archive_marks: Cow<'a, [ArchiveClass]>,
+    archive_mode: ArchiveStreams,
+    loss_index: HashMap<(i32, i32, String), usize>,
+    pub(crate) partial: std::cell::Cell<bool>,
+    /// How many characters a cell keeps, and whether a longer one counts as
+    /// partial data. The command line clips at [`budget::DISPLAY_WIDTH`] and
+    /// says so; the screen keeps what a counter label or a channel can hold
+    /// (an Aeron label is at most 380 bytes), and clipping there is not a cut.
+    width: usize,
+    clip_is_partial: bool,
+}
+
+/// The characters of a cell the screen keeps.
+const SCREEN_WIDTH: usize = 512;
+
+impl<'a> Output<'a> {
+    pub(crate) fn new(
+        now: &'a Snapshot,
+        tab: Option<Tab>,
+        previous: Option<&'a Delta>,
+        mark: Option<&'a HashMap<i32, i64>>,
+    ) -> Self {
+        Self::with_archive(now, tab, previous, mark, None)
+    }
+
+    fn with_archive(
+        now: &'a Snapshot,
+        tab: Option<Tab>,
+        previous: Option<&'a Delta>,
+        mark: Option<&'a HashMap<i32, i64>>,
+        archive: Option<(&'a ClassifiedStreams, ArchiveStreams)>,
+    ) -> Self {
+        let (all, archive_marks, archive_mode) = match archive {
+            Some((sample, mode)) => (
+                Cow::Borrowed(sample.streams.as_slice()),
+                Cow::Borrowed(sample.marks.rows.as_slice()),
+                mode,
+            ),
+            None if matches!(tab, None | Some(Tab::Streams | Tab::Loss)) => (
+                Cow::Owned(streams(now)),
+                Cow::Borrowed(&[][..]),
+                ArchiveStreams::Show,
+            ),
+            None => (
+                Cow::Borrowed(&[][..]),
+                Cow::Borrowed(&[][..]),
+                ArchiveStreams::Show,
+            ),
+        };
+        let mut loss_index = HashMap::new();
+        if matches!(tab, None | Some(Tab::Loss)) {
+            for (i, st) in all.iter().enumerate() {
+                loss_index
+                    .entry((
+                        st.stream_id,
+                        st.session_id,
+                        crate::streams::channel_identity(&st.channel),
+                    ))
+                    .or_insert(i);
+            }
+        }
+        Self {
+            now,
+            previous,
+            mark,
+            names: Names::new(now),
+            streams: all,
+            archive_marks,
+            archive_mode,
+            loss_index,
+            partial: std::cell::Cell::new(false),
+            width: budget::DISPLAY_WIDTH,
+            clip_is_partial: true,
+        }
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn arrange_archive(
+        &mut self,
+        mode: ArchiveStreams,
+        pairs: &[crate::streams::ArchiveControl],
+    ) -> usize {
+        let marks = self.names.classify_archive(&self.streams, pairs);
+        self.archive_mode = mode;
+        self.archive_marks = Cow::Owned(marks.rows);
+        marks.hideable
+    }
+
+    /// Cells as the screen shows them.
+    const fn for_screen(mut self) -> Self {
+        self.width = SCREEN_WIDTH;
+        self.clip_is_partial = false;
+        self
+    }
+
+    fn display(&self, text: &str) -> String {
+        let mut chars = text.chars();
+        let mut out: String = chars.by_ref().take(self.width).map(printable).collect();
+        if chars.next().is_some() {
+            if self.clip_is_partial {
+                self.partial.set(true);
+            }
+            out.pop();
+            out.push('…');
+        }
+        out
+    }
+
+    fn context_prefix<'b>(&self, text: &'b str) -> &'b str {
+        let end = text.floor_char_boundary(budget::DISPLAY_WIDTH * budget::ENRICHMENT);
+        if end < text.len() {
+            self.partial.set(true);
+        }
+        &text[..end]
+    }
+
+    fn error_context(&self, text: &str) -> String {
+        let (context, cut) = self.names.mentioned(text);
+        if cut {
+            self.partial.set(true);
+        }
+        context
+    }
+
+    fn stream_row(&self, st: &Stream) -> Vec<String> {
+        let who = &self.names;
+        if st.subscribers.len() > budget::ENRICHMENT {
+            self.partial.set(true);
+        }
+        vec![
+            st.stream_id.to_string(),
+            st.session_id.to_string(),
+            opt(st.publisher.and_then(|p| p.position)),
+            opt(st.publisher.and_then(|p| p.limit)),
+            opt(st.sender.and_then(|p| p.position)),
+            opt(st.sender.and_then(|p| p.limit)),
+            opt(st.receiver.and_then(|r| r.hwm)),
+            opt(st.receiver.and_then(|r| r.position)),
+            st.subscribers
+                .iter()
+                .take(budget::ENRICHMENT)
+                .map(|s| format!("{}@{}", s.registration_id, s.position))
+                .collect::<Vec<_>>()
+                .join(" "),
+            opt(st.slowest),
+            opt(st.slowest_backlog),
+            opt(st.headroom_pct.map(|h| format!("{h:.1}"))),
+            opt(who.channel_of(st).alias()),
+            opt(st.publisher.map(|_| who.client(who.publisher(st)))),
+            if st.subscribers.is_empty() {
+                "-".into()
+            } else {
+                who.subscribers(st)
+            },
+            // Keep the channel used by TUI selection. The CLI clips it
+            // when writing, independently of the selection key.
+            st.channel.clone(),
+        ]
+    }
+
+    fn loss_context(&self, l: &LossEntry) -> (Option<String>, Vec<i64>, Option<i64>) {
+        let channel = self.context_prefix(&l.channel);
+        let stream = (channel.len() == l.channel.len())
+            .then(|| {
+                (
+                    l.stream_id,
+                    l.session_id,
+                    crate::streams::channel_identity(channel),
+                )
+            })
+            .and_then(|key| self.loss_index.get(&key))
+            .and_then(|&i| self.streams.get(i));
+        let alias = Channel {
+            text: channel.to_owned(),
+            cut: channel.len() < l.channel.len(),
+        }
+        .alias()
+        .or_else(|| stream.and_then(|st| self.names.channel_of(st).alias()));
+        let subscribers = stream.map_or_else(Vec::new, |st| {
+            if st.subscribers.len() > budget::ENRICHMENT {
+                self.partial.set(true);
+            }
+            st.subscribers
+                .iter()
+                .take(budget::ENRICHMENT)
+                .filter_map(|s| self.names.subscriber(st, s.registration_id))
+                .collect()
+        });
+        (
+            alias,
+            subscribers,
+            stream.and_then(|st| self.names.publisher(st)),
+        )
+    }
+
+    fn loss_row(&self, l: &LossEntry) -> Vec<String> {
+        let (alias, subscribers, publisher) = self.loss_context(l);
+        let mut clients = Vec::new();
+        if let Some(p) = publisher {
+            clients.push(format!("pub {}", self.names.client(Some(p))));
+        }
+        if !subscribers.is_empty() {
+            let list: Vec<_> = subscribers
+                .iter()
+                .map(|&c| self.names.client(Some(c)))
+                .collect();
+            clients.push(format!("subs {}", list.join(", ")));
+        }
+        vec![
+            l.count.to_string(),
+            l.bytes.to_string(),
+            utc(l.first_ms),
+            utc(l.last_ms),
+            l.session_id.to_string(),
+            l.stream_id.to_string(),
+            self.display(&l.channel),
+            self.display(&l.source),
+            opt(alias),
+            if clients.is_empty() {
+                "-".into()
+            } else {
+                clients.join(" | ")
+            },
+        ]
+    }
+
+    fn ordered_streams(&self) -> impl Iterator<Item = (&Stream, ArchiveClass)> {
+        archive_order(&self.streams, &self.archive_marks, self.archive_mode)
+    }
+
+    fn tagged_rows(&self, tab: Tab) -> impl Iterator<Item = (ArchiveClass, Vec<String>)> + '_ {
+        let rows: Box<dyn Iterator<Item = (ArchiveClass, Vec<String>)>> = if tab == Tab::Streams {
+            Box::new(
+                self.ordered_streams()
+                    .map(|(st, class)| (class, self.stream_row(st))),
+            )
+        } else {
+            let plain: Box<dyn Iterator<Item = Vec<String>>> =
+                match tab {
+                    Tab::Counters => Box::new(self.now.counters.iter().map(|c| {
+                        let context = self.names.context(c);
+                        let label = if context.is_empty() {
+                            c.label.clone()
+                        } else {
+                            format!("{context} | {}", c.label)
+                        };
                         vec![
                             c.id.to_string(),
                             c.type_id.to_string(),
                             c.value.to_string(),
-                            opt(src.rate(&before, c.id, c.value).map(|r| format!("{r:.0}"))),
-                            opt(src.since_mark(c.id, c.value)),
-                            label(c),
+                            opt(rate(self.now, self.previous, c.id, c.value)
+                                .map(|r| format!("{r:.0}"))),
+                            opt(self.mark.map(|m| since_mark(m, c.id, c.value))),
+                            label,
                         ]
-                    })
-                    .collect(),
+                    })),
+                    Tab::Errors => Box::new(self.now.errors.iter().map(|e| {
+                        let prefix = self.context_prefix(&e.message);
+                        vec![
+                            e.count.to_string(),
+                            utc(e.first_ms),
+                            utc(e.last_ms),
+                            self.display(&one_line(prefix)),
+                            self.error_context(prefix),
+                        ]
+                    })),
+                    Tab::Loss => Box::new(self.now.losses.iter().map(|l| self.loss_row(l))),
+                    Tab::Driver => Box::new(driver_rows(self.now).into_iter()),
+                    _ => Box::new(std::iter::empty()),
+                };
+            Box::new(plain.map(|row| (ArchiveClass::Other, row)))
+        };
+        rows.map(move |(class, mut row)| {
+            for (i, cell) in row.iter_mut().enumerate() {
+                *cell = if tab == Tab::Streams && i + 1 == STREAM_COLUMNS.len() {
+                    clean(cell)
+                } else {
+                    self.display(cell)
+                };
             }
-        }
-        Tab::Streams => stream_table(s, &names),
-        Tab::Errors => Table {
-            columns: vec!["count", "first (UTC)", "last (UTC)", "error", "context"],
-            numeric: vec![true, false, false, false, false],
-            rows: s
-                .errors
-                .iter()
-                .map(|e| {
-                    vec![
-                        e.count.to_string(),
-                        utc(e.first_ms),
-                        utc(e.last_ms),
-                        one_line(&e.message),
-                        names.mentioned(&e.message),
-                    ]
-                })
-                .collect(),
-        },
-        Tab::Loss => loss_table(s, &names),
-        Tab::Driver => driver_table(s),
-        // Its rows come from the tap, not from a read of the driver
-        // (`Monitor` fills them; the command line prints them itself).
-        Tab::Messages | Tab::Payload => crate::messages::table(std::iter::empty()),
-        // Their rows come from the archive, not the driver (`Monitor` holds
-        // what the front end read; the command line prints them itself).
-        Tab::Recordings | Tab::ArchiveDir => Table {
-            columns: crate::archive_dir::RECORDING_COLUMNS
-                .iter()
-                .map(|c| c.0)
-                .collect(),
-            numeric: crate::archive_dir::RECORDING_COLUMNS
-                .iter()
-                .map(|c| c.2)
-                .collect(),
-            rows: Vec::new(),
-        },
+            (class, row)
+        })
+    }
+
+    #[cfg(any(test, feature = "cli"))]
+    fn rows(&self, tab: Tab) -> impl Iterator<Item = Vec<String>> + '_ {
+        self.tagged_rows(tab).map(|(_, row)| row)
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn cli_rows(&self, tab: Tab) -> impl Iterator<Item = Vec<String>> + '_ {
+        self.rows(tab).map(move |mut row| {
+            if tab == Tab::Streams
+                && let Some(channel) = row.last_mut()
+            {
+                *channel = self.display(channel);
+            }
+            row
+        })
     }
 }
 
-/// A loss row's alias, and the publisher and subscriber clients of its stream
-/// here: each client as its id and name.
-fn loss_context(
-    names: &Names<'_>,
-    all: &[Stream],
-    l: &LossEntry,
-) -> (Option<String>, Vec<i64>, Option<i64>) {
-    let stream = Names::lost(all, l);
-    // The report's channel may have no alias where the stream's counters do.
-    let alias = Channel {
-        text: l.channel.clone(),
-        cut: false,
-    }
-    .alias()
-    .or_else(|| stream.and_then(|st| names.channel_of(st).alias()));
-    let subscribers = stream.map_or_else(Vec::new, |st| {
-        st.subscribers
-            .iter()
-            .filter_map(|s| names.subscriber(st, s.registration_id))
-            .collect()
-    });
-    (
-        alias,
-        subscribers,
-        stream.and_then(|st| names.publisher(st)),
-    )
-}
-
-fn loss_table(s: &Snapshot, names: &Names<'_>) -> Table {
-    let all = streams(s);
-    Table {
-        columns: vec![
-            "gaps",
-            "bytes lost",
-            "first (UTC)",
-            "last (UTC)",
-            "session",
-            "stream",
-            "channel",
-            "source",
-            "alias",
-            "clients",
-        ],
-        numeric: vec![
-            true, true, false, false, true, true, false, false, false, false,
-        ],
-        rows: s
-            .losses
-            .iter()
-            .map(|l| {
-                let (alias, subscribers, publisher) = loss_context(names, &all, l);
-                let mut clients = Vec::new();
-                if let Some(p) = publisher {
-                    clients.push(format!("pub {}", names.client(Some(p))));
-                }
-                if !subscribers.is_empty() {
-                    let list: Vec<String> =
-                        subscribers.iter().map(|&c| names.client(Some(c))).collect();
-                    clients.push(format!("subs {}", list.join(", ")));
-                }
-                vec![
-                    l.count.to_string(),
-                    l.bytes.to_string(),
-                    utc(l.first_ms),
-                    utc(l.last_ms),
-                    l.session_id.to_string(),
-                    l.stream_id.to_string(),
-                    l.channel.clone(),
-                    l.source.clone(),
-                    alias.unwrap_or_else(|| "-".into()),
-                    if clients.is_empty() {
-                        "-".into()
-                    } else {
-                        clients.join(" | ")
-                    },
-                ]
-            })
-            .collect(),
-    }
-}
-
-fn driver_table(s: &Snapshot) -> Table {
+fn driver_rows(s: &Snapshot) -> Vec<Vec<String>> {
     let d = &s.driver;
     let rows = [
         ("aeron dir", d.dir.clone()),
@@ -576,6 +979,7 @@ fn driver_table(s: &Snapshot) -> Table {
             crate::health::semver(i64::from(d.cnc_version)),
         ),
         ("started (UTC)", utc(d.start_ms)),
+        ("alive", driver_liveness(s).is_ok().to_string()),
         ("heartbeat age ms", s.heartbeat_age_ms().to_string()),
         (
             "client liveness timeout ms",
@@ -590,37 +994,18 @@ fn driver_table(s: &Snapshot) -> Table {
         ("counter values buffer", d.counter_values_buffer.to_string()),
         ("error log buffer", d.error_log_buffer.to_string()),
     ];
-    Table {
-        columns: vec!["field", "value"],
-        numeric: vec![false, false],
-        rows: rows
-            .into_iter()
-            .map(|(k, v)| vec![k.to_owned(), v])
-            .collect(),
-    }
+    rows.into_iter()
+        .map(|(k, v)| vec![k.to_owned(), v])
+        .collect()
 }
 
-/// Everything as one JSON document, for a support bundle: the read, its
-/// health judged against `previous` and `built`, and the streams.
+/// Everything as one JSON value for library callers. The CLI serializes the
+/// same view directly to its writer, a row at a time.
 #[must_use]
 pub fn snapshot_json(now: &Snapshot, previous: Option<&Snapshot>, built: Built) -> Value {
-    let health = judge(previous, now, None::<&HashMap<i32, i64>>, built);
-    let names = Names::new(now);
-    let counters: Vec<Value> = now
-        .counters
-        .iter()
-        .map(|c| counter_json(&names, c, json!(c)))
-        .collect();
-    json!({
-        "taken_ms": now.taken_ms,
-        "driver": now.driver,
-        "health": health,
-        "streams": streams_json(now, &names),
-        "counters": counters,
-        "errors": errors_json(now, &names),
-        "losses": losses_json(now, &names),
-        "notes": now.notes,
-    })
+    let previous = previous.map(Delta::from);
+    let output = Output::new(now, None, previous.as_ref(), None);
+    json!(output.bundle(built))
 }
 
 /// `object` with `fields` added; anything else is left as it is.
@@ -631,7 +1016,6 @@ fn with(mut object: Value, fields: Value) -> Value {
     object
 }
 
-/// A client's id and name, as the fields `client_id` and `client_name`.
 fn client_json(names: &Names<'_>, client: Option<i64>) -> Value {
     json!({
         "client_id": client,
@@ -639,113 +1023,150 @@ fn client_json(names: &Names<'_>, client: Option<i64>) -> Value {
     })
 }
 
-fn counter_json(names: &Names<'_>, c: &Counter, plain: Value) -> Value {
-    let context = names.context(c);
-    let fields = with(
-        client_json(names, names.client_of(c)),
-        json!({
-            "alias": names.channel_for(c).and_then(|ch| ch.alias()),
-            "context": (!context.is_empty()).then_some(context),
-        }),
-    );
-    with(plain, fields)
-}
+impl Output<'_> {
+    fn counter_json(&self, c: &Counter, snapshot: bool) -> Value {
+        let context = self.names.context(c);
+        let mut plain = json!(c);
+        if !snapshot {
+            plain["per_s"] = json!(rate(self.now, self.previous, c.id, c.value));
+            plain["since_mark"] = json!(self.mark.map(|m| since_mark(m, c.id, c.value)));
+        }
+        with(
+            with(plain, client_json(&self.names, self.names.client_of(c))),
+            json!({
+                "alias": self.names.channel_for(c).and_then(|ch| ch.alias()),
+                "context": (!context.is_empty()).then_some(context),
+            }),
+        )
+    }
 
-fn streams_json(s: &Snapshot, names: &Names<'_>) -> Vec<Value> {
-    streams(s)
-        .iter()
-        .map(|st| {
-            let channel = names.channel_of(st);
-            let mut v = with(
-                json!(st),
-                // The channel as completed from the counters of its
-                // registration, so `alias` can be read in it.
-                json!({
-                    "channel": channel.text,
-                    "alias": channel.alias(),
-                    "channel_cut": channel.cut,
-                }),
+    fn stream_json(&self, st: &Stream) -> Value {
+        let channel = self.names.channel_of(st);
+        let mut v = with(
+            json!(st),
+            json!({
+                "channel": channel.text,
+                "alias": channel.alias(),
+                "channel_cut": channel.cut,
+            }),
+        );
+        if let Some(publisher) = v.get_mut("publisher").filter(|p| p.is_object()) {
+            *publisher = with(
+                publisher.take(),
+                client_json(&self.names, self.names.publisher(st)),
             );
-            if let Some(publisher) = v.get_mut("publisher").filter(|p| p.is_object()) {
-                let fields = client_json(names, names.publisher(st));
-                *publisher = with(publisher.take(), fields);
+        }
+        if let Some(subscribers) = v.get_mut("subscribers").and_then(Value::as_array_mut) {
+            for (value, sub) in subscribers
+                .iter_mut()
+                .zip(&st.subscribers)
+                .take(budget::ENRICHMENT)
+            {
+                let client = self.names.subscriber(st, sub.registration_id);
+                *value = with(value.take(), client_json(&self.names, client));
             }
-            if let Some(subscribers) = v.get_mut("subscribers").and_then(Value::as_array_mut) {
-                for (value, sub) in subscribers.iter_mut().zip(&st.subscribers) {
-                    let client = names.subscriber(st, sub.registration_id);
-                    *value = with(value.take(), client_json(names, client));
-                }
+            if subscribers.len() > budget::ENRICHMENT {
+                self.partial.set(true);
+                v["subscriber_clients_partial"] = json!(true);
             }
-            v
-        })
-        .collect()
-}
+        }
+        v
+    }
 
-fn errors_json(s: &Snapshot, names: &Names<'_>) -> Vec<Value> {
-    s.errors
-        .iter()
-        .map(|e| {
-            let context = names.mentioned(&e.message);
-            with(
-                json!(e),
-                json!({ "context": (!context.is_empty()).then_some(context) }),
-            )
-        })
-        .collect()
-}
-
-fn losses_json(s: &Snapshot, names: &Names<'_>) -> Vec<Value> {
-    let all = streams(s);
-    s.losses
-        .iter()
-        .map(|l| {
-            let (alias, subscribers, publisher) = loss_context(names, &all, l);
-            let subscribers: Vec<Value> = subscribers
-                .iter()
-                .map(|&c| client_json(names, Some(c)))
-                .collect();
-            with(
-                json!(l),
+    pub(crate) fn json_rows(&self, tab: Tab, snapshot: bool) -> impl Iterator<Item = Value> + '_ {
+        let rows: Box<dyn Iterator<Item = Value>> = match tab {
+            Tab::Counters => Box::new(
+                self.now
+                    .counters
+                    .iter()
+                    .map(move |c| self.counter_json(c, snapshot)),
+            ),
+            Tab::Streams => Box::new(self.ordered_streams().map(|(st, _)| self.stream_json(st))),
+            Tab::Errors => Box::new(self.now.errors.iter().map(|e| {
+                let context = self.error_context(self.context_prefix(&e.message));
+                with(
+                    json!(e),
+                    json!({ "context": (!context.is_empty()).then_some(context) }),
+                )
+            })),
+            Tab::Loss => Box::new(self.now.losses.iter().map(|l| {
+                let (alias, subscribers, publisher) = self.loss_context(l);
+                let subscribers: Vec<_> = subscribers
+                    .iter()
+                    .map(|&c| client_json(&self.names, Some(c)))
+                    .collect();
+                with(
+                    json!(l),
+                    json!({
+                        "alias": alias,
+                        "publisher_client": publisher.map(|p| client_json(&self.names, Some(p))),
+                        "subscriber_clients": subscribers,
+                    }),
+                )
+            })),
+            Tab::Driver => Box::new(std::iter::once_with(|| {
                 json!({
-                    "alias": alias,
-                    "publisher_client": publisher.map(|p| client_json(names, Some(p))),
-                    "subscriber_clients": subscribers,
-                }),
-            )
-        })
-        .collect()
+                    "driver": self.now.driver,
+                    "alive": driver_liveness(self.now).is_ok(),
+                    "heartbeat_age_ms": self.now.heartbeat_age_ms(),
+                })
+            })),
+            _ => Box::new(std::iter::empty()),
+        };
+        rows
+    }
+
+    pub(crate) fn bundle(&self, built: Built) -> impl Serialize + '_ {
+        Bundle {
+            taken_ms: self.now.taken_ms,
+            driver: &self.now.driver,
+            health: judge_delta(self.previous, self.now, None::<&HashMap<i32, i64>>, built),
+            streams: JsonRows(self, Tab::Streams),
+            counters: JsonRows(self, Tab::Counters),
+            errors: JsonRows(self, Tab::Errors),
+            losses: JsonRows(self, Tab::Loss),
+            notes: JsonNotes(self),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Bundle<'a> {
+    taken_ms: i64,
+    driver: &'a crate::snapshot::Driver,
+    health: Health,
+    streams: JsonRows<'a>,
+    counters: JsonRows<'a>,
+    errors: JsonRows<'a>,
+    losses: JsonRows<'a>,
+    notes: JsonNotes<'a>,
+}
+
+struct JsonRows<'a>(&'a Output<'a>, Tab);
+
+impl Serialize for JsonRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.json_rows(self.1, true))
+    }
+}
+
+struct JsonNotes<'a>(&'a Output<'a>);
+
+impl Serialize for JsonNotes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let output = self.0;
+        let note = output
+            .partial
+            .get()
+            .then(|| budget::cut("output enrichment"));
+        serializer.collect_seq(output.now.notes.iter().chain(note.iter()))
+    }
 }
 
 /// `tab` as JSON values, one per row (the driver tab is one object).
 #[must_use]
 pub fn json(tab: Tab, src: Source<'_>) -> Vec<Value> {
-    let s = src.now;
-    let before = src.before();
-    let names = Names::new(s);
-    match tab {
-        Tab::Counters => s
-            .counters
-            .iter()
-            .map(|c| {
-                let plain = json!({
-                    "id": c.id,
-                    "type_id": c.type_id,
-                    "value": c.value,
-                    "per_s": src.rate(&before, c.id, c.value),
-                    "since_mark": src.since_mark(c.id, c.value),
-                    "label": c.label,
-                    "stream": c.stream,
-                });
-                counter_json(&names, c, plain)
-            })
-            .collect(),
-        Tab::Streams => streams_json(s, &names),
-        Tab::Errors => errors_json(s, &names),
-        Tab::Loss => losses_json(s, &names),
-        Tab::Driver => vec![json!({
-            "driver": s.driver,
-            "heartbeat_age_ms": s.heartbeat_age_ms(),
-        })],
-        Tab::Messages | Tab::Recordings | Tab::Payload | Tab::ArchiveDir => Vec::new(),
-    }
+    Output::new(src.now, Some(tab), src.delta().as_ref(), src.mark)
+        .json_rows(tab, false)
+        .collect()
 }

@@ -28,15 +28,21 @@ phantom markers. This crate uses named stages; the two were not compared.
 | Linear tail (groups / var-data) | Named structs per stage | A wrong-order call is E0599 naming the stage you hold; each stage's rustdoc lists the one call that moves on |
 | Header vs body-only | One `H: HeaderState` on every stage | Avoids doubling the graph. Default `H = HeaderPresent` |
 | Completeness of the fixed block | `F: FieldsState` on the root encoder | `as_bytes_with_header` exists only after `fixed(&FixedFields)` |
+| Checked or unchecked groups | `const CHECKED: bool` on every stage | `true` by default. Only `unsafe wrap_*_unchecked` gives `false`, so safe code cannot reach it |
 
 Tail stages drop `F`: they are already past the fixed block.
 
 ```rust,ignore
-pub struct BookEncoder<'a, H: HeaderState = HeaderPresent, F: FieldsState = FieldsUnfixed> { /* … */ }
-pub struct BookAfterBids<'a, H: HeaderState = HeaderPresent> { /* same layout */ }
+pub struct BookEncoder<
+    'a,
+    H: HeaderState = HeaderPresent,
+    F: FieldsState = FieldsUnfixed,
+    const CHECKED: bool = true,
+> { /* … */ }
+pub struct BookAfterBids<'a, H: HeaderState = HeaderPresent, const CHECKED: bool = true> { /* same layout */ }
 
-impl BookEncoder<'a, H, FieldsFixed> {
-    pub fn bids(self, …) -> Result<BookAfterBids<'a>, …> { … }
+impl<'a, H: HeaderState, const CHECKED: bool> BookEncoder<'a, H, FieldsFixed, CHECKED> {
+    pub fn bids(self, …) -> Result<BookAfterBids<'a, H, CHECKED>, …> { … }
     // no asks(): bids come first on the wire
 }
 ```

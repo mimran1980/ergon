@@ -16,7 +16,7 @@ mod common;
 use common::{
     Paths, assert_source_ok, compile_and_run, compile_and_run_two_modules,
     compile_and_run_with_deps, compile_and_run_with_feature, compile_fails_with_diagnostics,
-    generate, generate_domain_with, run_fixture_test,
+    generate, generate_domain_with, generate_inline, run_fixture_test,
 };
 
 const MODULE: &str = "car_example";
@@ -340,9 +340,50 @@ fn generate_composite_with_enum_set_and_nested_composite() -> Result<(), Box<dyn
 
     let path_rc4 = Paths::sbe_tool_test_resource("composite-elements-schema-rc4.xml");
     let (_s2, src2) = generate(&path_rc4, "comp_rc4");
-    assert!(
-        src2.contains("OuterWithOffsets"),
-        "rc4 composite must generate"
+    compile_and_run(
+        "comp_rc4",
+        &src2,
+        r#"
+        let mut flags = SetOne::default();
+        flags.bit16(true);
+        let fields = Msg2FixedFields {
+            structure: OuterWithOffsets::new(EnumOne::Value10, 42, flags, Inner::new(17, 23)),
+        };
+        let mut buf = [0u8; Msg2Encoder::compute_length_with_header()];
+        let len = Msg2Encoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&fields)
+            .encoded_length_with_header();
+        // The offsets and 32-byte block are pinned by sbe-tool's CompositeElementsIrTest.
+        let expected = [
+            32, 0, 2, 0, 3, 0, 0, 0,
+            0, 0, 10, 42, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 0, 0,
+            17, 0, 0, 0, 0, 0, 0, 0,
+            23, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(len, expected.len());
+        assert_eq!(buf.as_slice(), expected.as_slice());
+        let value = Msg2Decoder::try_decode(&expected, 0)?.structure_value();
+        assert_eq!(value.enum_one(), EnumOne::Value10);
+        assert_eq!(value.zeroth(), 42);
+        assert!(value.set_one().is_bit16());
+        assert_eq!((value.inner().first(), value.inner().second()), (17, 23));
+
+        let fields = Msg3FixedFields {
+            structure: FuturesPrice::new(1234, -2, BooleanEnum::T),
+        };
+        let mut buf = [0u8; Msg3Encoder::compute_length_with_header()];
+        let len = Msg3Encoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&fields)
+            .encoded_length_with_header();
+        // futuresPrice has an 11-byte block with the enum reference at offset 10.
+        let expected = [11, 0, 3, 0, 3, 0, 0, 0, 210, 4, 0, 0, 0, 0, 0, 0, 254, 0, 1];
+        assert_eq!(len, expected.len());
+        assert_eq!(buf.as_slice(), expected.as_slice());
+        let price = Msg3Decoder::try_decode(&expected, 0)?.structure_value();
+        assert_eq!((price.mantissa(), price.exponent()), (1234, -2));
+        assert_eq!(price.is_settlement(), BooleanEnum::T);
+        "#,
     );
     Ok(())
 }
@@ -1679,7 +1720,7 @@ fn generated_code_has_inline_annotations() -> Result<(), Box<dyn std::error::Err
         "message group encoder `fuel_figures` missing #[inline]"
     );
     assert!(
-        src.contains("#[inline]\n    #[must_use]\n    pub fn manufacturer(\n        mut self,"),
+        src.contains("#[inline]\n    #[must_use]\n    pub fn manufacturer(\n        self,"),
         "message var-data encoder `manufacturer` missing #[inline]"
     );
     assert!(
@@ -3260,12 +3301,12 @@ fn domain_type_manual_impl_missing_gives_named_diagnostic() -> Result<(), Box<dy
 
 /// `DomainImpl::Manual` doc-comment snippets for the other two built-ins:
 /// `bool` (an enum-backed selector, not a composite one like Decimal) and
-/// `chrono::DateTime<Utc>` (a single global impl, not per-selector like
+/// `jiff::Timestamp` (a single global impl, not per-selector like
 /// Decimal). Companion to
 /// `domain_type_manual_impl_doc_comment_has_generated_snippet` above, which
 /// covers the composite case.
 #[test]
-fn domain_type_manual_impl_doc_comment_covers_bool_and_chrono()
+fn domain_type_manual_impl_doc_comment_covers_bool_and_jiff()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_schema, src) = generate_domain_with(&Paths::example_schema(), "manual_impl_bool", |c| {
         c.with_manual_domain_type(
@@ -3286,27 +3327,27 @@ fn domain_type_manual_impl_doc_comment_covers_bool_and_chrono()
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/schemas/optional-domain-types.xml"
     ));
-    let (_schema, src) = generate_domain_with(&path, "manual_impl_chrono", |c| {
+    let (_schema, src) = generate_domain_with(&path, "manual_impl_jiff", |c| {
         c.with_manual_domain_type(
             ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
-            "chrono::DateTime<chrono::Utc>",
+            "jiff::Timestamp",
         )
     });
     assert_source_ok(
         &src,
         &[
             "DomainImpl::Manual",
-            "impl TryFromSbe<u64> for chrono::DateTime<chrono::Utc>",
-            "impl TryToSbe<u64> for chrono::DateTime<chrono::Utc>",
+            "impl TryFromSbe<u64> for jiff::Timestamp",
+            "impl TryToSbe<u64> for jiff::Timestamp",
         ],
     );
     Ok(())
 }
 
-/// Domain types (`rust_decimal::Decimal`, `chrono::DateTime`) must round-trip
+/// Domain types (`rust_decimal::Decimal`, `jiff::Timestamp`) must round-trip
 /// through **optional** fields. A composite decimal has no null image, so its
 /// domain accessor is a plain `Result<Decimal>`; an optional primitive
-/// timestamp null-maps to `Option<DateTime>`. This also exercises multiple
+/// timestamp null-maps to `Option<Timestamp>`. This also exercises multiple
 /// distinct decimal composites (Decimal64 + Decimal128) under one config.
 #[test]
 fn optional_decimal_and_timestamp_domain_types_roundtrip() -> Result<(), Box<dyn std::error::Error>>
@@ -3326,7 +3367,7 @@ fn optional_decimal_and_timestamp_domain_types_roundtrip() -> Result<(), Box<dyn
         )
         .with_domain_type(
             ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
-            "chrono::DateTime<chrono::Utc>",
+            "jiff::Timestamp",
         )
     });
     compile_and_run_with_deps(
@@ -3334,7 +3375,7 @@ fn optional_decimal_and_timestamp_domain_types_roundtrip() -> Result<(), Box<dyn
         &src,
         r#"
         use rust_decimal::Decimal;
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
 
         let mut buf = [0u8; 256];
         let len = QuoteEncoder::wrap_and_apply_header(&mut buf, 0)
@@ -3347,7 +3388,7 @@ fn optional_decimal_and_timestamp_domain_types_roundtrip() -> Result<(), Box<dyn
             .price64(Decimal::new(12345, 2))?
             .size64(Decimal::new(100, 0))?
             .price128(Decimal::new(99999, 1))?
-            .ts(DateTime::from_timestamp(42, 0).unwrap())?
+            .ts(Timestamp::from_second(42)?)?
             .encoded_length_with_header();
 
         let dec = QuoteDecoder::try_decode(&buf[..len], 0)?;
@@ -3358,10 +3399,16 @@ fn optional_decimal_and_timestamp_domain_types_roundtrip() -> Result<(), Box<dyn
         assert_eq!(dec.size64()?, Decimal::new(100, 0));
         assert_eq!(dec.price128()?, Decimal::new(99999, 1));
 
-        // Optional primitive timestamp null-maps to Option<DateTime<Utc>>.
-        assert_eq!(dec.ts()?, Some(DateTime::from_timestamp(42, 0).unwrap()));
+        assert_eq!(dec.ts()?, Some(Timestamp::from_second(42)?));
+
+        // The wire bytes 0.1.46 wrote for these values.
+        const WIRE: &[u8] = &[
+            35, 0, 1, 0, 95, 0, 0, 0, 57, 48, 0, 0, 0, 0, 0, 0, 254, 100, 0, 0, 0, 0, 0, 0, 0, 0,
+            159, 134, 1, 0, 0, 0, 0, 0, 255, 0, 36, 101, 199, 9, 0, 0, 0,
+        ];
+        assert_eq!(&buf[..len], WIRE);
         "#,
-        "chrono = \"0.4\"\nrust_decimal = \"1\"\n",
+        "jiff = \"1\"\nrust_decimal = \"1\"\n",
     );
     Ok(())
 }
@@ -3445,14 +3492,14 @@ fn constant_exponent_decimal_domain_type_rescales_exactly() -> Result<(), Box<dy
     Ok(())
 }
 
-/// The built-in `chrono::DateTime<Utc>` conversion works in nanoseconds, so a
+/// The built-in `jiff::Timestamp` conversion works in nanoseconds, so a
 /// `UTCTimestamp` field with a coarser `timeUnit` must be rescaled around it.
 /// It once was not: a seconds field was written in nanoseconds. Covers every
 /// unit, the default (nanoseconds), an optional field, a group entry, a nested
 /// group entry, the domain DTO built from the decoder, and a value more
 /// precise than its field, which is an error, never truncated.
 #[test]
-fn chrono_timestamp_domain_type_honours_time_unit() -> Result<(), Box<dyn std::error::Error>> {
+fn jiff_timestamp_domain_type_honours_time_unit() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::path::PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/schemas/timestamp-units.xml"
@@ -3461,19 +3508,19 @@ fn chrono_timestamp_domain_type_honours_time_unit() -> Result<(), Box<dyn std::e
         c.with_domain_objects(ergo_sbe::DomainVarData::Bytes)
             .with_domain_type(
                 ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
-                "chrono::DateTime<chrono::Utc>",
+                "jiff::Timestamp",
             )
     });
     compile_and_run_with_deps(
         "ts_units_domain",
         &src,
         r#"
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
 
-        let secs = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let millis = DateTime::from_timestamp(1_700_000_000, 123_000_000).unwrap();
-        let micros = DateTime::from_timestamp(1_700_000_000, 123_456_000).unwrap();
-        let nanos = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        let secs = Timestamp::new(1_700_000_000, 0)?;
+        let millis = Timestamp::new(1_700_000_000, 123_000_000)?;
+        let micros = Timestamp::new(1_700_000_000, 123_456_000)?;
+        let nanos = Timestamp::new(1_700_000_000, 123_456_789)?;
 
         let mut buf = [0u8; 256];
         // Domain setters return `&mut Self`; `fills` consumes the encoder.
@@ -3547,8 +3594,1345 @@ fn chrono_timestamp_domain_type_honours_time_unit() -> Result<(), Box<dyn std::e
         assert!(enc.ts_ms(nanos).is_err());
         assert!(enc.ts_sec(millis).is_err());
         assert!(enc.ts_us(micros).is_ok());
+
+        // The wire bytes 0.1.46 wrote for these values.
+        const WIRE: &[u8] = &[
+            48, 0, 1, 0, 92, 0, 0, 0, 0, 241, 83, 101, 0, 0, 0, 0, 123, 104, 229, 207, 139, 1, 0,
+            0, 64, 34, 32, 24, 36, 10, 6, 0, 21, 205, 133, 61, 254, 156, 151, 23, 21, 205, 133, 61,
+            254, 156, 151, 23, 123, 104, 229, 207, 139, 1, 0, 0, 8, 0, 1, 0, 64, 34, 32, 24, 36,
+            10, 6, 0, 8, 0, 1, 0, 123, 104, 229, 207, 139, 1, 0, 0,
+        ];
+        assert_eq!(&buf[..len], WIRE);
+        "#,
+        "jiff = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// The ends of the built-in conversion's range, in every `timeUnit`. The wire is
+/// `uint64`, so nothing before 1970 can be written, and nanoseconds stop in 2554.
+#[test]
+fn jiff_timestamp_domain_type_range_edges() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/timestamp-units.xml"
+    ));
+    let (_schema, src) = generate_domain_with(&path, "ts_range_domain", |c| {
+        c.with_domain_type(
+            ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
+            "jiff::Timestamp",
+        )
+    });
+    compile_and_run_with_deps(
+        "ts_range_domain",
+        &src,
+        r#"
+        use jiff::Timestamp;
+
+        let fixed = StampsFixedFields {
+            ts_sec: 0, ts_ms: 0, ts_us: 0, ts_ns: 0, ts_default: 0, opt_ms: None,
+        };
+        let mut buf = [0u8; 256];
+        let mut enc = StampsEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&fixed);
+
+        // Before 1970, down to sub-second: an error in every unit, never wrapped.
+        let just_before = Timestamp::new(0, -1)?;
+        assert_eq!(enc.ts_ns(just_before).err(), Some("timestamp out of u64 range"));
+        assert_eq!(enc.ts_default(just_before).err(), Some("timestamp out of u64 range"));
+        assert!(enc.ts_us(Timestamp::new(0, -1_000)?).is_err());
+        assert!(enc.ts_ms(Timestamp::new(0, -1_000_000)?).is_err());
+        assert!(enc.opt_ms(Timestamp::new(-1, 0)?).is_err());
+        assert!(enc.ts_sec(Timestamp::new(-1, 0)?).is_err());
+        assert!(enc.ts_sec(Timestamp::MIN).is_err());
+
+        // The whole uint64 nanosecond range, to 2554-07-21T23:34:33.709551615Z.
+        let max_ns = Timestamp::from_nanosecond(i128::from(u64::MAX))?;
+        assert_eq!(max_ns.to_string(), "2554-07-21T23:34:33.709551615Z");
+        enc.ts_ns(max_ns)?;
+        let one_past = Timestamp::from_nanosecond(i128::from(u64::MAX) + 1)?;
+        assert_eq!(enc.ts_default(one_past).err(), Some("timestamp out of u64 range"));
+        assert_eq!(enc.ts_sec(Timestamp::MAX).err(), Some("timestamp out of u64 range"));
+        // Wire values that do not fit in nanoseconds: an error on read.
+        enc.ts_sec_wire(u64::MAX);
+        enc.ts_ms_wire(u64::MAX);
+        enc.ts_us_wire(u64::MAX);
+        enc.ts_default_wire(0);
+        let len = enc.fills(0, |_| Ok(()))?.encoded_length_with_header();
+
+        let dec = StampsDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.ts_ns()?, max_ns);
+        assert_eq!(dec.ts_default()?, Timestamp::UNIX_EPOCH);
+        for err in [dec.ts_sec().err(), dec.ts_ms().err(), dec.ts_us().err()] {
+            assert_eq!(err, Some("timestamp out of range in nanoseconds"));
+        }
+        "#,
+        "jiff = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// ergo-sbe has no built-in chrono conversion. Asking where 0.1.46 gave one (a
+/// `uint64` field under a `UTCTimestamp` mapping) is a generation error that
+/// names the replacement and the way to keep chrono, not a compile error inside
+/// generated code. Your own impls for chrono still generate.
+#[test]
+fn chrono_built_in_mapping_is_a_generation_error() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    let path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/timestamp-units.xml"
+    ));
+    let schema = Schema::from_ir(parse(SchemaSource::file(&path))?);
+    let tagged = ConversionSelector::semantic_type("UTCTimestamp");
+    let one_field = ConversionSelector::field_path("Stamps.tsSec");
+    for rust_type in [
+        "chrono::DateTime<chrono::Utc>",
+        "::chrono::DateTime<::chrono::Utc>",
+    ] {
+        let by_tag = GenerationConfig::new("m").with_domain_type(tagged.clone(), rust_type);
+        // 0.1.46's impl came with the tag mapping and served this field too.
+        let beside_it = GenerationConfig::new("m")
+            .with_domain_type(tagged.clone(), "jiff::Timestamp")
+            .with_domain_type(one_field.clone(), rust_type);
+        for config in [by_tag, beside_it] {
+            let error = match Generator::new(config).generate(&schema) {
+                Err(error) => error.to_string(),
+                Ok(_) => return Err(format!("{rust_type} generated without a built-in").into()),
+            };
+            for part in [rust_type, "jiff::Timestamp", "with_manual_domain_type"] {
+                assert!(error.contains(part), "`{part}` missing from: {error}");
+            }
+        }
+    }
+    for selector in [tagged, one_field] {
+        let own = GenerationConfig::new("m")
+            .with_manual_domain_type(selector, "chrono::DateTime<chrono::Utc>");
+        Generator::new(own).generate(&schema)?;
+    }
+    // With no tag mapping 0.1.46 had no impl, so this one was always yours.
+    let alone = GenerationConfig::new("m").with_domain_type(
+        ConversionSelector::field_path("Stamps.tsNs"),
+        "chrono::DateTime<chrono::Utc>",
+    );
+    Generator::new(alone).generate(&schema)?;
+    Ok(())
+}
+
+/// 0.1.46 rescaled a coarse `UTCTimestamp` to nanoseconds before your own
+/// chrono impl saw it. It now gets the raw value, so a mapping that would change
+/// without a word is a generation error. Nanosecond fields, composites and
+/// manual impls see no change.
+#[test]
+fn chrono_on_a_coarse_timestamp_field_is_a_generation_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig};
+    let xml = timestamp_schema(
+        "coarse_chrono",
+        r#"<type name="Millis" primitiveType="uint64"/>
+           <composite name="Boxed"><type name="ts" primitiveType="uint64"/></composite>
+           <composite name="groupSizeEncoding">
+             <type name="blockLength" primitiveType="uint16"/>
+             <type name="numInGroup" primitiveType="uint16"/>
+           </composite>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="sec" id="1" type="uint64" semanticType="UTCTimestamp" timeUnit="second"/>
+             <field name="aliased" id="2" type="Millis" semanticType="UTCTimestamp"
+                    timeUnit="millisecond"/>
+             <field name="signed" id="3" type="int64" semanticType="UTCTimestamp"
+                    timeUnit="microsecond"/>
+             <field name="nanos" id="4" type="uint64" semanticType="UTCTimestamp"
+                    timeUnit="nanosecond"/>
+             <field name="boxed" id="5" type="Boxed" semanticType="UTCTimestamp"
+                    timeUnit="millisecond"/>
+             <group name="fills" id="6" dimensionType="groupSizeEncoding">
+               <field name="at" id="7" type="uint64" semanticType="UTCTimestamp"
+                      timeUnit="millisecond"/>
+             </group>
+           </sbe:message>"#,
+    );
+    let path = ConversionSelector::field_path;
+    let utc = "chrono::DateTime<chrono::Utc>";
+    let mut accepted = Vec::new();
+    for (selector, rust_type, field, unit) in [
+        (path("Event.sec"), utc, "Event.sec", "second"),
+        (
+            ConversionSelector::named_type("Millis"),
+            utc,
+            "Event.aliased",
+            "millisecond",
+        ),
+        (
+            path("Event.signed"),
+            "chrono::DateTime<chrono::FixedOffset>",
+            "Event.signed",
+            "microsecond",
+        ),
+        (path("Event.fills.at"), utc, "Event.fills.at", "millisecond"),
+    ] {
+        let config = GenerationConfig::new("m").with_domain_type(selector, rust_type);
+        match generate_inline(&xml, config) {
+            Err(error) => {
+                let error = error.to_string();
+                // 0.1.46 could not compile its rescale on an `int64` field.
+                let history = if field == "Event.signed" {
+                    "0.1.46 could not compile"
+                } else {
+                    "0.1.46 rescaled"
+                };
+                for part in [field, unit, rust_type, history, "with_manual_domain_type"] {
+                    assert!(error.contains(part), "`{part}` missing from: {error}");
+                }
+            }
+            Ok(_) => accepted.push(field),
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted, now with raw values: {accepted:?}"
+    );
+
+    for unchanged in ["Event.nanos", "Event.boxed"] {
+        generate_inline(
+            &xml,
+            GenerationConfig::new("m").with_domain_type(path(unchanged), utc),
+        )?;
+    }
+    generate_inline(
+        &xml,
+        GenerationConfig::new("m").with_manual_domain_type(path("Event.sec"), utc),
+    )?;
+    Ok(())
+}
+
+/// Chrono mappings 0.1.46 had no impl for, with the user's own: another time
+/// zone, and a composite beside a tagged field.
+#[test]
+fn chrono_mappings_with_your_own_impls_still_compile() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::ConversionSelector;
+    let xml = timestamp_schema(
+        "own_chrono",
+        r#"<composite name="Millis"><type name="ts" primitiveType="uint64"/></composite>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="zoned" id="1" type="uint64" semanticType="UTCTimestamp"/>
+             <field name="boxed" id="2" type="Millis"/>
+           </sbe:message>"#,
+    );
+    let config = ergo_sbe::GenerationConfig::new("own_chrono_domain")
+        .with_domain_type(
+            ConversionSelector::semantic_type("UTCTimestamp"),
+            "chrono::DateTime<chrono::FixedOffset>",
+        )
+        .with_domain_type(
+            ConversionSelector::named_type("Millis"),
+            "chrono::DateTime<chrono::Utc>",
+        );
+    let src = generate_inline(&xml, config)?;
+    compile_and_run_with_deps(
+        "own_chrono_domain",
+        &src,
+        r#"
+        use chrono::{DateTime, FixedOffset, Utc};
+
+        impl TryFromSbe<u64> for DateTime<FixedOffset> {
+            type Error = &'static str;
+            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
+                Ok(DateTime::from_timestamp_nanos(wire as i64).fixed_offset())
+            }
+        }
+        impl TryToSbe<u64> for DateTime<FixedOffset> {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<u64, Self::Error> {
+                Ok(self.timestamp_nanos_opt().ok_or("range")? as u64)
+            }
+        }
+        impl TryFromSbe<Millis> for DateTime<Utc> {
+            type Error = &'static str;
+            fn try_from_sbe(wire: Millis) -> Result<Self, Self::Error> {
+                DateTime::from_timestamp_millis(u64::from_le_bytes(wire.0) as i64).ok_or("range")
+            }
+        }
+        impl TryToSbe<Millis> for DateTime<Utc> {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<Millis, Self::Error> {
+                Ok(Millis((self.timestamp_millis() as u64).to_le_bytes()))
+            }
+        }
+
+        let at = DateTime::from_timestamp_millis(1_500).ok_or("range")?;
+        let mut buf = [0u8; 64];
+        let mut enc = EventEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&EventFixedFields {
+            zoned: 0,
+            boxed: Millis([0; 8]),
+        });
+        enc.zoned(at.fixed_offset())?.boxed(at)?;
+        let len = enc.encoded_length_with_header();
+        let dec = EventDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.zoned_wire(), 1_500_000_000);
+        assert_eq!((dec.zoned()?, dec.boxed()?), (at.fixed_offset(), at));
         "#,
         "chrono = \"0.4\"\n",
+    );
+    Ok(())
+}
+
+/// The book's "keep chrono" impls, run as a user would: the frame is byte for
+/// byte what the 0.1.46 built-in conversion wrote.
+#[test]
+fn keep_chrono_book_example_writes_the_same_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    let example = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../book/examples/chrono-timestamps.rs"
+    ));
+    let impls = example
+        .split_once("// ANCHOR: chrono_impls")
+        .and_then(|(_, rest)| rest.split_once("// ANCHOR_END: chrono_impls"))
+        .ok_or("chrono_impls anchor missing")?
+        .0;
+    let path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/optional-domain-types.xml"
+    ));
+    let (_schema, src) = generate_domain_with(&path, "keep_chrono_domain", |c| {
+        c.with_domain_type(
+            ergo_sbe::ConversionSelector::named_type("Decimal64"),
+            "rust_decimal::Decimal",
+        )
+        .with_domain_type(
+            ergo_sbe::ConversionSelector::named_type("Decimal128"),
+            "rust_decimal::Decimal",
+        )
+        .with_manual_domain_type(
+            ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
+            "chrono::DateTime<chrono::Utc>",
+        )
+    });
+    let code = r#"
+        @IMPLS@
+        use rust_decimal::Decimal;
+
+        let at = DateTime::from_timestamp(42, 0).ok_or("bad fixture timestamp")?;
+        let mut buf = [0u8; 256];
+        let len = QuoteEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&QuoteFixedFields {
+                price64: None,
+                size64: Decimal64::new(0, 0),
+                price128: None,
+                ts: None,
+            })
+            .price64(Decimal::new(12345, 2))?
+            .size64(Decimal::new(100, 0))?
+            .price128(Decimal::new(99999, 1))?
+            .ts(at)?
+            .encoded_length_with_header();
+        const WIRE: &[u8] = &[
+            35, 0, 1, 0, 95, 0, 0, 0, 57, 48, 0, 0, 0, 0, 0, 0, 254, 100, 0, 0, 0, 0, 0, 0, 0, 0,
+            159, 134, 1, 0, 0, 0, 0, 0, 255, 0, 36, 101, 199, 9, 0, 0, 0,
+        ];
+        assert_eq!(&buf[..len], WIRE);
+        assert_eq!(QuoteDecoder::try_decode(&buf[..len], 0)?.ts()?, Some(at));
+        "#
+    .replace("@IMPLS@", impls);
+    compile_and_run_with_deps(
+        "keep_chrono_domain",
+        &src,
+        &code,
+        "chrono = \"0.4\"\nrust_decimal = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// A type of your own on `UTCTimestamp` gets your impls only: no built-in impl
+/// comes with it, so the codec needs no date crate, and no rescale either.
+#[test]
+fn own_type_on_utc_timestamp_needs_no_date_crate() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/timestamp-units.xml"
+    ));
+    let (_schema, src) = generate_domain_with(&path, "own_stamp_domain", |c| {
+        c.with_domain_type(
+            ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
+            "std::time::Duration",
+        )
+    });
+    compile_and_run_with_deps(
+        "own_stamp_domain",
+        &src,
+        r#"
+        use std::time::Duration;
+
+        impl TryFromSbe<u64> for Duration {
+            type Error = &'static str;
+            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
+                Ok(Duration::from_secs(wire))
+            }
+        }
+        impl TryToSbe<u64> for Duration {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<u64, Self::Error> {
+                Ok(self.as_secs())
+            }
+        }
+
+        let mut buf = [0u8; 256];
+        let mut enc = StampsEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&StampsFixedFields {
+            ts_sec: 0, ts_ms: 0, ts_us: 0, ts_ns: 0, ts_default: 0, opt_ms: None,
+        });
+        enc.ts_ms(Duration::from_secs(5))?;
+        let len = enc.fills(0, |_| Ok(()))?.encoded_length_with_header();
+        let dec = StampsDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.ts_ms_wire(), 5);
+        assert_eq!(dec.ts_ms()?, Duration::from_secs(5));
+        "#,
+        "",
+    );
+    Ok(())
+}
+
+/// A blanket mapping to your own type, with one field read as `jiff::Timestamp`
+/// through `field_path`: the built-in impl comes with that field, and the field's
+/// `timeUnit` is still honoured.
+#[test]
+fn jiff_field_override_beside_an_own_blanket_type() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/timestamp-units.xml"
+    ));
+    let (_schema, src) = generate_domain_with(&path, "blanket_own_domain", |c| {
+        c.with_domain_type(
+            ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
+            "std::time::Duration",
+        )
+        .with_domain_type(
+            ergo_sbe::ConversionSelector::field_path("Stamps.tsMs"),
+            "jiff::Timestamp",
+        )
+    });
+    compile_and_run_with_deps(
+        "blanket_own_domain",
+        &src,
+        r#"
+        use jiff::Timestamp;
+        use std::time::Duration;
+
+        impl TryFromSbe<u64> for Duration {
+            type Error = &'static str;
+            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
+                Ok(Duration::from_secs(wire))
+            }
+        }
+        impl TryToSbe<u64> for Duration {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<u64, Self::Error> {
+                Ok(self.as_secs())
+            }
+        }
+
+        let mut buf = [0u8; 256];
+        let mut enc = StampsEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&StampsFixedFields {
+            ts_sec: 0, ts_ms: 0, ts_us: 0, ts_ns: 0, ts_default: 0, opt_ms: None,
+        });
+        enc.ts_ms(Timestamp::from_second(1)?)?.ts_sec(Duration::from_secs(7))?;
+        let len = enc.fills(0, |_| Ok(()))?.encoded_length_with_header();
+        let dec = StampsDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.ts_ms_wire(), 1_000);
+        assert_eq!(dec.ts_ms()?, Timestamp::from_second(1)?);
+        assert_eq!(dec.ts_sec()?, Duration::from_secs(7));
+        "#,
+        "jiff = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// A schema around `types` and one `message`, for the timestamp mapping tests.
+fn timestamp_schema(package: &str, types: &str, message: &str) -> String {
+    format!(
+        r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+            xmlns:ext="http://example.com/ext" package="{package}" id="93" version="0"
+            byteOrder="littleEndian">
+          <types>
+            <composite name="messageHeader">
+              <type name="blockLength" primitiveType="uint16"/>
+              <type name="templateId" primitiveType="uint16"/>
+              <type name="schemaId" primitiveType="uint16"/>
+              <type name="version" primitiveType="uint16"/>
+            </composite>
+            {types}
+          </types>
+          {message}
+        </sbe:messageSchema>"#
+    )
+}
+
+/// Your own impl for `jiff::Timestamp` gets the field's raw value in its
+/// `timeUnit`, whichever selector maps it. The impls below read the wire as
+/// plain seconds, so any rescaling around them shows.
+#[test]
+fn manual_timestamp_impl_gets_the_raw_value_whatever_the_selector()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::ConversionSelector;
+    let xml = timestamp_schema(
+        "raw_units",
+        r#"<type name="Millis" primitiveType="uint64"/>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="byPath" id="1" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+             <field name="byName" id="2" type="Millis" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+             <field name="byAttr" id="3" type="uint64" semanticType="UTCTimestamp" timeUnit="microsecond"
+                    ext:clock="venue"/>
+           </sbe:message>"#,
+    );
+    let config = ergo_sbe::GenerationConfig::new("raw_units_domain")
+        .with_manual_domain_type(
+            ConversionSelector::field_path("Event.byPath"),
+            "jiff::Timestamp",
+        )
+        .with_manual_domain_type(ConversionSelector::named_type("Millis"), "jiff::Timestamp")
+        .with_manual_domain_type(
+            ConversionSelector::extension_attr("clock"),
+            "jiff::Timestamp",
+        );
+    let src = generate_inline(&xml, config)?;
+    compile_and_run_with_deps(
+        "raw_units_domain",
+        &src,
+        r#"
+        use jiff::Timestamp;
+
+        impl TryFromSbe<u64> for Timestamp {
+            type Error = &'static str;
+            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
+                Timestamp::from_second(wire as i64).map_err(|_| "range")
+            }
+        }
+        impl TryToSbe<u64> for Timestamp {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<u64, Self::Error> {
+                Ok(self.as_second() as u64)
+            }
+        }
+
+        let five = Timestamp::from_second(5)?;
+        let mut buf = [0u8; 64];
+        let mut enc = EventEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&EventFixedFields {
+            by_path: 0, by_name: 0, by_attr: 0,
+        });
+        enc.by_path(five)?.by_name(five)?.by_attr(five)?;
+        let len = enc.encoded_length_with_header();
+        let dec = EventDecoder::try_from(&buf[..len])?;
+        assert_eq!((dec.by_path_wire(), dec.by_name_wire(), dec.by_attr_wire()), (5, 5, 5));
+        assert_eq!((dec.by_path()?, dec.by_name()?, dec.by_attr()?), (five, five, five));
+        "#,
+        "jiff = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// `field_path` alone asks for the built-in conversion, rescaling included.
+#[test]
+fn jiff_by_field_path_without_a_blanket_mapping() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/timestamp-units.xml"
+    ));
+    let (_schema, src) = generate_domain_with(&path, "path_only_domain", |c| {
+        c.with_domain_type(
+            ergo_sbe::ConversionSelector::field_path("Stamps.tsMs"),
+            "jiff::Timestamp",
+        )
+    });
+    compile_and_run_with_deps(
+        "path_only_domain",
+        &src,
+        r#"
+        use jiff::Timestamp;
+
+        let mut buf = [0u8; 256];
+        let mut enc = StampsEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&StampsFixedFields {
+            ts_sec: 0, ts_ms: 0, ts_us: 0, ts_ns: 0, ts_default: 0, opt_ms: None,
+        });
+        enc.ts_ms(Timestamp::from_second(1)?)?;
+        let len = enc.fills(0, |_| Ok(()))?.encoded_length_with_header();
+        let dec = StampsDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.ts_ms_wire(), 1_000);
+        assert_eq!(dec.ts_ms()?, Timestamp::from_second(1)?);
+        assert_eq!(dec.ts_sec(), 0);
+        "#,
+        "jiff = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// The built-in impl follows the fields, not the list of mappings: a blanket
+/// mapping to your own type, plus your own `jiff::Timestamp` impl for a counter
+/// that is no `UTCTimestamp`, must not bring the built-in in beside it.
+#[test]
+fn no_built_in_impl_when_no_timestamp_field_uses_jiff() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::ConversionSelector;
+    let xml = timestamp_schema(
+        "own_counter",
+        r#"<type name="Counter" primitiveType="uint64"/>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="at" id="1" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+             <field name="count" id="2" type="Counter"/>
+           </sbe:message>"#,
+    );
+    let config = ergo_sbe::GenerationConfig::new("own_counter_domain")
+        .with_domain_type(
+            ConversionSelector::semantic_type("UTCTimestamp"),
+            "std::time::Duration",
+        )
+        .with_manual_domain_type(ConversionSelector::named_type("Counter"), "jiff::Timestamp");
+    let src = generate_inline(&xml, config)?;
+    compile_and_run_with_deps(
+        "own_counter_domain",
+        &src,
+        r#"
+        use jiff::Timestamp;
+        use std::time::Duration;
+
+        impl TryFromSbe<u64> for Duration {
+            type Error = &'static str;
+            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
+                Ok(Duration::from_millis(wire))
+            }
+        }
+        impl TryToSbe<u64> for Duration {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<u64, Self::Error> {
+                u64::try_from(self.as_millis()).map_err(|_| "range")
+            }
+        }
+        impl TryFromSbe<u64> for Timestamp {
+            type Error = &'static str;
+            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
+                Timestamp::from_second(wire as i64).map_err(|_| "range")
+            }
+        }
+        impl TryToSbe<u64> for Timestamp {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<u64, Self::Error> {
+                Ok(self.as_second() as u64)
+            }
+        }
+
+        let mut buf = [0u8; 64];
+        let mut enc = EventEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&EventFixedFields { at: 0, count: 0 });
+        enc.at(Duration::from_millis(7))?.count(Timestamp::from_second(3)?)?;
+        let len = enc.encoded_length_with_header();
+        let dec = EventDecoder::try_from(&buf[..len])?;
+        assert_eq!((dec.at_wire(), dec.count_wire()), (7, 3));
+        assert_eq!(dec.count()?, Timestamp::from_second(3)?);
+        "#,
+        "jiff = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// Two schemas generated together: the shared module owns the conversion
+/// traits, so it gets the impl even when only the other schema has the field.
+#[test]
+fn jiff_impl_for_a_field_of_the_second_schema() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, Schema, SchemaSource, parse};
+    let common = timestamp_schema(
+        "shared",
+        "",
+        r#"<sbe:message name="Ping" id="1"><field name="seq" id="1" type="uint32"/></sbe:message>"#,
+    );
+    let events = timestamp_schema(
+        "events",
+        "",
+        r#"<sbe:message name="Event" id="2">
+             <field name="at" id="1" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+           </sbe:message>"#,
+    );
+    let common = Schema::from_ir(parse(SchemaSource::xml(&common))?);
+    let events = Schema::from_ir(parse(SchemaSource::xml(&events))?);
+    let config = ergo_sbe::GenerationConfig::new("common")
+        .with_shared_module("common")
+        .with_domain_type(
+            ConversionSelector::field_path("Event.at"),
+            "jiff::Timestamp",
+        );
+    let modules = ergo_sbe::Generator::new(config)
+        .generate_multi(&[(&common, "common"), (&events, "events")])?;
+    let sources: Vec<String> = modules.modules().map(|m| m.source.clone()).collect();
+    common::compile_and_run_modules_with_deps(
+        "jiff_multi_domain",
+        &[("common", &sources[0]), ("events", &sources[1])],
+        r#"
+        use jiff::Timestamp;
+
+        let mut buf = [0u8; 64];
+        let mut enc = events::EventEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&events::EventFixedFields { at: 0 });
+        enc.at(Timestamp::from_second(2)?)?;
+        let len = enc.encoded_length_with_header();
+        let dec = events::EventDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.at_wire(), 2_000);
+        assert_eq!(dec.at()?, Timestamp::from_second(2)?);
+        "#,
+        "jiff = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// An `int64` `UTCTimestamp` works like a `uint64` one, and reaches before 1970:
+/// every `timeUnit`, an optional field, a group entry and the DTO, with a
+/// `uint64` timestamp beside them in the same message.
+#[test]
+fn jiff_serves_int64_timestamps_before_1970() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = timestamp_schema(
+        "signed_units",
+        r#"<composite name="groupSizeEncoding">
+             <type name="blockLength" primitiveType="uint16"/>
+             <type name="numInGroup" primitiveType="uint16"/>
+           </composite>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="atSec" id="1" type="int64" semanticType="UTCTimestamp" timeUnit="second"/>
+             <field name="atMs" id="2" type="int64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+             <field name="atUs" id="3" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond"/>
+             <field name="atNs" id="4" type="int64" semanticType="UTCTimestamp"/>
+             <field name="sentMs" id="5" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+             <field name="optMs" id="6" type="int64" semanticType="UTCTimestamp" timeUnit="millisecond"
+                    presence="optional"/>
+             <group name="fills" id="7" dimensionType="groupSizeEncoding">
+               <field name="at" id="8" type="int64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+             </group>
+           </sbe:message>"#,
+    );
+    let config = ergo_sbe::GenerationConfig::new("signed_domain")
+        .with_domain_objects(ergo_sbe::DomainVarData::Bytes)
+        .with_domain_type(
+            ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
+            "jiff::Timestamp",
+        );
+    let src = generate_inline(&xml, config)?;
+    compile_and_run_with_deps(
+        "signed_domain",
+        &src,
+        r#"
+        use jiff::Timestamp;
+
+        let before = Timestamp::new(-1, -500_000_000)?; // 1.5 s before 1970
+        let whole = Timestamp::new(-2, 0)?;
+        let last_ns = Timestamp::new(0, -1)?;
+        let sent = Timestamp::new(1, 500_000_000)?;
+        let zero = EventFixedFields {
+            at_sec: 0, at_ms: 0, at_us: 0, at_ns: 0, sent_ms: 0, opt_ms: None,
+        };
+        let mut buf = [0u8; 128];
+        let mut enc = EventEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&zero);
+        enc.at_sec(whole)?.at_ms(before)?.at_us(before)?.at_ns(last_ns)?.sent_ms(sent)?.opt_ms(before)?;
+        // Finer than the field is an error; so is a uint64 field before 1970.
+        assert!(enc.at_sec(before).is_err());
+        assert!(enc.sent_ms(before).is_err());
+        let len = enc
+            .fills(1, |g| {
+                g.add(|e| {
+                    e.at(before).map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
+                        field: "at",
+                        reason: "conversion",
+                    })?;
+                    Ok(())
+                })?;
+                Ok(())
+            })?
+            .encoded_length_with_header();
+
+        let dec = EventDecoder::try_from(&buf[..len])?;
+        assert_eq!(
+            (dec.at_sec_wire(), dec.at_ms_wire(), dec.at_us_wire(), dec.at_ns_wire()),
+            (-2, -1_500, -1_500_000, -1)
+        );
+        assert_eq!((dec.sent_ms_wire(), dec.opt_ms_wire()), (1_500, Some(-1_500)));
+        assert_eq!((dec.at_sec()?, dec.at_ms()?, dec.at_us()?, dec.at_ns()?), (whole, before, before, last_ns));
+        assert_eq!((dec.sent_ms()?, dec.opt_ms()?), (sent, Some(before)));
+        let fills: Vec<_> = dec.fills()?.collect();
+        assert_eq!((fills[0].at_wire(), fills[0].at()?), (-1_500, before));
+        let dto = EventDomain::try_from_decoder(EventDecoder::try_from(&buf[..len])?)?;
+        assert_eq!((dto.at_ms, dto.fills[0].at), (before, before));
+
+        // The ends of int64: nanoseconds cover 1677 to 2262.
+        let mut enc = EventEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&zero);
+        let year_2286 = Timestamp::new(10_000_000_000, 0)?;
+        assert_eq!(enc.at_ns(year_2286).err(), Some("timestamp out of i64 range"));
+        enc.sent_ms(year_2286)?;
+        enc.at_sec_wire(i64::MIN);
+        enc.at_ns_wire(i64::MIN);
+        let len = enc.fills(0, |_| Ok(()))?.encoded_length_with_header();
+        let dec = EventDecoder::try_from(&buf[..len])?;
+        assert_eq!(dec.at_sec().err(), Some("timestamp out of range in nanoseconds"));
+        assert_eq!(dec.at_ns()?, Timestamp::from_nanosecond(i128::from(i64::MIN))?);
+        "#,
+        "jiff = \"1\"\n",
+    );
+    // A manual mapping's doc snippet shows the impls these fields would get.
+    let manual = generate_inline(
+        &xml,
+        ergo_sbe::GenerationConfig::new("signed_manual").with_manual_domain_type(
+            ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
+            "jiff::Timestamp",
+        ),
+    )?;
+    for wire in ["u64", "i64"] {
+        let snippet = format!("impl TryFromSbe<{wire}> for jiff::Timestamp");
+        assert!(
+            manual.contains(&snippet),
+            "no `{snippet}` in the doc comments"
+        );
+    }
+    Ok(())
+}
+
+/// The built-in conversion is for `UTCTimestamp` fields. A `with_domain_type`
+/// mapping of another 64-bit integer to `jiff::Timestamp` is a generation error
+/// that names the field and both ways out, never a build error in generated code.
+#[test]
+fn jiff_on_an_untagged_64_bit_field_is_a_generation_error() -> Result<(), Box<dyn std::error::Error>>
+{
+    use ergo_sbe::{ConversionSelector, GenerationConfig};
+    let xml = timestamp_schema(
+        "untagged",
+        r#"<type name="Stamp" primitiveType="uint64"/>
+           <type name="Tagged" primitiveType="int64" semanticType="UTCTimestamp"/>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="plain" id="1" type="uint64"/>
+             <field name="signed" id="2" type="int64"/>
+             <field name="aliased" id="3" type="Stamp"/>
+             <field name="tagged" id="4" type="Tagged"/>
+           </sbe:message>"#,
+    );
+    let jiff = "jiff::Timestamp";
+    for (field, config) in [
+        (
+            "Event.plain",
+            GenerationConfig::new("m")
+                .with_domain_type(ConversionSelector::field_path("Event.plain"), jiff),
+        ),
+        (
+            "Event.signed",
+            GenerationConfig::new("m")
+                .with_domain_type(ConversionSelector::field_path("Event.signed"), jiff),
+        ),
+        (
+            "Event.aliased",
+            GenerationConfig::new("m")
+                .with_domain_type(ConversionSelector::named_type("Stamp"), jiff),
+        ),
+        // Beside a blanket mapping this compiled and read the field as nanoseconds.
+        (
+            "Event.aliased",
+            GenerationConfig::new("m")
+                .with_domain_type(ConversionSelector::semantic_type("UTCTimestamp"), jiff)
+                .with_domain_type(ConversionSelector::named_type("Stamp"), jiff),
+        ),
+    ] {
+        let error = match generate_inline(&xml, config) {
+            Err(error) => error.to_string(),
+            Ok(_) => return Err(format!("{field} generated without an impl to serve it").into()),
+        };
+        for part in [field, "semanticType=\"UTCTimestamp\"", "a type of your own"] {
+            assert!(error.contains(part), "`{part}` missing from: {error}");
+        }
+    }
+    // Manual impls work where no built-in shares the wire type. The type's
+    // semanticType asks for the built-in.
+    generate_inline(
+        &xml,
+        GenerationConfig::new("m")
+            .with_manual_domain_type(ConversionSelector::field_path("Event.plain"), jiff),
+    )?;
+    let src = generate_inline(
+        &xml,
+        GenerationConfig::new("m").with_domain_type(ConversionSelector::named_type("Tagged"), jiff),
+    )?;
+    assert!(
+        src.contains("impl TryFromSbe<i64> for jiff::Timestamp"),
+        "{src}"
+    );
+    Ok(())
+}
+
+/// A module holds one impl per type and wire type, so that pair is built in or
+/// yours, never both: your impl would clash with the built-in, and without it
+/// the built-in would serve your field, ignoring its `timeUnit`. Every built-in
+/// type, and the shared module of two schemas.
+#[test]
+fn a_type_and_wire_pair_is_built_in_or_yours_never_both() -> Result<(), Box<dyn std::error::Error>>
+{
+    use ergo_sbe::{ConversionSelector, GenerationConfig, Schema, SchemaSource, parse};
+    let xml = timestamp_schema(
+        "one_impl",
+        r#"<enum name="BooleanType" encodingType="uint8">
+             <validValue name="False">0</validValue>
+             <validValue name="True">1</validValue>
+           </enum>
+           <composite name="Decimal">
+             <type name="mantissa" primitiveType="int64"/>
+             <type name="exponent" primitiveType="int8"/>
+           </composite>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="createdAt" id="1" type="uint64" semanticType="UTCTimestamp"/>
+             <field name="settledAt" id="2" type="uint64" semanticType="UTCTimestamp"
+                    timeUnit="millisecond"/>
+             <field name="live" id="3" type="BooleanType"/>
+             <field name="done" id="4" type="BooleanType"/>
+             <field name="price" id="5" type="Decimal"/>
+             <field name="fee" id="6" type="Decimal"/>
+           </sbe:message>"#,
+    );
+    let built_in = |selector: ConversionSelector, rust_type: &str| {
+        GenerationConfig::new("m").with_domain_type(selector, rust_type)
+    };
+    let yours = |config: GenerationConfig, field: &str, rust_type: &str| {
+        config.with_manual_domain_type(ConversionSelector::field_path(field), rust_type)
+    };
+    let decimal = "rust_decimal::Decimal";
+    let mut accepted = Vec::new();
+    for (config, parts) in [
+        (
+            yours(
+                built_in(
+                    ConversionSelector::semantic_type("UTCTimestamp"),
+                    "jiff::Timestamp",
+                ),
+                "Event.settledAt",
+                "jiff::Timestamp",
+            ),
+            ["Event.settledAt", "Event.createdAt", "`u64`"],
+        ),
+        (
+            yours(
+                built_in(ConversionSelector::named_type("BooleanType"), "bool"),
+                "Event.done",
+                "bool",
+            ),
+            ["Event.done", "Event.live", "`BooleanType`"],
+        ),
+        (
+            yours(
+                built_in(ConversionSelector::named_type("Decimal"), decimal),
+                "Event.fee",
+                decimal,
+            ),
+            ["Event.fee", "Event.price", "`Decimal`"],
+        ),
+        // `with_bool_domain_type` asks for the built-in even with every field yours.
+        (
+            yours(
+                yours(
+                    GenerationConfig::new("m").with_bool_domain_type(true),
+                    "Event.live",
+                    "bool",
+                ),
+                "Event.done",
+                "bool",
+            ),
+            ["Event.live", "with_bool_domain_type", "`BooleanType`"],
+        ),
+    ] {
+        match generate_inline(&xml, config) {
+            Err(error) => {
+                let error = error.to_string();
+                for part in parts.into_iter().chain(["a type of your own"]) {
+                    assert!(error.contains(part), "`{part}` missing from: {error}");
+                }
+            }
+            Ok(src) => accepted.push(format!(
+                "{}: generated beside {:?}",
+                parts[0],
+                src.lines()
+                    .filter(|l| l.trim_start().starts_with("impl TryFromSbe<"))
+                    .collect::<Vec<_>>()
+            )),
+        }
+    }
+    assert!(accepted.is_empty(), "one impl for both:\n{accepted:#?}");
+
+    // Two schemas share a scope only through a shared module.
+    let schema = |package: &str, message: &str| -> Result<Schema, Box<dyn std::error::Error>> {
+        let xml = timestamp_schema(package, "", message);
+        Ok(Schema::from_ir(parse(SchemaSource::xml(&xml))?))
+    };
+    let common = schema(
+        "shared",
+        r#"<sbe:message name="Ping" id="1">
+             <field name="at" id="1" type="uint64" semanticType="UTCTimestamp"/>
+           </sbe:message>"#,
+    )?;
+    let events = schema(
+        "events",
+        r#"<sbe:message name="Event" id="2">
+             <field name="settledAt" id="1" type="uint64" semanticType="UTCTimestamp"
+                    timeUnit="millisecond"/>
+           </sbe:message>"#,
+    )?;
+    let two = |config: GenerationConfig| {
+        ergo_sbe::Generator::new(yours(
+            config.with_domain_type(
+                ConversionSelector::semantic_type("UTCTimestamp"),
+                "jiff::Timestamp",
+            ),
+            "Event.settledAt",
+            "jiff::Timestamp",
+        ))
+        .generate_multi(&[(&common, "common"), (&events, "events")])
+    };
+    two(GenerationConfig::new("common"))?;
+    let error = match two(GenerationConfig::new("common").with_shared_module("common")) {
+        Err(error) => error.to_string(),
+        Ok(_) => return Err("the shared module generated one impl for both".into()),
+    };
+    for part in ["Event.settledAt", "Ping.at"] {
+        assert!(error.contains(part), "`{part}` missing from: {error}");
+    }
+
+    // The pair includes the wire type: an `int64` built-in beside your `uint64` impl.
+    let xml = timestamp_schema(
+        "two_wires",
+        "",
+        r#"<sbe:message name="Event" id="1">
+             <field name="signed" id="1" type="int64" semanticType="UTCTimestamp"/>
+             <field name="settledAt" id="2" type="uint64" semanticType="UTCTimestamp"
+                    timeUnit="millisecond"/>
+           </sbe:message>"#,
+    );
+    let config = yours(
+        GenerationConfig::new("two_wires_domain").with_domain_type(
+            ConversionSelector::field_path("Event.signed"),
+            "jiff::Timestamp",
+        ),
+        "Event.settledAt",
+        "jiff::Timestamp",
+    );
+    let src = generate_inline(&xml, config)?;
+    compile_and_run_with_deps(
+        "two_wires_domain",
+        &src,
+        r#"
+        use jiff::Timestamp;
+
+        impl TryFromSbe<u64> for Timestamp {
+            type Error = &'static str;
+            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
+                Timestamp::from_millisecond(wire as i64).map_err(|_| "range")
+            }
+        }
+        impl TryToSbe<u64> for Timestamp {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<u64, Self::Error> {
+                Ok(self.as_millisecond() as u64)
+            }
+        }
+
+        let two = Timestamp::from_second(2)?;
+        let mut buf = [0u8; 64];
+        let mut enc = EventEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&EventFixedFields { signed: 0, settled_at: 0 });
+        enc.signed(two)?.settled_at(two)?;
+        let len = enc.encoded_length_with_header();
+        let dec = EventDecoder::try_from(&buf[..len])?;
+        assert_eq!((dec.signed_wire(), dec.settled_at_wire()), (2_000_000_000, 2_000));
+        assert_eq!((dec.signed()?, dec.settled_at()?), (two, two));
+        "#,
+        "jiff = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// The pair error names what works, in the schema's own spelling: each case
+/// follows the advice on the refused configuration, and it generates.
+#[test]
+fn the_pair_errors_advice_generates() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig};
+    let xml = timestamp_schema(
+        "advice",
+        r#"<enum name="booleanType" encodingType="uint8">
+             <validValue name="False">0</validValue>
+             <validValue name="True">1</validValue>
+           </enum>
+           <composite name="decimal64">
+             <type name="mantissa" primitiveType="int64"/>
+             <type name="exponent" primitiveType="int8"/>
+           </composite>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="createdAt" id="1" type="uint64" semanticType="UTCTimestamp"/>
+             <field name="settledAt" id="2" type="uint64" semanticType="UTCTimestamp"
+                    timeUnit="millisecond"/>
+             <field name="live" id="3" type="booleanType"/>
+             <field name="done" id="4" type="booleanType"/>
+             <field name="price" id="5" type="decimal64"/>
+             <field name="fee" id="6" type="decimal64"/>
+           </sbe:message>"#,
+    );
+    let path = ConversionSelector::field_path;
+    let name = ConversionSelector::named_type;
+    let tag = || ConversionSelector::semantic_type("UTCTimestamp");
+    let new = || GenerationConfig::new("m");
+    let auto = || new().with_bool_domain_type(true);
+    let (jiff, decimal) = ("jiff::Timestamp", "rust_decimal::Decimal");
+    let one_done = || auto().with_manual_domain_type(path("Event.done"), "bool");
+    let all_yours = || one_done().with_manual_domain_type(path("Event.live"), "bool");
+    let one_fee = || {
+        new()
+            .with_domain_type(name("decimal64"), decimal)
+            .with_manual_domain_type(path("Event.fee"), decimal)
+    };
+    let one_stamp = || {
+        new()
+            .with_domain_type(tag(), jiff)
+            .with_manual_domain_type(path("Event.settledAt"), jiff)
+    };
+    let by_name = r#"`with_manual_domain_type(named_type("booleanType"), "bool")` the only"#;
+
+    // (refused, the advice it must give, the configuration that follows it)
+    for (refused, advice, followed) in [
+        // "The only `bool` mapping": the per-field one goes.
+        (
+            one_done(),
+            by_name,
+            auto().with_manual_domain_type(name("booleanType"), "bool"),
+        ),
+        (
+            all_yours(),
+            by_name,
+            auto().with_manual_domain_type(name("booleanType"), "bool"),
+        ),
+        (
+            one_fee(),
+            r#"`with_manual_domain_type(named_type("decimal64"), "rust_decimal::Decimal")` the only"#,
+            new()
+                .with_domain_type(name("decimal64"), decimal)
+                .with_manual_domain_type(name("decimal64"), decimal),
+        ),
+        (
+            one_stamp(),
+            r#"`with_manual_domain_type` for `SemanticType("UTCTimestamp")`"#,
+            one_stamp().with_manual_domain_type(tag(), jiff),
+        ),
+        // The other way out: a type of your own for the named field.
+        (
+            one_done(),
+            "`Event.done` to a type of your own",
+            auto().with_manual_domain_type(path("Event.done"), "crate::Flag"),
+        ),
+        (
+            one_fee(),
+            "`Event.fee` to a type of your own",
+            new()
+                .with_domain_type(name("decimal64"), decimal)
+                .with_manual_domain_type(path("Event.fee"), "crate::Fee"),
+        ),
+        (
+            one_stamp(),
+            "`Event.settledAt` to a type of your own",
+            new()
+                .with_domain_type(tag(), jiff)
+                .with_domain_type(path("Event.settledAt"), "crate::Stamp"),
+        ),
+    ] {
+        let error = match generate_inline(&xml, refused) {
+            Err(error) => error.to_string(),
+            Ok(_) => return Err(format!("nothing refused before `{advice}`").into()),
+        };
+        assert!(error.contains(advice), "`{advice}` missing from: {error}");
+        generate_inline(&xml, followed).map_err(|e| format!("following `{advice}`: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `::jiff::Timestamp` is `jiff::Timestamp`: the rescale and the untagged-field
+/// error see one type.
+#[test]
+fn a_leading_double_colon_keeps_the_timestamp_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig};
+    let xml = timestamp_schema(
+        "colons",
+        "",
+        r#"<sbe:message name="Event" id="1">
+             <field name="at" id="1" type="uint64" semanticType="UTCTimestamp"/>
+             <field name="settledAt" id="2" type="uint64" semanticType="UTCTimestamp"
+                    timeUnit="millisecond"/>
+             <field name="count" id="3" type="uint64"/>
+           </sbe:message>"#,
+    );
+    let and = |field: &str| {
+        GenerationConfig::new("colons_domain")
+            .with_domain_type(
+                ConversionSelector::semantic_type("UTCTimestamp"),
+                "jiff::Timestamp",
+            )
+            .with_domain_type(ConversionSelector::field_path(field), "::jiff::Timestamp")
+    };
+    let src = generate_inline(&xml, and("Event.settledAt"))?;
+    compile_and_run_with_deps(
+        "colons_domain",
+        &src,
+        r#"
+        let two = jiff::Timestamp::from_second(2)?;
+        let mut buf = [0u8; 64];
+        let mut enc = EventEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&EventFixedFields { at: 0, settled_at: 0, count: 0 });
+        enc.at(two)?.settled_at(two)?;
+        let len = enc.encoded_length_with_header();
+        let dec = EventDecoder::try_from(&buf[..len])?;
+        assert_eq!((dec.at_wire(), dec.settled_at_wire()), (2_000_000_000, 2_000));
+        "#,
+        "jiff = \"1\"\n",
+    );
+    // No `UTCTimestamp`: an error, not nanoseconds through the tag mapping's impl.
+    assert!(generate_inline(&xml, and("Event.count")).is_err());
+    Ok(())
+}
+
+/// A path the generator does not know may still be `jiff::Timestamp`, re-exported.
+/// Beside a built-in mapping, its fields would go through that conversion with no
+/// `timeUnit` rescale: 2 s written as 2,000,000,000 ms. That must not compile. On
+/// a nanosecond field nothing is rescaled, and a type of your own is another type.
+#[test]
+fn a_re_exported_timestamp_never_skips_the_rescale() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig};
+    let xml = timestamp_schema(
+        "re_export",
+        r#"<composite name="groupSizeEncoding">
+             <type name="blockLength" primitiveType="uint16"/>
+             <type name="numInGroup" primitiveType="uint16"/>
+           </composite>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="at" id="1" type="uint64" semanticType="UTCTimestamp"/>
+             <field name="nanos" id="2" type="uint64" semanticType="UTCTimestamp"
+                    timeUnit="nanosecond"/>
+             <field name="sec" id="3" type="uint64" semanticType="UTCTimestamp" timeUnit="second"/>
+             <field name="us" id="4" type="uint64" semanticType="UTCTimestamp"
+                    timeUnit="microsecond"/>
+             <field name="count" id="5" type="uint64"/>
+             <field name="signedAt" id="6" type="int64" semanticType="UTCTimestamp"/>
+             <field name="signedMs" id="7" type="int64" semanticType="UTCTimestamp"
+                    timeUnit="millisecond"/>
+             <group name="fills" id="8" dimensionType="groupSizeEncoding">
+               <field name="ms" id="9" type="uint64" semanticType="UTCTimestamp"
+                      timeUnit="millisecond"/>
+             </group>
+           </sbe:message>"#,
+    );
+    let app = r#"
+        pub mod app {
+            pub use jiff::Timestamp;
+            #[derive(Debug)]
+            pub struct Millis(pub u64);
+        }
+        impl m::TryFromSbe<u64> for app::Millis {
+            type Error = &'static str;
+            fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> { Ok(Self(wire)) }
+        }
+        impl m::TryToSbe<u64> for app::Millis {
+            type Error = &'static str;
+            fn try_to_sbe(&self) -> Result<u64, Self::Error> { Ok(self.0) }
+        }
+    "#;
+    let build = |field: &str, rust_type: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let config = GenerationConfig::new("m")
+            .with_domain_type(
+                ConversionSelector::semantic_type("UTCTimestamp"),
+                "jiff::Timestamp",
+            )
+            .with_domain_type(ConversionSelector::field_path(field), rust_type);
+        let src = generate_inline(&xml, config)?;
+        let modules = [("m", src.as_str())];
+        Ok(common::run_doctests(
+            "re_export",
+            &modules,
+            app,
+            "jiff = \"1\"\n",
+        ))
+    };
+    let mut accepted = Vec::new();
+    for field in ["sec", "us", "fills.ms", "count", "signedMs"] {
+        match build(&format!("Event.{field}"), "crate::app::Timestamp")? {
+            Ok(()) => accepted.push(field),
+            Err(output) => {
+                for part in ["error[E0119]", "MapToJiffTimestampByItsOwnPath"] {
+                    assert!(output.contains(part), "{field}: no `{part}` in:\n{output}");
+                }
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "read and written as nanoseconds: {accepted:?}"
+    );
+    build("Event.nanos", "crate::app::Timestamp")??;
+    build("Event.fills.ms", "crate::app::Millis")??;
+    Ok(())
+}
+
+/// `::rust_decimal::Decimal` gets the built-in conversion like
+/// `rust_decimal::Decimal`.
+#[test]
+fn a_leading_double_colon_gets_the_decimal_conversion() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig};
+    let xml = timestamp_schema(
+        "colon_decimal",
+        r#"<composite name="Decimal">
+             <type name="mantissa" primitiveType="int64"/>
+             <type name="exponent" primitiveType="int8"/>
+           </composite>"#,
+        r#"<sbe:message name="Event" id="1">
+             <field name="price" id="1" type="Decimal"/>
+           </sbe:message>"#,
+    );
+    let config = GenerationConfig::new("colon_decimal_domain").with_domain_type(
+        ConversionSelector::named_type("Decimal"),
+        "::rust_decimal::Decimal",
+    );
+    let src = generate_inline(&xml, config)?;
+    compile_and_run_with_deps(
+        "colon_decimal_domain",
+        &src,
+        r#"
+        let price = rust_decimal::Decimal::new(12_345, 2);
+        let mut buf = [0u8; 64];
+        let mut enc = EventEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&EventFixedFields { price: Decimal([0; 9]) });
+        enc.price(price)?;
+        let len = enc.encoded_length_with_header();
+        assert_eq!(EventDecoder::try_from(&buf[..len])?.price()?, price);
+        "#,
+        "rust_decimal = \"1\"\n",
+    );
+    Ok(())
+}
+
+/// A manual mapping's doc snippet lists the wire types of the fields its own
+/// selector takes, not of every field mapped to `jiff::Timestamp`.
+#[test]
+fn manual_snippet_lists_only_its_selectors_wire_types() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::ConversionSelector;
+    let xml = timestamp_schema(
+        "snippet",
+        "",
+        r#"<sbe:message name="Event" id="1">
+             <field name="at" id="1" type="uint64" semanticType="UTCTimestamp"/>
+             <field name="count" id="2" type="int64"/>
+           </sbe:message>"#,
+    );
+    let src = generate_inline(
+        &xml,
+        ergo_sbe::GenerationConfig::new("m")
+            .with_manual_domain_type(
+                ConversionSelector::semantic_type("UTCTimestamp"),
+                "jiff::Timestamp",
+            )
+            .with_manual_domain_type(
+                ConversionSelector::field_path("Event.count"),
+                "jiff::Timestamp",
+            ),
+    )?;
+    assert!(src.contains("impl TryFromSbe<u64> for jiff::Timestamp"));
+    assert!(
+        !src.contains("impl TryFromSbe<i64> for jiff::Timestamp"),
+        "the int64 field is not the tag mapping's"
     );
     Ok(())
 }
@@ -3563,7 +4947,7 @@ fn chrono_timestamp_domain_type_honours_time_unit() -> Result<(), Box<dyn std::e
 /// (`converter_impls.rs::is_optional_domain_field`, computed before any
 /// impl-mode branching): an optional **composite** has no null image, so
 /// the domain accessor stays a plain `Result<Decimal>`; an optional **primitive**
-/// null-maps to `Result<Option<DateTime>>`, `None` included. The caller's
+/// null-maps to `Result<Option<Timestamp>>`, `None` included. The caller's
 /// impls scale the mantissa by 10 so a silently generated built-in impl
 /// would show up as a wire mismatch, not a passing round-trip.
 #[test]
@@ -3583,7 +4967,7 @@ fn optional_domain_types_with_manual_impls_roundtrip() -> Result<(), Box<dyn std
         )
         .with_manual_domain_type(
             ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
-            "chrono::DateTime<chrono::Utc>",
+            "jiff::Timestamp",
         )
     });
     compile_and_run_with_deps(
@@ -3591,7 +4975,7 @@ fn optional_domain_types_with_manual_impls_roundtrip() -> Result<(), Box<dyn std
         &src,
         r#"
         use rust_decimal::Decimal;
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
 
         macro_rules! manual_decimal {
             ($wire:ty) => {
@@ -3612,16 +4996,16 @@ fn optional_domain_types_with_manual_impls_roundtrip() -> Result<(), Box<dyn std
         manual_decimal!(Decimal64);
         manual_decimal!(Decimal128);
 
-        impl TryFromSbe<u64> for DateTime<Utc> {
+        impl TryFromSbe<u64> for Timestamp {
             type Error = &'static str;
             fn try_from_sbe(wire: u64) -> Result<Self, Self::Error> {
-                DateTime::from_timestamp(wire as i64, 0).ok_or("timestamp out of range")
+                Timestamp::from_second(wire as i64).map_err(|_| "timestamp out of range")
             }
         }
-        impl TryToSbe<u64> for DateTime<Utc> {
+        impl TryToSbe<u64> for Timestamp {
             type Error = &'static str;
             fn try_to_sbe(&self) -> Result<u64, Self::Error> {
-                Ok(self.timestamp() as u64)
+                Ok(self.as_second() as u64)
             }
         }
 
@@ -3636,7 +5020,7 @@ fn optional_domain_types_with_manual_impls_roundtrip() -> Result<(), Box<dyn std
             .price64(Decimal::new(12345, 2))?
             .size64(Decimal::new(100, 0))?
             .price128(Decimal::new(99999, 1))?
-            .ts(DateTime::from_timestamp(42, 0).ok_or("bad fixture timestamp")?)?
+            .ts(Timestamp::from_second(42)?)?
             .encoded_length_with_header();
 
         let dec = QuoteDecoder::try_decode(&buf[..len], 0)?;
@@ -3652,11 +5036,11 @@ fn optional_domain_types_with_manual_impls_roundtrip() -> Result<(), Box<dyn std
         assert_eq!(dec.price64_value().mantissa(), 123_450);
 
         // Optional primitive null-maps to Option, Some on the written path.
-        assert_eq!(dec.ts()?, Some(DateTime::from_timestamp(42, 0).ok_or("bad fixture timestamp")?));
+        assert_eq!(dec.ts()?, Some(Timestamp::from_second(42)?));
 
         // ... and None when the field was never written. Absence is expressed
         // through FixedFields, not the domain setter (which takes a bare
-        // DateTime, never an Option).
+        // Timestamp, never an Option).
         let null_len = QuoteEncoder::wrap_and_apply_header(&mut buf, 0)
             .fixed(&QuoteFixedFields {
                 price64: None,
@@ -3667,7 +5051,7 @@ fn optional_domain_types_with_manual_impls_roundtrip() -> Result<(), Box<dyn std
             .encoded_length_with_header();
         assert_eq!(QuoteDecoder::try_decode(&buf[..null_len], 0)?.ts()?, None);
         "#,
-        "chrono = \"0.4\"\nrust_decimal = \"1\"\n",
+        "jiff = \"1\"\nrust_decimal = \"1\"\n",
     );
     Ok(())
 }
@@ -4332,7 +5716,7 @@ fn group_entry_optional_domain_type_field_compiles_and_round_trips()
     let (_schema, src) = generate_domain_with(&path, "group_opt_domain_type", |c| {
         c.with_domain_type(
             ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
-            "chrono::DateTime<chrono::Utc>",
+            "jiff::Timestamp",
         )
     });
     compile_and_run_with_deps(
@@ -4368,7 +5752,7 @@ fn group_entry_optional_domain_type_field_compiles_and_round_trips()
         let rendered1 = format!("{}", entries[1]);
         assert!(rendered1.contains("ts: None"), "{rendered1}");
         "#,
-        "chrono = \"0.4\"\n",
+        "jiff = \"1\"\n",
     );
     Ok(())
 }

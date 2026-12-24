@@ -289,6 +289,15 @@ fn entry_point_wrap_pairs_zero_check_wraps_with_the_extent_proved_untimed()
         tool.contains("sbe_tool_car_body_decoder(black_box(BASELINE), 0, bl, ver)"),
         "sbe-tool entry-point arm must wrap the same baseline"
     );
+    for (label, arm) in [("Ergo", ergo), ("sbe-tool", tool)] {
+        assert_eq!(
+            arm.matches("black_box(StackSlot(car));").count(),
+            1,
+            "{label} entry-point arm must store its decoder in a `StackSlot`: \
+             otherwise the compiler picks each arm's stack offset, and a store \
+             that crosses a 16-byte boundary is slower on some CPUs"
+        );
+    }
 
     Ok(())
 }

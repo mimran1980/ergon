@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
@@ -34,6 +34,7 @@ jobs:
         run: |
           bash scripts/tests/test-test-policy.sh
           bash scripts/tests/test-quality-ratchets.sh
+          bash scripts/tests/test-instruction-ceilings.sh
           bash scripts/tests/test-ci-network-and-coverage.sh
           bash scripts/tests/test-repository-hygiene.sh
           bash scripts/tests/test-bench-historic.sh
@@ -43,12 +44,12 @@ jobs:
           bash scripts/tests/test-no-grep-q-pipefail.sh
           bash scripts/tests/test-cluster-ergo-sbe-features.sh
           bash scripts/tests/test-book-content.sh
-          bash scripts/tests/test-k8s-ergo-aeron.sh
+          bash scripts/tests/test-k8s-ergo-aeron-tools.sh
           bash scripts/tests/test-rerun-if-changed.sh
           bash scripts/tests/test-aeron-version.sh
           bash scripts/tests/test-workflow-paths.sh
           bash scripts/tests/test-homebrew-formulae.sh
-          bash scripts/tests/test-ergo-aeron-release-pins.sh
+          bash scripts/tests/test-ergo-aeron-tools-release-pins.sh
           bash scripts/tests/test-fix-sbe-conformance-pin.sh
           ./scripts/check-test-policy.sh
           ./scripts/check-ci-network-and-coverage.sh
@@ -70,50 +71,43 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
           components: rustfmt, clippy
 
-      # Java 25 (LTS), as in the test job: rusteron-archive's build, which
-      # only ergo-aeron-tools takes (in its default `archive` feature), runs
-      # Aeron's Gradle (9.9.2, which runs on 17 to 27) when the registry has
-      # no Aeron jars yet.
-      - uses: actions/setup-java@v6
+      # Java 25 (LTS), as in the test job.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "25"
 
       - run: cargo fmt --all --check
       # ergo-aeron-tools is linted in its three forms below: a workspace
-      # `--all-features` run turns on its `static` feature and so never lints
-      # the dynamic build or the one without the archive control reader. All
-      # build Aeron's C sources with CMake and the runner's C compiler, as
-      # ergo-aeron-cluster's clippy does.
+      # `--all-features` run never lints the build without the archive control
+      # reader. ergo-aeron links its prebuilt static Aeron libraries.
       - run: cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- -D warnings
       - run: cargo clippy -p ergo-aeron-tools --all-targets -- -D warnings
-      - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,archive -- -D warnings
-      - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui,static -- -D warnings
+      - run: cargo clippy -p ergo-aeron-tools --all-targets --no-default-features --features cli,tui -- -D warnings
       - run: cargo clippy -p ergo-aeron-tools --lib --no-default-features -- -D warnings
       - run: cargo clippy -p ergo-aeron-cluster --all-targets -- -D warnings
-      # rusteron's bundled Aeron and the .upstream-pins release are one.
+      # ergo-aeron's bundled Aeron and the .upstream-pins release are one.
       # The check runs cargo metadata offline, which needs every platform's
       # crates (clippy fetches only this host's), so fetch them all first.
       - run: cargo fetch --locked
       - run: ./scripts/check-aeron-version.sh
-      # Reads cargo metadata of every workspace (manifests only), no build.
-      - run: bash scripts/tests/test-rusteron-static.sh
-      - run: ./scripts/check-rusteron-static.sh
       - run: cargo check --manifest-path sbe/fuzz/Cargo.toml --bins
       - run: cargo test --manifest-path sbe/miri-fixtures/Cargo.toml
       - run: RUSTDOCFLAGS='-D warnings' cargo doc -p ergo-sbe --all-features --no-deps
       - run: RUSTDOCFLAGS='-D warnings' cargo doc -p ergo-aeron-cluster --no-deps
       # The crate page is the crate's README (`#![doc = include_str!]`).
       - run: RUSTDOCFLAGS='-D warnings' cargo doc -p ergon-tune --all-features --no-deps
+      # The tool crates' docs, one recipe shared with `just preflight` and the release.
+      - run: RUSTDOCFLAGS='-D warnings' cargo doc -p ergo-sbe-inspect -p ergo-aeron-tools --features ergo-sbe-inspect/http,ergo-aeron-tools/http --no-deps
       # Generated codec surfaces match api/generated/*.txt (change tracking).
       - run: ./scripts/check-generated-public-api.sh
 
@@ -163,23 +157,22 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
 
-      # Java 25 (LTS): the newest in Aeron 1.54.3's CI matrix (17, 21, 25);
-      # its Gradle 9.9.2 runs on 17 to 27.
-      - uses: actions/setup-java@v6
+      # Java 25 (LTS): the newest in Aeron 1.54.4's CI matrix (17, 21, 25).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "25"
 
       - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev curl
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y curl
 
       - run: ${{ matrix.suite }}
 
@@ -206,16 +199,18 @@ jobs:
     # (scripts/check-ci-network-and-coverage.sh).
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
           components: llvm-tools
 
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-llvm-cov@0.9.4
 
       - name: Enforce non-decreasing coverage
         run: ./scripts/check-coverage-ratchet.sh
@@ -225,14 +220,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
       # MSRV 1.99, the pinned toolchain (serial_test 4, a dev-dependency, needs
       # 1.93.1). Gate the publishable pure-Rust crate;
-      # cluster (rusteron native build) is exercised on the primary toolchain.
-      - uses: dtolnay/rust-toolchain@master
+      # cluster (which links Aeron's C) is exercised on the primary toolchain.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
 
@@ -244,24 +239,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
 
-      # Java 25, the newest LTS in Aeron 1.54.3's own CI matrix (17, 21, 25),
+      # Java 25, the newest LTS in Aeron 1.54.4's own CI matrix (17, 21, 25),
       # runs Archive and Cluster. The harness takes java from JAVA_HOME, which
       # setup-java sets.
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '25'
-
-      - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
       - name: Fetch Aeron jars
         run: ./scripts/fetch-aeron-jars.sh
@@ -287,39 +279,34 @@ jobs:
 
   # ergo-aeron-tools' java lane (`java-tests/`, `just test-aeron-tools-archive`):
   # a real Java Aeron Archive, the archive reader against it and `ArchiveTool`'s
-  # stored outputs. It needs the Aeron release jars, a JDK and the static
-  # Aeron build, and no CI job ran it, so a break in the archive reader or in
+  # stored outputs. It needs the Aeron release jars and a JDK, and no CI job
+  # ran it, so a break in the archive reader or in
   # the online reader reached main unnoticed.
   aeron-tools-archive:
     needs: gate
     runs-on: ubuntu-24.04
-    # The static Aeron C build (CMake), rusteron-archive's
-    # own Gradle build and the tests, which start and stop an archive each.
+    # The tests start and stop an archive each.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
 
-      # Java 25 (LTS): the newest in Aeron 1.54.3's own CI matrix (17, 21, 25).
-      # It runs rusteron-archive's Gradle build (Gradle 9.9.2: 17 to 27) and
-      # the archive the tests start (they take java from JAVA_HOME, which
-      # setup-java sets).
-      - uses: actions/setup-java@v6
+      # Java 25 (LTS): the newest in Aeron 1.54.4's own CI matrix (17, 21, 25).
+      # It runs the archive the tests start (they take java from JAVA_HOME,
+      # which setup-java sets).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '25'
 
-      - uses: extractions/setup-just@v4
-
-      # libbsd-dev and uuid-dev for Aeron's C sources, which the default
-      # (static) build compiles with CMake and the runner's C compiler.
-      - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.60.0"
 
       - name: Archive java lane (just test-aeron-tools-archive)
         run: just test-aeron-tools-archive
@@ -329,24 +316,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
           components: rustfmt, clippy
 
-      # rusteron-archive's Gradle build: exchange-example's `archive` feature,
-      # which clippy --all-features turns on.
-      - uses: actions/setup-java@v6
+      # The cluster samples run a Java Aeron Cluster.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '25'
-
-      - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
       - name: Pre-build exchange-example (generates code before fmt)
         run: cd samples/exchange-example && cargo check
@@ -387,16 +370,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
-
-      - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
       - run: cargo build --release --workspace --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness
       - run: cargo build --release -p ergo-aeron-cluster
@@ -407,41 +387,52 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
 
-      - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
-
       - run: cargo bench -p ergo-sbe-benchmarks --no-run
       - run: cargo bench -p ergo-aeron-cluster --no-run
+
+  # Callgrind counts of every generated SBE hot method against their ceilings:
+  # deterministic, so a shared runner is as good as a quiet machine.
+  instructions:
+    needs: policy
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.0"
+
+      - name: Install Valgrind
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y valgrind
+
+      - name: Instruction ceilings
+        run: python3 -I scripts/check-instruction-ceilings.py
 
   package:
     needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
-
-      # ergo-aeron-tools' verify build compiles Aeron's C and runs its Gradle.
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "25"
-
-      - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
       - run: cargo package -p ergo-sbe
       - run: cargo publish -p ergo-sbe -p ergo-sbe-inspect -p ergo-aeron-tools --dry-run
@@ -451,7 +442,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
@@ -469,7 +460,7 @@ jobs:
       run:
         working-directory: k8s/nri-shared-cpus
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # gofmt, go vet, go test -race and the amd64/arm64 static builds, in a
       # golang container with CAP_SYS_NICE: the hook tests write another

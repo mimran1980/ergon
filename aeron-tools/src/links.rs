@@ -19,6 +19,32 @@ use crate::tables::clean;
 
 /// The most counters a heartbeat lists as owned by its client.
 const OWNED_SHOWN: usize = 8;
+const MAX_LINKS: usize = 24;
+const LINK_BYTES: usize = 16 << 10;
+
+#[derive(Default)]
+struct Links {
+    items: Vec<Link>,
+    bytes: usize,
+    cut: bool,
+}
+
+impl Links {
+    fn push(&mut self, item: Link) {
+        let channel = match &item.target {
+            Some(Target::Stream {
+                channel: Some(c), ..
+            }) => c.len(),
+            _ => 0,
+        };
+        self.bytes += item.label.len() + item.text.len() + channel;
+        if self.items.len() == MAX_LINKS || self.bytes > LINK_BYTES {
+            self.cut = true;
+        } else if !self.cut {
+            self.items.push(item);
+        }
+    }
+}
 
 /// Spy subscriptions name the publication's channel with this prefix.
 const SPY_PREFIX: &str = "aeron-spy:";
@@ -197,7 +223,7 @@ pub(crate) fn ids_for(s: &Snapshot, c: &Counter) -> Ids {
     let detail = s.details.get(&c.id);
     let key: &[u8] = detail.map_or(&[], |d| d.key.as_slice());
     let mut ids = Ids {
-        owner_id: detail.map(|d| d.owner_id).filter(|o| *o >= 0),
+        owner_id: owner_id(s, c),
         registration_id: detail.map(|d| d.registration_id).filter(|r| *r != 0),
         ..Ids::default()
     };
@@ -278,24 +304,17 @@ fn short_name(c: &Counter) -> String {
     found.map_or_else(|| format!("type {}", c.type_id), |d| d.name.to_owned())
 }
 
-/// `channel` as a stream key sees it: spy prefix removed, and whether it was
-/// there and whether the stream is IPC.
-fn medium(channel: &str) -> (bool, bool) {
-    let spy = channel.starts_with(SPY_PREFIX);
-    let bare = channel.strip_prefix(SPY_PREFIX).unwrap_or(channel);
-    (spy, bare.starts_with(IPC_PREFIX))
-}
-
 /// The stream counter `c` belongs to, as the Streams tab keys it: its ids
 /// and the channel's identity (the transport and the endpoint), which tells
 /// two streams with the same ids apart.
 fn stream_of(s: &Snapshot, c: &Counter) -> Option<(i32, i32, bool, String)> {
     let ids = ids_for(s, c);
     let channel = ids.channel.as_deref()?;
+    let bare = channel.strip_prefix(SPY_PREFIX).unwrap_or(channel);
     Some((
         ids.stream_id?,
         ids.session_id?,
-        medium(channel).1,
+        bare.starts_with(IPC_PREFIX),
         crate::streams::channel_identity(channel),
     ))
 }
@@ -311,7 +330,7 @@ pub fn related(s: &Snapshot, id: i32) -> Vec<Link> {
         return Vec::new();
     };
     let ids = ids_for(s, c);
-    let mut out = Vec::new();
+    let mut out = Links::default();
     owner(s, c, &ids, &mut out);
     owned(s, c, &ids, &mut out);
     stream(s, c, &ids, &mut out);
@@ -320,7 +339,14 @@ pub fn related(s: &Snapshot, id: i32) -> Vec<Link> {
     archive(s, c, &ids, &mut out);
     cluster(s, c, &ids, &mut out);
     siblings(s, c, &mut out);
-    out
+    if out.cut {
+        out.items.push(link(
+            "links omitted",
+            "counter explanation reached its link budget",
+            None,
+        ));
+    }
+    out.items
 }
 
 /// The client's name in a client heartbeat's label, if the client gave one.
@@ -375,7 +401,7 @@ pub fn owner_id(s: &Snapshot, c: &Counter) -> Option<i64> {
     s.details.get(&c.id).map(|d| d.owner_id).filter(|o| *o >= 0)
 }
 
-fn owner(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
+fn owner(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Links) {
     let Some(client) = ids.owner_id else { return };
     let beat = s.counters.iter().find(|b| {
         b.type_id == HEARTBEAT && b.id != c.id && ids_for(s, b).client_id == Some(client)
@@ -406,7 +432,7 @@ fn owner(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
 }
 
 /// A heartbeat's client: the counters it owns.
-fn owned(s: &Snapshot, beat: &Counter, ids: &Ids, out: &mut Vec<Link>) {
+fn owned(s: &Snapshot, beat: &Counter, ids: &Ids, out: &mut Links) {
     let Some(client) = ids.client_id else { return };
     let mine: Vec<&Counter> = s
         .counters
@@ -434,7 +460,7 @@ fn owned(s: &Snapshot, beat: &Counter, ids: &Ids, out: &mut Vec<Link>) {
     }
 }
 
-fn stream(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
+fn stream(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Links) {
     let layout = layout_of(c);
     if matches!(layout, KeyLayout::Stream)
         && let Some((stream_id, session_id, ipc, channel)) = stream_of(s, c)
@@ -458,7 +484,7 @@ fn stream(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
 
 /// A stream counter's channel status, and a channel status's streams and
 /// bound address.
-fn channel(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
+fn channel(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Links) {
     match layout_of(c) {
         KeyLayout::Stream => {
             let Some(reg) = ids.registration_id else {
@@ -498,6 +524,9 @@ fn channel(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
                         }),
                     ));
                     seen.push(k);
+                    if out.cut {
+                        return;
+                    }
                 }
             }
             for o in &s.counters {
@@ -506,6 +535,9 @@ fn channel(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
                     && let Some(a) = ids_for(s, o).local_address
                 {
                     out.push(link("local address", a, Some(Target::Counter(o.id))));
+                    if out.cut {
+                        return;
+                    }
                 }
             }
         }
@@ -532,7 +564,7 @@ fn status_link(o: &Counter) -> Link {
 
 /// A recording position's recording and recorded stream, and a stream
 /// counter's recording.
-fn recording(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
+fn recording(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Links) {
     if c.type_id == RECORDING_POSITION {
         let archive = ids
             .archive_id
@@ -605,11 +637,14 @@ fn recording(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
                 format!("recording {} at {}{lag}", l.recording_id, l.recorded),
                 Some(Target::Counter(l.counter_id)),
             ));
+            if out.cut {
+                break;
+            }
         }
     }
 }
 
-fn archive(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
+fn archive(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Links) {
     let Some(a) = ids.archive_id else { return };
     for o in &s.counters {
         if o.id != c.id && ids_for(s, o).archive_id == Some(a) {
@@ -623,11 +658,14 @@ fn archive(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
                 ),
                 Some(Target::Counter(o.id)),
             ));
+            if out.cut {
+                break;
+            }
         }
     }
 }
 
-fn cluster(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
+fn cluster(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Links) {
     let Some(cluster) = ids.cluster_id else {
         return;
     };
@@ -665,6 +703,9 @@ fn cluster(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
             format!("{} counter {} = {}", short_name(o), o.id, o.value),
             Some(Target::Counter(o.id)),
         ));
+        if out.cut {
+            return;
+        }
     }
     for (service, r) in ids
         .snapshot_recordings
@@ -677,11 +718,14 @@ fn cluster(s: &Snapshot, c: &Counter, ids: &Ids, out: &mut Vec<Link>) {
             format!("service {service} snapshot: recording {r}"),
             Some(Target::Recording(*r)),
         ));
+        if out.cut {
+            return;
+        }
     }
 }
 
 /// A stream counter's siblings and the gaps between the stream's positions.
-fn siblings(s: &Snapshot, c: &Counter, out: &mut Vec<Link>) {
+fn siblings(s: &Snapshot, c: &Counter, out: &mut Links) {
     if layout_of(c) != KeyLayout::Stream {
         return;
     }
@@ -701,19 +745,22 @@ fn siblings(s: &Snapshot, c: &Counter, out: &mut Vec<Link>) {
             format!("{} counter {} = {}{who}", short_name(o), o.id, o.value),
             Some(Target::Counter(o.id)),
         ));
+        if out.cut {
+            return;
+        }
     }
     lags(&same, out);
 }
 
 /// The gaps between a stream's positions, the ones `StreamStat` and
 /// `BacklogStat` show: only those whose two counters exist.
-fn lags(same: &[&Counter], out: &mut Vec<Link>) {
+fn lags(same: &[&Counter], out: &mut Links) {
     let first = |t: i32| same.iter().find(|o| o.type_id == t);
     let gap = |label: &str,
                what: &str,
                from: Option<&&Counter>,
                minus: Option<&&Counter>,
-               out: &mut Vec<Link>| {
+               out: &mut Links| {
         if let (Some(a), Some(b)) = (from, minus) {
             out.push(link(
                 "lag",
@@ -775,6 +822,9 @@ fn lags(same: &[&Counter], out: &mut Vec<Link>) {
             Some(sub),
             out,
         );
+        if out.cut {
+            break;
+        }
     }
 }
 

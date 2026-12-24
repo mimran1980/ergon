@@ -113,8 +113,9 @@ One physical core per role. SMT is off on x86 latency nodes
 
 ## Build for the CPU
 
-- **x86:** rusteron builds Aeron's C with `-march=native` unless
-  `RUSTERON_C_MARCH` names another, so build the media driver on, or for, the
+- **x86:** `ergo-aeron` links prebuilt Aeron libraries built for a portable
+  CPU baseline. To tune Aeron's C code, build the media driver with
+  `ERGO_AERON_SYS_C_MARCH` set (this compiles Aeron from source) on, or for, the
   instance type it runs on. For an image that runs on several types, name
   a baseline such as `x86-64-v2` (`armv8.2-a` on Graviton), never the build
   host's CPU.
@@ -127,5 +128,8 @@ One physical core per role. SMT is off on x86 latency nodes
 
 ## Check it
 
-[ergon-tune](../tune/overview.md) runs these checks, at start-up or as the
-`ergon-tune` command on the node, and prints each finding with its fix.
+[ergon-tune](../tune/overview.md) checks these settings, at start-up or as the
+`ergon-tune` command on the node, and prints each finding with its fix. The
+command does not read the NIC's moderation and ring: check them with
+`ethtool -c <if>` and `ethtool -g <if>`
+([what it leaves out](../tune/usage.md#what-the-command-does-not-run)).

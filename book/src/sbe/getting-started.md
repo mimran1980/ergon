@@ -1,7 +1,7 @@
 # Getting started
 
 Add `ergo-sbe` as a build dependency, generate a module, include it, encode
-and decode.
+and decode. Upgrading instead? [What changed in 0.1.47](whats-new.md).
 
 - [Depend on the generator](getting-started/depend.md)
 - [Generate in build.rs](getting-started/generate.md)

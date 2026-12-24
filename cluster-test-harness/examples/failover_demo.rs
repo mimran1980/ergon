@@ -12,9 +12,9 @@
 
 use std::time::{Duration, Instant};
 
+use ergo_aeron::cformat;
 use ergo_aeron_cluster::{AeronCluster, EgressListener, SessionBuilder, SessionState};
 use ergo_aeron_cluster_test_harness::TestCluster;
-use rusteron_client::cformat;
 
 /// Prints each new leader.
 struct Leaders;
@@ -36,11 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The client's own embedded driver.
     let client_dir = std::env::temp_dir().join(format!("fo-{pid}", pid = std::process::id()));
     std::fs::create_dir_all(&client_dir)?;
-    let dc = rusteron_media_driver::AeronDriverContext::new()?;
+    let dc = ergo_aeron::AeronDriverContext::new()?;
     dc.set_dir(&cformat!("{}", client_dir.display()))?;
     dc.set_dir_delete_on_shutdown(true)?;
     dc.set_dir_delete_on_start(true)?;
-    let _driver = rusteron_media_driver::AeronDriver::launch_embedded_guard(dc, false);
+    let _driver = ergo_aeron::AeronDriver::launch_embedded(dc)?;
 
     let builder = SessionBuilder::default()
         .ingress_channel(&cluster.ingress_channel)?

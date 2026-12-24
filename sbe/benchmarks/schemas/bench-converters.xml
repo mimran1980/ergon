@@ -4,7 +4,7 @@
                    id="1201"
                    version="0"
                    semanticVersion="1.0"
-                   description="Benchmark: all converter types — Decimal, compact_str, smol_str, bytes, chrono"
+                   description="Benchmark: all converter types — Decimal, compact_str, smol_str, bytes, jiff"
                    byteOrder="littleEndian">
     <types>
         <composite name="messageHeader" description="Standard SBE message header">
@@ -36,7 +36,7 @@
         <!-- Decimal composite: maps to rust_decimal::Decimal -->
         <field name="price" type="Decimal" id="1" offset="0"/>
         <field name="qty" type="Decimal" id="2" offset="9"/>
-        <!-- Timestamp fields with semanticType for chrono converters -->
+        <!-- Timestamp fields with semanticType for jiff converters -->
         <field name="timestampNanos" type="int64" id="3" offset="18"
                semanticType="UTCTimestampNanos"/>
         <field name="timestampMicros" type="int64" id="4" offset="26"

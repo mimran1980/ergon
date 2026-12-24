@@ -108,7 +108,7 @@ fn feature_tour_codec_source() -> Result<String, Box<dyn std::error::Error>> {
             )
             .with_domain_type(
                 ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
-                "chrono::DateTime<chrono::Utc>",
+                "jiff::Timestamp",
             )
             .with_conversion(ergo_sbe::ConversionSelector::named_type("Decimal"))
             .with_domain_type(
@@ -307,7 +307,7 @@ name = "{name}"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
-ergo-sbe = {{ path = "{ergo}", features = ["compact_str", "smol_str", "bytes", "chrono"] }}
+ergo-sbe = {{ path = "{ergo}", features = ["compact_str", "smol_str", "bytes", "jiff"] }}
 {extra_deps}"#,
         name = krate.name(),
         ergo = ergo_path.display()
@@ -450,7 +450,7 @@ name = "{}"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
-ergo-sbe = {{ path = "{}", features = ["compact_str", "smol_str", "bytes", "chrono"] }}
+ergo-sbe = {{ path = "{}", features = ["compact_str", "smol_str", "bytes", "jiff"] }}
 "#,
             krate.name(),
             ergo.display()
@@ -575,15 +575,16 @@ fn book_md_files() -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
 fn book_fences_no_ignored() -> Result<(), Box<dyn std::error::Error>> {
     // `rust,ignore` fences are allowed in .md files — they give syntax
     // highlighting without CI compilation. Hand-written schematics and
-    // rusteron-dependent examples cannot compile in the book-fence harness.
+    // Aeron-dependent examples cannot compile in the book-fence harness.
     let _ = book_md_files()?;
     Ok(())
 }
 
 #[test]
 fn book_fences_compile() -> Result<(), Box<dyn std::error::Error>> {
-    const TOUR_DEPS: &str = "chrono = \"0.4\"\nrust_decimal = \"1\"\n";
-    const TOUR_IMPORTS: &str = "use chrono::{DateTime, Utc};\nuse rust_decimal::Decimal as Rd;\n";
+    // chrono is here for the book's "keep chrono" example only.
+    const TOUR_DEPS: &str = "chrono = \"0.4\"\njiff = \"1\"\nrust_decimal = \"1\"\n";
+    const TOUR_IMPORTS: &str = "use jiff::Timestamp;\nuse rust_decimal::Decimal as Rd;\n";
 
     let docs_codec = docs_codec_source()?;
     let tour_codec = feature_tour_codec_source()?;
@@ -599,7 +600,7 @@ fn book_fences_compile() -> Result<(), Box<dyn std::error::Error>> {
     // the first failure in book order, exactly as a one-by-one loop would.
     let mut jobs = Vec::new();
     for md_path in &md_files {
-        // Cluster pages need `ergo-aeron-cluster` (Aeron/rusteron). This
+        // Cluster pages need `ergo-aeron-cluster` (which links Aeron). This
         // harness compiles fences against ergo-sbe only; cluster recipes are
         // compile-checked as `rust,no_run` doctests on that crate.
         // Inspect pages need `ergo-sbe-inspect`; their fences are `{{#include}}`s
@@ -633,9 +634,9 @@ fn book_fences_compile() -> Result<(), Box<dyn std::error::Error>> {
             let (module, codec, deps, imports) = if body.trim().starts_with("{{#include") {
                 ("tour_codec", &tour_codec, TOUR_DEPS, TOUR_IMPORTS)
             } else {
-                // Literal fences may reference chrono/compact_str/smol_str/bytes
+                // Literal fences may reference jiff/compact_str/smol_str/bytes
                 // — make them available so the fence compiles.
-                ("docs_codec", &docs_codec, "chrono = \"0.4\"\n", "")
+                ("docs_codec", &docs_codec, "jiff = \"1\"\n", "")
             };
             let name = format!(
                 "book_{}_{}",

@@ -159,7 +159,7 @@ fn embedded_mode_shows_the_embedded_mark_and_its_own_driver_at_80_columns() -> T
     // Narrow, the mark is the one word and the driver's own line follows.
     let lines = render(&m, 80, 24)?;
     assert!(
-        lines[0].starts_with("ergo-aeron  [READ ONLY]  EMBEDDED  own driver"),
+        lines[0].starts_with("ergo-aeron-tools  [READ ONLY]  EMBEDDED  own driver"),
         "{}",
         lines[0]
     );
@@ -167,7 +167,7 @@ fn embedded_mode_shows_the_embedded_mark_and_its_own_driver_at_80_columns() -> T
     let wide = render(&m, 160, 24)?;
     assert!(
         wide[0].starts_with(
-            "ergo-aeron  [READ ONLY]  EMBEDDED: own driver, can slow a publisher  own driver"
+            "ergo-aeron-tools  [READ ONLY]  EMBEDDED: own driver, can slow a publisher  own driver"
         ),
         "{}",
         wide[0]
@@ -181,14 +181,14 @@ fn embedded_mode_shows_the_embedded_mark_and_its_own_driver_at_80_columns() -> T
     both.update(healthy(10_000));
     let lines = render(&both, 80, 24)?;
     assert!(
-        lines[0].starts_with("ergo-aeron  [READ ONLY]  EMBEDDED  dir=/dev/shm/aeron-test"),
+        lines[0].starts_with("ergo-aeron-tools  [READ ONLY]  EMBEDDED  dir=/dev/shm/aeron-test"),
         "{}",
         lines[0]
     );
     let wide = render(&both, 140, 24)?;
     assert!(
         wide[0].starts_with(
-            "ergo-aeron  [READ ONLY]  EMBEDDED: own driver, can slow a publisher  dir=/dev/shm/aeron-test"
+            "ergo-aeron-tools  [READ ONLY]  EMBEDDED: own driver, can slow a publisher  dir=/dev/shm/aeron-test"
         ),
         "{}",
         wide[0]

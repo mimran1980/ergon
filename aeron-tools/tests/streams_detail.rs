@@ -10,15 +10,18 @@ use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use clap::Parser as _;
 use common::driver::Fixture;
 use common::{BUILT, TestResult, healthy, position};
+use ergo_aeron::{Aeron, AeronContext};
+use ergo_aeron_tools::cli::{Args, run_with};
 use ergo_aeron_tools::safe::{self, Safe};
 use ergo_aeron_tools::snapshot::CounterDetail;
+use ergo_aeron_tools::streams::ArchiveStreams;
 use ergo_aeron_tools::tui::draw;
 use ergo_aeron_tools::{Action, Counter, Key, Monitor, Snapshot, TABS, Tab, budget, read};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use rusteron_client::{Aeron, AeronContext, Handlers};
 
 const SESSION: i32 = 5;
 const STREAM: i32 = 1002;
@@ -93,7 +96,7 @@ fn clients(publisher: &str, position_now: i64) -> Snapshot {
         &mut s,
         200,
         7,
-        &format!(" name={publisher} version=1.54.3 commit=0"),
+        &format!(" name={publisher} version=1.54.4 commit=0"),
         200,
     );
     heartbeat(
@@ -103,7 +106,7 @@ fn clients(publisher: &str, position_now: i64) -> Snapshot {
         " name=recorder version=1.54.2 commit=0",
         100,
     );
-    heartbeat(&mut s, 202, 3, " name= version=1.54.3 commit=0", 300);
+    heartbeat(&mut s, 202, 3, " name= version=1.54.4 commit=0", 300);
     s
 }
 
@@ -134,16 +137,16 @@ fn the_detail_names_each_client_with_its_position_and_marks_the_slowest() -> Tes
     open_detail(&mut m);
     let text = detail(&m);
     for want in [
-        "publisher: reg 14  client 7 (md-writer 1.54.3)\n: pos 29280  heartbeat 0.2 s\n",
+        "publisher: reg 14  client 7 (md-writer 1.54.4)\n: pos 29280  heartbeat 0.2 s\n",
         "subscriber: reg 5  client 9 (recorder 1.54.2)\n: pos 29280  behind 0  heartbeat 0.1 s\n",
-        "subscriber: reg 2  client 3 (no name, 1.54.3)\n: pos 0  behind 29280  heartbeat 0.3 s  SLOWEST\n",
+        "subscriber: reg 2  client 3 (no name, 1.54.4)\n: pos 0  behind 29280  heartbeat 0.3 s  SLOWEST\n",
     ] {
         assert!(text.contains(want), "{want:?} not in:\n{text}");
     }
     // Drawn above the fold of an ordinary terminal.
     let screen = render(&m, 120, 30)?;
     for want in [
-        "reg 14  client 7 (md-writer 1.54.3)",
+        "reg 14  client 7 (md-writer 1.54.4)",
         "client 9 (recorder 1.54.2)",
         "SLOWEST",
         "last message",
@@ -372,7 +375,7 @@ fn unpausing_shows_the_streams_detail_of_the_latest_read() {
     m.apply(Action::Pause);
     let text = detail(&m);
     assert!(
-        text.contains("(other 1.54.3)") && !text.contains("md-writer"),
+        text.contains("(other 1.54.4)") && !text.contains("md-writer"),
         "{text}"
     );
 }
@@ -581,6 +584,24 @@ fn outside_production_the_detail_still_reads_the_last_message() -> TestResult {
         );
         assert!(!text.contains("not read in production"), "{text}");
     }
+    Ok(())
+}
+
+#[test]
+fn the_stream_log_detail_toggles_json_and_raw() -> TestResult {
+    let mut log = Log::new("last-json")?;
+    log.data(0, BEGIN | END, br#"{"event":1}"#);
+    let (mut m, decoded) = log.detail(64)?;
+    assert!(decoded.contains(":   \"event\": 1\n"), "{decoded}");
+    m.key(Key::Char('x'));
+    let raw = detail(&m);
+    assert!(
+        raw.contains("7b 22 65 76") && raw.contains(r#"|{"event":1}|"#),
+        "{raw}"
+    );
+    assert!(!raw.contains(":   \"event\": 1\n"), "{raw}");
+    m.key(Key::Char('x'));
+    assert_eq!(detail(&m), decoded);
     Ok(())
 }
 
@@ -1175,10 +1196,9 @@ fn a_live_streams_clients_and_last_message_are_read() -> TestResult {
     let (_rec_ctx, recorder) = named(&fx, Some(c"recorder"))?;
     let (_anon_ctx, anonymous) = named(&fx, None)?;
     let uri = c"aeron:ipc?term-length=65536";
-    let none = Handlers::NONE;
     let timeout = Duration::from_secs(5);
-    let _a = recorder.add_subscription(uri, 3201, none, none, timeout)?;
-    let _b = anonymous.add_subscription(uri, 3201, none, none, timeout)?;
+    let _a = recorder.add_subscription(uri, 3201, timeout)?;
+    let _b = anonymous.add_subscription(uri, 3201, timeout)?;
     let p = publisher.add_publication(uri, 3201, timeout)?;
     let car = std::fs::read(format!("{root}/../sbe/inspect/tests/book/car.bin"))?;
     let until = Instant::now() + timeout;
@@ -1208,9 +1228,9 @@ fn a_live_streams_clients_and_last_message_are_read() -> TestResult {
     m.update(snapshot);
     open_detail(&mut m);
     let text = detail(&m);
-    assert!(text.contains("(md-writer 1.54.3)"), "{text}");
-    assert!(text.contains("(recorder 1.54.3)"), "{text}");
-    assert!(text.contains("(no name, 1.54.3)"), "{text}");
+    assert!(text.contains("(md-writer 1.54.4)"), "{text}");
+    assert!(text.contains("(recorder 1.54.4)"), "{text}");
+    assert!(text.contains("(no name, 1.54.4)"), "{text}");
     assert!(text.contains("behind 480"), "{text}");
     assert!(
         text.contains("last message: pos 320  ") && text.contains("108 B"),
@@ -1233,5 +1253,918 @@ fn a_live_streams_clients_and_last_message_are_read() -> TestResult {
     m.update(read(&fx.dir, 0)?);
     let text = detail(&m);
     assert!(text.contains("last message: pos 480  "), "{text}");
+    Ok(())
+}
+
+/// Archive traffic beside data, by stream id: 10 is a control request from an
+/// `archive-client`, 20 is published by an archive, 30 by a client with no
+/// name, 1001 is data the archive only records, 1002 data an `archive-client`
+/// publishes.
+fn archive_mix() -> Snapshot {
+    let mut s = healthy(1_764_417_871_220);
+    for (counter, stream, client) in [
+        (100, 10, 4),
+        (110, 20, 3),
+        (120, 30, 6),
+        (130, 1001, 7),
+        (140, 1002, 4),
+    ] {
+        let reg = i64::from(counter);
+        s.counters.extend([
+            position(counter, 12, reg, (1, stream), "aeron:ipc", 64),
+            position(counter + 1, 1, reg, (1, stream), "aeron:ipc", 65_536),
+        ]);
+        owner(&mut s, counter, client);
+        owner(&mut s, counter + 1, client);
+    }
+    s.counters.extend([
+        position(102, 4, 50, (1, 10), "aeron:ipc", 64),
+        position(112, 4, 51, (1, 20), "aeron:ipc", 64),
+        position(135, 4, 52, (1, 1001), "aeron:ipc", 64),
+        Counter {
+            id: 204,
+            type_id: 101,
+            value: 0,
+            label: "Archive Errors - archiveId=9 version=1.54.4 commit=0".into(),
+            stream: None,
+        },
+    ]);
+    owner(&mut s, 102, 3);
+    owner(&mut s, 112, 4);
+    owner(&mut s, 135, 3);
+    s.details.insert(
+        204,
+        CounterDetail {
+            key: 9_i64.to_le_bytes().to_vec(),
+            registration_id: 53,
+            owner_id: 3,
+        },
+    );
+    for (counter, client, name) in [
+        (200, 3, "archive archiveId=9"),
+        (201, 4, "archive-client"),
+        (202, 6, ""),
+        (203, 7, "md-writer"),
+    ] {
+        heartbeat(
+            &mut s,
+            counter,
+            client,
+            &format!(" name={name} version=1.54.4 commit=0"),
+            100,
+        );
+    }
+    s
+}
+
+fn column(table: &ergo_aeron_tools::Table) -> Vec<&str> {
+    table
+        .rows
+        .iter()
+        .filter_map(|r| r.first().map(String::as_str))
+        .collect()
+}
+
+const ALL: [&str; 5] = ["10", "20", "30", "1001", "1002"];
+const DATA_FIRST: [&str; 5] = ["30", "1001", "1002", "10", "20"];
+const DATA: [&str; 3] = ["30", "1001", "1002"];
+
+#[test]
+fn archive_streams_are_shown_sorted_last_or_hidden_and_counted() -> TestResult {
+    for (mode, want, says) in [
+        (ArchiveStreams::Show, &ALL[..], "archive streams: 2 shown"),
+        (
+            ArchiveStreams::Bottom,
+            &DATA_FIRST[..],
+            "archive streams: 2 sorted last",
+        ),
+        (ArchiveStreams::Hide, &DATA[..], "archive streams: 2 hidden"),
+    ] {
+        let mut m = Monitor::new(BUILT).with_archive_controls(mode, Vec::new());
+        m.update(archive_mix());
+        on(&mut m, Tab::Streams);
+        assert_eq!(column(&m.screen().table), want, "{mode:?}");
+        let drawn = render(&m, 120, 30)?;
+        assert!(drawn.contains(says), "{says:?} not on screen:\n{drawn}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_key_cycles_the_modes_and_the_selection_follows_its_stream() {
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Show, Vec::new());
+    m.update(archive_mix());
+    on(&mut m, Tab::Streams);
+    m.apply(Action::Bottom);
+    for want in [&DATA_FIRST[..], &DATA[..], &ALL[..]] {
+        m.key(Key::Char('A'));
+        let screen = m.screen();
+        assert_eq!(column(&screen.table), want);
+        let selected = screen.selected.and_then(|i| screen.table.rows.get(i));
+        assert_eq!(
+            selected.and_then(|r| r.first()).map(String::as_str),
+            Some("1002")
+        );
+    }
+}
+
+#[test]
+fn a_column_sort_keeps_archive_streams_last() {
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Bottom, Vec::new());
+    m.update(archive_mix());
+    on(&mut m, Tab::Streams);
+    // Ascending by stream id: unaided, 10 and 20 would come first.
+    m.apply(Action::SortBy(0));
+    assert_eq!(column(&m.screen().table), DATA_FIRST);
+    // Descending changes both groups' order while leaving Archive traffic last.
+    m.apply(Action::SortBy(0));
+    assert_eq!(
+        column(&m.screen().table),
+        ["1002", "1001", "30", "20", "10"]
+    );
+}
+
+#[test]
+fn hide_needs_a_live_archive_heartbeat_and_corroborating_counter() -> TestResult {
+    let mut visible = Vec::new();
+    for (case, name, age, counter_owner, archive_id) in [
+        ("confirmed", "9", 100, 3, 9_i64),
+        ("malformed name", "debug", 100, 3, 9),
+        ("different owner", "9", 100, 7, 9),
+        ("different Archive ID", "9", 100, 3, 8),
+        ("stale heartbeat", "9", 20_000, 3, 9),
+    ] {
+        let mut s = archive_mix();
+        s.counters.retain(|c| c.id != 200);
+        heartbeat(
+            &mut s,
+            200,
+            3,
+            &format!(" name=archive archiveId={name} version=1.54.4 commit=0"),
+            age,
+        );
+        let error = s
+            .counters
+            .iter_mut()
+            .find(|c| c.id == 204)
+            .ok_or("no Archive counter")?;
+        error.label = format!("Archive Errors - archiveId={archive_id} version=1.54.4 commit=0");
+        let evidence = s.details.get_mut(&204).ok_or("no Archive metadata")?;
+        evidence.owner_id = counter_owner;
+        evidence.key = archive_id.to_le_bytes().to_vec();
+        let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+        m.update(s);
+        on(&mut m, Tab::Streams);
+        if column(&m.screen().table).contains(&"20") {
+            visible.push(case);
+        }
+    }
+    assert_eq!(
+        visible,
+        [
+            "malformed name",
+            "different owner",
+            "different Archive ID",
+            "stale heartbeat"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_archive_subscriber_does_not_make_an_application_publication_a_control_request() {
+    let mut s = archive_mix();
+    // The application publisher and the Archive subscriber share IPC stream 10.
+    owner(&mut s, 100, 7);
+    owner(&mut s, 101, 7);
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+    m.update(s);
+    on(&mut m, Tab::Streams);
+    assert_eq!(column(&m.screen().table), ["10", "30", "1001", "1002"]);
+}
+
+#[test]
+fn a_heartbeat_written_during_the_read_still_identifies_archive_streams() -> TestResult {
+    let mut s = archive_mix();
+    let during_read = s.taken_ms + 1;
+    for id in [200, 201] {
+        s.counters
+            .iter_mut()
+            .find(|c| c.id == id && c.type_id == 11)
+            .ok_or("missing Archive or request client heartbeat")?
+            .value = during_read;
+    }
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+    m.update(s);
+    on(&mut m, Tab::Streams);
+    assert_eq!(column(&m.screen().table), DATA);
+    Ok(())
+}
+
+#[test]
+fn hide_preserves_lagging_and_stopped_archive_streams() -> TestResult {
+    use ergo_aeron_tools::Verdict;
+    use ergo_aeron_tools::style::{Role, row_look};
+
+    for (reason, pub_pos, connected, role, verdict) in [
+        ("low headroom", 65_000, true, Role::Warn, Verdict::Ok),
+        ("zero headroom", 65_536, true, Role::Error, Verdict::Warn),
+        ("no IPC subscriber", 64, false, Role::Error, Verdict::Ok),
+    ] {
+        let mut s = archive_mix();
+        common::set(&mut s, 110, pub_pos);
+        if !connected {
+            s.counters.retain(|c| c.id != 112);
+        }
+        let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+        m.update(s.clone());
+        on(&mut m, Tab::Streams);
+        let screen = m.screen();
+        assert_eq!(screen.health.verdict, verdict, "{reason}");
+        if verdict == Verdict::Warn {
+            assert_eq!(
+                screen.health.reasons,
+                [
+                    "IPC stream 20 session 1: publisher at its limit, slowest subscriber 65472 bytes behind"
+                ]
+            );
+        } else {
+            assert!(screen.health.reasons.is_empty(), "{reason}");
+        }
+        let t = screen.table;
+        assert_eq!(column(&t), ["20", "30", "1001", "1002"], "{reason}");
+        assert!(
+            screen
+                .messages
+                .contains("archive streams: 1 hidden in sample (2 identified)"),
+            "{reason}: {}",
+            screen.messages
+        );
+        let row = t.rows.first().ok_or("missing warned Archive row")?;
+        assert_eq!(
+            row_look(Tab::Streams, &t.columns, row).map(|look| look.role),
+            Some(role),
+            "{reason}"
+        );
+        assert_eq!(
+            cli_streams(&["--archive-streams", "hide"], &s)?,
+            [20, 30, 1001, 1002],
+            "{reason}"
+        );
+        let rows = picker_rows(&mut m)?;
+        assert_eq!(
+            rows.first().and_then(|row| row.first()).map(String::as_str),
+            Some("20"),
+            "{reason}"
+        );
+        assert!(
+            m.screen()
+                .messages
+                .contains("1 archive stream hidden from the picker"),
+            "{reason}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn hiding_the_selected_archive_row_closes_and_resets_its_detail() {
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Bottom, Vec::new());
+    m.update(archive_mix());
+    on(&mut m, Tab::Streams);
+    m.apply(Action::Bottom);
+    m.apply(Action::Open);
+    m.apply(Action::DetailDown);
+    assert!(detail(&m).contains("archive archiveId=9"));
+    assert!(m.screen().detail_scroll > 0);
+
+    m.key(Key::Char('A'));
+    let screen = m.screen();
+    assert_eq!(column(&screen.table), DATA);
+    assert!(screen.detail.is_none(), "{:?}", screen.detail);
+    m.apply(Action::Open);
+    assert!(m.screen().detail.is_some());
+    assert_eq!(m.screen().detail_scroll, 0);
+}
+
+#[test]
+fn a_refresh_that_hides_the_recovered_archive_row_closes_and_resets_its_detail() -> TestResult {
+    let mut lagging = archive_mix();
+    common::set(&mut lagging, 110, 65_000);
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+    m.update(lagging);
+    open_detail(&mut m);
+    assert_eq!(column(&m.screen().table), ["20", "30", "1001", "1002"]);
+    let opened = m.screen().detail.ok_or("Archive detail did not open")?;
+    assert!(
+        opened
+            .iter()
+            .any(|(_, text)| text.contains("archive archiveId=9"))
+    );
+    m.apply(Action::DetailDown);
+    assert!(m.screen().detail_scroll > 0);
+
+    let mut recovered = archive_mix();
+    recovered.taken_ms += 1;
+    m.update(recovered);
+    let screen = m.screen();
+    assert_eq!(column(&screen.table), DATA);
+    assert!(screen.detail.is_none(), "{:?}", screen.detail);
+    m.apply(Action::Open);
+    assert!(m.screen().detail.is_some());
+    assert_eq!(m.screen().detail_scroll, 0);
+    Ok(())
+}
+
+#[test]
+fn streams_status_distinguishes_visible_rows_from_the_sample_total() -> TestResult {
+    for (mode, verb) in [
+        (ArchiveStreams::Show, "shown"),
+        (ArchiveStreams::Bottom, "sorted last"),
+    ] {
+        let mut m = Monitor::new(BUILT).with_archive_controls(mode, Vec::new());
+        m.update(archive_mix());
+        on(&mut m, Tab::Streams);
+        m.apply(Action::Search);
+        for c in "md-writer".chars() {
+            m.apply(Action::Input(c));
+        }
+        m.apply(Action::InputDone);
+        assert_eq!(column(&m.screen().table), ["1001"]);
+        let drawn = render(&m, 120, 30)?;
+        assert!(
+            drawn.contains(&format!(
+                "archive streams: 0 {verb} of 2 identified in sample"
+            )),
+            "{drawn}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_picker_leaves_hidden_archive_streams_out_and_says_how_many() -> TestResult {
+    for (mode, want) in [
+        (ArchiveStreams::Bottom, &DATA_FIRST[..]),
+        (ArchiveStreams::Hide, &DATA[..]),
+    ] {
+        let mut m = Monitor::new(BUILT).with_archive_controls(mode, vec!["10@aeron:ipc".parse()?]);
+        m.update(archive_mix());
+        on(&mut m, Tab::Messages);
+        m.key(Key::Char('w'));
+        let drawn = render(&m, 120, 30)?;
+        assert_eq!(
+            drawn.contains("2 archive streams hidden"),
+            mode == ArchiveStreams::Hide,
+            "{drawn}"
+        );
+        let screen = m.screen();
+        let picker = screen.picker.ok_or("no picker")?;
+        assert_eq!(column(&picker.table), want, "{mode:?}");
+        assert_eq!(
+            screen.messages.contains("2 archive streams hidden"),
+            mode == ArchiveStreams::Hide,
+            "{}",
+            screen.messages
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_full_stream_picker_shows_its_hidden_archive_count_inside_the_popup() -> TestResult {
+    let mut s = archive_mix();
+    s.counters.retain(|c| !(100..=102).contains(&c.id));
+    for n in 0..22 {
+        s.counters.push(position(
+            300 + n,
+            12,
+            300 + i64::from(n),
+            (1, 2000 + n),
+            "aeron:udp?endpoint=127.0.0.1:40123",
+            64,
+        ));
+    }
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+    m.update(s);
+    on(&mut m, Tab::Messages);
+    m.key(Key::Char('w'));
+    let picker = m.screen().picker.ok_or("no stream picker")?;
+    assert_eq!(picker.table.rows.len(), 25);
+    for _ in 0..24 {
+        m.key(Key::Down);
+    }
+    let drawn = render(&m, 80, 30)?;
+    assert!(
+        drawn.contains("2021"),
+        "last candidate is offscreen:\n{drawn}"
+    );
+    assert!(
+        drawn.lines().any(|line| {
+            line.contains("1 archive stream hidden from the picker")
+                && line.contains(['│', '┌', '└'])
+        }),
+        "no notice inside the picker:\n{drawn}"
+    );
+    Ok(())
+}
+
+const MDC_PUBLICATION: &str = "aeron:udp?control=127.0.0.1:40123|control-mode=dynamic";
+const MDC_IMAGE: &str = "aeron:udp?endpoint=127.0.0.1:40124|control=127.0.0.1:40123";
+const PUBLICATION_BODY: &str = "from-publisher-log";
+const IMAGE_BODY: &str = "from-local-image-log";
+
+/// Write the `CnC` metadata and values a tap reads. Unallocated gaps are reclaimed
+/// records; the final slot is unused, so a shorter scan can report a partial read.
+fn write_tap_sample(dir: &std::path::Path, s: &Snapshot, slots: usize) -> TestResult {
+    use std::io::Write as _;
+    const RING: usize = 776;
+    const RECORD: usize = 512;
+    const VALUE: usize = 128;
+    let mut header = [0_u8; 128 + RING];
+    for (i, field) in [
+        BUILT.cnc_version,
+        i32::try_from(RING)?,
+        0,
+        i32::try_from(slots * RECORD)?,
+        i32::try_from(slots * VALUE)?,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        header[i * 4..i * 4 + 4].copy_from_slice(&field.to_le_bytes());
+    }
+    header[24..32].copy_from_slice(&s.driver.client_liveness_timeout_ns.to_le_bytes());
+    header[32..40].copy_from_slice(&s.driver.start_ms.to_le_bytes());
+    header[40..48].copy_from_slice(&s.driver.pid.to_le_bytes());
+    header[776..784].copy_from_slice(&s.driver.heartbeat_ms.to_le_bytes());
+    let mut metadata = vec![[0_u8; RECORD]; slots];
+    let mut values = vec![[0_u8; VALUE]; slots];
+    for record in &mut metadata[..slots - 1] {
+        record[..4].copy_from_slice(&(-1_i32).to_le_bytes());
+    }
+    for c in &s.counters {
+        let id = usize::try_from(c.id)?;
+        let record = &mut metadata[id];
+        record[..4].copy_from_slice(&1_i32.to_le_bytes());
+        record[4..8].copy_from_slice(&c.type_id.to_le_bytes());
+        record[128..132].copy_from_slice(&i32::try_from(c.label.len())?.to_le_bytes());
+        record[132..132 + c.label.len()].copy_from_slice(c.label.as_bytes());
+        let detail = s.details.get(&c.id);
+        let value = &mut values[id];
+        value[..8].copy_from_slice(&c.value.to_le_bytes());
+        value[16..24].copy_from_slice(&detail.map_or(-1, |d| d.owner_id).to_le_bytes());
+        if let Some(k) = &c.stream {
+            record[16..24].copy_from_slice(&k.registration_id.to_le_bytes());
+            record[24..28].copy_from_slice(&k.session_id.to_le_bytes());
+            record[28..32].copy_from_slice(&k.stream_id.to_le_bytes());
+            record[32..36].copy_from_slice(&i32::try_from(k.channel.len())?.to_le_bytes());
+            record[36..36 + k.channel.len()].copy_from_slice(k.channel.as_bytes());
+            value[8..16].copy_from_slice(&k.registration_id.to_le_bytes());
+        } else if let Some(d) = detail {
+            record[16..16 + d.key.len()].copy_from_slice(&d.key);
+            value[8..16].copy_from_slice(&d.registration_id.to_le_bytes());
+        }
+    }
+    let mut file = std::io::BufWriter::new(File::create(dir.join("cnc.dat"))?);
+    file.write_all(&header)?;
+    for record in &metadata {
+        file.write_all(record)?;
+    }
+    for value in &values {
+        file.write_all(value)?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// One driver's `CnC` and separate retained logs for an MDC publication and the
+/// image of its local subscription. The image key carries the subscription URI.
+fn mdc_tap_sample(case: &str, archived: bool) -> Result<Snapshot, Box<dyn std::error::Error>> {
+    let name = format!("{case}-{}", std::process::id());
+    let publication = Sparse::registered(&name, 65_536, 110)?;
+    let image = Sparse::registered(&name, 65_536, 60)?;
+    std::fs::create_dir_all(image.dir.join("images"))?;
+    std::fs::rename(&image.path, image.dir.join("images/60.logbuffer"))?;
+    for (log, body) in [(&publication, PUBLICATION_BODY), (&image, IMAGE_BODY)] {
+        log.message(0, serde_json::json!({ "tap": body }).to_string().as_bytes())?;
+        log.file.write_all_at(&1_i32.to_le_bytes(), 12)?;
+        log.file.write_all_at(&20_i32.to_le_bytes(), 16)?;
+    }
+    let now = ergo_aeron_tools::now_ms();
+    let mut s = healthy(now);
+    if archived {
+        s = archive_mix();
+        s.counters
+            .retain(|c| c.type_id == 0 || matches!(c.id, 200 | 204));
+        s.taken_ms = now;
+        s.driver.heartbeat_ms = now - 1;
+        s.driver.start_ms = now - 60_000;
+        common::set(&mut s, 200, now - 100);
+        owner(&mut s, 110, 3);
+        owner(&mut s, 111, 3);
+    }
+    s.counters.extend([
+        position(110, 12, 110, (1, 20), MDC_PUBLICATION, 64),
+        position(111, 1, 110, (1, 20), MDC_PUBLICATION, 65_536),
+        position(112, 2, 110, (1, 20), MDC_PUBLICATION, 64),
+        position(150, 5, 60, (1, 20), MDC_IMAGE, 64),
+        position(151, 3, 60, (1, 20), MDC_IMAGE, 64),
+    ]);
+    write_tap_sample(&publication.dir, &s, 256)?;
+    Ok(read(&publication.dir, now)?)
+}
+
+struct TapTerminal(std::process::Child);
+
+impl Drop for TapTerminal {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Reassemble the Messages status line from Ratatui's cursor updates. On a
+/// redraw, matching characters stay in place, even within a URI.
+fn tapped_status(output: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let tokens = regex::Regex::new(r"\x1b\[([0-9]+);([0-9]+)H|\x1b\[[0-?]*[ -/]*[@-~]|[^\x1b]+")?;
+    let (mut row, mut col) = (0, 0);
+    let mut status = [' '; 200];
+    for token in tokens.captures_iter(output) {
+        if let (Some(y), Some(x)) = (token.get(1), token.get(2)) {
+            row = y.as_str().parse::<usize>()?;
+            col = x.as_str().parse::<usize>()?.saturating_sub(1);
+        } else if row == 5 && !token[0].starts_with('\x1b') {
+            for ch in token[0].chars() {
+                if let Some(cell) = status.get_mut(col) {
+                    *cell = ch;
+                }
+                col += 1;
+            }
+        }
+    }
+    Ok(status.into_iter().collect::<String>().trim_end().to_owned())
+}
+
+fn terminal_pick(
+    s: &Snapshot,
+    mode: &str,
+    filter: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+
+    let dyld = ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]
+        .map(|name| std::env::var(name).unwrap_or_default());
+    let tool = common::ergo_aeron_tools();
+    let bin = tool.get_program().to_string_lossy();
+    let line = [
+        "sh",
+        "-c",
+        "stty rows 30 cols 200; [ -z \"$1\" ] || export DYLD_LIBRARY_PATH=\"$1\"; \
+         [ -z \"$2\" ] || export DYLD_FALLBACK_LIBRARY_PATH=\"$2\"; shift 2; exec \"$@\"",
+        "sh",
+        &dyld[0],
+        &dyld[1],
+        &bin,
+        "--no-history",
+        "--aeron-dir",
+        &s.driver.dir,
+        "--tab",
+        "messages",
+        "--color",
+        "never",
+        "--archive-streams",
+        mode,
+    ];
+    let mut script = Command::new("script");
+    if cfg!(target_os = "macos") {
+        script.args(["-q", "/dev/null"]).args(line);
+    } else {
+        let quoted: Vec<String> = line
+            .iter()
+            .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+            .collect();
+        script.args(["-qfec", &quoted.join(" "), "/dev/null"]);
+    }
+    for (name, value) in tool.get_envs() {
+        if let Some(value) = value {
+            script.env(name, value);
+        } else {
+            script.env_remove(name);
+        }
+    }
+    let mut terminal = TapTerminal(
+        script
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let mut out = terminal.0.stdout.take().ok_or("no terminal output")?;
+    let input = terminal.0.stdin.as_mut().ok_or("no terminal input")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    std::thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        while let Ok(n) = out.read(&mut bytes) {
+            if n == 0 || tx.send(bytes[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let mut capture = |until: &[&str]| -> TestResult {
+        let from = seen.len();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && seen.len() < 256 * 1024 {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => seen.extend(chunk),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            let screen = String::from_utf8_lossy(&seen[from..]);
+            if until.iter().any(|word| screen.contains(word)) {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "waiting for {until:?}, terminal drew {:?}",
+            String::from_utf8_lossy(&seen)
+        )
+        .into())
+    };
+    capture(&["w pick stream"])?;
+    input.write_all(b"w")?;
+    capture(&["Enter"])?;
+    write!(input, "{filter}\r")?;
+    capture(&[PUBLICATION_BODY, IMAGE_BODY, "ambiguous"])?;
+    let _ = input.write_all(b"q");
+    Ok(String::from_utf8_lossy(&seen).into_owned())
+}
+
+#[test]
+fn an_mdc_publication_with_its_local_image_still_taps_by_ids() -> TestResult {
+    use ergo_aeron_tools::tap::{Start, Tap, log_path};
+
+    let s = mdc_tap_sample("mdc-by-ids", false)?;
+    let dir = std::path::Path::new(&s.driver.dir);
+    for (other_head, expected, message) in [
+        (Some(12), "images/60.logbuffer", IMAGE_BODY),
+        (Some(5), "publications/110.logbuffer", PUBLICATION_BODY),
+        (None, "publications/110.logbuffer", PUBLICATION_BODY),
+    ] {
+        let mut read = s.clone();
+        read.counters.retain(|c| Some(c.type_id) != other_head);
+        let mut tap = Tap::open(dir, &read, 20, Some(1), Start::Retained)?;
+        assert_eq!(tap.log_path(), dir.join(expected));
+        assert_eq!(log_path(dir, &read, 20, None)?, dir.join(expected));
+        let batch = tap.poll(4096)?;
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(
+            batch.messages[0].bytes,
+            serde_json::json!({ "tap": message }).to_string().as_bytes()
+        );
+    }
+    let output = common::ergo_aeron_tools()
+        .arg("--aeron-dir")
+        .arg(dir)
+        .args([
+            "messages",
+            "--stream",
+            "20",
+            "--session",
+            "1",
+            "--format",
+            "json",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = String::from_utf8(output.stdout)?;
+    assert!(
+        rows.contains(PUBLICATION_BODY) && !rows.contains(IMAGE_BODY),
+        "{rows}"
+    );
+    Ok(())
+}
+
+#[test]
+fn picking_either_mdc_row_opens_its_own_log() -> TestResult {
+    let s = mdc_tap_sample("mdc-by-row", false)?;
+    let dir = std::path::Path::new(&s.driver.dir);
+    // Prove the UI can display each fixture log before offering both at once.
+    for (other_head, filter, channel, kind, body) in [
+        (
+            5,
+            "control-mode",
+            MDC_PUBLICATION,
+            "publication",
+            PUBLICATION_BODY,
+        ),
+        (12, "endpoint", MDC_IMAGE, "image", IMAGE_BODY),
+    ] {
+        let mut single = s.clone();
+        single.counters.retain(|c| c.type_id != other_head);
+        write_tap_sample(dir, &single, 256)?;
+        let drawn = terminal_pick(&s, "show", filter)?;
+        let status = tapped_status(&drawn)?;
+        assert!(
+            status.contains(&format!("{channel} ({kind})")) && drawn.contains(body),
+            "single-log fixture: {status:?}, {drawn:?}"
+        );
+    }
+    write_tap_sample(dir, &s, 256)?;
+    let publication = terminal_pick(&s, "show", "control-mode")?;
+    let image = terminal_pick(&s, "show", "endpoint")?;
+    let publication_status = tapped_status(&publication)?;
+    let image_status = tapped_status(&image)?;
+    assert!(
+        publication_status.contains(&format!("{MDC_PUBLICATION} (publication)"))
+            && publication.contains(PUBLICATION_BODY)
+            && !publication.contains(IMAGE_BODY)
+            && image_status.contains(&format!("{MDC_IMAGE} (image)"))
+            && image.contains(IMAGE_BODY)
+            && !image.contains(PUBLICATION_BODY),
+        "publication pick: {publication:?}\nimage pick: {image:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn picking_the_image_opens_its_log_instead_of_the_hidden_archive_publication() -> TestResult {
+    let s = mdc_tap_sample("mdc-hidden-publication", true)?;
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+    m.update(s.clone());
+    on(&mut m, Tab::Messages);
+    m.key(Key::Char('w'));
+    let screen = m.screen();
+    let picker = screen.picker.ok_or("no stream picker")?;
+    assert_eq!(column(&picker.table), ["20"]);
+    assert!(
+        picker
+            .table
+            .rows
+            .iter()
+            .flatten()
+            .any(|cell| cell == MDC_IMAGE)
+    );
+    assert!(
+        screen
+            .messages
+            .contains("1 archive stream hidden from the picker")
+    );
+    let drawn = terminal_pick(&s, "hide", "endpoint")?;
+    let status = tapped_status(&drawn)?;
+    assert!(
+        status.contains(&format!("{MDC_IMAGE} (image)"))
+            && drawn.contains(IMAGE_BODY)
+            && !drawn.contains(PUBLICATION_BODY)
+            && !status.contains("(publication)"),
+        "{drawn:?}"
+    );
+    Ok(())
+}
+
+/// The `stream` column of `streams --format json` with `flags`.
+fn cli_streams(
+    flags: &[&str],
+    snapshot: &Snapshot,
+) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+    let words = ["ergo-aeron-tools", "streams", "--format", "json"];
+    let args = Args::try_parse_from(words.iter().chain(flags))?;
+    let command = args.command.as_ref().ok_or("no subcommand")?;
+    let mut out = Vec::new();
+    assert_eq!(
+        run_with(&args, command, &mut out, false, || Ok(snapshot.clone()))?,
+        0
+    );
+    String::from_utf8(out)?
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line)?;
+            row["stream_id"].as_i64().ok_or_else(|| line.into())
+        })
+        .collect()
+}
+
+#[test]
+fn the_streams_command_honours_archive_streams() -> TestResult {
+    let s = archive_mix();
+    assert_eq!(cli_streams(&[], &s)?, [10, 20, 30, 1001, 1002]);
+    let bottom = ["--archive-streams", "bottom"];
+    assert_eq!(cli_streams(&bottom, &s)?, [30, 1001, 1002, 10, 20]);
+    let hide = ["--archive-streams", "hide"];
+    assert_eq!(cli_streams(&hide, &s)?, [30, 1001, 1002]);
+    // The active control client's stream id cannot hide an application stream.
+    let moved = ["--archive-streams", "hide", "--control-stream", "1001"];
+    assert_eq!(cli_streams(&moved, &s)?, [30, 1001, 1002]);
+
+    // Each exclusion protects stream 20 even though its publisher is Archive-owned.
+    let mut recorded = s.clone();
+    recorded.counters.push(Counter {
+        id: 205,
+        type_id: ergo_aeron_tools::archive::RECORDING_POSITION_TYPE,
+        value: 64,
+        label: "rec-pos: 8 1 20 aeron:ipc - archiveId=9".into(),
+        stream: None,
+    });
+    let mut conflicting_owner = s.clone();
+    owner(&mut conflicting_owner, 111, 7);
+    let mut grouped_logs = s.clone();
+    grouped_logs
+        .counters
+        .push(position(150, 12, 60, (1, 20), "aeron:ipc", 64));
+    owner(&mut grouped_logs, 150, 7);
+    for (guard, sample) in [
+        ("active recording", recorded),
+        ("conflicting publisher owners", conflicting_owner),
+        ("two publications grouped into one row", grouped_logs),
+    ] {
+        assert_eq!(
+            cli_streams(&hide, &sample)?,
+            [20, 30, 1001, 1002],
+            "{guard}"
+        );
+    }
+
+    // Let the reader generate its own partial-scan note with the Archive
+    // evidence and streams already read before it reaches the scan limit.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "aeron-tools-archive-partial-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    write_tap_sample(&dir, &s, 8193)?;
+    let partial = read(&dir, s.taken_ms)?;
+    assert!(
+        partial
+            .notes
+            .iter()
+            .any(|note| note.starts_with("partial data: counter")),
+        "{:?}",
+        partial.notes
+    );
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+    m.update(partial);
+    on(&mut m, Tab::Streams);
+    assert_eq!(column(&m.screen().table), ALL);
+    Ok(())
+}
+
+/// The driver reports the heartbeat and Archive counter's owner. The two
+/// subscribed publications can flow, so health alone keeps neither visible.
+#[test]
+fn a_live_archive_named_clients_stream_is_hidden_and_counted() -> TestResult {
+    let fx = Fixture::start("archive-streams")?;
+    let (_archive_ctx, archive) = named(&fx, Some(c"archive archiveId=7"))?;
+    let (_app_ctx, app) = named(&fx, Some(c"md-writer"))?;
+    let timeout = Duration::from_secs(5);
+    let ipc = c"aeron:ipc";
+    let _a = archive.add_publication(ipc, 3201, timeout)?;
+    let _b = app.add_publication(ipc, 3202, timeout)?;
+    let _a_sub = app.add_subscription(ipc, 3201, timeout)?;
+    let _b_sub = app.add_subscription(ipc, 3202, timeout)?;
+    let _archive_errors = archive.add_counter(
+        101,
+        &7_i64.to_le_bytes(),
+        "Archive Errors - archiveId=7 version=1.54.4 commit=0",
+        timeout,
+    )?;
+    let archive_client = archive.client_id();
+    fx.wait_for(|s| {
+        ["name=archive archiveId=7", "name=md-writer"]
+            .iter()
+            .all(|n| s.counters.iter().any(|c| c.label.contains(n)))
+            && s.counters.iter().any(|c| {
+                c.type_id == 101
+                    && s.details
+                        .get(&c.id)
+                        .is_some_and(|d| d.owner_id == archive_client)
+            })
+            && ergo_aeron_tools::streams::streams(s)
+                .iter()
+                .filter(|st| matches!(st.stream_id, 3201 | 3202) && st.headroom_pct == Some(100.0))
+                .count()
+                == 2
+    })?;
+    let out = common::ergo_aeron_tools()
+        .arg("--aeron-dir")
+        .arg(&fx.dir)
+        .args(["streams", "--format", "json", "--archive-streams", "hide"])
+        .output()?;
+    let (rows, notes) = (
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    );
+    assert!(out.status.success(), "{notes}");
+    assert!(
+        rows.contains("\"stream_id\":3202") && !rows.contains("\"stream_id\":3201"),
+        "{rows}"
+    );
+    assert!(notes.contains("1 archive stream hidden"), "{notes}");
     Ok(())
 }

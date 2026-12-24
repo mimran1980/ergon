@@ -4,7 +4,7 @@ The agent interface was Claude Code CLI. Early on I ran DeepSeek and GLM
 through it with custom endpoints; later the models behind it were Claude
 models (see [tools and models](tools-models-and-what-each-contributed.md#tools-models-and-what-each-contributed)).
 
-The work ran on a Mac mini at home. I connected with JetBrains RustRover
+The work ran on a computer at home. I connected with JetBrains RustRover
 Remote Development, the Claude Code app and ordinary SSH, and used
 [Herdr](https://herdr.dev/), an agent-aware persistent terminal multiplexer,
 so a session survived disconnects. That made long-running work convenient, not

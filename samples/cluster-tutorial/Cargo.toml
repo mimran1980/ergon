@@ -9,6 +9,3 @@ publish = false
 [dependencies]
 ergo-aeron-cluster = { path = "../../cluster" }
 ergo-aeron-cluster-test-harness = { path = "../../cluster-test-harness" }
-rusteron-client = { version = "0.3.6", features = ["static"] }
-rusteron-archive = { version = "0.3.6", features = ["static"] }
-rusteron-media-driver = { version = "0.3.6", features = ["static"] }

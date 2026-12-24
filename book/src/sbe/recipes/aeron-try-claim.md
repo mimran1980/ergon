@@ -3,7 +3,7 @@
 ergo-sbe's exact sizing is built for encoding straight into a claimed
 region: size the frame, claim exactly that many bytes, encode into the claim,
 commit. No scratch buffer, no copy. Connecting and adding the publication:
-[rusteron-client](https://docs.rs/rusteron-client). The generated `send` and `send_fixed` do
+[ergo-aeron](https://docs.rs/ergo-aeron). The generated `send` and `send_fixed` do
 the last three steps and check the result, so a frame that does not fill its
 claim is a typed error and the claim is aborted, never a corrupt publication.
 
@@ -12,7 +12,7 @@ claim is a typed error and the claim is aborted, never a corrupt publication.
 *Animation, in words:* the Note from the examples below, body
 `"rebalance at close"`, is 34 bytes (header 8, `noteId` 4, length prefix 4,
 body 18), and `compute_length_with_header(18)` gives that before any buffer
-exists. `try_claim_owned(34)` moves the log's tail on by 96 bytes (Aeron's
+exists. `try_claim(34)` moves the log's tail on by 96 bytes (Aeron's
 32-byte header plus 34, rounded up to 32) and writes the header with a
 negative length, −66, so subscribers stop in front of the frame. `send` wraps
 the encoder on the claimed bytes and writes the header, `noteId`, length and
@@ -35,22 +35,24 @@ from the code, not timings.
 Every generated module's `sbe_rt` declares `Claim`, a region a transport
 reserved for one frame. ergo-sbe has no Aeron dependency, so you implement it
 once for your transport. In the crate that generates the codec the trait is
-local, so rusteron's claim type can implement it directly (from another crate,
+local, so ergo-aeron's claim type can implement it directly (from another crate,
 where both are foreign, wrap the claim in a newtype):
 
 ```rust,ignore
-use rusteron_client::{AeronCError, AeronClaim};
+use ergo_aeron::AeronClaim;
+use std::convert::Infallible;
 
 impl messages::sbe_rt::Claim for AeronClaim<'_> {
-    type Error = AeronCError;
+    type Error = Infallible;
     fn frame_mut(&mut self) -> &mut [u8] {
         self.data()
     }
-    fn commit(self) -> Result<(), AeronCError> {
-        AeronClaim::commit(self).map(drop)
+    fn commit(self) -> Result<(), Infallible> {
+        AeronClaim::commit(self);
+        Ok(())
     }
     fn abort(self) {
-        let _ = AeronClaim::abort(self);
+        AeronClaim::abort(self);
     }
 }
 ```
@@ -69,7 +71,7 @@ transport reuses must hand it out zeroed, as `OfferClaim` (below) does.
 ## Fixed-only messages: `send_fixed`
 
 ```rust,ignore
-let claim = publication.try_claim_owned(HeartbeatEncoder::ENCODED_LENGTH)?;
+let claim = publication.try_claim(HeartbeatEncoder::ENCODED_LENGTH)?;
 HeartbeatEncoder::send_fixed(claim, &HeartbeatFixedFields { sequence: 7, timestamp: 0 })?;
 ```
 
@@ -86,7 +88,7 @@ terminal stage, so a frame with tails still to write does not compile:
 
 ```rust,ignore
 let len = NoteEncoder::compute_length_with_header(body.len());
-NoteEncoder::send(publication.try_claim_owned(len)?, |enc| {
+NoteEncoder::send(publication.try_claim(len)?, |enc| {
     enc.fixed(&NoteFixedFields { note_id: 1 }).body(body)
 })?;
 ```

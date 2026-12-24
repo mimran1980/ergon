@@ -155,7 +155,7 @@ pub enum DomainVarData {
 
 /// Who writes the `TryFromSbe`/`TryToSbe` impl for a built-in
 /// [`GenerationConfig::with_domain_type`] mapping (`bool` /
-/// `rust_decimal::Decimal` / `chrono::DateTime<Utc>`).
+/// `rust_decimal::Decimal` / `jiff::Timestamp`).
 ///
 /// It matters only for those three type paths. ergo-sbe has no built-in
 /// conversion for any other `rust_type`, so it never generates one.
@@ -616,24 +616,36 @@ impl Hooks {
     pub(crate) fn push(&mut self, hook: std::sync::Arc<TryHookFn>) {
         self.0.push(hook);
     }
-    /// Run every hook on `ctx` in registration order and append its tokens
-    /// to `out`; the first `Err` stops generation.
+    /// Run every hook on `ctx` in registration order. Keep its tokens in a
+    /// separate batch until generated-name validation is complete.
     pub(crate) fn run(
         &self,
         ctx: &ItemContext<'_>,
         out: &mut impl Extend<proc_macro2::TokenStream>,
     ) -> Result<(), crate::GenerateError> {
+        let mut batch = proc_macro2::TokenStream::new();
         for hook in &self.0 {
-            let tokens = hook(ctx).map_err(|reason| {
+            batch.extend(hook(ctx).map_err(|reason| {
                 let (kind, name) = ctx.kind_and_name();
                 crate::GenerateError::Hook {
                     item: format!("{kind} {name}"),
                     reason,
                 }
-            })?;
-            out.extend(tokens);
+            })?);
+        }
+        if !batch.is_empty() {
+            out.extend([quote::quote! { __ergo_sbe_hook_items! { #batch } }]);
         }
         Ok(())
+    }
+
+    pub(crate) fn batch(item: &syn::Item) -> Option<syn::Result<syn::File>> {
+        if let syn::Item::Macro(m) = item
+            && m.mac.path.is_ident("__ergo_sbe_hook_items")
+        {
+            return Some(m.mac.parse_body());
+        }
+        None
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -679,7 +691,7 @@ pub struct GenerationConfig {
     /// same domain accessor signatures as any other `domain_types` entry, but
     /// the caller supplies the `TryFromSbe`/`TryToSbe` impl that ergo-sbe
     /// would generate for `bool`, `rust_decimal::Decimal` or
-    /// `chrono::DateTime<Utc>`.
+    /// `jiff::Timestamp`.
     pub(crate) manual_impl_selectors: Vec<ConversionSelector>,
     /// When set, emit `pub use <path> as sbe_rt;` instead of inlining runtime.
     pub(crate) external_sbe_rt_path: Option<String>,
@@ -949,8 +961,10 @@ impl GenerationConfig {
     ///
     /// Implies [`Self::with_conversion`] for the same selector and emits
     /// well-known `TryFromSbe`/`TryToSbe` impls for `bool`,
-    /// `rust_decimal::Decimal`, and `chrono::DateTime<Utc>` when those paths
+    /// `rust_decimal::Decimal`, and `jiff::Timestamp` when those paths
     /// are used. For any other `rust_type`, no impl is auto-generated.
+    /// The `jiff` impl serves a `uint64` or `int64` `UTCTimestamp` field; on
+    /// another 64-bit integer, generation fails.
     ///
     /// To skip the built-in impl and supply your own, use
     /// [`Self::with_manual_domain_type`].
@@ -997,6 +1011,10 @@ impl GenerationConfig {
     /// accessor's rustdoc carries the exact impl `Generated` would have
     /// written, ready to copy and adjust.
     ///
+    /// A module (or shared module) has one impl per type and wire type: a field
+    /// cannot be manual while another field of the same wire type uses the
+    /// built-in impl for the same `rust_type`.
+    ///
     /// ```rust
     /// use ergo_sbe::{GenerationConfig, ConversionSelector};
     ///
@@ -1030,7 +1048,12 @@ impl GenerationConfig {
         replaces: bool,
     ) -> Self {
         let sel = selector;
-        let ty = rust_type.into();
+        let mut ty: String = rust_type.into();
+        // One spelling for the built-in types, so every rule about them sees
+        // both. Generated code cannot shadow either crate name.
+        if matches!(ty.as_str(), "::jiff::Timestamp" | "::rust_decimal::Decimal") {
+            ty.drain(..2);
+        }
         if !self.conversions.contains(&sel) {
             self.conversions.push(sel.clone());
         }
@@ -1387,7 +1410,8 @@ impl GenerationConfig {
     /// appended after the item's definition.
     ///
     /// Hooks fire in registration order. Use [`quote::quote!`] in your
-    /// closure body to build the returned tokens.
+    /// closure body to build the returned tokens. Hooks emit Rust in the same
+    /// module as the codecs. Use the generated types through their public API.
     ///
     /// # Example: serde `Serialize` for enums
     ///
@@ -1395,16 +1419,15 @@ impl GenerationConfig {
     /// use ergo_sbe::{GenerationConfig, ItemContext};
     /// use quote::quote;
     ///
-    /// let config = GenerationConfig::new("msgs")
-    ///     .with_hook(|ctx: &ItemContext| -> Vec<proc_macro2::TokenStream> {
-    ///         match ctx {
-    ///             ItemContext::Enum { name, variants, .. } => {
-    ///                 // Manual Serialize impl appends after the enum definition
-    ///                 vec![quote! { /* impl Serialize for ... */ }]
-    ///             }
-    ///             _ => vec![],
+    /// let config = GenerationConfig::new("msgs").with_hook(|ctx: &ItemContext| -> Vec<proc_macro2::TokenStream> {
+    ///     match ctx {
+    ///         ItemContext::Enum { name, variants, .. } => {
+    ///             // Manual Serialize impl appends after the enum definition
+    ///             vec![quote! { /* impl Serialize for ... */ }]
     ///         }
-    ///     });
+    ///         _ => vec![],
+    ///     }
+    /// });
     /// ```
     #[must_use]
     pub fn with_hook<F>(mut self, hook: F) -> Self
@@ -1459,7 +1482,8 @@ impl GenerationConfig {
     /// [`Self::with_hook`], but `Err(reason)` aborts generation with
     /// [`crate::GenerateError::Hook`], which names the item (kind and
     /// generated type name). Plain and try hooks run together in
-    /// registration order.
+    /// registration order. Hooks emit Rust in the same module as the codecs.
+    /// Use the generated types through their public API.
     ///
     /// ```rust
     /// use ergo_sbe::{GenerationConfig, ItemContext};

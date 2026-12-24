@@ -140,7 +140,7 @@ fn float_infinity_constants_and_non_nan_nulls() -> Result<(), Box<dyn Error>> {
                     px: None,
                     qty: None,
                     mid: None,
-                    bounds: Bounds::new(f32::NEG_INFINITY, -1.0),
+                    bounds: Bounds::new(None, None),
                 })
                 .legs(2, |legs| {
                     legs.add(|_| Ok(()))?;

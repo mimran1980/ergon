@@ -59,4 +59,15 @@ git -C "$ledger" add book/src/project/performance-release-ledger.md
 git -C "$ledger" commit -q -m "ledger"
 expect_failure "performance-release-ledger.md" env HYGIENE_GIT_DIR="$ledger" "$hygiene"
 
+# A worktree outside the checkout passes; one inside it (the relative-path
+# mistake `git -C <checkout> worktree add workspaces/...`) fails, also when the
+# check runs from the nested worktree itself.
+nested="$fixture/nested"
+init_repo "$nested"
+git -C "$nested" worktree add -q "$fixture/outside"
+HYGIENE_GIT_DIR="$nested" "$hygiene"
+git -C "$nested" worktree add -q workspaces/repo/w-x
+expect_failure "worktree inside the main checkout" env HYGIENE_GIT_DIR="$nested" "$hygiene"
+expect_failure "worktree inside the main checkout" env HYGIENE_GIT_DIR="$nested/workspaces/repo/w-x" "$hygiene"
+
 echo "test-repository-hygiene: PASS"

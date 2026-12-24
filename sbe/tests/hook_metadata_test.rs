@@ -822,3 +822,80 @@ fn non_decoder_contexts_have_no_accessor() -> Result<(), Box<dyn std::error::Err
     assert!(rows.iter().all(|(_, any)| !any), "{rows:?}");
     Ok(())
 }
+
+/// An enum member is optional when its enum, or the enum's `encodingType`
+/// typedef, is: `Fill` holds one of each and a set.
+#[test]
+fn composite_enum_members_report_their_presence() -> Result<(), Box<dyn std::error::Error>> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/codegen-matrix-schema.xml"
+    );
+    let seen: Arc<Mutex<Vec<(String, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let config = GenerationConfig::new("fill").with_hook(move |ctx: &ItemContext| {
+        if let ItemContext::Composite { name, fields, .. } = ctx
+            && name == "Fill"
+        {
+            let members = fields.iter().map(|f| (f.name.clone(), f.presence));
+            sink.lock().expect("lock").extend(members);
+        }
+        vec![]
+    });
+    let schema = Schema::from_ir(parse(SchemaSource::file(std::path::Path::new(path)))?);
+    let _ = Generator::new(config).generate(&schema)?;
+    let expected = [
+        ("liquidity", "optional"),
+        ("side", "optional"),
+        ("opts", "required"),
+    ]
+    .map(|(name, presence)| (name.to_string(), presence));
+    assert_eq!(*seen.lock().expect("lock"), expected);
+    Ok(())
+}
+
+/// A composite member's metadata is its own, even when a nested composite
+/// before it has a member of the same name.
+#[test]
+fn composite_member_metadata_is_the_members_own() -> Result<(), Box<dyn std::error::Error>> {
+    const XML: &str = r#"<messageSchema package="shadow" id="9" version="0" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="Shadow">
+      <composite name="inner">
+        <type name="x" primitiveType="uint16" semanticType="Inner" description="inner x"/>
+      </composite>
+      <type name="x" primitiveType="uint32" semanticType="Outer" description="outer x"/>
+    </composite>
+  </types>
+  <message name="Msg" id="1">
+    <field name="s" id="1" type="Shadow"/>
+  </message>
+</messageSchema>"#;
+    let seen: Arc<Mutex<Vec<ergo_sbe::FieldInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let config = GenerationConfig::new("shadow").with_hook(move |ctx: &ItemContext| {
+        if let ItemContext::Composite { name, fields, .. } = ctx
+            && name == "Shadow"
+        {
+            sink.lock().expect("lock").extend(fields.iter().cloned());
+        }
+        vec![]
+    });
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    let _ = Generator::new(config).generate(&schema)?;
+    let fields = seen.lock().expect("lock").clone();
+    let x = fields
+        .iter()
+        .find(|f| f.schema_name == "x")
+        .ok_or("no x member")?;
+    assert_eq!(x.description.as_deref(), Some("outer x"), "{x:?}");
+    assert_eq!(x.semantic_type.as_deref(), Some("Outer"), "{x:?}");
+    assert_eq!(x.rust_type, "u32");
+    Ok(())
+}

@@ -137,4 +137,13 @@
              concrete manual_price(...)? signatures, app-supplied impl. -->
         <field name="manualPrice" id="3" type="ManualDecimal"/>
     </sbe:message>
+
+    <!-- A fixed-size group at message level: Depth gets a DepthMessage holder over an iterator. -->
+    <sbe:message name="Depth" id="5" description="One side of a book.">
+        <field name="sequence" id="1" type="uint64"/>
+        <group name="levels" id="2" dimensionType="groupSizeEncoding">
+            <field name="price" id="3" type="int64"/>
+            <field name="qty" id="4" type="int64"/>
+        </group>
+    </sbe:message>
 </sbe:messageSchema>

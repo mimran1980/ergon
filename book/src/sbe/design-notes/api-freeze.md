@@ -49,8 +49,9 @@ Decision: supported production opt-in after a proven trust boundary, not
   (`Result`), bare `wrap` (panic after extent proof), bare `decode` (panic if
   short, `Err` on wrong template/schema), and `unsafe fn *_unchecked`.
 - Safety contract: validate with `try_decode` / `try_from` / `try_wrap` /
-  `verify` at trust edges; only `*_unchecked` may skip the extent proof
-  (UB if wrong).
+  `verify` at trust edges; only `*_unchecked` may skip the proof (UB if wrong).
+  What each one asks you to promise is in
+  [Trust boundary](../core-concepts/trust-boundary.md#the-unchecked-encoder).
 - Hot loops after validation are an intended use case for the
   unchecked lane. Checked constructors remain the default for untrusted input.
 
@@ -71,19 +72,22 @@ This audit records decisions; it does not rename public generated types.
 | Struct | `#[non_exhaustive]` | Rationale |
 |--------|---------------------|-----------|
 | `{Msg}FixedFields` | No (exhaustive) | Schema field additions must surface as compile errors (§2 above) |
-| `{Msg}Encoder` | No (all fields `pub(crate)`) | Constructed by the generated `wrap` / `wrap_and_apply_header` |
-| `{Msg}Decoder` | No (all fields `pub(crate)`) | Constructed by the generated `try_decode` / `decode` / `wrap` |
-| `{Msg}After{Element}` | No (all fields `pub(crate)`) | Only reachable through the consuming tail-stage chain |
-| `{Msg}Complete` | No (all fields `pub(crate)`) | Reachable after writing all tails |
-| `{Group}Encoder` | No (all fields `pub(crate)`) | Constructed by the generated group closure |
-| `{Group}Decoder` | No (fields are `pub(crate)`) | Constructed by generated iterator / `wrap` |
-| `{Group}EntryComplete` | No (fields `pub(crate)`) | Only produced by `add_checked` / `complete()` |
-| `{Msg}EncodedLength` | No (fields `pub(crate)`) | Constructed by `compute_length()` |
-| `{Msg}EncodedLengthAfter*` / `Complete` | No (fields `pub(crate)`) | Consuming stages, same as encoder |
+| `{Msg}Encoder` | No (all fields private to the generated module) | Constructed by the generated `wrap` / `wrap_and_apply_header` |
+| `{Msg}Decoder` | No (all fields private to the generated module) | Constructed by the generated `try_decode` / `decode` / `wrap` |
+| `{Msg}DecoderAfter{Element}` / `{Msg}DecoderComplete` | No (all fields private to the generated module) | Only reachable through the consuming decoder stages |
+| `{Composite}Decoder` | No (all fields private to the generated module) | Constructed by the parent's getter, `try_wrap` or `unsafe wrap_unchecked` |
+| `{Msg}After{Element}` | No (all fields private to the generated module) | Only reachable through the consuming tail-stage chain |
+| `{Msg}Complete` | No (all fields private to the generated module) | Reachable after writing all tails |
+| `{Group}Encoder` | No (all fields private to the generated module) | Constructed by the generated group closure |
+| `{Group}Decoder` | No (fields private to the generated module) | Constructed by generated iterator / `wrap` |
+| `{Group}EntryComplete` | No (all fields private to the generated module) | Only produced by `complete()` or the entry's last tail method; the `add` closures must return it |
+| `{Msg}Message` | No (public fields, exhaustive) | You build it as a struct literal; a new group or var-data field must be a compile error (§2 above) |
+| `{Msg}EncodedLength` | No (all fields private to the generated module) | Constructed by `compute_length()` |
+| `{Msg}EncodedLengthAfter*` / `Complete` | No (all fields private to the generated module) | Consuming stages, same as encoder |
 | `{Msg}Schema` | No (unit struct) | Carries only consts |
 | `ConnectStep` | Yes | New async-connect steps must not break exhaustiveness downstream |
 | `GenerateError` | Yes | Future validation variants are additive |
 | `ParseError` | Yes (1.0) | Typed `Io` / `Include` causes; exhaustive matches need a wildcard |
 
-**Decision: keep generated consumer-facing structs non-exhaustive via `pub(crate)` fields rather than `#[non_exhaustive]`.** A downstream crate cannot construct one directly, so adding a field is not a breaking change. `#[non_exhaustive]` is reserved for public enums that will gain variants over time (`GenerateError`, `ConnectStep`).
+**Decision: keep generated consumer-facing structs non-exhaustive via non-`pub` fields rather than `#[non_exhaustive]`.** A downstream crate cannot construct one directly, so adding a field is not a breaking change. The fields are private to the generated module, because the getters read, and the setters write, without bounds checks. `#[non_exhaustive]` is reserved for public enums that will gain variants over time (`GenerateError`, `ConnectStep`).
 Any future rename lands in one release with CHANGELOG entries.

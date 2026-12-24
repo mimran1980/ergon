@@ -10,11 +10,11 @@
 </style>
 <ol>
 <li><b>All zeros (not empty)?</b> <span class="dg-out">Padding</span>; empty: <span class="dg-out">Unknown</span></li>
-<li><b>Header candidates.</b> For each schema, read its own header layout. Both ids found: <code>Exact</code>; only the template id: <code>TemplateOnly</code>. Walk each one; a broken hard rule (H1 to H5) ends it, marked truncated. <span class="dg-note">Each walk is one unit of the work budget.</span></li>
+<li><b>Header candidates.</b> Read each schema's header layout. A matching schema and template id give <code>Exact</code>. A matching template id alone gives <code>TemplateOnly</code>. A broken hard rule (H1 to H5) truncates the walk. <span class="dg-note">The work budget charges for each walk and for batches of group entries. When set, the allocation budget can truncate a candidate mid-walk or prevent it from being built.</span></li>
 <li><b>An <code>Exact</code>, complete candidate?</b> Yes: go to 6.</li>
 <li><b>Printable UTF-8?</b> <span class="dg-out">Text</span></li>
 <li><b>No header candidate complete?</b> Read the bytes as every message's bare body; keep those that use every byte with no evidence against: <code>Inferred</code>.</li>
-<li><b>Rank</b>: match class, complete, bytes consumed, evidence against, version distance. One best: <span class="dg-out">Message</span>; a tie: <span class="dg-out">Ambiguous</span>; none: <span class="dg-out">Unknown</span>. <span class="dg-note">If the work budget ran out while the candidates were read, the payload is <code>Unknown</code>, marked with the work limit, never a ranking of a subset.</span></li>
+<li><b>Rank.</b> Compare match class, completeness, bytes consumed, evidence against, then version (equal, older, newer). One best gives <span class="dg-out">Message</span>, a tie gives <span class="dg-out">Ambiguous</span>, and no candidates gives <span class="dg-out">Unknown</span>. <span class="dg-note">When the work budget refuses a charge and the payload reaches ranking, the payload is <code>Unknown</code> with the work limit.</span></li>
 <li><b>Retry.</b> Bytes left after a complete message are read again as records one after another (after a truncated one they are kept as unknown bytes); var data with no <code>characterEncoding</code> is read again one level deeper, up to the depth limit.</li>
 </ol>
 </div>

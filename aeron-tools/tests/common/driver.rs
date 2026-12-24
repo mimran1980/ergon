@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ergo_aeron_tools::embedded::{IDLE_SLEEP, IDLE_STRATEGY};
-use ergo_aeron_tools::{Snapshot, read};
-use rusteron_media_driver::{
-    AeronDriver, AeronDriverContext, AeronThreadingMode, EmbeddedMediaDriver,
+use ergo_aeron::{
+    AeronDriver, AeronDriverContext, AeronThreadingMode, DriverIdleStrategies, EmbeddedMediaDriver,
+    IdleStrategyRole,
 };
+use ergo_aeron_tools::embedded::IDLE_STRATEGY;
+use ergo_aeron_tools::{Snapshot, read};
 
 /// A running driver; stopped and its directory removed on drop.
 pub struct Fixture {
@@ -68,24 +69,22 @@ impl Fixture {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = driver_root().join(format!("aeron-tools-{name}-{}", std::process::id()));
         let cdir = CString::new(dir.display().to_string())?;
-        let ctx = AeronDriverContext::new()?;
+        // The tool's own embedded driver runs this way (shared threading, a
+        // sleeping idle strategy), so the tests read the kind of driver the
+        // tool starts, and the driver's three agents become one, which
+        // leaves the machine quiet enough for the health test.
+        let ctx = AeronDriverContext::with_idle_strategies(
+            DriverIdleStrategies::default().with(IdleStrategyRole::Shared, IDLE_STRATEGY),
+        )?;
         ctx.set_dir(&cdir)?;
         ctx.set_dir_delete_on_start(true)?;
         ctx.set_dir_delete_on_shutdown(true)?;
         ctx.set_term_buffer_sparse_file(true)?;
         ctx.set_ipc_term_buffer_length(64 * 1024)?;
-        // The tool's own embedded driver runs this way (shared threading, a
-        // sleeping idle strategy), so the tests read the kind of driver the
-        // tool starts, and the driver's three agents become one, which
-        // leaves the machine quiet enough for the health test.
         ctx.set_threading_mode(AeronThreadingMode::Shared)?;
-        // The argument first: setting the strategy loads it with the
-        // argument set at that moment.
-        ctx.set_shared_idle_strategy_init_args(&CString::new(IDLE_SLEEP)?)?;
-        ctx.set_shared_idle_strategy(&CString::new(IDLE_STRATEGY)?)?;
         ctx.set_counters_buffer_length(COUNTERS_BUFFER_LENGTH)?;
         configure(&ctx)?;
-        let driver = AeronDriver::launch_embedded_guard(ctx, false);
+        let driver = AeronDriver::launch_embedded(ctx)?;
         let fixture = Self {
             dir,
             cdir,
@@ -95,11 +94,17 @@ impl Fixture {
         Ok(fixture)
     }
 
+    /// Where [`Fixture::frozen`] puts the copy called `name`, so a caller can own the
+    /// directory before the copy is made.
+    pub fn frozen_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("aeron-tools-{name}"))
+    }
+
     /// A copy of this driver's `cnc.dat` and loss report in a directory of
     /// its own (under the test scratch, named `name`): the values stop
     /// moving, and the copy can be damaged without touching the driver.
     pub fn frozen(&self, name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let to = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("aeron-tools-{name}"));
+        let to = Self::frozen_path(name);
         std::fs::create_dir_all(&to)?;
         for file in ["cnc.dat", "loss-report.dat"] {
             let from = self.dir.join(file);
@@ -131,11 +136,10 @@ impl Fixture {
     /// A client on this driver, with the context it must outlive.
     pub fn client(
         &self,
-    ) -> Result<(rusteron_client::AeronContext, rusteron_client::Aeron), Box<dyn std::error::Error>>
-    {
-        let ctx = rusteron_client::AeronContext::new()?;
+    ) -> Result<(ergo_aeron::AeronContext, ergo_aeron::Aeron), Box<dyn std::error::Error>> {
+        let ctx = ergo_aeron::AeronContext::new()?;
         ctx.set_dir(&self.cdir)?;
-        let aeron = rusteron_client::Aeron::new(&ctx)?;
+        let aeron = ergo_aeron::Aeron::new(&ctx)?;
         aeron.start()?;
         Ok((ctx, aeron))
     }

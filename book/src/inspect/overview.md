@@ -56,10 +56,12 @@ does the same on an inline schema and is compiled and run as a doctest.
 | A directory | `.path("schemas/")`: every `*.xml`, sorted, at most 16 levels deep | is skipped and listed in `Catalogue::skipped()` |
 | Inline XML | `.xml("name", text)` | fails the load, naming `name` |
 
-`CatalogueError` has four cases: `Io` (a path cannot be read), `Schema`
-(`ergo-sbe` rejected it, with its parser error), `Unsupported` (it parsed but
+`CatalogueError` has five cases: `Io` (a path cannot be read), `Schema`
+(`ergo-sbe` rejected it, with its parser error), `Xml` (the text is not XML, from
+a lenient or a bounded load), `Unsupported` (it parsed but
 the walker cannot use it, for example groups or composites nested deeper than
-32 levels) and `Empty` (nothing loaded).
+32 levels) and `Empty` (nothing loaded). The `http` feature adds a sixth,
+`Fetch` (a URL could not be fetched).
 Two schemas with the same id are both kept; a reading that cannot choose
 between them lists both.
 
@@ -167,6 +169,8 @@ nor a schema can send control characters to a terminal.
 
 ## Next
 
+- [Debugging with the command line](../debugging.md): check a schema, a frame and
+  a schema change, and the exit status each gives.
 - [The `sbe-inspect` filter](filter.md): the same reading in a pipe, with
   unknown input passed through unchanged.
 - [How a reading is chosen](ranking.md): the hard rules, the evidence, the

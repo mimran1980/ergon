@@ -9,7 +9,7 @@ fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 
 clean='ergo-aeron-tools v0.1.42 (/x/aeron-tools)
-rusteron-client v0.3.3
+ergo-aeron v0.1.1
 serde v1.0.229'
 
 expect_failure() {
@@ -29,7 +29,7 @@ for planted in 'ratatui v0.30.2' 'ratatui-core v0.1.2' 'crossterm v0.29.0' \
     expect_failure "$planted"
 done
 
-printf '%s\n' 'rusteron-client v0.3.3' > "$fixture/tree"
+printf '%s\n' 'ergo-aeron v0.1.1' > "$fixture/tree"
 expect_failure 'no ergo-aeron-tools in the tree'
 
 # Names that only start like a banned crate pass.

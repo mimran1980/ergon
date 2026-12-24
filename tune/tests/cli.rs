@@ -27,6 +27,13 @@ fn text(o: &Output) -> String {
     )
 }
 
+/// The report lines of check `id`.
+fn lines_of<'a>(out: &'a str, id: &str) -> Vec<&'a str> {
+    out.lines()
+        .filter(|l| l.split_whitespace().nth(1) == Some(id))
+        .collect()
+}
+
 /// An untuned host: each warning is printed with its fix, then a summary,
 /// and the command succeeds (it reports; `--require` refuses).
 #[test]
@@ -74,6 +81,45 @@ fn the_hot_cpus_default_to_the_isolated_ones() -> R {
     Ok(())
 }
 
+#[test]
+fn stall_checks_use_the_mounted_tree_and_distinguish_hot_from_isolated() -> R {
+    let f = c9g_tuned("cli-stalls")?;
+    f.file("/sys/devices/system/cpu/isolated", "3-4\n")?
+        .file("/sys/devices/virtual/workqueue/cpumask", "11\n")?
+        .file(
+            "/sys/kernel/debug/sched/fair_server/cpu4/runtime",
+            "50000000",
+        )?
+        .file("/proc/sys/vm/stat_interval", "1")?
+        .file("/proc/stat", "cpu3 1 2 3 4 5 6 7 8\n")?
+        .file("/sys/kernel/tracing/tracing_on", "0")?
+        .file(
+            "/sys/kernel/tracing/trace",
+            include_str!("fixtures/osnoise.trace"),
+        )?;
+    let out = text(&run(f.root(), &["--hot", "3", "--all"])?);
+    for (tag, detail) in [
+        ("WARN T13 ", "CPU 4"),
+        ("info T18 ", "host-side"),
+        ("UNKNOWN T34 ", "cpu3/runtime"),
+        ("info T34 ", "cpu4/runtime"),
+        ("info T35 ", "vm.stat_interval=120"),
+        ("ok T36 ", "CPU 3"),
+    ] {
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with(tag) && l.contains(detail)),
+            "{tag}{detail}: {out}"
+        );
+    }
+    f.remove("/sys/devices/system/cpu/isolated")?;
+    let out = text(&run(f.root(), &["--all"])?);
+    for id in ["T13", "T18", "T34", "T36"] {
+        assert!(out.contains(&format!("UNKNOWN {id} ")), "{out}");
+    }
+    Ok(())
+}
+
 /// With no `--hot` and nothing isolated (or the isolated list unreadable),
 /// no per-CPU check has anything to check: `--require` refuses rather than
 /// passing a node it never looked at.
@@ -106,10 +152,7 @@ fn t9_is_not_checked_under_root() -> R {
     f.cgroup_v2("/")?;
     let o = run(f.root(), &["--all"])?;
     let out = text(&o);
-    let t9: Vec<&str> = out
-        .lines()
-        .filter(|l| l.split_whitespace().nth(1) == Some("T9"))
-        .collect();
+    let t9 = lines_of(&out, "T9");
     assert_eq!(t9.len(), 1, "{out}");
     assert!(
         t9[0].starts_with("info T9 ") && t9[0].contains("not checked"),
@@ -126,14 +169,45 @@ fn t21_is_not_read_under_root() -> R {
     f.file("/proc/sys/net/ipv4/tcp_autocorking", "1\n")?;
     let o = run(f.root(), &["--tcp", "--all"])?;
     let out = text(&o);
-    let t21: Vec<&str> = out
-        .lines()
-        .filter(|l| l.split_whitespace().nth(1) == Some("T21"))
-        .collect();
+    let t21 = lines_of(&out, "T21");
     assert_eq!(t21.len(), 1, "{out}");
     assert!(
         t21[0].starts_with("UNKNOWN T21 ") && t21[0].contains("--root"),
         "{out}"
+    );
+    Ok(())
+}
+
+/// The idle restart setting belongs to the sender's network namespace.
+#[test]
+fn t33_is_not_read_under_root() -> R {
+    let f = c9g_tuned("cli-t33-root")?;
+    f.file("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "1\n")?;
+    let o = run(f.root(), &["--all"])?;
+    let out = text(&o);
+    let t33 = lines_of(&out, "T33");
+    assert_eq!(t33.len(), 1, "{out}");
+    assert!(
+        t33[0].starts_with("UNKNOWN T33 ") && t33[0].contains("--root"),
+        "{out}"
+    );
+    Ok(())
+}
+
+/// The T37 probe spins on this machine's CPUs, so it runs only when asked,
+/// and never for a tree.
+#[test]
+fn shared_stops_are_probed_only_when_asked_and_not_under_root() -> R {
+    let f = debian_default("cli-t37")?;
+    let out = text(&run(f.root(), &["--hot", "2-3", "--all"])?);
+    assert_eq!(lines_of(&out, "T37"), Vec::<&str>::new());
+    let out = text(&run(f.root(), &["--hot", "2-3", "--shared-stops"])?);
+    let t37 = lines_of(&out, "T37");
+    assert_eq!(t37.len(), 1, "{t37:?}");
+    assert!(
+        t37[0].starts_with("UNKNOWN T37 ") && t37[0].contains("--root"),
+        "{}",
+        t37[0]
     );
     Ok(())
 }

@@ -16,37 +16,10 @@ not as an unqualified "implements every SBE edge case".
 > assistance. Humans directed the work, approved designs, and ran verification.
 > Details: [AI assistance disclosure](https://mimran1980.github.io/ergon/project/ai-assistance.html).
 
-## Full documentation
-
-The [ergon book](https://mimran1980.github.io/ergon/) is the full
-guide for ergo-sbe (also linked from this crate on
-[docs.rs](https://docs.rs/ergo-sbe/)):
-
-- [Getting Started](https://mimran1980.github.io/ergon/sbe/getting-started.html): depend, generate, encode, decode
-- [Feature Tour](https://mimran1980.github.io/ergon/sbe/feature-tour.html): exact sizing, bulk arrays, decode stages, DTOs, trust boundaries
-- [Core Concepts](https://mimran1980.github.io/ergon/sbe/core-concepts.html): wire order, buffer sizing, composites, flyweight vs struct
-- [Configuration](https://mimran1980.github.io/ergon/sbe/configuration.html): `with_conversion` vs `with_domain_type`, hooks
-- [Recipes](https://mimran1980.github.io/ergon/sbe/recipes.html): Display/Debug, schema→rustdoc, domain DTOs, timestamps
-- [Benchmarks](https://mimran1980.github.io/ergon/sbe/benchmarks.html): parity methodology and gates
-- [Samples](https://mimran1980.github.io/ergon/samples/overview.html): the teaching path that follows this guide: feature tour, L3 book, exchange example, codegen as a library
-
-**Compatibility profile (normative):**
-[`docs/SBE_COMPATIBILITY.md`](https://github.com/mimran1980/ergon/blob/main/docs/SBE_COMPATIBILITY.md).
-Do not claim unqualified “SBE binary compatibility.”
-
-**Constructors:** see the book's [Trust Boundary](https://mimran1980.github.io/ergon/sbe/core-concepts/trust-boundary.html)
-page. There are three tiers: `try_*` (Result), bare names (panic if short), `unsafe *_unchecked`.
-
-**Placement utils:** buffer positions (`remaining` / `buffer` / `limit` /
-`message_offset`) live on `dec.get_metadata()`, not the decoder type. Migrate
-`dec.remaining()` → `dec.get_metadata().remaining()`. A schema field named
-`remaining` keeps the natural accessor `dec.remaining()`. See book
-[Generated code: metadata](https://mimran1980.github.io/ergon/sbe/feature-tour/generated-code.html).
-
 ## Quick example
 
-In `build.rs`, one call parses the schema, generates the codec and writes it
-into `OUT_DIR`:
+One call in `build.rs` parses the schema, generates the codec and writes it into
+`OUT_DIR`:
 
 ```rust,no_run
 fn main() -> ergo_sbe::miette::Result<()> {
@@ -59,37 +32,53 @@ fn main() -> ergo_sbe::miette::Result<()> {
 }
 ```
 
-Then `ergo_sbe::sbe_mod!(messages);` in your crate. The same call works on
-inline XML without writing anything:
+Add `ergo_sbe::sbe_mod!(messages);` and `use messages::*;` to your crate, then
+encode and decode. For a message `Heartbeat` with one `uint32` field `seq`:
 
 ```rust
-use ergo_sbe::{GenerationConfig, SchemaSource, generate};
+fn round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = [0u8; HeartbeatEncoder::compute_length_with_header()];
+    let len = HeartbeatEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+        .fixed(&HeartbeatFixedFields { seq: 7 })
+        .encoded_length_with_header();
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let xml = r#"<?xml version="1.0"?>
-    <messageSchema package="demo" id="1" version="0" byteOrder="littleEndian">
-      <types>
-        <composite name="messageHeader">
-          <type name="blockLength" primitiveType="uint16"/>
-          <type name="templateId" primitiveType="uint16"/>
-          <type name="schemaId" primitiveType="uint16"/>
-          <type name="version" primitiveType="uint16"/>
-        </composite>
-      </types>
-      <message name="Ping" id="1" blockLength="4">
-        <field name="seq" id="1" type="uint32" offset="0"/>
-      </message>
-    </messageSchema>"#;
-
-    let modules = generate(SchemaSource::xml(xml), GenerationConfig::new("demo_msgs"))?;
-    assert!(modules.modules().next().is_some());
-    // Full guide: https://mimran1980.github.io/ergon/sbe/getting-started.html
-    // Checked encode: MessageEncoder::try_wrap_and_apply_header(buf, 0)?
-    // Trusted (panic if short): wrap_and_apply_header; unsafe: *_unchecked.
-    let _ = modules;
+    let heartbeat = HeartbeatDecoder::try_decode(&buf[..len], 0)?;
+    assert_eq!(heartbeat.seq(), 7);
     Ok(())
 }
 ```
+
+A schema can also be inline XML: `SchemaSource::xml(text)`.
+
+## What to call
+
+| You have | Call |
+|---|---|
+| Bytes from the network | `try_decode`: a wrong id or a short header or fixed block is an `Err`. Groups and var-data are checked when you read them, or all at once by `verify` |
+| A buffer to write into | `try_wrap_and_apply_header`: a short buffer is an `Err` |
+| A buffer you know is good | `decode`, `wrap*`: a short buffer panics |
+| A frame that passed both `try_decode` and `verify` | `unsafe decode_unchecked`. Each `*_unchecked` function has its own contract: `*_as_str_unchecked`, for one, also needs valid text, which `verify` does not test ([contracts](https://mimran1980.github.io/ergon/sbe/core-concepts/trust-boundary.html)) |
+| A group to write from an iterator, or a message as one value | `<group>_from(iter)`, `<Message>Message { .. }.encode(buf)` ([page](https://mimran1980.github.io/ergon/sbe/feature-tour/iterator-groups.html)) |
+| The bytes after the fixed block | `dec.get_metadata().remaining()` ([metadata](https://mimran1980.github.io/ergon/sbe/feature-tour/generated-code.html)) |
+
+## Documentation
+
+Upgrading from 0.1.46? Read
+[What changed in 0.1.47](https://mimran1980.github.io/ergon/sbe/whats-new.html)
+first: two `unsafe` contracts are stricter.
+
+The [ergon book](https://mimran1980.github.io/ergon/) is the full guide:
+
+- [Getting started](https://mimran1980.github.io/ergon/sbe/getting-started.html): depend, generate, encode, decode
+- [Feature tour](https://mimran1980.github.io/ergon/sbe/feature-tour.html): every feature, one link each
+- [Core concepts](https://mimran1980.github.io/ergon/sbe/core-concepts.html): trust boundary, wire order, buffer sizing
+- [Configuration](https://mimran1980.github.io/ergon/sbe/configuration.html): conversions, domain types, hooks
+- [Recipes](https://mimran1980.github.io/ergon/sbe/recipes.html): Aeron `try_claim`, DTOs, timestamps
+- [Benchmarks](https://mimran1980.github.io/ergon/sbe/benchmarks.html): figures, method and gates
+- [Samples](https://mimran1980.github.io/ergon/samples/overview.html): start with the feature tour
+
+What is wire compatible, and what is not (normative):
+[`docs/SBE_COMPATIBILITY.md`](https://github.com/mimran1980/ergon/blob/main/docs/SBE_COMPATIBILITY.md).
 
 ## API reference
 

@@ -133,19 +133,27 @@ pub(crate) fn null_image_stmts_for_field(
             }
             Ok(Some(stmts))
         }
-        FieldType::Enum { encoding_type, .. } | FieldType::Set { encoding_type, .. } => {
+        // A set has no null: no flag is on, as a decoder reads an absent set.
+        FieldType::Set { encoding_type, .. } => Ok(Some(write_null_at(
+            buf_expr,
+            field_abs_offset,
+            0,
+            encoding_type.size(),
+            byte_order,
+        ))),
+        FieldType::Enum {
+            name,
+            encoding_type,
+        } => {
             let size = encoding_type.size();
             // Prefer the field's nullValue, then the enum's resolved null (its own
             // or its encodingType typedef's, the `NullVal` discriminant), then the
             // encoding type's default.
-            let enum_null = match &f.field_type {
-                FieldType::Enum { name, .. } => elements
-                    .enums
-                    .iter()
-                    .find(|e| e[0].name == *name)
-                    .and_then(|e| e[0].encoding.null_value),
-                _ => None,
-            };
+            let enum_null = elements
+                .enums
+                .iter()
+                .find(|e| e[0].name == *name)
+                .and_then(|e| e[0].encoding.null_value);
             let null_val = f.null_value.or(enum_null).unwrap_or(match encoding_type {
                 PrimitiveType::UInt8 => 255,
                 PrimitiveType::UInt16 => 65535,

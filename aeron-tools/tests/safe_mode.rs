@@ -2,7 +2,7 @@
 //! says on standard error, and that nothing in the arguments or the
 //! environment turns it off.
 //!
-//! The host name is never this machine's: `common::ergo_aeron` clears the
+//! The host name is never this machine's: `common::ergo_aeron_tools` clears the
 //! patterns, and a test that wants a name match injects `NODE_NAME`.
 
 #![cfg(feature = "cli")]
@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 
 use common::TestResult;
 use common::driver::Fixture;
-use rusteron_client::Handlers;
 
 /// A throwaway command line with `env` set on top of the clean test
 /// environment.
 fn run(env: &[(&str, &str)], args: &[&str]) -> Result<Output, std::io::Error> {
-    let mut command = common::ergo_aeron();
+    let mut command = common::ergo_aeron_tools();
     command.args(args);
     for (k, v) in env {
         command.env(k, v);
@@ -135,13 +134,7 @@ fn messages_still_reads_in_safe_mode() -> TestResult {
     let fx = Fixture::start("safe-mode-messages")?;
     let (_ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let sub = aeron.add_subscription(
-        uri,
-        3501,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let sub = aeron.add_subscription(uri, 3501, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, 3501, Duration::from_secs(5))?;
     let until = Instant::now() + Duration::from_secs(5);
     while p.offer(b"hello safe mode").is_err() && Instant::now() < until {}

@@ -69,7 +69,7 @@ fn driver(publisher: &str) -> Snapshot {
     let named = if publisher.is_empty() {
         String::new()
     } else {
-        format!(" name={publisher} version=1.54.3")
+        format!(" name={publisher} version=1.54.4")
     };
     heartbeat(&mut s, 200, 7, &named);
     heartbeat(&mut s, 201, 9, "");

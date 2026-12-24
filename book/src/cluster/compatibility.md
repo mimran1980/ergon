@@ -4,9 +4,9 @@
 
 | Component | Version | Notes |
 |-----------|---------|-------|
-| Aeron Java/C media driver | 1.54.3 | Maven Central release jars pinned in `.upstream-pins`; archive + consensus module |
-| Aeron Cluster Java | 1.54.3 | clustered service container |
-| rusteron (Rust bindings) | 0.3.6 (workspace `Cargo.toml`) | `rusteron-client`, `rusteron-media-driver`; bundles Aeron C 1.54.3 (the tutorial sample also uses `rusteron-archive`). `ergo-aeron-cluster` turns rusteron's `static` feature on by default, so a binary links Aeron's C statically and runs without a `libaeron` beside it; `default-features = false` links it dynamically instead. rusteron builds Aeron's C from source with CMake and a C compiler either way. `static` also links `libuuid` and `libatomic` on Linux (`libbsd` is linked on Linux with or without it). `rusteron-archive` also needs Java and Gradle at build time to build the Aeron archive jars, when they are not already built ([Java](../deploy/java.md)) |
+| Aeron Java/C media driver | 1.54.4 | Maven Central release jars pinned in `.upstream-pins`; archive + consensus module |
+| Aeron Cluster Java | 1.54.4 | clustered service container |
+| ergo-aeron (Rust bindings) | 0.1.1 (workspace `Cargo.toml`) | bundles Aeron C 1.54.4. Aeron's C is linked statically, so a binary runs without a `libaeron` beside it. On the five [supported targets](https://docs.rs/ergo-aeron) the default build links prebuilt libraries, with no CMake or C compiler; `ERGO_AERON_SYS_FROM_SOURCE=1` compiles them with CMake 3.30+, C and C++ compilers and `make`. No Java or Gradle is needed to build |
 | ergo-sbe (codec generator) | 0.1.x | schema 111 session + mark codecs |
 | Rust | 1.99+ | the workspace `rust-version` (the cluster `Cargo.toml` declares none); edition 2024. CI builds the cluster crate with 1.99.0; the MSRV job checks `ergo-sbe` only |
 | OS | Linux x86-64 and arm64 | CI runs the cluster unit tests on `ubuntu-24.04` and `ubuntu-24.04-arm`, and the live-cluster harness on `ubuntu-24.04` only. macOS is not run in CI |
@@ -30,8 +30,8 @@ The client handles these documented transitions:
 | Trigger | Expected behaviour |
 |---------|-------------------|
 | Leader loss (the session's egress image closes / publication CLOSED) | Session moves to `AwaitingNewLeader` and polls for `NewLeaderEvent` |
-| `NewLeaderEvent` (the last one in a poll) | Bind to the image that delivered it; add the leader's ingress publication without waiting; `Connected` once it connects, `Disconnected` if it has not within the message timeout |
-| `SessionEvent(CLOSED)` | Session moves to `PendingClose`, then `Closed`, even while a new leader's publication is pending |
+| `NewLeaderEvent` with a higher term | Bind to the egress image that delivered it and start the async ingress add. A poll adopts connected ingress only before `message_timeout` expires and while the egress image is open. If that image closes while ingress is pending, start a fresh `new_leader_timeout` wait. If the current wait expires, return `ClusterError::Disconnected` and close the session. |
+| `SessionEvent(CLOSED)` | An accepted close moves the session directly to `Closed` and clears pending ingress. A newer term can close before announcing itself. A close in the tracked term must match the tracked egress image when known. A higher-term announcement later in the same poll supersedes the close. |
 | Redirect during connect | Follow `leader_endpoints` to the new leader |
 | A member's publication cannot be added (`ingress_endpoints`) | Skip the member; Java does too, but adds again after a "temporarily unavailable" error. The add's error once no member is left, or when a REDIRECT names a leader that cannot be added; a connect that times out names the skipped members |
 | Handshake event larger than one MTU | Reassembled before it is parsed, as Java's `EgressPoller` does |
@@ -40,22 +40,27 @@ The client handles these documented transitions:
 | Auth rejection | `ClusterError::AuthRejected` with the cluster's detail, at once |
 | `SessionEvent(ERROR)` answering the connect (session limit, client version) | `ClusterError::ConnectFailed` with the cluster's detail, at once |
 | Connect request | Sent once; a challenge response or a redirect sends a new one |
-| `close()` | `SessionCloseRequest` while connected (up to three offers under back pressure), then `Closed` |
+| Handshake send refused `NOT_CONNECTED` | Retried until the connect deadline; Java throws at once |
+| `close()` | Goes directly to `Closed`. When both the session and its ingress are connected, attempts a `SessionCloseRequest` with up to three offers on retryable refusals. |
 | Snapshot admin request | Up to three claims under back pressure, then a retryable `ClusterError::Publication` |
-| Ingress publication at its maximum position | The offer returns `MaxPositionExceeded`; the next poll leaves the session `Closed` |
+| Ingress publication reaches its maximum position while `Connected` | The refusal reports `MaxPositionExceeded` and puts the session in `PendingClose`. Polling advances it to `Closed`. |
 | Egress frame of another SBE schema | `EgressListener::on_extension_message`; skipped during connect |
-| Timeout (connect / poll / new-leader) | `ClusterError::Timeout` / `ClusterError::Disconnected` |
-| Listener panic | `ClusterError::ListenerPanicked`, session continues |
+| Connect timeout | Blocking single-channel connect returns `ClusterError::Timeout` with phase `"connect"`. One `message_timeout` covers transport registration, handshake and redirects. Blocking fan-out connect returns `ClusterError::ConnectFailed`. Async connect returns `ClusterError::Timeout` with phase `"async_connect"`, or `ClusterError::ConnectFailed` if it skipped members whose publications could not be added. |
+| Listener panic | `ClusterError::ListenerPanicked` |
 | Malformed egress frame | `ClusterError::ProtocolError` |
 | Payload too large | `ClusterError::PayloadTooLarge` |
 | Publication backpressure | Retryable `ClusterError::Publication` |
+
+A decode or callback error consumes the failing message and
+leaves later messages for another poll. An accepted close still takes effect
+if the poll returns such an error. After closure, both poll methods return zero.
 
 {{#include ../diagrams/cluster-session.html}}
 
 ## What CI runs against a live cluster
 
 The harness (`cluster-test-harness/tests/`) runs in `ci.yml`
-(`aeron-cluster-integration`, Aeron 1.54.3, Java 25) and in
+(`aeron-cluster-integration`, Aeron 1.54.4, Java 25) and in
 `cluster-compatibility.yml` (Aeron 1.46.8, Java 21, when the cluster crate,
 the harness, `sbe/src/`, a manifest, `Cargo.lock`, the toolchain pin, the
 Aeron jar pins or fetch script, or the recipes it runs change;
@@ -84,8 +89,9 @@ The harness lets the async connect timeout expire only after a member was
 skipped, which returns `ClusterError::ConnectFailed` (`client_parity.rs`). Unit
 tests in `cluster/src/` (run by `ci.yml`'s `test` job) cover challenge dispatch
 (`egress.rs`), the challenge response (`credentials.rs`, `client.rs`) and the
-new-leader timeout (`client.rs`, `test_new_leader_timeout_disconnects`). No
-test drives `ClusterError::Timeout`.
+new-leader timeout (`client.rs`, `test_new_leader_timeout_disconnects`). The
+`blocking_single_channel_connect_bounds_the_transport_add` test in `client.rs`
+checks that transport registration can return `ClusterError::Timeout`.
 
 ## Limitations
 
@@ -98,8 +104,10 @@ test drives `ClusterError::Timeout`.
 - After leader loss the old ingress publication stays open until the new
   leader's replaces it or the client is dropped (Java closes it at once);
   offers are refused by state meanwhile.
-- A failed new-leader publication add is reported once and not retried
-  (Java retries a `RESOURCE_TEMPORARILY_UNAVAILABLE` add).
+- A new-leader publication add that fails because a client or driver command
+  buffer is full is retried within `message_timeout`. Any other failure is
+  reported once and not retried (Java also retries a
+  `RESOURCE_TEMPORARILY_UNAVAILABLE` add).
 - `clientInfo` is `name=<client name> ergo-aeron-cluster <version>`, and the
   default client name is `cluster-client` (Java: `name=<name> version=<v>
   commit=<sha>`, default name empty).

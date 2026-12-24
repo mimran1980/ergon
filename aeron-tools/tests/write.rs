@@ -25,7 +25,7 @@ use ergo_aeron_tools::snapshot::{Pulse, pulse};
 use ergo_aeron_tools::{ACTIONS, Access, Refusal, gate, read};
 
 fn run(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
-    common::ergo_aeron().args(args).output()
+    common::ergo_aeron_tools().args(args).output()
 }
 
 /// A throwaway driver whose termination validator allows any request; the
@@ -149,13 +149,13 @@ const READS: [&[&str]; 24] = [
     &["archive-dir", "disk"],
 ];
 
-/// The commands that write only the tool's own history file under the user's
-/// state directory, never a driver, an archive or a log: decided to need no
-/// gate, which is for what the tool does to the thing it looks at.
-const OWN_FILE: [&[&str]; 2] = [&["history"], &["history", "clear"]];
+/// The commands that write only the tool's own files under the user's
+/// state or cache directory. The gate protects the driver and archive files
+/// the tool observes.
+const OWN_FILE: [&[&str]; 3] = [&["history"], &["history", "clear"], &["k8s"]];
 
 /// T15, the other way: every command of the whole tree is a gated action or
-/// a decided read (or writes only the tool's own history file), so none can
+/// a decided read (or writes only the tool's own files), so none can
 /// skip the gate by being left out of it, however deep it sits.
 #[test]
 fn t15_every_subcommand_is_a_gated_action_or_a_decided_read() {
@@ -169,7 +169,7 @@ fn t15_every_subcommand_is_a_gated_action_or_a_decided_read() {
         let own = OWN_FILE.contains(&words.as_slice());
         assert!(
             u8::from(action) + u8::from(read) + u8::from(own) == 1,
-            "`ergo-aeron {}` must be in exactly one of ACTIONS, READS and OWN_FILE (action: {action}, read: {read}, own file: {own})",
+            "`ergo-aeron-tools {}` must be in exactly one of ACTIONS, READS and OWN_FILE (action: {action}, read: {read}, own file: {own})",
             words.join(" ")
         );
     }
@@ -353,7 +353,7 @@ fn the_terminate_help_names_the_race_and_what_a_script_does_about_it() -> TestRe
     Ok(())
 }
 
-/// The token is what `ergo-aeron driver --format json` shows, so the book's
+/// The token is what `ergo-aeron-tools driver --format json` shows, so the book's
 /// recipe builds it from the same fields.
 #[test]
 fn the_token_is_pid_at_start_ms_from_the_driver_json() -> TestResult {
@@ -545,7 +545,7 @@ fn a_driver_whose_heartbeat_was_stale_before_the_request_gets_none() -> TestResu
 /// Run the binary with its standard output already closed at the reader's
 /// end, as `cmd | (exec 0<&-; true)` leaves it.
 fn run_stdout_closed(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

@@ -15,6 +15,11 @@ options:
                                 'length-prefix u32 little-endian payload-only',
                                 'skip-then 10 + single'
   --strict                      exit 1 when any input was not recognised
+  --lenient                     recover safe schema duplicates and skip bad
+                                files during a --schema-dir scan
+  --schema-dir DIR              load schemas from a bounded directory scan
+  --recursive                   scan subdirectories of --schema-dir
+  --glob PATTERN                match basenames with * and ? (default: *.xml)
   --max-buffer BYTES            most bytes held for an incomplete record
                                 (default 4194304)
   --allow-http                  fetch http:// schema URLs too (http feature)

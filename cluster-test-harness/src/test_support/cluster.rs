@@ -231,7 +231,8 @@ impl TestCluster {
         single_node_with("admin-allow", None)
     }
 
-    /// Launch a 3-node static cluster. Node 0 is the leader.
+    /// Launch a 3-node static cluster. The election picks the leader, which
+    /// need not be node 0.
     ///
     /// # Errors
     ///

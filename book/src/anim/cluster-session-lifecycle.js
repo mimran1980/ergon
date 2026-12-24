@@ -3,24 +3,25 @@
 // Sources:
 //   cluster/src/state.rs:5         SessionState: Connected, AwaitingNewLeader, PendingClose, Closed
 //   cluster/src/client.rs:32       keep_alive_interval_ms = (message_timeout / 4).clamp(50, 1000)
-//   cluster/src/client.rs:128      dispatch_regular only records a NewLeaderEvent / CLOSED during the poll
-//   cluster/src/client.rs:254      offer_connect: the connect request lands once
-//   cluster/src/client.rs:265      offer_challenge; :285 on_challenge mints a new correlation id
-//   cluster/src/client.rs:602      connect; :612 unconnected starts in Closed with session id -1
-//   cluster/src/client.rs:793      handshake: bounded by message_timeout, Established -> Connected
-//   cluster/src/client.rs:990      send_keep_alive: 24-byte stack buffer, up to SEND_ATTEMPTS (3)
-//   cluster/src/client.rs:1028     keep_alive_if_due: only while Connected; poll does not call it
-//   cluster/src/client.rs:1126     close: SessionCloseRequest if Connected, then Closed (pubs freed on drop)
-//   cluster/src/client.rs:1041     note_ingress_failure: MaxPositionExceeded -> PendingClose outside poll
+//   cluster/src/client.rs:176      note_session_fragment tracks the latest term and close source
+//   cluster/src/client.rs:230      dispatch_polled consumes the failing message and defers later messages
+//   cluster/src/client.rs:405      ConnectAttempt::offer sends the pending request or challenge response once
+//   cluster/src/client.rs:435      on_challenge mints a new correlation id
+//   cluster/src/client.rs:796      unconnected starts in Closed with session id -1
+//   cluster/src/client.rs:829      connect_single shares one deadline across transport adds and handshake
+//   cluster/src/client.rs:982      handshake handles redirects and moves Established to Connected
+//   cluster/src/client.rs:1182     send_keep_alive uses a 24-byte stack buffer and up to three offers
+//   cluster/src/client.rs:1224     keep_alive_if_due sends only while Connected
+//   cluster/src/client.rs:1335     close attempts a SessionCloseRequest if the session and ingress are connected
+//   cluster/src/client.rs:267      apply_ingress_failure moves to PendingClose on MaxPositionExceeded
 //   cluster/src/config.rs:90       message_timeout_ms default 5000, so the keep-alive interval is 1000 ms
-//   cluster/src/client.rs:1200     apply_polled: CLOSED -> PendingClose first, then NewLeader, then
-//                                  poll_state in the same poll() (so CLOSED ends in Closed at once)
-//   cluster/src/client.rs:1229     on_new_leader_event: resolve, async add, rebind egress, restart clock
-//   cluster/src/client.rs:1269     poll_pending_ingress: adopt term and leader once connected
-//   cluster/src/client.rs:1417     poll_state: message_timeout after the event, else new_leader_timeout
-//   cluster/src/client.rs:1542     apply_state_transition: egress lost, timeouts, PendingClose -> Closed
-//   cluster/src/protocol.rs:29     new_leader_timeout: configured, else 2 x leader heartbeat from the OK
-//   cluster/src/protocol.rs:44     NotConnected/Closed -> AwaitingNewLeader, MaxPositionExceeded -> PendingClose
+//   cluster/src/client.rs:1550     apply_polled closes directly if CLOSED matches the latest leader
+//   cluster/src/client.rs:1572     on_new_leader_event queues ingress, binds egress and restarts the clock
+//   cluster/src/client.rs:1609     poll_pending_ingress adopts connected ingress within the deadline with egress open
+//   cluster/src/client.rs:1798     poll_state uses message_timeout for pending ingress, new_leader_timeout otherwise
+//   cluster/src/client.rs:1930     apply_state_transition handles leader loss, timeouts and PendingClose
+//   cluster/src/protocol.rs:49     conclude_new_leader_timeout_ms uses the setting or twice the leader heartbeat
+//   cluster/src/protocol.rs:63     ingress_failure_state maps NotConnected/Closed to AwaitingNewLeader
 //   cluster/src/poller.rs:61       parse_event; :129 parse_leader_endpoint picks leader_member_id
 //   cluster/src/fragment.rs:24     Fragment: SessionEvent, NewLeader, Challenge
 //   cluster/src/endpoints.rs:23    parse_ingress_endpoints: "id=host:port,..." ordered by member id
@@ -237,24 +238,24 @@ Anim.register('cluster-session-lifecycle', (stage, api) => {
       caption: 'The client owns one ingress publication, to the leader, and one egress subscription, where the leader\'s replies arrive. Until the handshake succeeds the client is Closed with session id -1. Member 0 leads. (With ingress_endpoints set, connect adds a publication to every member and keeps only the leader\'s.)',
     },
     {
-      ms: 5000, lane: '1 · Connect request', call: 'attempt.offer_connect(&ingress)',
+      ms: 5000, lane: '1 · Connect request', call: 'attempt.offer(&ingress)',
       leader: 0, ingressTo: 0, egressFrom: 0, state: 'closed', fields: F0, hotMember: 0,
       token: { dir: 'in', member: 0, label: 'Connect' }, wire: 'SessionConnectRequest(correlation C1)',
-      deadline: { label: `handshake deadline: ${MT}`, from: 0, to: 0.3 },
-      caption: 'connect() resolves the egress response channel, mints correlation id C1 and encodes one SessionConnectRequest. It is offered until it lands once: each request opens a session, so a second copy would leave one behind. message_timeout bounds the whole handshake.',
+      deadline: { label: `connect deadline: ${MT}`, from: 0, to: 0.3 },
+      caption: 'connect() resolves the egress response channel, mints correlation id C1 and offers a SessionConnectRequest until it lands once. With a single ingress channel, transport registration, the handshake and redirects share one message_timeout.',
     },
     {
       ms: 4500, lane: '1 · Challenge (if authenticating)', call: 'HandshakeEvent::Challenge',
       leader: 0, ingressTo: 0, egressFrom: 0, state: 'closed', fields: F0,
       token: { dir: 'out', member: 0, label: 'Challenge' }, wire: 'Challenge(correlation C1, session S)',
-      deadline: { label: `handshake deadline: ${MT}`, from: 0.3, to: 0.5 },
+      deadline: { label: `connect deadline: ${MT}`, from: 0.3, to: 0.5 },
       caption: 'An authenticator may answer with a Challenge on egress. The client acts only on events that echo its current correlation id; anything else is ignored.',
     },
     {
-      ms: 4500, lane: '1 · Challenge response', call: 'attempt.offer_challenge(&ingress)',
+      ms: 4500, lane: '1 · Challenge response', call: 'attempt.offer(&ingress)',
       leader: 0, ingressTo: 0, egressFrom: 0, state: 'closed', fields: F0, hotMember: 0,
       token: { dir: 'in', member: 0, label: 'Response' }, wire: 'ChallengeResponse(correlation C2, session S)',
-      deadline: { label: `handshake deadline: ${MT}`, from: 0.5, to: 0.65 },
+      deadline: { label: `connect deadline: ${MT}`, from: 0.5, to: 0.65 },
       caption: 'on_challenge mints a fresh correlation id, C2, and encodes a ChallengeResponse with the credentials. The original connect request is never offered again.',
     },
     {
@@ -281,36 +282,36 @@ Anim.register('cluster-session-lifecycle', (stage, api) => {
       leader: 1, dead: 0, ingressTo: 0, egressFrom: 1, state: 'awaiting', fields: F1,
       token: { dir: 'out', member: 1, label: 'NewLeader' }, wire: `term T', leader 1, "${ENDPOINTS}"`,
       deadline: { label: `awaiting_leader_since -> ${NLT}`, from: 0.45, to: 0.6 },
-      caption: 'The survivors elect member 1, which sends NewLeaderEvent: new term, leader member id 1, and every member\'s ingress endpoint in id order. The fragment handler only records it; apply_polled applies it after the fragments are read, still inside the same poll() call, and the last one in a poll wins.',
+      caption: 'The survivors elect member 1, which sends a NewLeaderEvent with its higher term, member id and the ingress endpoints. The fragment handler records the event. After polling egress, the client applies the highest new term it saw, subject to any accepted close.',
     },
     {
       ms: 7000, lane: '4 · Re-add ingress (same poll)', call: 'parse_leader_endpoint(endpoints, 1)',
       leader: 1, dead: 0, ingressTo: 0, pendingTo: 1, egressFrom: 1, state: 'awaiting',
       fields: `${F1}  (pending: T', 1)`, hotMember: 1, wire: 'picks 1=m1:9002, not the first entry',
       deadline: { label: `restarted: new publication -> ${MT}`, from: 0, to: 0.4 },
-      caption: 'It takes the entry for member 1, not the first one (that is the dead leader), and async-adds an ingress publication there, keeping every other channel setting. Egress rebinds to the new image and the clock restarts, now bounded by message_timeout. Term, leader and the old publication stay until the new one connects. Nothing blocks.',
+      caption: 'The client picks member 1 by id and queues an async ingress add. It binds to the new egress image and starts the message_timeout clock. The active term, leader id and publication stay as they were while the new ingress is pending.',
     },
     {
       ms: 6000, lane: '4 · Connected again', call: 'poll_pending_ingress()',
       leader: 1, dead: 0, ingressTo: 1, egressFrom: 1, state: 'connected', fields: F2, fieldsChanged: true, hotWire: 'in',
-      caption: 'A later poll finds the publication added and connected. It swaps it in, adopts term T\' and leader 1, and returns to Connected. Had it not connected within message_timeout, poll would return Disconnected and the session would be Closed. Had the new leader\'s egress image closed first, the client would drop the pending publication and wait for another NewLeaderEvent, again bounded by new_leader_timeout.',
+      caption: 'A later poll adopts the connected ingress before message_timeout expires while the new egress image is open. The session returns to Connected with term T\' and leader 1. If the deadline expires with ingress still pending and egress open, poll returns Disconnected and closes the session. If egress closes while ingress is pending, the client drops that ingress and starts a fresh new_leader_timeout wait.',
     },
     {
       ms: 6000, lane: '5 · Cluster closes the session', call: 'client.poll(..)  // apply_polled',
-      leader: 1, dead: 0, ingressTo: 1, egressFrom: 1, state: 'pending', fields: F2,
+      leader: 1, dead: 0, ingressTo: 1, egressFrom: 1, state: 'closed', fields: F2,
       token: { dir: 'out', member: 1, label: 'CLOSED' }, wire: 'SessionEvent(CLOSED, session S)',
-      caption: 'SessionEvent(CLOSED) for this session: once the fragments are read, apply_polled sets PendingClose from Connected or AwaitingNewLeader and drops any pending publication, before a NewLeaderEvent in the same poll is applied, so that cannot undo it.',
+      caption: 'An accepted SessionEvent(CLOSED) closes the session directly and clears pending ingress. A newer term can close the session before its NewLeaderEvent. A close in the tracked term must match the tracked egress image when known. A higher-term NewLeaderEvent later in the same poll supersedes the close.',
     },
     {
-      ms: 7000, lane: '5 · Closed', call: 'poll_state()  // same poll',
-      leader: 1, dead: 0, ingressTo: 1, egressFrom: 1, state: 'closed', fields: F2,
-      caption: 'Still in that poll, poll_state moves PendingClose to Closed, the terminal state, so poll returns with the session Closed. PendingClose stays until the next poll only after an ingress refusal of MaxPositionExceeded outside poll (offer, claim or keep-alive; a full publication cannot carry a close request), or when a decode error ends that poll early. close() while Connected sends a best-effort SessionCloseRequest (up to 3 tries) and goes straight to Closed. Publication and subscription are freed when the client is dropped.',
+      ms: 7000, lane: '5 · Closed', call: 'client.poll(..)  // later poll returns 0',
+      leader: 1, dead: 0, ingressTo: 1, egressFrom: null, state: 'closed', fields: F2,
+      caption: 'Both poll methods return zero after closure. PendingClose is the state entered after MaxPositionExceeded, and polling advances it to Closed. Calling close() goes directly to Closed and attempts a SessionCloseRequest up to three times when both session and ingress are connected. Dropping the client releases its publication and subscription.',
     },
     {
       ms: 8000, lane: 'Takeaway', call: 'Connected sends; the other states wait',
       leader: 1, dead: 0, ingressTo: 1, egressFrom: 1, state: null, fields: F2,
       wire: 'per message +32 B header · keep-alive 24 B · send path: no heap',
-      caption: 'Wins: Connected only adds a 32-byte session header per message and a 24-byte keep-alive per interval, without heap allocation; failover and close are cold paths that never block poll. Loses: from leader loss until the new publication connects, offers fail with NotConnected; the session closes if no NewLeaderEvent comes within new_leader_timeout, or its publication does not connect within message_timeout. This book records no failover timings.',
+      caption: 'Each application message carries a 32-byte session header. While awaiting a new leader, offers return NotConnected. A decode or callback error consumes the failing egress message and leaves later messages for another poll. Once the session closes, later polls return zero.',
     },
   ];
   for (const s of states) if (s.dead === undefined) s.dead = null;

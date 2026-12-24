@@ -1,5 +1,26 @@
 use crate::ir::{ByteOrder, Presence, PrimitiveType};
-use crate::structured_ir::{MemberType, SchemaElements, parse_composite_members};
+use crate::structured_ir::{CompositeMember, MemberType, SchemaElements, parse_composite_members};
+
+/// Find a protocol header member by its exact schema name.
+pub(super) fn header_member<'a>(
+    members: &'a [CompositeMember],
+    name: &str,
+) -> Option<&'a CompositeMember> {
+    members.iter().find(|member| member.name == name)
+}
+
+/// Whether the header member `name` is a `presence="constant"` primitive.
+pub(super) fn header_member_is_constant(members: &[CompositeMember], name: &str) -> bool {
+    header_member(members, name).is_some_and(|member| {
+        matches!(
+            member.member_type,
+            MemberType::Primitive {
+                presence: Presence::Constant,
+                ..
+            }
+        )
+    })
+}
 
 /// Pre-compute the exact schema-declared message-header wire image. Composite
 /// offsets may introduce padding and blockLength may use another unsigned
@@ -28,9 +49,7 @@ pub(crate) fn message_header_template(
         ("schemaId", u64::from(schema_id)),
         ("version", u64::from(schema_version)),
     ] {
-        let member = members
-            .iter()
-            .find(|member| member.name == field_name)
+        let member = header_member(&members, field_name)
             .unwrap_or_else(|| panic!("message header is missing required field '{field_name}'"));
         let MemberType::Primitive {
             prim,

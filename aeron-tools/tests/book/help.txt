@@ -1,8 +1,9 @@
-Read an Aeron media driver's counters, streams, errors and loss without a client, or join a stream through a guarded embedded driver: a front-end-free core, a command line and a terminal UI (ergo-aeron)
+Read an Aeron media driver's counters, streams, errors and loss without a client, or join a stream through a guarded embedded driver: a front-end-free core, a command line and a terminal UI (ergo-aeron-tools)
 
-Usage: ergo-aeron [OPTIONS] [COMMAND]
+Usage: ergo-aeron-tools [OPTIONS] [COMMAND]
 
 Commands:
+  k8s            Take a read-only Kubernetes snapshot via opt-in exec and open it locally. Mode: PASSIVE
   counters       Every counter: value, change per second (with --watch) and label (`AeronStat`). Mode: PASSIVE
   streams        One row per stream: positions, backlog, slowest subscriber, headroom. Mode: PASSIVE
   errors         The driver's distinct errors (`ErrorStat`). Mode: PASSIVE
@@ -23,15 +24,19 @@ Commands:
 Options:
       --aeron-dir <AERON_DIR>       The driver's aeron directory (default: `AERON_DIR`, else Aeron's default)
       --format <FORMAT>             Output format (default: table on a terminal, json in a pipe) [possible values: table, json, compact, pretty, raw]
-      --watch <SECONDS>             Print again every this many seconds, with rates, until interrupted (not `health`)
-      --schema <FILE|DIR|URL>       An SBE schema for the Messages tab: a file, a directory of `*.xml`, or an HTTPS URL (with the `http` feature). Repeat for more. With none given, the `*.xml` files in the directory `ERGON_SCHEMA_DIR` names (and in its `aeron/`) are loaded, and the screen says so
+      --watch <SECONDS>             Print again every this many seconds, with rates, until interrupted or, for the driver commands, until the driver is gone (exit 1) (not `health`)
+      --schema <FILE|DIR|URL>       An SBE schema for the Messages tab: a file, a directory of `*.xml`, or an HTTPS URL (with the `http` feature). Repeat for more. With none given through either schema flag, use `ERGON_SCHEMA_DIR` and its `aeron/` subdirectory
+      --schema-dir <DIR>            Scan a local directory for self-contained SBE schemas within startup limits
+      --recursive                   Scan subdirectories of --schema-dir
+      --glob <PATTERN>              Match schema basenames with * and ? (default: *.xml)
+      --lenient                     Recover safe schema duplicates and continue a --schema-dir scan past bad files
       --no-builtin-schemas          Do not name Aeron Archive and Cluster messages with the built-in schemas. They are used only for their own schema ids, and a --schema file with the same id wins
       --interpret                   Show what the decoded values mean, beside the raw value: a timestamp as a date, a price as a decimal. A guess is marked with a `?`. The terminal UI shows them without it (`i` hides them)
       --converters <FILE>           A converters file: the rules that say what a value means (TOML). It asks for the interpretation too. The environment variable `ERGO_AERON_CONVERTERS` names one when this is not given
       --interval <MS>               Terminal UI: milliseconds between reads [default: 1000]
       --no-mouse                    Terminal UI: start without capturing the mouse, so the terminal selects text (`M` turns capture on and off while running)
       --tab <TAB>                   Terminal UI: open on this tab (a tab this run does not show is ignored) [possible values: counters, streams, errors, loss, driver, messages, recordings, replay, archive-dir]
-      --stream <STREAM_ID>          Terminal UI: open on this stream's messages
+      --stream <STREAM_ID>          Terminal UI: open on this stream's messages. An ids-only tap prefers a local publication to an image of the same session
       --session <SESSION_ID>        Terminal UI: with --stream, this session of it
       --channel <URI>               Terminal UI, embedded mode: join --stream on this channel URI
       --embedded                    Start a media driver of the tool's own, in a new directory removed on exit, to join streams named by --channel as a receiver (never started silently). Its stats tabs show that driver unless --aeron-dir names another
@@ -39,12 +44,14 @@ Options:
       --no-history                  Read and write no history (directories, streams, channels and schema sources used before)
       --color <COLOR>               Colour and icons on tables and `health`, never on json (`auto`: a terminal, off with `NO_COLOR`, on with `CLICOLOR_FORCE`; `never` is plain) [default: auto] [possible values: auto, always, never]
       --icons <ICONS>               Icon set (`auto`: `ERGO_AERON_ICONS`, else the locale, fonts and terminal; a Nerd Font installed is not one in use, so then pick `emoji`) [default: auto] [possible values: auto, nerd, emoji, unicode, ascii]
-      --write                       Allow write actions (`driver terminate`); each also needs --confirm (in the terminal UI, the token typed). Without it ergo-aeron only reads
-      --safe                        Safe mode: refuse `driver terminate`, --write, --embedded, --control (so `recordings` and `recording`), `replay` and the terminal UI's `c`, whatever else is given; reads, `messages` and `recording-lag` included, stay on. It is also on with `ERGO_AERON_SAFE` (any value but empty or 0), with `ERGO_AERON_PROD=REASON`, and when the host name or `NODE_NAME` holds a part of `ERGO_AERON_PROD_PATTERNS` (comma separated, default `prod`, empty: no name matching). Nothing here turns it off. It prevents mistakes; it is not a security boundary
+      --write                       Allow write actions (`driver terminate`); each also needs --confirm (in the terminal UI, the token typed). Without it ergo-aeron-tools only reads
+      --safe                        Safe mode: refuse `driver terminate`, --write, --embedded, --control (so `recordings` and `recording`), `replay`, `k8s` snapshot exec and the terminal UI's `c`, whatever else is given; reads, `messages` and `recording-lag` included, stay on. It is also on with `ERGO_AERON_SAFE` (any value but empty or 0), with `ERGO_AERON_PROD=REASON`, and when the host name or `NODE_NAME` holds a part of `ERGO_AERON_PROD_PATTERNS` (comma separated, default `prod`, empty: no name matching). Nothing here turns it off. It prevents mistakes; it is not a security boundary
       --action-log <PATH>           Where each write's intent and result are logged (default: `ergo-aeron/actions.log` under `XDG_STATE_HOME`, else `~/.local/state`). A write that cannot be logged is refused
       --archive-dir <DIR>           An Aeron Archive's directory, read as files and never written: the Archive dir tab and `archive-dir` (the archive may be running or stopped)
       --control <URI>               An Aeron Archive's control request channel: the Recordings tab, `recordings` and `recording`, through a client on the tool's own driver with --embedded, else on the attached driver. Read requests only
-      --control-stream <STREAM_ID>  The archive's control stream id [default: 10]
+      --control-stream <STREAM_ID>  The stream id for an active Archive control connection [default: 10]
+      --archive-streams <MODE>      Show, sort last or hide identified Archive streams in Streams and the Messages picker. A local Archive publisher needs a live `archive archiveId=N` heartbeat and an Archive counter with the same owner and Archive ID. Control requests need a matching pair and an identified Archive subscriber. A local request publisher must have a live `archive-client` heartbeat. Hide keeps application streams, unattributed remote response or event images, replays from application clients, ambiguous rows, warnings and stopped rows visible [default: show] [possible values: show, bottom, hide]
+      --archive-control <PAIR>      Passive Archive request pair, `STREAM_ID@CHANNEL`. Use an IPC URI or a UDP URI with a nonzero endpoint. Repeat for independent pairs. Explicit pairs replace `10@aeron:ipc`
       --control-response <URI>      The channel the archive's responses come back on (default: `aeron:ipc` for an IPC control channel, else `aeron:udp?endpoint=localhost:0`)
   -h, --help                        Print help (see more with '--help')
   -V, --version                     Print version

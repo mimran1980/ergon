@@ -291,7 +291,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ergo-sbe = {{ path = "{}", features = ["compact_str", "smol_str", "bytes", "chrono"] }}
+ergo-sbe = {{ path = "{}", features = ["compact_str", "smol_str", "bytes", "jiff"] }}
 "#,
             krate.name(),
             sbe.display()

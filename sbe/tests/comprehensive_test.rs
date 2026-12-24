@@ -1366,7 +1366,7 @@ fn deterministic_generation_produces_identical_output() -> Result<(), Box<dyn st
 }
 
 #[test]
-fn three_timestamp_precisions_roundtrip_through_chrono() -> Result<(), Box<dyn std::error::Error>> {
+fn three_timestamp_precisions_roundtrip_through_jiff() -> Result<(), Box<dyn std::error::Error>> {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
             package="test.timestamps" id="1" version="0" byteOrder="littleEndian">
@@ -1401,10 +1401,10 @@ fn three_timestamp_precisions_roundtrip_through_chrono() -> Result<(), Box<dyn s
     // Wire precision converters: each composite is a transparent u64 wrapper.
     // TimestampNanos  → built-in u64 converter (nsec) works, but we write our own
     //                   per-composite impl to keep all three consistent.
-    // TimestampMicros → DateTime from/to microseconds
-    // TimestampMillis → DateTime from/to milliseconds
+    // TimestampMicros → Timestamp from/to microseconds
+    // TimestampMillis → Timestamp from/to milliseconds
 
-    use chrono::{DateTime, Utc, TimeZone};
+    use jiff::Timestamp;
 
     // The composite value type is `#[repr(transparent)] TimestampNanos([u8; 8])`,
     // not a raw u64. Parse the LE bytes to get the integer value.
@@ -1412,73 +1412,60 @@ fn three_timestamp_precisions_roundtrip_through_chrono() -> Result<(), Box<dyn s
     fn write_u64(n: u64) -> [u8; 8] { n.to_le_bytes() }
 
     // ── nanos ──────────────────────────────────────────────────────
-    impl TryFromSbe<TimestampNanos> for DateTime<Utc> {
+    impl TryFromSbe<TimestampNanos> for Timestamp {
         type Error = &'static str;
         fn try_from_sbe(wire: TimestampNanos) -> Result<Self, Self::Error> {
-            let n = read_u64(&wire.0);
-            DateTime::from_timestamp(
-                (n / 1_000_000_000) as i64,
-                (n % 1_000_000_000) as u32,
-            ).ok_or("timestamp out of range")
+            Timestamp::from_nanosecond(i128::from(read_u64(&wire.0)))
+                .map_err(|_| "timestamp out of range")
         }
     }
-    impl TryToSbe<TimestampNanos> for DateTime<Utc> {
+    impl TryToSbe<TimestampNanos> for Timestamp {
         type Error = &'static str;
         fn try_to_sbe(&self) -> Result<TimestampNanos, Self::Error> {
-            Ok(TimestampNanos(write_u64(
-                self.timestamp_nanos_opt().ok_or("timestamp_nanos overflow")? as u64,
-            )))
+            let n = u64::try_from(self.as_nanosecond()).map_err(|_| "timestamp_nanos overflow")?;
+            Ok(TimestampNanos(write_u64(n)))
         }
     }
 
     // ── micros ─────────────────────────────────────────────────────
-    impl TryFromSbe<TimestampMicros> for DateTime<Utc> {
+    impl TryFromSbe<TimestampMicros> for Timestamp {
         type Error = &'static str;
         fn try_from_sbe(wire: TimestampMicros) -> Result<Self, Self::Error> {
-            let n = read_u64(&wire.0);
-            DateTime::from_timestamp(
-                (n / 1_000_000) as i64,
-                ((n % 1_000_000) * 1_000) as u32,
-            ).ok_or("timestamp out of range")
+            Timestamp::from_microsecond(read_u64(&wire.0) as i64)
+                .map_err(|_| "timestamp out of range")
         }
     }
-    impl TryToSbe<TimestampMicros> for DateTime<Utc> {
+    impl TryToSbe<TimestampMicros> for Timestamp {
         type Error = &'static str;
         fn try_to_sbe(&self) -> Result<TimestampMicros, Self::Error> {
-            Ok(TimestampMicros(write_u64(self.timestamp_micros() as u64)))
+            Ok(TimestampMicros(write_u64(self.as_microsecond() as u64)))
         }
     }
 
     // ── millis ─────────────────────────────────────────────────────
-    impl TryFromSbe<TimestampMillis> for DateTime<Utc> {
+    impl TryFromSbe<TimestampMillis> for Timestamp {
         type Error = &'static str;
         fn try_from_sbe(wire: TimestampMillis) -> Result<Self, Self::Error> {
-            let n = read_u64(&wire.0);
-            DateTime::from_timestamp(
-                (n / 1_000) as i64,
-                ((n % 1_000) * 1_000_000) as u32,
-            ).ok_or("timestamp out of range")
+            Timestamp::from_millisecond(read_u64(&wire.0) as i64)
+                .map_err(|_| "timestamp out of range")
         }
     }
-    impl TryToSbe<TimestampMillis> for DateTime<Utc> {
+    impl TryToSbe<TimestampMillis> for Timestamp {
         type Error = &'static str;
         fn try_to_sbe(&self) -> Result<TimestampMillis, Self::Error> {
-            Ok(TimestampMillis(write_u64(self.timestamp_millis() as u64)))
+            Ok(TimestampMillis(write_u64(self.as_millisecond() as u64)))
         }
     }
 
-    // ── encode ─────────────────────────────────────────────────────
-    let nanos_ts  = Utc.with_ymd_and_hms(2025, 7, 27, 14, 30, 0).unwrap()
-                       + chrono::TimeDelta::nanoseconds(123_456_789);
-    let micros_ts = Utc.with_ymd_and_hms(2025, 7, 27, 14, 30, 0).unwrap()
-                       + chrono::TimeDelta::microseconds(123_456);
-    let millis_ts = Utc.with_ymd_and_hms(2025, 7, 27, 14, 30, 0).unwrap()
-                       + chrono::TimeDelta::milliseconds(123);
+    // 2025-07-27T14:30:00Z is 1_753_626_600 s after the epoch.
+    let nanos_ts = Timestamp::new(1_753_626_600, 123_456_789)?;
+    let micros_ts = Timestamp::new(1_753_626_600, 123_456_000)?;
+    let millis_ts = Timestamp::new(1_753_626_600, 123_000_000)?;
 
     // Encode known wire values; each composite is a transparent u64 wrapper.
-    let wire_nanos:  u64 = nanos_ts.timestamp_nanos_opt().unwrap() as u64;
-    let wire_micros: u64 = micros_ts.timestamp_micros() as u64;
-    let wire_millis: u64 = millis_ts.timestamp_millis() as u64;
+    let wire_nanos: u64 = 1_753_626_600_123_456_789;
+    let wire_micros: u64 = 1_753_626_600_123_456;
+    let wire_millis: u64 = 1_753_626_600_123;
 
     let mut buf = vec![0u8; EventEncoder::ENCODED_LENGTH];
     let actual = EventEncoder::try_wrap_and_apply_header(&mut buf, 0)?
@@ -1490,23 +1477,22 @@ fn three_timestamp_precisions_roundtrip_through_chrono() -> Result<(), Box<dyn s
         .encoded_length_with_header();
     assert_eq!(actual, EventEncoder::ENCODED_LENGTH);
 
-    // ── decode: all three fields convert to DateTime<Utc> via *as() ─
     let event = EventDecoder::try_from(&buf[..actual])?;
 
-    let created:  DateTime<Utc> = event.created_at_as::<DateTime<Utc>>()?;
-    let updated:  DateTime<Utc> = event.updated_at_as::<DateTime<Utc>>()?;
-    let received: DateTime<Utc> = event.received_at_as::<DateTime<Utc>>()?;
+    let created: Timestamp = event.created_at_as::<Timestamp>()?;
+    let updated: Timestamp = event.updated_at_as::<Timestamp>()?;
+    let received: Timestamp = event.received_at_as::<Timestamp>()?;
 
     // Nanos: full-precision round-trip (exact)
-    assert_eq!(created.timestamp_nanos_opt().unwrap(), nanos_ts.timestamp_nanos_opt().unwrap(),
+    assert_eq!(created.as_nanosecond(), nanos_ts.as_nanosecond(),
         "nanos precision round-trip must be exact");
 
     // Micros: wire discards sub-microsecond (our test value has exactly 123456 µs, no loss)
-    assert_eq!(updated.timestamp_micros(), micros_ts.timestamp_micros(),
+    assert_eq!(updated.as_microsecond(), micros_ts.as_microsecond(),
         "micros round-trip must match at microsecond resolution");
 
     // Millis: wire discards sub-millisecond
-    assert_eq!(received.timestamp_millis(), millis_ts.timestamp_millis(),
+    assert_eq!(received.as_millisecond(), millis_ts.as_millisecond(),
         "millis round-trip must match at millisecond resolution");
 
     // ── raw wire access still works (decoder, not value) ───────────
@@ -1538,7 +1524,7 @@ fn three_timestamp_precisions_roundtrip_through_chrono() -> Result<(), Box<dyn s
     "#;
     let sbe_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let deps = format!(
-        "chrono = \"0.4\"\nergo-sbe = {{ path = \"{}\" }}\n",
+        "jiff = \"1\"\nergo-sbe = {{ path = \"{}\" }}\n",
         sbe_path.display(),
     );
     common::compile_and_run_with_deps("ts_precision_roundtrip", &source, code, &deps);

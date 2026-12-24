@@ -11,7 +11,7 @@ templates=$(cd "$(dirname "$0")/../packaging/homebrew" && pwd)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version (0.1.2, no v): $version" >&2; exit 2; }
 
 mkdir -p "$out"
-for tool in ergo-aeron sbe-inspect; do
+for tool in ergo-aeron-tools sbe-inspect; do
     text=$(<"$templates/$tool.rb")
     text=${text//@VERSION@/$version}
     for triple in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
@@ -34,6 +34,6 @@ cat <<'NOTES'
 Nothing was published. Once the tap mimran1980/homebrew-tap exists, copy these
 files into its Formula/ directory, and only then add the install lines to the
 READMEs and the book:
-  brew install mimran1980/tap/ergo-aeron
+  brew install mimran1980/tap/ergo-aeron-tools
   brew install mimran1980/tap/sbe-inspect
 NOTES

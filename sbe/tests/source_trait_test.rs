@@ -900,7 +900,7 @@ pub mod app {
                 order_id: 7,
                 side: plain::Side::SellShort,
                 leg: plain::Leg::new(
-                    plain::Price::new(12_345, -2), plain::Side::Sell, 10, u32::MAX, 0.5,
+                    plain::Price::new(12_345, -2), plain::Side::Sell, 10, None, Some(0.5),
                     plain::Flags(1), *b"XLON",
                 ),
                 limit: None,

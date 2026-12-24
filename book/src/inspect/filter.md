@@ -169,7 +169,7 @@ schema.
 
 | Exit | When |
 |---|---|
-| 0 | Done, even when nothing was decoded; also when the reader closes the pipe (`\| head`) |
+| 0 | Done, even when nothing was decoded; also when a write fails because the reader closed the pipe (`\| head` on large output); a run that finished writing first keeps its own status |
 | 1 | `--strict`, and some input was not recognised: bytes in binary input, lines with nothing decoded in log lines |
 | 2 | Bad arguments, a schema that does not load, or an I/O error |
 
@@ -187,6 +187,54 @@ sbe-inspect sbe/tests/fixtures/schemas/car.xml --strict \
 ```
 
 The 22 bytes are the middle record and its length.
+
+In a pipe the unrecognised bytes are written to standard output as they came,
+whatever `--format` says, so check the exit status before parsing the output as
+JSON. [Debugging with the command line](../debugging.md#what-a-bad-frame-looks-like)
+shows what a terminal prints for a truncated frame.
+
+## Schema directories and lenient loading
+
+```sh
+sbe-inspect --schema-dir schemas --recursive --glob '*-sbe.xml' --lenient < capture.bin
+```
+
+`--schema-dir` scans one level by default. `--recursive` descends into
+subdirectories. `--glob` matches the basename with `*` for any number of
+characters and `?` for one character. The default matches the `.xml` extension
+case-insensitively. Valid XML whose root local name differs from
+`messageSchema` is silently skipped. The tool reports loaded and rejected
+files on stderr in path order.
+
+The scan requires regular, self-contained files. It follows a child symlink only
+while its target stays inside the scanned directory, as in a Kubernetes
+`ConfigMap` mount, and never descends into a linked directory. It caps traversal
+at 16 levels and 4,096 entries. XML discovery
+reads at most 4 MiB per file and 32 MiB across the scan. Files with a
+`messageSchema` root count toward a separate limit of 64 schemas and 8 MiB of
+schema text. Each schema has its own 8 MiB estimated type expansion budget
+and limits on XML nodes and nesting. Exceeding the depth or entry limit
+rejects the scan. An invalid or oversized candidate stops a strict scan.
+At the 65th SBE schema, strict mode fails and lenient mode reports the limit
+and keeps the schemas it loaded. Use `--glob` to narrow the scan.
+
+Add `--lenient` to continue past a rejected file and to recover the duplicates
+listed below.
+Each skipped declaration produces one warning identifying the definition kept.
+An explicitly named local file uses the same loader in both modes, including
+for files that use includes. Lenient recovery applies to self-contained schemas.
+
+- A duplicate fixed-field name with a different ID in the same message or
+  group keeps the first name. The later field's wire slot still counts toward
+  the block layout.
+- Equivalent duplicate fixed fields with the same name and ID can share an
+  explicit offset or declare a constant, so the first declaration is kept.
+- Equivalent declarations of a message template ID or named SBE type keep
+  the first. Template names may differ.
+
+Conflicting templates or named types, duplicate group or data names, and other
+layout or validation errors reject the whole file. `--strict` is independent
+and controls the exit status when input bytes are unrecognised.
 
 ## Schemas from a URL
 

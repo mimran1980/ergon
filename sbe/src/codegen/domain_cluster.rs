@@ -7,7 +7,7 @@
 use super::conversion_helpers::{
     DECODER_RESERVED, ENCODER_RESERVED, domain_accessor_ident, domain_encode_setter_name,
     dto_domain_type, encoder_helper_ident, enum_uses_null_as_option, field_has_conversion_free,
-    message_field_infos,
+    message_field_infos, resolve_field_ident,
 };
 use super::runtime::{to_pascal_case, to_snake_case};
 use crate::ir::{ByteOrder, Extensions, Presence, PrimitiveType};
@@ -27,6 +27,7 @@ pub(crate) fn generate_domain_objects(
     byte_order: ByteOrder,
     conversions: &[crate::ConversionSelector],
     domain_types: &[(crate::ConversionSelector, String)],
+    generated_bools: &[String],
     domain_var_data: crate::config::DomainVarData,
     hooks: &crate::config::Hooks,
     schema: &crate::Schema,
@@ -49,6 +50,7 @@ pub(crate) fn generate_domain_objects(
         msg.block_length,
         conversions,
         domain_types,
+        generated_bools,
         domain_var_data,
         false, // is_entry: this is a message, not a group entry
         "",    // path_prefix: message fields' paths are their names
@@ -268,7 +270,8 @@ fn push_named_type_cell(
     f: &MessageField,
     f_ident: &syn::Ident,
     f_snake: &str,
-    // Resolved domain getter / setter names (see `domain_accessor_ident`).
+    // The getter and setter to call: the domain accessors with a domain
+    // type, else the raw ones.
     (dom_get, dom_set): (&syn::Ident, &syn::Ident),
     type_ident: &syn::Ident,
     domain_ty: Option<&str>,
@@ -277,17 +280,21 @@ fn push_named_type_cell(
     accessor_optional: bool,
     // The field's schema path from the message, for a refusal.
     path: &str,
-    // An enum: `None` writes `NullVal` (a set has no null).
-    is_enum: bool,
+    // `None` writes `NullVal`: an enum, unless the field refuses `None`. A set
+    // has no null.
+    none_writes_null: bool,
     span: proc_macro2::Span,
     struct_fields: &mut Vec<proc_macro2::TokenStream>,
     from_exprs: &mut Vec<proc_macro2::TokenStream>,
     encode_stmts: &mut Vec<proc_macro2::TokenStream>,
 ) {
+    // No domain type: the caller passes the raw accessors, named as the
+    // codecs name them (`_wire` under a conversion, else `_field` past a
+    // reserved name).
     let Some(dt) = domain_ty else {
         if f.since_version > 0 || accessor_optional {
             struct_fields.push(quote::quote! { pub #f_ident: Option<#type_ident> });
-            from_exprs.push(quote::quote! { #f_ident: dec.#f_ident() });
+            from_exprs.push(quote::quote! { #f_ident: dec.#dom_get() });
             // Versioned required fields are `Option` on the DTO because an old
             // wire may omit them; the encoder still writes the compiled block,
             // so `None` must write `NullVal` rather than skip (a reused buffer
@@ -295,12 +302,12 @@ fn push_named_type_cell(
             // `null_as_option` / `all_enums_as_option`.
             let value = dto_enum_or_null(&quote::quote! { self }, f_ident, type_ident);
             encode_stmts.push(quote::quote! {
-                enc.#f_ident(#value);
+                enc.#dom_set(#value);
             });
         } else {
             struct_fields.push(quote::quote! { pub #f_ident: #type_ident });
-            from_exprs.push(quote::quote! { #f_ident: dec.#f_ident() });
-            encode_stmts.push(quote::quote! { enc.#f_ident(self.#f_ident); });
+            from_exprs.push(quote::quote! { #f_ident: dec.#dom_get() });
+            encode_stmts.push(quote::quote! { enc.#dom_set(self.#f_ident); });
         }
         return;
     };
@@ -322,15 +329,19 @@ fn push_named_type_cell(
     if f.since_version > 0 || accessor_optional {
         struct_fields.push(quote::quote! { pub #f_ident: Option<#dt_ty> });
         from_exprs.push(decode);
-        // `None` writes `NullVal` through the raw setter, as the plain enum
-        // cell does: skipping it would leave whatever the buffer held.
-        let absent = if is_enum {
+        if none_writes_null {
+            // As in the plain enum cell, write `NullVal` through the raw setter.
             let wire_setter = syn::Ident::new(&format!("{f_snake}_wire"), span);
-            quote::quote! { else { enc.#wire_setter(#type_ident::NullVal); } }
+            encode_stmts.push(quote::quote! {
+                if let Some(v) = self.#f_ident {
+                    #encode_one
+                } else {
+                    enc.#wire_setter(#type_ident::NullVal);
+                }
+            });
         } else {
-            proc_macro2::TokenStream::new()
-        };
-        encode_stmts.push(quote::quote! { if let Some(v) = self.#f_ident { #encode_one } #absent });
+            encode_stmts.push(encode_versioned_dto_field(f, f_ident, path, encode_one));
+        }
     } else {
         struct_fields.push(quote::quote! { pub #f_ident: #dt_ty });
         from_exprs.push(decode);
@@ -387,6 +398,32 @@ pub(crate) fn dto_range_check_tokens(
     }
 }
 
+fn encode_versioned_dto_field(
+    field: &MessageField,
+    ident: &syn::Ident,
+    path: &str,
+    write: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    if field.presence == Presence::Required {
+        // An older decoder can yield None, but DTO encoding uses the current version.
+        quote::quote! {
+            let Some(v) = self.#ident else {
+                sbe_rt::cold();
+                return Err(sbe_rt::EncodeError::MissingRequiredField {
+                    at: sbe_rt::FieldPath::new(#path),
+                });
+            };
+            #write
+        }
+    } else {
+        quote::quote! {
+            if let Some(v) = self.#ident {
+                #write
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_domain_recursive(
     struct_prefix: &str,
@@ -401,6 +438,8 @@ pub(crate) fn generate_domain_recursive(
     message_block_length: usize,
     conversions: &[crate::ConversionSelector],
     domain_types: &[(crate::ConversionSelector, String)],
+    // The enums whose `bool` conversion is generated, not hand-written.
+    generated_bools: &[String],
     domain_var_data: crate::config::DomainVarData,
     is_entry: bool,
     // `group.` per enclosing group, in schema names: a refusal's path.
@@ -439,16 +478,19 @@ pub(crate) fn generate_domain_recursive(
         let f_ident = syn::Ident::new(&f_snake, span);
         let dom_get = domain_accessor_ident(&f_snake, get_reserved);
         let dom_set = domain_accessor_ident(&f_snake, set_reserved);
+        // The raw accessors, named as the codecs name them: `<field>_wire`
+        // under a conversion, else stepped past a reserved name (`_field`).
+        let wire_name =
+            field_has_conversion_free(f, conversions).then(|| format!("{f_snake}_wire"));
+        let raw_get = resolve_field_ident(&f_snake, &wire_name, get_reserved);
+        let raw_set = resolve_field_ident(&f_snake, &wire_name, set_reserved);
         let path = format!("{path_prefix}{}", f.name);
         match &f.field_type {
             FieldType::Primitive(prim, length) => {
                 let r_type_str = rust_type(*prim);
                 let r_type: syn::Type = syn::parse_str(r_type_str).unwrap();
-                // Domain type for primitives with a semantic/named conversion
-                // (e.g. u64 UTCTimestamp → chrono::DateTime<Utc>). Only the
-                // scalar required case is converted; arrays/optional keep the
-                // wire type. `dto_domain_type` is the shared predicate the
-                // encode setter uses too, so they cannot disagree.
+                // `dto_domain_type` is shared with the encode setter, so
+                // the two cannot disagree.
                 let scalar_domain = dto_domain_type(f, domain_types, elements);
                 let scalar_ty: syn::Type = match scalar_domain {
                     Some(dt) => syn::parse_str(dt).unwrap(),
@@ -465,15 +507,9 @@ pub(crate) fn generate_domain_recursive(
                     ),
                     span,
                 );
-                // Arrays and optional scalars keep the wire type, but a
-                // configured conversion/domain type renames the raw flyweight
-                // getter to `*_wire`, and every raw read must use the name
-                // the decoder emits.
-                let raw_getter = if field_has_conversion_free(f, conversions) {
-                    syn::Ident::new(&format!("{f_snake}_wire"), span)
-                } else {
-                    f_ident.clone()
-                };
+                // Arrays and optional scalars keep the wire type: every raw
+                // read uses the name the decoder emits.
+                let raw_getter = &raw_get;
                 if let Some(len) = length {
                     let len_lit = syn::LitInt::new(&len.to_string(), span);
                     // A versioned array stays `[T; N]`: unlike scalars and
@@ -519,26 +555,27 @@ pub(crate) fn generate_domain_recursive(
                                 })?
                             });
                             let refusal = conversion_refusal(&path, span);
-                            encode_stmts.push(quote::quote! {
-                                if let Some(v) = self.#f_ident {
+                            encode_stmts.push(encode_versioned_dto_field(
+                                f,
+                                &f_ident,
+                                &path,
+                                quote::quote! {
                                     enc.#enc_setter(v).map_err(#refusal)?;
-                                }
-                            });
+                                },
+                            ));
                         } else {
-                            let from_getter = if field_has_conversion_free(f, conversions) {
-                                syn::Ident::new(&format!("{f_snake}_wire"), span)
-                            } else {
-                                f_ident.clone()
-                            };
-                            from_exprs.push(quote::quote! { #f_ident: dec.#from_getter() });
+                            from_exprs.push(quote::quote! { #f_ident: dec.#raw_get() });
                             let range_check =
                                 dto_range_check_tokens(f, *prim, quote::quote! { v }, span);
-                            encode_stmts.push(quote::quote! {
-                                if let Some(v) = self.#f_ident {
+                            encode_stmts.push(encode_versioned_dto_field(
+                                f,
+                                &f_ident,
+                                &path,
+                                quote::quote! {
                                     #range_check
                                     enc.#enc_setter(v);
-                                }
-                            });
+                                },
+                            ));
                         }
                     } else {
                         struct_fields.push(quote::quote! { pub #f_ident: #scalar_ty });
@@ -557,12 +594,7 @@ pub(crate) fn generate_domain_recursive(
                                 enc.#enc_setter(self.#f_ident).map_err(#refusal)?;
                             });
                         } else {
-                            let from_getter = if field_has_conversion_free(f, conversions) {
-                                syn::Ident::new(&format!("{f_snake}_wire"), span)
-                            } else {
-                                f_ident.clone()
-                            };
-                            from_exprs.push(quote::quote! { #f_ident: dec.#from_getter() });
+                            from_exprs.push(quote::quote! { #f_ident: dec.#raw_get() });
                             let range_check = dto_range_check_tokens(
                                 f,
                                 *prim,
@@ -624,15 +656,22 @@ pub(crate) fn generate_domain_recursive(
                             })?
                         });
                         let refusal = conversion_refusal(&path, span);
-                        encode_stmts.push(quote::quote! {
-                            if let Some(v) = self.#f_ident {
+                        encode_stmts.push(encode_versioned_dto_field(
+                            f,
+                            &f_ident,
+                            &path,
+                            quote::quote! {
                                 enc.#enc_setter(v).map_err(#refusal)?;
-                            }
-                        });
+                            },
+                        ));
                     } else {
                         from_exprs.push(quote::quote! { #f_ident: dec.#as_struct_ident() });
-                        encode_stmts
-                            .push(quote::quote! { if let Some(ref v) = self.#f_ident { enc.#enc_setter(*v); } });
+                        encode_stmts.push(encode_versioned_dto_field(
+                            f,
+                            &f_ident,
+                            &path,
+                            quote::quote! { enc.#enc_setter(v); },
+                        ));
                     }
                 } else {
                     struct_fields.push(quote::quote! { pub #f_ident: #field_ty });
@@ -660,21 +699,24 @@ pub(crate) fn generate_domain_recursive(
                 name: enum_name, ..
             } => {
                 if crate::structured_ir::is_bool_enum(elements, enum_name) {
-                    // bool enums → plain bool in DTO; NullVal rejected at decode
-                    // time. `{field}_bool` names the decoder getter and the
+                    // bool enums → plain bool in DTO, or `Option<bool>` when
+                    // version-gated. `{field}_bool` names the decoder getter and the
                     // encoder setter at every shape and location.
                     let get_bool = syn::Ident::new(&format!("{f_snake}_bool"), span);
                     let set_bool = syn::Ident::new(&format!("{f_snake}_bool"), span);
                     // Only version-gating makes the getter `Option`-returning.
                     // `presence="optional"` does not (an optional enum carries
                     // `NullVal` as a variant) and neither does `null_as_option`:
-                    // the boolean getter rejects `NullVal` either way.
+                    // the plain boolean getter rejects `NullVal` either way.
                     if f.since_version > 0 {
                         struct_fields.push(quote::quote! { pub #f_ident: Option<bool> });
                         from_exprs.push(quote::quote! { #f_ident: dec.#get_bool()? });
-                        encode_stmts.push(
-                            quote::quote! { if let Some(v) = self.#f_ident { enc.#set_bool(v); } },
-                        );
+                        encode_stmts.push(encode_versioned_dto_field(
+                            f,
+                            &f_ident,
+                            &path,
+                            quote::quote! { enc.#set_bool(v); },
+                        ));
                     } else {
                         struct_fields.push(quote::quote! { pub #f_ident: bool });
                         from_exprs.push(quote::quote! { #f_ident: dec.#get_bool()? });
@@ -692,16 +734,28 @@ pub(crate) fn generate_domain_recursive(
                             null_as_option,
                             all_enums_as_option,
                         );
+                    let domain = dto_domain_type(f, domain_types, elements);
+                    // The generated `bool` cannot read `NullVal` back, so a
+                    // required one refuses `None`, as the `BooleanType` cell
+                    // does. `null_as_option` asks for the null.
+                    let refuse_none = domain == Some("bool")
+                        && generated_bools.contains(enum_name)
+                        && f.presence == Presence::Required
+                        && !accessor_optional;
                     push_named_type_cell(
                         f,
                         &f_ident,
                         &f_snake,
-                        (&dom_get, &dom_set),
+                        if domain.is_some() {
+                            (&dom_get, &dom_set)
+                        } else {
+                            (&raw_get, &raw_set)
+                        },
                         &type_ident,
-                        dto_domain_type(f, domain_types, elements),
+                        domain,
                         accessor_optional,
                         &path,
-                        true,
+                        !refuse_none,
                         span,
                         &mut struct_fields,
                         &mut from_exprs,
@@ -733,14 +787,17 @@ pub(crate) fn generate_domain_recursive(
                 }
                 if f.since_version > 0 {
                     struct_fields.push(quote::quote! { pub #f_ident: Option<#type_ident> });
-                    encode_stmts.push(
-                        quote::quote! { if let Some(v) = self.#f_ident { enc.#f_ident(v); } },
-                    );
+                    encode_stmts.push(encode_versioned_dto_field(
+                        f,
+                        &f_ident,
+                        &path,
+                        quote::quote! { enc.#raw_set(v); },
+                    ));
                 } else {
                     struct_fields.push(quote::quote! { pub #f_ident: #type_ident });
-                    encode_stmts.push(quote::quote! { enc.#f_ident(self.#f_ident); });
+                    encode_stmts.push(quote::quote! { enc.#raw_set(self.#f_ident); });
                 }
-                from_exprs.push(quote::quote! { #f_ident: dec.#f_ident() });
+                from_exprs.push(quote::quote! { #f_ident: dec.#raw_get() });
             }
         }
     }
@@ -852,6 +909,7 @@ pub(crate) fn generate_domain_recursive(
             g.effective_block_length(),
             &conversions,
             domain_types,
+            generated_bools,
             domain_var_data,
             true,
             &format!("{path_prefix}{}.", g.name),
@@ -922,6 +980,7 @@ pub(crate) fn generate_domain_recursive(
             crate::config::DomainVarData::Strings => {
                 // never manufacture empty/default for invalid UTF-8.
                 let field_name_lit = syn::LitStr::new(&vd_snake, span);
+                // A schema type `String` would hide this: refused in `gen_schema`.
                 struct_fields.push(quote::quote! { pub #vd_ident: String });
                 from_exprs.push(quote::quote! {
                     #vd_ident: match #vd_read {
@@ -1041,7 +1100,7 @@ pub(crate) fn generate_domain_recursive(
                 message_offset: usize,
             ) -> Result<Self, sbe_rt::DecodeError> {
                 Self::try_from_decoder(
-                    #decoder_ident::decode(buf, message_offset)?,
+                    #decoder_ident::try_decode(buf, message_offset)?,
                 )
             }
         }
@@ -1200,14 +1259,18 @@ pub(crate) fn generate_domain_recursive(
         // The caller passes the group's `effective_block_length()`, the stride
         // the entry encoder writes; nested entries are counted below.
         let entry_bl_lit = syn::LitInt::new(&message_block_length.to_string(), span);
+        let len_mut = super::runtime::mut_if(!groups.is_empty() || !var_data.is_empty());
         let mut len_stmts = quote::quote! {
-            let mut len: usize = #entry_bl_lit;
+            let #len_mut len: usize = #entry_bl_lit;
         };
+        let enc_mut = super::runtime::mut_if(!encode_stmts.is_empty());
         for ng in groups {
             let ng_snake = syn::Ident::new(&to_snake_case(&ng.name), span);
             let (_, dim_size, _, _) = get_dimension_info(elements, &ng.dimension_type);
             let ds_lit = syn::LitInt::new(&dim_size.to_string(), span);
+            let refuse = domain_count_over_max(elements, &ng.dimension_type, &ng_snake);
             len_stmts.extend(quote::quote! {
+                #refuse
                 len = len.checked_add(#ds_lit).ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
                 for entry in &self.#ng_snake {
                     len = len.checked_add(entry.length_contribution()?).ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
@@ -1248,7 +1311,7 @@ pub(crate) fn generate_domain_recursive(
                     #[inline]
                     pub fn encode_into<'a>(
                         &self,
-                        mut enc: #entry_encoder_ident<'a>,
+                        #enc_mut enc: #entry_encoder_ident<'a>,
                     ) -> Result<#entry_complete_ident<'a>, sbe_rt::EncodeError> {
                         #encode_body
                     }
@@ -1331,10 +1394,11 @@ pub(crate) fn generate_domain_recursive(
             });
         }
     } else {
-        // Message domains: full encode via try_wrap_and_apply_header (checked)
-        let has_optional = fields
-            .iter()
-            .any(|f| f.presence == Presence::Optional && f.null_value.is_some());
+        // Only a scalar with a null and a versioned field are skipped on
+        // `None`; an enum, set or composite has its null on its type.
+        let has_optional = fields.iter().any(|f| {
+            f.presence == Presence::Optional && (f.null_value.is_some() || f.since_version > 0)
+        });
         let nullify = if has_optional {
             quote::quote! { enc.apply_nulls(); }
         } else {
@@ -1345,14 +1409,18 @@ pub(crate) fn generate_domain_recursive(
         // reservation beyond the last field's offset + size.
         let block_len = message_block_length;
         let bl_lit = syn::LitInt::new(&block_len.to_string(), span);
+        let len_mut = super::runtime::mut_if(!groups.is_empty() || !var_data.is_empty());
         let mut msg_len_stmts = quote::quote! {
-            let mut len: usize = #bl_lit;
+            let #len_mut len: usize = #bl_lit;
         };
+        let enc_mut = super::runtime::mut_if(!encode_stmts.is_empty() || !nullify.is_empty());
         for g in groups {
             let g_snake = syn::Ident::new(&to_snake_case(&g.name), span);
             let (_, dim_size, _, _) = get_dimension_info(elements, &g.dimension_type);
             let ds_lit = syn::LitInt::new(&dim_size.to_string(), span);
+            let refuse = domain_count_over_max(elements, &g.dimension_type, &g_snake);
             msg_len_stmts.extend(quote::quote! {
+                #refuse
                 len = len.checked_add(#ds_lit).ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
                 for entry in &self.#g_snake {
                     len = len.checked_add(entry.length_contribution()?).ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
@@ -1389,15 +1457,15 @@ pub(crate) fn generate_domain_recursive(
             // seals FieldsUnfixed → FieldsFixed so ordered group/var-data tails
             // unlock (same typestate gate as the public `fixed()` path).
             quote::quote! {
-                let mut enc = #encoder_ident::try_wrap_and_apply_header(buf, 0)?;
+                let #enc_mut enc = #encoder_ident::try_wrap_and_apply_header(buf, 0)?;
                 #nullify
                 #(#encode_stmts)*
-                let enc = #encoder_ident {
+                let enc: #encoder_ident<'_, sbe_rt::HeaderPresent, sbe_rt::FieldsFixed, true> = #encoder_ident {
                     buf: enc.buf,
                     msg_offset: enc.msg_offset,
                     offset: enc.offset,
-                    _header: core::marker::PhantomData::<sbe_rt::HeaderPresent>,
-                    _fields: core::marker::PhantomData::<sbe_rt::FieldsFixed>,
+                    _header: core::marker::PhantomData,
+                    _fields: core::marker::PhantomData,
                 };
                 #(#group_encode_stmts)*
                 #(#vardata_encode_stmts)*
@@ -1407,7 +1475,7 @@ pub(crate) fn generate_domain_recursive(
             // Fixed-only: setters stay on FieldsUnfixed. Length is the const
             // frame size, because `encoded_length*` is only on FieldsFixed.
             quote::quote! {
-                let mut enc = #encoder_ident::try_wrap_and_apply_header(buf, 0)?;
+                let #enc_mut enc = #encoder_ident::try_wrap_and_apply_header(buf, 0)?;
                 #nullify
                 #(#encode_stmts)*
                 let _ = enc;
@@ -1608,6 +1676,25 @@ fn source_entry_fn_idents(scoped: &str, span: proc_macro2::Span) -> (syn::Ident,
     )
 }
 
+/// A DTO's `encoded_length` refuses a group the encoder refuses: more entries
+/// in `self.<field>` than the declared `numInGroup` `maxValue`.
+fn domain_count_over_max(
+    elements: &SchemaElements,
+    dim_type: &str,
+    field: &syn::Ident,
+) -> proc_macro2::TokenStream {
+    let count = quote::quote! { self.#field.len() };
+    match super::group_encoder::declared_count_overflow(elements, dim_type, &count) {
+        Some((over, error)) => quote::quote! {
+            if #over {
+                sbe_rt::cold();
+                return Err(#error);
+            }
+        },
+        None => proc_macro2::TokenStream::new(),
+    }
+}
+
 /// The `numInGroup` a source's iterator length becomes, or the typed error
 /// when it does not fit.
 fn source_group_count(
@@ -1619,13 +1706,29 @@ fn source_group_count(
     let (_, _, count_prim) = get_dim_num_layout(elements, &g.dimension_type);
     let count_ty: syn::Type = syn::parse_str(rust_type(count_prim)).expect("primitive type");
     let name_lit = syn::LitStr::new(&g.name, span);
-    let count = quote::quote! {
+    let checked = quote::quote! {
         <#count_ty>::try_from(#entries.len()).map_err(|_| sbe_rt::EncodeError::ValueOutOfRange {
             field: #name_lit,
             min: 0,
             max: #count_ty::MAX as i128,
             actual: #entries.len() as i128,
         })?
+    };
+    // The length and the encode from a source refuse a count the encoder refuses.
+    let count = match super::group_encoder::declared_count_overflow(
+        elements,
+        &g.dimension_type,
+        &quote::quote! { __count },
+    ) {
+        Some((over, error)) => quote::quote! {{
+            let __count = #checked;
+            if #over {
+                sbe_rt::cold();
+                return Err(#error);
+            }
+            __count
+        }},
+        None => checked,
     };
     (count_ty, count)
 }
@@ -1860,8 +1963,16 @@ fn source_entry_items(
         });
 
         let receiver = quote::quote! { enc };
-        let buf_expr: syn::Expr = syn::parse_quote!(enc.buf);
-        let base = quote::quote! { enc.entry_start };
+        // A fixed-stride entry encoder owns exactly its block; a dynamic one
+        // walks the group buffer from `entry_start`.
+        let (buf_expr, base): (syn::Expr, proc_macro2::TokenStream) = if g.has_fixed_stride() {
+            (syn::parse_quote!(enc.block), quote::quote! { 0 })
+        } else {
+            (
+                syn::parse_quote!(enc.buf),
+                quote::quote! { enc.entry_start },
+            )
+        };
         let fixed = source_fixed_writes(
             &g.fields,
             &receiver,
@@ -2051,9 +2162,9 @@ pub(crate) fn generate_source_traits(
     let has_tails = !msg.groups.is_empty() || !msg.var_data.is_empty();
     let terminal = if has_tails {
         let complete = syn::Ident::new(&format!("{name}Complete"), span);
-        quote::quote! { #complete<'a, H> }
+        quote::quote! { #complete<'a, H, CHECKED> }
     } else {
-        quote::quote! { #enc<'a, H, sbe_rt::FieldsFixed> }
+        quote::quote! { #enc<'a, H, sbe_rt::FieldsFixed, CHECKED> }
     };
     let tails = source_tail_writes(scope, &msg.groups, &msg.var_data, elements, span);
     let lengths = source_tail_lengths(scope, &msg.groups, &msg.var_data, elements, span);
@@ -2091,7 +2202,7 @@ pub(crate) fn generate_source_traits(
     });
     if let Some(encode_from) = encode_from_ident {
         ts.extend(quote::quote! {
-            impl<'a, H: sbe_rt::HeaderState> #enc<'a, H, sbe_rt::FieldsUnfixed> {
+            impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #enc<'a, H, sbe_rt::FieldsUnfixed, CHECKED> {
                 #encode_doc
                 #[inline]
                 pub fn #encode_from<S: #trait_ident + ?Sized>(

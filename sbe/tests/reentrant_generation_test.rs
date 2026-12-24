@@ -5,6 +5,7 @@
 //! messages. See `sbe/src/codegen/runtime.rs::GenerationContext`.
 #![allow(clippy::restriction)]
 
+mod common;
 use ergo_sbe::{GenerationConfig, Generator, ItemContext, Schema, SchemaSource, parse};
 
 const TWO_MESSAGE_SCHEMA: &str = r#"<?xml version="1.0" encoding="UTF-8"?>

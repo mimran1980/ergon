@@ -39,7 +39,7 @@ fn bench_null_option(c: &mut Criterion) {
             nullable_enum: OptionalEnum::Alpha,
             optional_scalar: Some(42u32),
             required_scalar: 7u32,
-            optional_composite: OptionalComposite::new(100u16, 1u8),
+            optional_composite: OptionalComposite::new(Some(100u16), 1u8),
             enum_composite: EnumComposite::new(2u8, 99u32),
         })
         .encoded_length_with_header();
@@ -64,7 +64,7 @@ fn bench_null_option(c: &mut Criterion) {
                     nullable_enum: OptionalEnum::Beta,
                     optional_scalar: Some(99u32),
                     required_scalar: 3u32,
-                    optional_composite: OptionalComposite::new(0u16, 0u8),
+                    optional_composite: OptionalComposite::new(None, 0u8),
                     enum_composite: EnumComposite::new(1u8, 50u32),
                 })
                 .encoded_length_with_header();

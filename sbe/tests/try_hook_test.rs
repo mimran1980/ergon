@@ -5,6 +5,7 @@
 
 #![allow(clippy::expect_used)]
 
+mod common;
 use ergo_sbe::{
     DomainVarData, GenerateError, GenerationConfig, Generator, ItemContext, Schema, SchemaSource,
     parse,

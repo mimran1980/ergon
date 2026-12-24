@@ -1,12 +1,12 @@
 //! ergon exchange example: an IPC ingestion pipeline.
 //!
 //! - Thread 1 (main): Bitget WS → `BitgetIngestor` → `ClaimPublisher`
-//! - Thread 2: SHARED Aeron media driver (Rusteron 0.2 embedded)
+//! - Thread 2: SHARED Aeron media driver (ergo-aeron, embedded)
 //!
 //! Demonstrates: SBE codec generation, Aeron IPC claim-based publishing,
 //! domain-object conversion, and orderbook maintenance.
 
-use rusteron_client::cformat;
+use ergo_aeron::cformat;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,18 +20,20 @@ use exchange_example::bitget::{BitgetIngestor, parse_frame};
 use exchange_example::config::{CHANNEL, STREAM_TYPED, SYMBOL, WS_URL};
 use exchange_example::publication::{AeronPublication, ClaimPublisher, derive_ipc_mtu};
 
-fn aeron_client(dir: &str) -> Result<rusteron_client::Aeron, Box<dyn Error + Send + Sync>> {
-    let ctx = rusteron_client::AeronContext::new()?;
+fn aeron_client(dir: &str) -> Result<ergo_aeron::Aeron, Box<dyn Error + Send + Sync>> {
+    let ctx = ergo_aeron::AeronContext::new()?;
     ctx.set_dir(&cformat!("{dir}"))?;
-    let aeron = rusteron_client::Aeron::new(&ctx)?;
+    // A client that loses its driver ends the program.
+    ctx.exit_on_error()?;
+    let aeron = ergo_aeron::Aeron::new(&ctx)?;
     aeron.start()?;
     Ok(aeron)
 }
 
 fn add_pub(
-    aeron: &rusteron_client::Aeron,
+    aeron: &ergo_aeron::Aeron,
     stream: i32,
-) -> Result<rusteron_client::AeronExclusivePublication, Box<dyn Error + Send + Sync>> {
+) -> Result<ergo_aeron::AeronExclusivePublication, Box<dyn Error + Send + Sync>> {
     let ch = CHANNEL;
     Ok(aeron
         .async_add_exclusive_publication(ch, stream)?
@@ -133,10 +135,8 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     // ── Thread 2: SHARED media driver with derived IPC MTU ────────────
     let mtu = derive_ipc_mtu();
-    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch_with(|ctx| {
-        ctx.set_threading_mode(
-            rusteron_media_driver::bindings::aeron_threading_mode_t::AERON_THREADING_MODE_SHARED,
-        )?;
+    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|ctx| {
+        ctx.set_threading_mode(ergo_aeron::AeronThreadingMode::Shared)?;
         ctx.set_ipc_mtu_length(mtu)?;
         Ok(())
     })

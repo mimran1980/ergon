@@ -1151,6 +1151,58 @@ fn set_choice_since_version_reads_false_below_that_version()
     Ok(())
 }
 
+/// `bulk_decode` reads a set as iterating the group does: a choice newer than
+/// the frame's version is off.
+#[test]
+fn bulk_decode_hides_set_choices_newer_than_the_frame() -> Result<(), Box<dyn std::error::Error>> {
+    let src = generate_inline(
+        r#"<messageSchema package="choice_bulk" id="1" version="2" byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <set name="Flags" encodingType="uint16">
+            <choice name="oldBit">0</choice>
+            <choice name="newBit" sinceVersion="2">9</choice>
+        </set>
+    </types>
+    <message name="Msg" id="1">
+        <group name="rows" id="1">
+            <field name="flags" id="2" type="Flags"/>
+        </group>
+    </message>
+</messageSchema>"#,
+        "choice_bulk",
+    )?;
+    compile_and_run(
+        "choice_bulk",
+        &src,
+        r#"
+        let mut buf = [0u8; 64];
+        let len = MsgEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&MsgFixedFields {})
+            .rows(2, |g| g.bulk_add(&[RowsEntry { flags: Flags(0x201) }, RowsEntry { flags: Flags(0x200) }]))?
+            .encoded_length_with_header();
+        for (version, expected) in [(0u8, [0x001u16, 0]), (1, [0x001, 0]), (2, [0x201, 0x200])] {
+            buf[6] = version;
+            let msg = MsgDecoder::try_from(&buf[..len])?;
+            let bulk: Vec<u16> = msg.rows()?.bulk_decode()?.iter().map(|r| r.flags.raw()).collect();
+            let each: Vec<u16> = msg.rows()?.map(|r| r.flags().raw()).collect();
+            assert_eq!(bulk, expected, "version {version}");
+            assert_eq!(bulk, each, "version {version}");
+        }
+        "#,
+    );
+    Ok(())
+}
+
 fn generate_inline(xml: &str, module: &str) -> Result<String, Box<dyn std::error::Error>> {
     let schema = ergo_sbe::Schema::from_ir(ergo_sbe::parse(ergo_sbe::SchemaSource::xml(xml))?);
     Ok(
@@ -1464,6 +1516,19 @@ fn data_only_composite_without_zero_length_never_reads_past_its_prefix()
     let src = src
         + "\npub mod app {\n#[derive(Debug, Clone, Copy, PartialEq)]\n\
            pub struct Prefix { pub length: u32, pub var_data: [u8; 0] }\n}\n";
+    common::compile_fails_with_diagnostics(
+        "data_only_decoder_private",
+        &src,
+        r#"
+        let header = V::new(3, Default::default());
+        let _ = VDecoder { buf: &header.0, offset: 0 };
+        let _ = MsgDecoder { buf: &[], offset: 8, acting_version: 0, acting_block_length: 0 };
+        "#,
+        &[
+            "fields `buf` and `offset` of struct `data_only_decoder_private::VDecoder` are private",
+            "fields `buf`, `offset`, `acting_version` and `acting_block_length` of struct `data_only_decoder_private::MsgDecoder` are private",
+        ],
+    );
     compile_and_run(
         "data_only_composite",
         &src,
@@ -1475,8 +1540,15 @@ fn data_only_composite_without_zero_length_never_reads_past_its_prefix()
         assert!(format!("{:?}", header).contains("varData"));
         let prefix = <app::Prefix as TryFromSbe<V>>::try_from_sbe(header)?;
         assert_eq!(<app::Prefix as TryToSbe<V>>::try_to_sbe(&prefix)?, header);
-        let flyweight = VDecoder { buf: &header.0, offset: 0 };
+        let flyweight = VDecoder::try_wrap(&header.0, 0)?;
         assert_eq!(core::mem::size_of_val(&flyweight.var_data()), 0);
+        assert_eq!(flyweight.length(), 3);
+        for offset in [1, 4, 5, usize::MAX] {
+            assert!(matches!(
+                VDecoder::try_wrap(&header.0, offset),
+                Err(sbe_rt::DecodeError::BufferTooShort { needed: 4, .. })
+            ));
+        }
 
         let mut buf = [0u8; 64];
         let len = MsgEncoder::try_wrap_and_apply_header(&mut buf, 0)?
@@ -1857,6 +1929,92 @@ fn char_constants_quote_and_backslash_compile() -> Result<(), Box<dyn std::error
         let dec = MsgDecoder::try_from(&buf[..len])?;
         assert_eq!(dec.quote(), b'\'');
         assert_eq!(dec.slash(), b'\\');
+        "#,
+    );
+    Ok(())
+}
+
+/// Composite members named like the composite decoder's constructors keep
+/// their getters; the constructors step aside (`_flyweight`, repeated until no
+/// member holds the name), and the parent getters build the decoder through
+/// the moved constructor: required, optional (null image past the block) and
+/// `sinceVersion` fields, at message level, in a group entry and in a nested
+/// group entry.
+#[test]
+fn composite_members_named_like_decoder_constructors_compile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<messageSchema package="t" id="1" version="1" byteOrder="littleEndian">
+  <types>{EDGE_HEADER}
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <composite name="pair">
+      <type name="tryWrap" primitiveType="uint8"/>
+      <type name="wrapUnchecked" primitiveType="uint8"/>
+      <type name="tryWrapFlyweight" primitiveType="uint8"/>
+    </composite>
+  </types>
+  <message name="Msg" id="1">
+    <field name="p" id="1" type="pair"/>
+    <field name="o" id="2" type="pair" presence="optional"/>
+    <field name="s" id="3" type="pair" sinceVersion="1"/>
+    <group name="legs" id="4" dimensionType="groupSizeEncoding">
+      <field name="q" id="5" type="pair"/>
+      <field name="qo" id="6" type="pair" presence="optional"/>
+      <field name="qs" id="7" type="pair" sinceVersion="1"/>
+      <group name="inner" id="8" dimensionType="groupSizeEncoding">
+        <field name="r" id="9" type="pair"/>
+      </group>
+    </group>
+  </message>
+</messageSchema>"#
+    );
+    let src = generate_inline(&xml, "composite_ctor_names")?;
+    compile_and_run(
+        "composite_ctor_names",
+        &src,
+        r#"
+        let buf = [
+            9u8, 0, 1, 0, 1, 0, 1, 0, // header: block 9, version 1
+            1, 2, 3, 4, 5, 6, 7, 8, 9, // p, o, s
+            9, 0, 1, 0, // legs: block 9, one entry
+            10, 11, 12, 13, 14, 15, 16, 17, 18, // q, qo, qs
+            3, 0, 1, 0, // inner: block 3, one entry
+            19, 20, 21, // r
+        ];
+        let m = MsgDecoder::try_decode(&buf, 0)?;
+        let p = m.p();
+        assert_eq!((p.try_wrap(), p.wrap_unchecked(), p.try_wrap_flyweight()), (1, 2, 3));
+        assert_eq!(m.o().wrap_unchecked(), 5);
+        assert_eq!(m.s().ok_or("no s")?.try_wrap_flyweight(), 9);
+        let mut legs = m.legs()?;
+        let leg = legs.next().ok_or("no entry")??;
+        let q = leg.q();
+        assert_eq!((q.try_wrap(), q.wrap_unchecked(), q.try_wrap_flyweight()), (10, 11, 12));
+        assert_eq!(leg.qo().try_wrap(), 13);
+        assert_eq!(leg.qs().ok_or("no qs")?.try_wrap(), 16);
+        let mut inner = leg.inner()?;
+        let inner_entry = inner.next().ok_or("no inner entry")?;
+        let r = inner_entry.r();
+        assert_eq!((r.try_wrap(), r.wrap_unchecked(), r.try_wrap_flyweight()), (19, 20, 21));
+
+        // Version 0 with a 3-byte block: `o` reads the null image, `s` is absent.
+        let short = [3u8, 0, 1, 0, 1, 0, 0, 0, 1, 2, 3, 9, 0, 0, 0];
+        let m = MsgDecoder::try_decode(&short, 0)?;
+        assert_eq!(m.p().try_wrap(), 1);
+        let o = m.o();
+        assert_eq!((o.try_wrap(), o.wrap_unchecked(), o.try_wrap_flyweight()), (0, 0, 0));
+        assert!(m.s().is_none());
+
+        let d = PairDecoder::try_wrap_flyweight_flyweight(&buf, 8)?;
+        assert_eq!(d.try_wrap(), 1);
+        assert!(PairDecoder::try_wrap_flyweight_flyweight(&buf, buf.len() - 2).is_err());
+        // SAFETY: the composite's three bytes lie at offset 8.
+        let d = unsafe { PairDecoder::wrap_unchecked_flyweight(&buf, 8) };
+        assert_eq!(d.wrap_unchecked(), 2);
         "#,
     );
     Ok(())

@@ -17,6 +17,12 @@ venue schema.”
   takes no block space. An earlier message keeps the field. sbe-tool still
   generates an accessor for the dropped field, which overlaps the var data; ergon
   generates none.
+- `numGroups` and `numVarDataFields` in a message header are the application's
+  to set, as with sbe-tool, which writes only `blockLength`, `templateId`,
+  `schemaId` and `version`. ergon writes the two counts as 0. If a reader needs
+  them, write them into the header after encoding. The generated `send` and
+  `send_fixed` compare the header with `HEADER_TEMPLATE`, whose counts are 0, so
+  send such a frame with `sbe_rt::send_frame` and the header you expect.
 - Version-aware presence (`sinceVersion`) and optional null sentinels follow the
   schema. A set choice with `sinceVersion` greater than 0 reads false from a
   message or group field when the acting version is lower. The buffer keeps
@@ -29,14 +35,22 @@ venue schema.”
 - An enum's null is its own `nullValue`, else its `encodingType` typedef's,
   else the primitive default (sbe-tool's `EnumType` precedence).
 - A composite member is optional when its enum, or the enum's `encodingType`
-  typedef, is `presence="optional"` (sbe-tool 1.42; 1.41 treats it as
-  required). The null image of an optional composite field writes the enum's
-  null there.
-- ergon takes a message or group field's presence from the field, not from its
-  enum: an enum field with no `presence` of its own is required even when the
-  `<enum>` is `presence="optional"`. sbe-tool differs: when the field has none,
-  it falls back to the enum's own presence (not the typedef's). ergon does not
-  do that yet.
+  typedef, is `presence="optional"`, matching sbe-tool 1.42.1. sbe-tool 1.41
+  treats the member as required. The null image of an optional composite field
+  writes the enum's null there.
+- SBE has no null for a set. `None` for an optional set is written as the empty
+  set. sbe-tool's `nullify_optional_fields` leaves the set's old bytes in the
+  buffer.
+- SBE has no null for a composite as a whole. `None` for an optional composite
+  writes each optional member's null and zeros elsewhere, and reads back as a
+  composite of those values (in `Some` when the field has a `sinceVersion`). A
+  present composite with the same values has the same bytes. If the reader must
+  tell them apart, reserve that combination for absence: for example, an
+  optional member that is never null in a present composite.
+- A message or group field with no `presence` of its own takes its `<enum>`'s
+  own `presence`, not the `encodingType` typedef's, as in sbe-tool. A field of
+  a `<set>` or `<composite>` that is `presence="optional"` stays required;
+  sbe-tool marks it optional, and its Rust codec is the same either way.
 - An optional float or double is `None` when it holds the schema null: any NaN
   for a NaN null, otherwise `==` the null value, as sbe-tool's Rust decoder
   compares.
@@ -44,7 +58,7 @@ venue schema.”
   sign. Rust also parses `inf`, `infinity` and `nan` in any case; ergon rejects
   those, as sbe-tool's Java parser does, so a schema one accepts the other
   accepts. A NaN null, `-NaN` included, is the canonical quiet NaN Java writes.
-- The parity suite checks these against sbe-tool 1.41.0's own Rust codecs for
+- The parity suite checks these against sbe-tool 1.42.1's own Rust codecs for
   its `issue1116` and `floating-point-infinity-schema` schemas.
 
 ## Generated mappings, source traits and send helpers
@@ -169,7 +183,7 @@ Three tiers (see book [Trust Boundary](../book/src/sbe/core-concepts/trust-bound
 | Trusted | `wrap`, `wrap_and_apply_header` | **panic** after extent proof |
 | Trusted hybrid | `decode` | **panic** if short; **`Err`** on wrong template/schema |
 | Unchecked | `unsafe fn *_unchecked` | **UB**: caller proves extent |
-| Unchecked hybrid | `unsafe decode_unchecked` | **UB** on OOB extent; **`Err`** on wrong template/schema |
+| Unchecked | `unsafe decode_unchecked` | Returns the decoder; **UB** on OOB extent or a wrong template/schema (`debug_assert!` in debug builds) |
 
 Offsets are the message start (first byte of the header), not sbe-tool’s body
 offset. Safe constructors prove header + fixed body before unchecked field

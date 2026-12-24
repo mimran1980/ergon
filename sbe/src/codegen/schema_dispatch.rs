@@ -5,9 +5,10 @@ use std::collections::HashSet;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
+use super::message_header_template::header_member;
 use super::{
     GenerateError, GeneratedModule, canonical_token_fingerprint, parse_composite_members,
-    partition_tokens, to_pascal_case, to_snake_case,
+    partition_tokens, to_pascal_case,
 };
 use crate::Schema;
 use crate::ir::Presence;
@@ -64,9 +65,7 @@ fn validate(schemas: &[(&Schema, &str)], module_name: &str) -> Result<(), Genera
             .find(|c| c[0].name == schema.ir.header_type)
             .ok_or_else(|| invalid(name, "schema must declare a message header"))?;
         let members = parse_composite_members(header);
-        let schema_member = members
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case("schemaId"));
+        let schema_member = header_member(&members, "schemaId");
         if !schema_member.is_some_and(|m| {
             matches!(
                 m.member_type,
@@ -80,19 +79,6 @@ fn validate(schemas: &[(&Schema, &str)], module_name: &str) -> Result<(), Genera
                 name,
                 "schemaId must be encoded in the header, not constant",
             ));
-        }
-        for identity in ["schemaid", "templateid", "blocklength", "version"] {
-            if members
-                .iter()
-                .filter(|m| m.name.to_lowercase().contains(identity))
-                .count()
-                != 1
-            {
-                return Err(invalid(
-                    name,
-                    "message header identity members must be unambiguous",
-                ));
-            }
         }
         let actual = canonical_token_fingerprint(header, schema.ir.byte_order);
         if let Some(expected) = &fingerprint {
@@ -198,16 +184,6 @@ fn methods(
         .encoding
         .offset
         .ok_or_else(|| invalid(&schema.ir.header_type, "missing message header size"))?;
-    let members = parse_composite_members(tokens);
-    let getter = |name: &str| {
-        members
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(name))
-            .map(|m| format_ident!("{}", to_snake_case(&m.name)))
-            .ok_or_else(|| invalid(name, "missing header identity"))
-    };
-    let schema_id = getter("schemaId")?;
-    let template_id = getter("templateId")?;
     let ids: Vec<_> = schemas.iter().map(|(schema, _)| schema.ir.id).collect();
     Ok(quote! {
         impl<'a> AnySchemaMessage<'a> {
@@ -230,9 +206,9 @@ fn methods(
                 let mut bytes = [0u8; #size];
                 bytes.copy_from_slice(&frame[..needed]);
                 let header = super::#owner::#header(bytes);
-                let schema_id = u16::try_from(header.#schema_id() as u64)
+                let schema_id = u16::try_from(header.schema_id() as u64)
                     .map_err(|_| SchemaDecodeError::InvalidHeader)?;
-                let template_id = u16::try_from(header.#template_id() as u64)
+                let template_id = u16::try_from(header.template_id() as u64)
                     .map_err(|_| SchemaDecodeError::InvalidHeader)?;
                 match schema_id {
                     #(#ids => super::#modules::AnyMessage::decode_frame(buf, offset, frame.len())

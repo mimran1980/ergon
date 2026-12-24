@@ -11,7 +11,8 @@
 //   sbe/src/codegen/runtime.rs:903          checked_group_dimensions: short-block rule (count > 0, block < min_fixed)
 //   sbe/src/codegen/group_decoder.rs:92     fixed_extent_validation: count.checked_mul(block) vs bytes left
 //   sbe/src/codegen/group_decoder.rs:137    dynamic groups: per-entry acting_block_length proof instead
-//   sbe/src/codegen/tail_cache.rs:95        walk_tail: header fits, same short-block rule (:105), then skip per entry
+//   sbe/src/codegen/tail_cache.rs:122       a later tail, fixed stride: one count.checked_mul(block) vs bytes left
+//   sbe/src/codegen/tail_cache.rs:175       the walk's header check and the same short-block rule
 //   sbe/src/codegen/tail_cache.rs:206       tail_offset_k: random access to a later tail walks the earlier ones
 //   sbe/src/codegen/message_decoder.rs:1560 verify, fixed-stride group: count.checked_mul, MessageTooShort
 //   sbe/src/codegen/group_decoder.rs:393    wrap_trusted: pub(crate) unsafe, internal (nested groups only)
@@ -198,15 +199,15 @@ Anim.register('hostile-group-count', (stage, api) => {
     {
       ms: 6000, call: 'Decoder::try_decode(buf, 0)', hot: ['hdr', 'fixed'],
       tierHead: 'Message tier: header + fixed body (8 + 16 ≤ 79)',
-      tiers: [[TRY, 'proves 24 ≤ 79: Ok'], [BARE, 'same proof: Ok'], [UNCH, 'proof skipped (caller vouches)']],
+      tiers: [[TRY, 'proves 24 ≤ 79: Ok'], [BARE, 'same proof: Ok']],
       cost: 'Message constructors read only the 8-byte header and check the fixed block. Tails are not walked.',
-      caption: 'Constructing the message proves only the header and fixed block. Here they are real, so all three tiers succeed. The lie sits in the group, which try_decode does not walk up front.',
+      caption: 'Constructing the message proves only the header and fixed block. Here they are real, so both checked tiers succeed. The lie sits in the group, which try_decode does not walk up front. decode_unchecked is not for this frame: its caller must first prove every group and var-data.',
     },
     {
       ms: 6500, call: 'if the buffer ended inside the fixed block…', hot: ['fixed'],
       tierHead: 'Where the tiers differ: a short fixed block',
       tiers: [[TRY, 'Err(BufferTooShort)'], [BARE, 'panics after the same proof'], [UNCH, 'no proof: UB if short']],
-      caption: 'This is the only place the three tiers differ: what happens when the message’s own header or fixed block is short. try_decode returns Err, decode panics after the same proof, and decode_unchecked trusts the caller.',
+      caption: 'What happens when the message’s own header or fixed block is short: try_decode returns Err, and decode panics after the same proof. decode_unchecked proves nothing, so a caller who passes such a frame has broken its contract.',
     },
     {
       ms: 5500, call: 'dec.into_<group>(…)  →  wrap_with_parent', hot: ['dim'],
@@ -228,12 +229,12 @@ Anim.register('hostile-group-count', (stage, api) => {
       caption: 'A fixed-stride group proves its whole entry region at once: 1000 × 17 = 17000 bytes needed, 51 available. wrap_with_parent returns BufferTooShort before a single entry decoder is built. checked_mul also turns an overflowing product into an error instead of wrapping.',
     },
     {
-      ms: 6500, call: 'same frame, any message tier', hot: ['dim'],
+      ms: 6500, call: 'same frame, either checked tier', hot: ['dim'],
       checks: [HDR, COUNT, SHORT, MUL_FAIL],
-      tierHead: 'The group check is the same after every tier',
-      tiers: [[TRY, SAME], [BARE, SAME], [UNCH, SAME]],
+      tierHead: 'The group check is the same after both checked tiers',
+      tiers: [[TRY, SAME], [BARE, SAME]],
       result: 'Err(BufferTooShort { needed: 17000, available: 51 })',
-      caption: 'decode and decode_unchecked reach the same wrap_with_parent, so the lying count is an Err in every tier: never a panic, never UB. There is no public panicking or unchecked group constructor. The unchecked tier skips only the message’s fixed-body proof, not the group’s.',
+      caption: 'decode reaches the same wrap_with_parent, so the lying count is an Err after either checked tier: never a panic. There is no public panicking or unchecked group constructor. To use decode_unchecked, run try_decode and verify first: verify walks this group and returns Err.',
     },
     {
       ms: 7000, call: 'second case: blockLength 0, numInGroup 1000', dim: [0, 1000], hot: ['dim'],
@@ -244,11 +245,11 @@ Anim.register('hostile-group-count', (stage, api) => {
       caption: 'A zero blockLength with a positive count fools the product: 1000 × 0 = 0 fits anywhere. The short-block rule catches it first: getters still read 17 bytes per entry, and a 0-byte stride would put every entry on the same bytes.',
     },
     {
-      ms: 7000, call: 'random access to a later tail: walk_tail', hot: ['e0', 'e1', 'e2'], hotClaim: true,
-      checks: [HDR, COUNT, SHORT, ['skip e0, e1, e2; e3: 17 > 0 left', 'fail']],
-      cost: 'The walk has no multiply: it skips entry by entry, 3 skips, then fails. Still 0 entry bytes read.',
-      result: 'Err(BufferTooShort) at the 4th skip',
-      caption: 'Random access to a tail after this group (a getter, encoded_length, the memoized decoder) walks it: the same header and short-block checks, then entry by entry. It fails at the fourth: cost grows with the entries present, not the 1000 claimed. verify and skip_<group> use the product instead.',
+      ms: 7000, call: 'random access to a later tail', hot: ['e0', 'e1', 'e2'], hotClaim: true,
+      checks: [HDR, COUNT, SHORT, MUL_FAIL],
+      cost: 'The same one multiply passes or rejects the whole group. Still 0 entry bytes read.',
+      result: 'Err(BufferTooShort { needed: 17, available: 0 })',
+      caption: 'Random access to a tail after this group (a getter, encoded_length, the memoized decoder) has to pass the group first. The stride is fixed, so the same product does it in one step, as in verify and skip_<group>. Only the error text differs: it names the first entry that does not fit, the fourth, which needs 17 bytes and has 0.',
     },
     {
       ms: 7000, call: 'a dynamic group (sizes illustrative)', dim: [12, 1000], hot: ['e0', 'e1', 'e2'], reached: ['e0', 'e1', 'e2'],
@@ -262,7 +263,7 @@ Anim.register('hostile-group-count', (stage, api) => {
       checks: [HDR, COUNT, SHORT, MUL_FAIL],
       cost: 'Wins: a lying count costs 4 bytes read, 1 multiply and the four checks shown, whatever it claims.',
       result: 'No timing recorded for these checks.',
-      caption: 'Why it wins: one header read and one multiply reject a fixed-stride lie of any size, in every tier. Where it loses: dynamic groups pay a check per entry and yield earlier entries first, and random access to a later tail walks even a fixed-stride group entry by entry. Neither the book nor a benchmark records timings for these checks.',
+      caption: 'Why it wins: one header read and one multiply reject a fixed-stride lie of any size. Where it loses: dynamic groups pay a check per entry and yield earlier entries first, and random access to a later tail walks them entry by entry. Neither the book nor a benchmark records timings for these checks.',
     },
   ];
 

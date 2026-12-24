@@ -106,6 +106,75 @@ fn generate(config: GenerationConfig) -> Result<String, GenerateError> {
 }
 
 #[test]
+fn uint64_bounds_above_i64_max_are_checked_on_decode_and_encode_from() -> Result<(), GenerateError>
+{
+    let src = generate_from(
+        r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                             package="prices" id="92" version="0" byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <type name="Cents" primitiveType="uint64"
+              minValue="10000000000000000000" maxValue="15000000000000000000"/>
+    </types>
+    <sbe:message name="Quote" id="1">
+        <field name="price" id="1" type="Cents"/>
+    </sbe:message>
+</sbe:messageSchema>"#,
+        GenerationConfig::new("prices")
+            .with_validate(true)
+            .with_source_traits(true),
+    )?;
+    compile_and_run_modules(
+        "validate_unsigned_bounds",
+        &[("prices", &src)],
+        r#"
+        use prices::*;
+        use prices::sbe_rt::{EncodeError, ValidateError};
+
+        impl QuoteSource for u64 {
+            fn price(&self) -> u64 { *self }
+        }
+
+        const MIN: u64 = 10_000_000_000_000_000_000;
+        const MAX: u64 = 15_000_000_000_000_000_000;
+        for (price, accepted) in [(1, false), (MIN - 1, false), (MIN, true),
+                                  (MAX, true), (MAX + 1, false)] {
+            let mut wire = [0u8; QuoteEncoder::ENCODED_LENGTH];
+            QuoteEncoder::wrap_and_apply_header(&mut wire, 0).price(price);
+            let dec = QuoteDecoder::try_from(wire.as_slice())?;
+            assert_eq!(dec.price(), price);
+
+            let mut encoded = [0u8; QuoteEncoder::ENCODED_LENGTH];
+            let result = QuoteEncoder::try_wrap_and_apply_header(&mut encoded, 0)?
+                .encode_from(&price)
+                .map(|enc| enc.encoded_length_with_header());
+            if accepted {
+                dec.validate()?;
+                assert_eq!(result?, wire.len());
+                assert_eq!(encoded, wire);
+            } else {
+                let (min, max, actual) = (i128::from(MIN), i128::from(MAX), i128::from(price));
+                assert_eq!(
+                    dec.validate(),
+                    Err(ValidateError::ValueOutOfRange { field: "Quote.price", min, max, actual }),
+                );
+                assert_eq!(
+                    result,
+                    Err(EncodeError::ValueOutOfRange { field: "price", min, max, actual }),
+                );
+            }
+        }
+        "#,
+    );
+    Ok(())
+}
+
+#[test]
 fn validate_is_opt_in() -> Result<(), GenerateError> {
     let plain = generate(GenerationConfig::new("plain"))?;
     for ty in [

@@ -291,7 +291,7 @@ Anim.register('wire-order-stages', (stage, api) => {
       error: {
         row: 1,
         lines: ['error[E0599]: no method named `fuel_figures` found for struct `CarEncoder<\'_>`',
-          'note: the method was found for `CarEncoder<\'a, H, FieldsFixed>`', '(rustc 1.99, crate path trimmed)'],
+          'note: the method was found for `CarEncoder<\'a, H, FieldsFixed, CHECKED>`', '(rustc 1.99, crate path trimmed)'],
       },
       caption: 'Skipping fixed() does not compile. fuel_figures is defined only on CarEncoder<…, FieldsFixed>, and rustc says so in its note. Stale fixed bytes can never reach the wire this way.',
     },

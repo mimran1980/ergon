@@ -50,7 +50,7 @@ fn plant(dir: &Path, file: &str, through_link: bool) -> std::io::Result<()> {
 /// Run the tool with `args`; it must end within [`BOUND`]. A run still going
 /// is stopped by its process id and is the failure. Returns the exit code.
 fn ends(dir: &Path, args: &[&str]) -> Result<Option<i32>, Box<dyn std::error::Error>> {
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .arg("--aeron-dir")
         .arg(dir)
         .args(args)

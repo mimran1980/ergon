@@ -143,3 +143,54 @@ fn a_dtd_entity_bomb_is_refused_cleanly() -> TestResult {
     assert!(text.contains("XML with DTD detected"), "{text}");
     Ok(())
 }
+
+/// A Kubernetes `ConfigMap` mount: each file is a link into `..data`, which links
+/// to the current generation beside them. A directory scan reads it; a link
+/// that leaves the scanned directory is still refused.
+#[cfg(unix)]
+#[test]
+fn a_directory_scan_follows_links_only_inside_the_directory() -> TestResult {
+    use std::os::unix::fs::symlink;
+    let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("projected-{}", std::process::id()));
+    let dir = scratch.join("mount");
+    let generation = dir.join("..generation");
+    std::fs::create_dir_all(&generation)?;
+    std::fs::write(generation.join("car.xml"), tiny_schema("inside", 1, ""))?;
+    symlink("..generation", dir.join("..data"))?;
+    symlink("..data/car.xml", dir.join("car.xml"))?;
+
+    let mut builder = Catalogue::builder();
+    builder.add_directory(&dir, false, None, |_, _| {})?;
+    let catalogue = builder.build()?;
+    let packages: Vec<_> = catalogue.schemas().map(|s| s.package.as_str()).collect();
+    assert_eq!(packages, ["inside"]);
+
+    // A refused file is named as the scan saw it, not by where its link leads.
+    std::fs::write(generation.join("bad.xml"), [0xff_u8])?;
+    symlink("..data/bad.xml", dir.join("bad.xml"))?;
+    let err = Catalogue::builder()
+        .add_directory(&dir, false, Some("bad.xml"), |_, _| {})
+        .err()
+        .ok_or("a file that is not UTF-8 loaded")?;
+    assert!(
+        matches!(&err, CatalogueError::Unsupported { name, reason }
+            if *name == dir.join("bad.xml").display().to_string() && reason.contains("UTF-8")),
+        "{err:?}"
+    );
+
+    std::fs::write(scratch.join("outside.xml"), tiny_schema("outside", 2, ""))?;
+    symlink("../outside.xml", dir.join("out.xml"))?;
+    let err = Catalogue::builder()
+        .add_directory(&dir, false, Some("out.xml"), |_, _| {})
+        .err()
+        .ok_or("a link out of the directory was followed")?;
+    assert!(
+        matches!(&err, CatalogueError::Unsupported { name, reason }
+            if *name == dir.join("out.xml").display().to_string()
+                && reason.contains("leaves the scanned directory")),
+        "{err:?}"
+    );
+    std::fs::remove_dir_all(scratch)?;
+    Ok(())
+}

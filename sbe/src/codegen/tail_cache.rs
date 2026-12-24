@@ -35,6 +35,29 @@ pub(crate) fn cache_type_tokens(n: usize) -> proc_macro2::TokenStream {
     quote::quote! { sbe_rt::TailBoundaryCache<#n_lit> }
 }
 
+/// The unchecked read of tail `k`'s length prefix, at `start`.
+///
+/// The first tail starts at `offset + acting_block_length`. There the block
+/// length is added to the pointer first: it is constant over a group, so the
+/// compiler adds it once outside the loop and the length load does not wait
+/// for that sum. The caller proves the prefix is within `buf`.
+pub(crate) fn read_prefix(
+    k: usize,
+    prefix_size: &syn::LitInt,
+    start: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    if k == 0 {
+        quote::quote! {
+            core::ptr::read_unaligned(
+                self.buf.as_ptr().add(self.acting_block_length).add(self.offset)
+                    as *const [u8; #prefix_size],
+            )
+        }
+    } else {
+        quote::quote! { read_bytes_unchecked::<#prefix_size>(self.buf, #start) }
+    }
+}
+
 /// Emit the per-tail walkers and `tail_offset_*` accessors for an owner with
 /// `groups` then `var_data`, in whichever mode the config selected.
 #[expect(
@@ -171,6 +194,15 @@ pub(crate) fn emit_tail_offsets(
         let header_expr = vardata_header_expr(elements, &vd.type_name, &vd_type_ident);
         let vd_len_field_ident = syn::Ident::new(&len_field, proc_macro2::Span::call_site());
         let vd_name_lit = syn::LitStr::new(&vd.name, proc_macro2::Span::call_site());
+        let read_prefix = read_prefix(k, &prefix_size_lit, &quote::quote! { start });
+        let first_tail_start = (k == 0).then(|| {
+            quote::quote! {
+                debug_assert!(
+                    start == self.offset + self.acting_block_length,
+                    "the first tail starts after the acting block"
+                );
+            }
+        });
         let max_lit = super::runtime::var_data_max_lit(vd.max_length);
         let version_skip = if vd.since_version > 0 {
             let since_lit = syn::LitInt::new(
@@ -189,9 +221,10 @@ pub(crate) fn emit_tail_offsets(
             #[inline]
             fn #walk_ident<const CHECK_MAX: bool>(&self, start: usize) -> Result<usize, sbe_rt::DecodeError> {
                 #version_skip
-                // Checked add, not the `saturating_sub` form: the instruction
-                // probes retire fewer instructions on the random-access lane.
-                if start.checked_add(#prefix_size_lit).is_none_or(|end| end > self.buf.len()) {
+                // No overflow: `start <= buf.len()` for every walk (the owner's
+                // block and each earlier tail were proven to end within `buf`),
+                // and a slice is never longer than `isize::MAX` bytes.
+                if start + #prefix_size_lit > self.buf.len() {
                     sbe_rt::cold();
                     return Err(sbe_rt::DecodeError::BufferTooShort {
                         field: #vd_name_lit,
@@ -199,11 +232,10 @@ pub(crate) fn emit_tail_offsets(
                         available: self.buf.len().saturating_sub(start),
                     });
                 }
+                #first_tail_start
                 // SAFETY: the typed check above proves
                 // `start + prefix_size <= buf.len()` without overflow.
-                let bytes: [u8; #prefix_size_lit] = unsafe {
-                    read_bytes_unchecked::<#prefix_size_lit>(self.buf, start)
-                };
+                let bytes: [u8; #prefix_size_lit] = unsafe { #read_prefix };
                 let header = #header_expr;
                 let wire_length = header.#vd_len_field_ident() as u64;
                 let (_, data_end) = sbe_rt::checked_var_data_bounds::<CHECK_MAX, #max_lit>(
@@ -301,6 +333,12 @@ pub(crate) fn emit_cached_tail_offsets(
                 self.cache.record_hit();
                 return Ok(abs);
             }
+            self.walk_to_tail(idx)
+        }
+        /// The miss of [`Self::ensure_tail_start`], out of line: inlined, the
+        /// walk's registers are saved and restored on every hit too.
+        #[inline(never)]
+        fn walk_to_tail(&self, idx: usize) -> Result<usize, sbe_rt::DecodeError> {
             #[cfg(debug_assertions)]
             self.cache.record_miss();
             let mut k = self.cache.known_through();

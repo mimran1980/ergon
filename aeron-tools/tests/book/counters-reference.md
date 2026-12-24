@@ -1,4 +1,4 @@
-These entries are Aeron 1.54.3's counters, each tied to the constant in
+These entries are Aeron 1.54.4's counters, each tied to the constant in
 `AeronCounters.java` it comes from. `documented` means the constant has a
 description there and code in the Aeron tree allocates the counter; `listed only`
 means the constant is there and nothing else in the tree uses it.
@@ -100,7 +100,7 @@ Found by their counter id, which is their system counter id: the driver allocate
 | replay sessions `type 112` | The count of active replay sessions. A current number that goes up and down as things start and stop. | The number of replays you expect to be running. | Zero when something should be running, or a number that only grows. | Compare with the replays your clients should have open. |
 | control-session `type 113` | Tracking Archive clients: the value is the control session id, the label holds the client's details (since 1.49.0). One per client connected to the archive; the value is its control session id and the key holds the archive id and the same control session id. | One per connected archive client. | One for a client that has gone away, or none for a client that should be connected. | Match the label's client details to the process; the archive's control sessions counter gives the total. |
 | persistent subscription state `type 114` | The state of a PersistentSubscription; the label holds the replay and live stream ids and channels. The current state, stored as a code. The decoded name is shown beside the value. | LIVE once it has caught up with the live stream; REPLAY while it catches up. | FAILED, or a state that is not LIVE or REPLAY for long (an AWAIT state that does not move). | A persistent subscription replays from an archive and then joins the live stream: check that the archive is reachable (control sessions), the recording exists, and the channels in the label. |
-| persistent subscription join difference `type 115` | The join difference of a PersistentSubscription. Aeron names it the join difference of a persistent subscription; its source gives no unit or formula for the value. | Aeron 1.54.3 does not say. | Aeron 1.54.3 does not say. | Read it with the persistent subscription's state and its live joined and left counts. |
+| persistent subscription join difference `type 115` | The join difference of a PersistentSubscription. Aeron names it the join difference of a persistent subscription; its source gives no unit or formula for the value. | Aeron 1.54.4 does not say. | Aeron 1.54.4 does not say. | Read it with the persistent subscription's state and its live joined and left counts. |
 | persistent subscription live left `type 116` | The number of times a PersistentSubscription has left the live stream. A running total since the counter was created; its rate matters more than its size. | 0, or flat. | A rise: the subscription keeps falling behind the live stream and going back to replay. | Check that the consumer keeps up with the live stream (sub-pos lag) and the archive's replay capacity. |
 | persistent subscription live joined `type 117` | The number of times a PersistentSubscription has joined the live stream. A running total since the counter was created; its rate matters more than its size. | 1 per start; flat afterwards. | A count that keeps rising together with 'live left'. | Read it with 'live left'; repeated joins mean the subscription keeps losing the live stream. |
 
@@ -227,7 +227,7 @@ Found by their counter id, which is their system counter id: the driver allocate
 
 ### Listed only
 
-`AeronCounters.java` lists these type ids, and nothing else in Aeron 1.54.3's Java and C sources uses them: a transport, a cluster module or an application that is not in the tree allocates them. The text is the constant's own line, and nothing is said about their values.
+`AeronCounters.java` lists these type ids, and nothing else in Aeron 1.54.4's Java and C sources uses them: a transport, a cluster module or an application that is not in the tree allocates them. The text is the constant's own line, and nothing is said about their values.
 
 | Type id | Constant | Area | Aeron's line |
 |---|---|---|---|

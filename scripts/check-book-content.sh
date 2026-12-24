@@ -28,11 +28,10 @@ check_pattern() {
 
 echo "=== book content check ==="
 
-# Deprecated chrono: NaiveDateTime::from_timestamp_opt
 check_pattern 'NaiveDateTime::from_timestamp_opt' \
     'NaiveDateTime::from_timestamp_opt is deprecated: use DateTime::from_timestamp(...)'
 
-# Deprecated chrono: NaiveDateTime::timestamp (not DateTime<Utc>::timestamp)
+# Not DateTime<Utc>::timestamp, which is fine.
 check_pattern 'naive.*\.timestamp()' \
     'NaiveDateTime::timestamp() is deprecated: use .and_utc().timestamp()'
 

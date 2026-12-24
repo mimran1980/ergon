@@ -65,7 +65,7 @@ impl Kind {
     }
 }
 
-/// The parameter keys of an Aeron 1.54.3 channel URI (`aeron_uri.h`).
+/// The parameter keys of an Aeron 1.54.4 channel URI (`aeron_uri.h`).
 const AERON_URI_KEYS: [&str; 40] = [
     "reliable",
     "ttl",
@@ -240,6 +240,9 @@ pub struct History {
     path: Option<PathBuf>,
     entries: Vec<Entry>,
     notices: Vec<String>,
+    /// Something was remembered or cleared since the last write: a run that
+    /// changed nothing writes nothing.
+    changed: bool,
 }
 
 impl History {
@@ -302,6 +305,7 @@ impl History {
         self.entries.retain(|e| !e.same(&entry));
         self.entries.insert(0, entry);
         self.entries.truncate(MAX_ENTRIES);
+        self.changed = true;
     }
 
     /// The schema sources last used with `stream` of `value` (an aeron
@@ -317,23 +321,32 @@ impl History {
     /// Forget everything (the file is rewritten empty on [`Self::save`]).
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.changed = true;
     }
 
     /// Write the history, owner-only (directory 0700, file 0600), through a
     /// temporary file of its own renamed into place, so a reader never sees a
     /// torn file. Two runs saving at once: the last wins, whole (it writes
     /// what it read at its start plus its own entries). A failure turns
-    /// history off for the rest of the run with one notice.
+    /// history off for the rest of the run with one notice. Nothing is
+    /// written (the file and its directory are not even made) when nothing
+    /// was remembered or cleared since the history was read or last saved.
     pub fn save(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
         };
-        if let Err(e) = write(&path, &self.entries) {
-            self.path = None;
-            self.notices.push(clean(&format!(
-                "history is off: cannot write {}: {e}",
-                path.display()
-            )));
+        if !self.changed {
+            return;
+        }
+        match write(&path, &self.entries) {
+            Ok(()) => self.changed = false,
+            Err(e) => {
+                self.path = None;
+                self.notices.push(clean(&format!(
+                    "history is off: cannot write {}: {e}",
+                    path.display()
+                )));
+            }
         }
     }
 

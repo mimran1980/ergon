@@ -49,18 +49,18 @@ const fn click(column: u16, row: u16) -> MouseEvent {
 fn the_screen_shows_status_health_tabs_and_rows() -> TestResult {
     let mut m = Monitor::new(BUILT);
     m.update(healthy(10_000));
-    let (lines, _) = render(&mut m, 90, 12)?;
-    // The mark is one word at 90 columns, so the driver's pid and heartbeat
+    let (lines, _) = render(&mut m, 96, 12)?;
+    // The mark is one word at 96 columns, so the driver's pid and heartbeat
     // (its liveness) stay on the line.
     assert_eq!(
         lines[0].trim_end(),
-        "ergo-aeron  [READ ONLY]  PASSIVE  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms"
+        "ergo-aeron-tools  [READ ONLY]  PASSIVE  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms"
     );
     // Wide enough, the mark says what it means.
     let (wide, _) = render(&mut m, 140, 12)?;
     assert!(
         wide[0].starts_with(
-            "ergo-aeron  [READ ONLY]  PASSIVE: files only, no Aeron client  dir=/dev/shm/aeron-test"
+            "ergo-aeron-tools  [READ ONLY]  PASSIVE: files only, no Aeron client  dir=/dev/shm/aeron-test"
         ),
         "{}",
         wide[0]

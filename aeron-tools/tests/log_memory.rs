@@ -1,4 +1,4 @@
-//! `ergo-aeron log` memory (review fix SF3): the table and the JSON both
+//! `ergo-aeron-tools log` memory (review fix SF3): the table and the JSON both
 //! print frame by frame, so memory stays flat however long the log. Checked
 //! on a 192 MiB log of 1 KiB frames, whose old table form held about five
 //! times the file in memory, by sampling the binary's resident size.
@@ -76,12 +76,13 @@ fn big_log() -> Result<PathBuf, std::io::Error> {
 /// Run `log` on `path` in `format`; its output is counted and dropped.
 /// Returns the lines printed and the largest resident size seen, in KiB.
 fn run(path: &str, format: &str) -> Result<(u64, u64), Box<dyn std::error::Error>> {
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .args(["log", "--file", path, "--format", format])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let pid = child.id().to_string();
+    let said = common::drain(child.stderr.take().ok_or("no stderr")?);
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
     let reader = std::thread::spawn(move || -> std::io::Result<u64> {
         let mut lines = 0;
@@ -112,10 +113,7 @@ fn run(path: &str, format: &str) -> Result<(u64, u64), Box<dyn std::error::Error
         std::thread::sleep(Duration::from_millis(20));
     };
     let lines = reader.join().map_err(|_| "reader panicked")??;
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        e.read_to_string(&mut err)?;
-    }
+    let err = String::from_utf8(said.join().map_err(|_| "stderr thread")??)?;
     assert!(status.success(), "{status}: {err}");
     Ok((lines, peak))
 }

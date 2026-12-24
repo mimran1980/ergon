@@ -31,8 +31,8 @@
 //   book/src/cluster/chained-decoding.md:167     remaining() is only the next message for a fixed-only message
 // Byte offsets follow from those schemas: Heartbeat 0..24, Note 24..56.
 // The third frame (templateId 9, 12-byte block, 20-byte frame) is illustrative.
-// Counts are reads and checks in the generated code, not timings; the book
-// records no benchmark result (book/src/sbe/benchmarks.md:18).
+// Counts are reads and checks in the generated code, not timings; measured
+// ratios are in book/src/project/performance.md.
 Anim.register('multi-message-framing', (stage, api) => {
   const el = api.el;
   // Narrow (phones): a 260-unit viewBox so text stays legible at 360px, and

@@ -1,4 +1,4 @@
-//! The log inspector (`LogInspector` parity, spec 8.1 and 8.5): `ergo-aeron
+//! The log inspector (`LogInspector` parity, spec 8.1 and 8.5): `ergo-aeron-tools
 //! log` prints a stream's log metadata and frames, read from its log file
 //! with no client. Checked on a live driver's log (which pins the metadata
 //! offsets), on hand-built log files, and on files that lie about their own
@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 use common::TestResult;
 use common::driver::Fixture;
 use ergo_aeron_tools::{Action, Built, Monitor, TABS, Tab, read};
-use rusteron_client::Handlers;
 use serde_json::Value;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 fn run(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
-    common::ergo_aeron().args(args).output()
+    common::ergo_aeron_tools().args(args).output()
 }
 
 fn car() -> Result<Vec<u8>, std::io::Error> {
@@ -62,10 +61,10 @@ fn lines(out: &std::process::Output) -> Result<(Value, Vec<Value>), Box<dyn std:
 /// A driver with an IPC stream of `n` car messages, held by a subscriber
 /// that never polls. Fields drop in order.
 struct CarStream {
-    _p: rusteron_client::AeronPublication,
-    _sub: rusteron_client::AeronSubscription,
-    _aeron: rusteron_client::Aeron,
-    _ctx: rusteron_client::AeronContext,
+    _p: ergo_aeron::AeronPublication,
+    _sub: ergo_aeron::AeronSubscription,
+    _aeron: ergo_aeron::Aeron,
+    _ctx: ergo_aeron::AeronContext,
     fx: Fixture,
 }
 
@@ -73,13 +72,7 @@ fn car_stream(name: &str, stream: i32, n: usize) -> Result<CarStream, Box<dyn st
     let fx = Fixture::start(name)?;
     let (ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let sub = aeron.add_subscription(
-        uri,
-        stream,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let sub = aeron.add_subscription(uri, stream, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
     let car = car()?;
     let until = Instant::now() + Duration::from_secs(5);
@@ -316,6 +309,58 @@ fn log_json(path: &str, extra: &[&str]) -> Result<(Value, Vec<Value>), Box<dyn s
 }
 
 #[test]
+fn log_budget_bounds_reads_and_finishes_buffered_frames() -> TestResult {
+    use ergo_aeron_tools::log::{Log, Options};
+
+    let mut fixture = LogFile::new(1 << 16, 1);
+    fixture.frame(0, 0, 32, 0, &[]);
+    fixture.frame(0, 32, 32, 0, &[]);
+    fixture.frame(0, 64, 256, 0, &[7; 224]);
+    let file = fixture.write("exact-read-budget")?;
+    let mut log = Log::open(std::path::Path::new(&file))?;
+    log.limit_scan(96);
+    let options = Options {
+        dump: usize::MAX,
+        ..Options::default()
+    };
+    let frames = log.frames(0, options).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(log.bytes_read(), 96);
+    assert_eq!(frames.len(), 3);
+    assert!(frames[..2].iter().all(|f| f.note.is_none()));
+    assert_eq!((frames[2].index, frames[2].offset), (0, 64));
+    assert!(frames[2].note.as_deref().unwrap_or("").contains("log scan"));
+    assert!(log.scan_cut());
+    Ok(())
+}
+
+#[test]
+fn log_pretty_prints_only_complete_json_payloads() -> TestResult {
+    let mut f = LogFile::new(65536, 100);
+    let bytes = br#"{"event":1}"#;
+    let length = 32 + i32::try_from(bytes.len())?;
+    f.frame(0, 0, length, 0xC0, bytes);
+    f.frame(0, 64, length, 0x80, bytes);
+    let path = f.write("log-json-payload")?;
+    let (_, frames) = log_json(&path, &[])?;
+    assert_eq!(frames[0]["payload"], "{\n  \"event\": 1\n}");
+    assert_eq!(frames[1]["payload"], hex(bytes));
+    let (_, frames) = log_json(&path, &["--dump", "2"])?;
+    assert_eq!(frames[0]["payload"], hex(&bytes[..2]));
+    Ok(())
+}
+
+#[test]
+fn log_raw_flag_shows_hex_ascii_and_truncation() -> TestResult {
+    let mut f = LogFile::new(65536, 100);
+    let bytes = br#"{"event":1}"#;
+    f.frame(0, 0, 32 + i32::try_from(bytes.len())?, 0xC0, bytes);
+    let path = f.write("log-raw-payload")?;
+    let (_, frames) = log_json(&path, &["--raw", "--dump", "3"])?;
+    assert_eq!(frames[0]["payload"], "7b 22 65  |{\"e| [truncated]");
+    Ok(())
+}
+
+#[test]
 fn a_hand_built_log_reads_as_written() -> TestResult {
     let mut f = LogFile::new(65536, 100);
     f.frame(0, 0, 40, 0xC0, b"12345678");
@@ -441,12 +486,13 @@ fn a_fifo_is_refused_and_never_waited_for() -> TestResult {
             .status()?
             .success()
     );
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .args(["log", "--file"])
         .arg(&path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
+    let said = common::drain(child.stderr.take().ok_or("no stderr")?);
     let until = Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -462,8 +508,7 @@ fn a_fifo_is_refused_and_never_waited_for() -> TestResult {
     std::fs::remove_file(&path)?;
     let status = status.ok_or("log --file on a FIFO is still waiting after 5 s")?;
     assert_eq!(status.code(), Some(2));
-    let mut err = String::new();
-    std::io::Read::read_to_string(&mut child.stderr.take().ok_or("no stderr")?, &mut err)?;
+    let err = String::from_utf8(said.join().map_err(|_| "stderr thread")??)?;
     assert!(err.contains("not a regular file"), "{err}");
     Ok(())
 }

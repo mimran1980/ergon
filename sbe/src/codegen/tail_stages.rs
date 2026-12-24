@@ -8,7 +8,7 @@
 use crate::ir::ByteOrder;
 use crate::structured_ir::{
     MessageGroup, MessageStructure, OwnerTailGroup, OwnerTailVarData, SchemaElements,
-    decoder_stage_after_ident, get_vardata_info, rust_type,
+    decoder_stage_after_ident, get_vardata_info, rust_type, var_data_after_short_block,
 };
 
 use super::conversion_helpers::{DECODER_RESERVED, acting_accessors, owner_accessor_names};
@@ -79,11 +79,11 @@ pub(crate) fn generate_owner_consuming_stages(
             /// skips remaining wire tails.
             #[must_use = "decoder stage must be advanced with into_*/skip_* or tails are skipped"]
             pub struct #stage<'a> {
-                pub(crate) buf: &'a [u8],
-                pub(crate) offset: usize,
-                pub(crate) tail_start: usize,
-                pub(crate) acting_version: u16,
-                pub(crate) acting_block_length: usize,
+                buf: &'a [u8],
+                offset: usize,
+                tail_start: usize,
+                acting_version: u16,
+                acting_block_length: usize,
             }
         });
     }
@@ -168,9 +168,9 @@ pub(crate) fn generate_owner_consuming_stages(
         let prefix_out_of_bounds = if vd.prefix_size == 1 {
             quote::quote! { offset >= self.buf.len() }
         } else {
-            quote::quote! {
-                offset.checked_add(#prefix_size_lit).is_none_or(|end| end > self.buf.len())
-            }
+            // No overflow: a stage starts at a proven end within `buf`, and a
+            // slice is never longer than `isize::MAX` bytes.
+            quote::quote! { offset + #prefix_size_lit > self.buf.len() }
         };
         let len_type_ident = syn::Ident::new(rust_type(vd.len_type), span);
         let len_from_endian = syn::Ident::new(
@@ -183,6 +183,14 @@ pub(crate) fn generate_owner_consuming_stages(
         let vd_name_lit = syn::LitStr::new(&vd.name, span);
         let se = start_expr(i);
         let pp = parent_pos_expr(i);
+        // `se` as a pointer. On the first tail the block length is added to the
+        // pointer first: it is constant over a group, so the compiler adds it
+        // once outside the loop and the length load does not wait for that sum.
+        let prefix_ptr = if i == 0 {
+            quote::quote! { self.buf.as_ptr().add(self.acting_block_length).add(#pp) }
+        } else {
+            quote::quote! { self.buf.as_ptr().add(offset) }
+        };
         // Only the entry decoder carries the `tail_end` one-shot cache, and it
         // holds the end of the *last* tail component. So the non-consuming
         // slice accessor can reuse it exactly when this var-data is both the
@@ -214,6 +222,43 @@ pub(crate) fn generate_owner_consuming_stages(
         } else {
             proc_macro2::TokenStream::new()
         };
+        let checked_bounds = quote::quote! {
+            sbe_rt::checked_var_data_bounds::<true, #max_lit>(
+                #vd_name_lit,
+                offset,
+                #prefix_size_lit,
+                len,
+                self.buf.len(),
+            )?
+        };
+        // When another var-data follows, one test covers this payload's end and
+        // the next length prefix, written as the next stage writes its prefix
+        // test, so the compiler drops that one. If it fails, the full checks
+        // decide: this payload may still fit.
+        let next_prefix = vardata
+            .get(vi + 1)
+            .filter(|next| next.since_version == 0 && vd.len_type.size() <= 2)
+            .map(|next| syn::LitInt::new(&next.prefix_size.to_string(), span));
+        let payload = if let Some(next_prefix) = next_prefix {
+            quote::quote! {
+                let ahead = offset + #prefix_size_lit + len as usize;
+                let (data_start, data_end) =
+                    if len <= #max_lit && ahead + #next_prefix <= self.buf.len() {
+                        (offset + #prefix_size_lit, ahead)
+                    } else {
+                        sbe_rt::cold();
+                        #checked_bounds
+                    };
+                // SAFETY: either test proves
+                // `data_start <= data_end <= buf.len()`.
+                let data = unsafe { self.buf.get_unchecked(data_start..data_end) };
+            }
+        } else {
+            quote::quote! {
+                let (data_start, data_end) = #checked_bounds;
+                let data = &self.buf[data_start..data_end];
+            }
+        };
         ts.extend(quote::quote! {
             impl<'a> #current_stage<'a> {
                 #stage_len
@@ -235,20 +280,13 @@ pub(crate) fn generate_owner_consuming_stages(
                     // test (offset + prefix_size <= buf.len()).
                     let bytes: [u8; #prefix_size_lit] = unsafe {
                         core::ptr::read_unaligned(
-                            self.buf.as_ptr().add(offset) as *const [u8; #prefix_size_lit],
+                            #prefix_ptr as *const [u8; #prefix_size_lit],
                         )
                     };
                     // Direct integer read: no var-data encoding struct, same
                     // width and schema byte order.
                     let len = #len_type_ident::#len_from_endian(bytes) as u64;
-                    let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
-                        #vd_name_lit,
-                        offset,
-                        #prefix_size_lit,
-                        len,
-                        self.buf.len(),
-                    )?;
-                    let data = &self.buf[data_start..data_end];
+                    #payload
                     let next = #next_stage {
                         buf: self.buf,
                         offset: #pp,
@@ -274,7 +312,7 @@ pub(crate) fn generate_owner_consuming_stages(
                     }
                     let bytes: [u8; #prefix_size_lit] = unsafe {
                         core::ptr::read_unaligned(
-                            self.buf.as_ptr().add(offset) as *const [u8; #prefix_size_lit],
+                            #prefix_ptr as *const [u8; #prefix_size_lit],
                         )
                     };
                     // Direct integer read: no var-data encoding struct, same
@@ -538,6 +576,34 @@ pub(crate) fn generate_owner_consuming_stages(
             }
         });
         if tg.entries_have_tails {
+            // No underflow: the cursor starts at a proven dimension header end
+            // and moves only to a completion's `tail_start`, which its stage
+            // proved within `buf`.
+            let block_test = quote::quote! {
+                let available = self.buf.len() - self.offset;
+                if block_length > available {
+                    return Err(E::from(sbe_rt::DecodeError::BufferTooShort {
+                        field: #g_name_lit,
+                        needed: block_length,
+                        available,
+                    }));
+                }
+            };
+            // One test for the block and the length prefix after it, written as
+            // the entry's first `into_*` writes the prefix test, so the
+            // compiler drops that one. If it fails, the block may still fit,
+            // and the entry's own test reports the prefix.
+            let entry_block_test = if let Some(prefix_size) = tg.first_prefix_size {
+                let prefix_size_lit = syn::LitInt::new(&prefix_size.to_string(), span);
+                quote::quote! {
+                    if self.offset + self.acting_block_length + #prefix_size_lit > self.buf.len() {
+                        sbe_rt::cold();
+                        #block_test
+                    }
+                }
+            } else {
+                block_test
+            };
             let entry_complete_ident =
                 syn::Ident::new(&format!("{entry_decoder_ident}Complete"), span);
             ts.extend(quote::quote! {
@@ -571,15 +637,9 @@ pub(crate) fn generate_owner_consuming_stages(
                         let count = self.total;
                         let block_length = self.acting_block_length;
                         while self.count > 0 {
-                            let available = self.buf.len().saturating_sub(self.offset);
-                            if block_length > available {
-                                return Err(E::from(sbe_rt::DecodeError::BufferTooShort {
-                                    field: #g_name_lit,
-                                    needed: block_length,
-                                    available,
-                                }));
-                            }
-                            // SAFETY: acting fixed block proven in-bounds above.
+                            #entry_block_test
+                            // SAFETY: the cursor is within the slice and the acting
+                            // fixed block fits after it (both checked above).
                             // The callback walks the dynamic tail; the next
                             // cursor is the returned completion's `tail_start`.
                             let entry = unsafe {
@@ -944,6 +1004,12 @@ pub(crate) fn generate_owner_consuming_stages(
     ts
 }
 
+fn first_prefix_size(g: &MessageGroup, elements: &SchemaElements) -> Option<usize> {
+    let vd = var_data_after_short_block(g, elements)?;
+    let (_, prefix_size, _, _) = get_vardata_info(elements, &vd.type_name);
+    Some(prefix_size)
+}
+
 /// Message-level consuming tail stages: thin wrapper that resolves the
 /// message's tail groups + var-data into descriptors and delegates to
 /// `generate_owner_consuming_stages`.
@@ -975,6 +1041,7 @@ pub(crate) fn generate_decoder_consuming_stages(
             group_decoder_ident: format!("{}Decoder", group_unique_names[gi]),
             entry_decoder_ident: format!("{}EntryDecoder", group_unique_names[gi]),
             entries_have_tails: g.has_dynamic_entries(),
+            first_prefix_size: first_prefix_size(g, elements),
             since_version: g.since_version,
         })
         .collect();
@@ -1064,6 +1131,7 @@ pub(crate) fn generate_entry_consuming_stages(
                 field_pascal: to_pascal_case(&ng.name),
                 group_decoder_ident: format!("{ng_pascal}Decoder"),
                 entries_have_tails: ng.has_dynamic_entries(),
+                first_prefix_size: first_prefix_size(ng, elements),
                 entry_decoder_ident: format!("{ng_pascal}EntryDecoder"),
                 since_version: ng.since_version,
             }

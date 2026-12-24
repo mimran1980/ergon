@@ -21,10 +21,11 @@ use super::conversion_helpers::{
 use super::decoder_display::generate_decoder_display;
 use super::domain_cluster::generate_domain_objects;
 use super::group_decoder::generate_group_decoder;
+use super::message_header_template::header_member_is_constant;
 use super::runtime::{
     absent_composite_image, apply_set_choice_version_mask, block_length_guard, constant_value_expr,
     deprecated_attr_tokens, doc_attr_tokens, emit_field_consts, float_null_check,
-    schema_marker_ident, to_pascal_case, to_snake_case,
+    schema_marker_ident, to_pascal_case, to_snake_case, versioned_bool_body,
 };
 use super::tail_stages::generate_decoder_consuming_stages;
 
@@ -72,50 +73,14 @@ pub(crate) fn generate_message_decoder(
     let block_length = msg.block_length.max(fixed_extent(&msg.fields));
 
     let header_pascal = to_pascal_case(header_type);
-    let (header_bl, header_ti, header_si, header_vr, header_ti_constant, header_si_constant) = {
-        let mut bl = "block_length".to_string();
-        let mut ti = "template_id".to_string();
-        let mut si = "schema_id".to_string();
-        let mut vr = "version".to_string();
-        let mut ti_constant = false;
-        let mut si_constant = false;
-        if let Some(comp) = elements
-            .composites
-            .iter()
-            .find(|c| c[0].name == header_type)
-        {
-            let members = parse_composite_members(comp);
-            for m in members {
-                let lower = m.name.to_lowercase();
-                let is_constant = matches!(
-                    m.member_type,
-                    MemberType::Primitive {
-                        presence: Presence::Constant,
-                        ..
-                    }
-                );
-                if lower.contains("blocklength") {
-                    bl = to_snake_case(&m.name);
-                } else if lower.contains("templateid") {
-                    ti = to_snake_case(&m.name);
-                    ti_constant = is_constant;
-                } else if lower.contains("schemaid") {
-                    si = to_snake_case(&m.name);
-                    si_constant = is_constant;
-                } else if lower.contains("version") {
-                    vr = to_snake_case(&m.name);
-                }
-            }
-        }
-        (bl, ti, si, vr, ti_constant, si_constant)
-    };
-
-    let header_size = elements
+    let header = elements
         .composites
         .iter()
-        .find(|c| c[0].name == header_type)
-        .and_then(|c| c[0].encoding.offset)
-        .unwrap_or(8);
+        .find(|c| c[0].name == header_type);
+    let members = header.map_or_else(Vec::new, |c| parse_composite_members(c));
+    let header_ti_constant = header_member_is_constant(&members, "templateId");
+    let header_si_constant = header_member_is_constant(&members, "schemaId");
+    let header_size = header.and_then(|c| c[0].encoding.offset).unwrap_or(8);
 
     let is_fixed = msg.groups.is_empty() && msg.var_data.is_empty();
     let encoded_length = header_size + block_length;
@@ -135,11 +100,6 @@ pub(crate) fn generate_message_decoder(
     let _name_ident = syn::Ident::new(&name, proc_macro2::Span::call_site());
     let decoder_ident =
         syn::Ident::new(&format!("{}Decoder", name), proc_macro2::Span::call_site());
-    let _header_pascal_ident = syn::Ident::new(&header_pascal, proc_macro2::Span::call_site());
-    let _header_bl_ident = syn::Ident::new(&header_bl, proc_macro2::Span::call_site());
-    let _header_ti_ident = syn::Ident::new(&header_ti, proc_macro2::Span::call_site());
-    let _header_si_ident = syn::Ident::new(&header_si, proc_macro2::Span::call_site());
-    let header_vr_ident = syn::Ident::new(&header_vr, proc_macro2::Span::call_site());
 
     let sealed_path = &gen_ctx.sealed_path;
 
@@ -205,11 +165,11 @@ pub(crate) fn generate_message_decoder(
         #derive_attr
         #[must_use = "decoder must be read or advanced; dropping is fine only after use"]
         pub struct #decoder_ident<'a> {
-            pub(crate) buf: &'a [u8],
+            buf: &'a [u8],
             /// Byte offset of the message body within `self.buf`.
-            pub(crate) offset: usize,
-            pub(crate) acting_version: u16,
-            pub(crate) acting_block_length: usize,
+            offset: usize,
+            acting_version: u16,
+            acting_block_length: usize,
             #cache_field
         }
     });
@@ -225,19 +185,21 @@ pub(crate) fn generate_message_decoder(
             /// Schema-declared message header size in bytes.
             pub const HEADER_LENGTH: usize = #hdr_size_lit;
             /// Stack-allocate with `let mut buf = [0u8; Msg::ENCODED_LENGTH];`
-            /// Header-inclusive fixed length (header + body). For session
-            /// framing, app payload starts at `frame[Self::ENCODED_LENGTH..]`.
+            /// Header-inclusive fixed length (header + body) in this schema
+            /// version. A received message may be shorter or longer: find what
+            /// follows it with [`Self::after_this_message`].
             pub const ENCODED_LENGTH: usize = #encoded_len_lit;
             const _ENCODED_LEN: () = assert!(Self::ENCODED_LENGTH >= Self::BLOCK_LENGTH);
             /// Slice after one full header-inclusive message of this type
-            /// (e.g. SessionMessageHeader then application payload).
+            /// (e.g. SessionMessageHeader then application payload). The
+            /// header's block length says where the message ends, so a frame
+            /// from an older or newer schema version splits in the right place.
+            /// `None` when [`Self::try_decode`] refuses the frame.
             #[must_use = "the slice after this message is unused; ignoring it skips payload framing"]
             #[inline]
             pub fn after_this_message(frame: &[u8]) -> Option<&[u8]> {
-                if frame.len() < Self::ENCODED_LENGTH {
-                    return None;
-                }
-                Some(&frame[Self::ENCODED_LENGTH..])
+                let message = #decoder_ident::try_decode(frame, 0).ok()?;
+                frame.get(Self::HEADER_LENGTH + message.acting_block_length..)
             }
             // Placement utils (`message_offset` / `limit` / `buffer` /
             // `remaining`) live only on `{Name}DecoderMetadata` via
@@ -256,13 +218,7 @@ pub(crate) fn generate_message_decoder(
             // the constant would be a dangerous lie. Use EncodedLength instead.
             quote::quote! {}
         } else {
-            let max_doc = " Size of one encoding that has exactly one entry per group and each \
-                 var-data field at its schema `maxLength` (0 when the schema declares none). \
-                 An upper bound only when the message has no groups and every var-data field \
-                 declares a `maxLength`. Otherwise size exactly with \
-                 `Encoder::compute_length()` / the staged `*EncodedLength` builder; a \
-                 stack `[0u8; Self::MAX_ENCODED_LENGTH]` is then too small.";
-            let max_doc = super::runtime::doc_lines_tokens(max_doc);
+            let max_doc = super::encoded_length::max_encoded_length_doc(msg);
             quote::quote! {
                 #max_doc
                 pub const MAX_ENCODED_LENGTH: usize = #max_encoded_lit;
@@ -339,7 +295,7 @@ pub(crate) fn generate_message_decoder(
                     available: buf.len().saturating_sub(message_offset),
                 });
             };
-            let available_body = buf.len().saturating_sub(body_offset);
+            let (available_body, past_end) = buf.len().overflowing_sub(body_offset);
             let min_block = Self::min_block_length(acting_version);
             if acting_block_length < min_block {
                 sbe_rt::cold();
@@ -351,7 +307,7 @@ pub(crate) fn generate_message_decoder(
             }
             // acting_block_length >= min_block >= min_readable_fixed_extent,
             // so the declared block is the whole extent to prove in-bounds.
-            if acting_block_length > available_body {
+            if past_end || acting_block_length > available_body {
                 sbe_rt::cold();
                 return Err(sbe_rt::DecodeError::BufferTooShort {
                     field: "message body",
@@ -359,7 +315,8 @@ pub(crate) fn generate_message_decoder(
                     available: buf.len().saturating_sub(message_offset),
                 });
             }
-            // SAFETY: acting_block_length bytes after header are in-bounds.
+            // SAFETY: the header end is within the slice, even for an empty
+            // body, and the acting block covers every readable fixed field.
             Ok(unsafe {
                 Self::wrap_unchecked(buf, message_offset, acting_block_length, acting_version)
             })
@@ -384,17 +341,18 @@ pub(crate) fn generate_message_decoder(
             let Some(body_offset) = message_offset.checked_add(Self::HEADER_LENGTH) else {
                 panic!("buffer too short for message header");
             };
-            let available_body = buf.len().saturating_sub(body_offset);
+            let (available_body, past_end) = buf.len().overflowing_sub(body_offset);
             let min_fixed = Self::min_readable_fixed_extent(acting_version);
             let body_need = if acting_block_length > min_fixed {
                 acting_block_length
             } else {
                 min_fixed
             };
-            if body_need > available_body {
+            if past_end || body_need > available_body {
                 panic!("buffer too short for message body");
             }
-            // SAFETY: extent check above proved header + version-aware fixed body fit.
+            // SAFETY: the header end is in-bounds and at least body_need
+            // bytes remain for the acting block and readable fixed extent.
             unsafe {
                 Self::wrap_unchecked(buf, message_offset, acting_block_length, acting_version)
             }
@@ -404,9 +362,10 @@ pub(crate) fn generate_message_decoder(
         /// Only for proven-tight hot loops after an external extent proof.
         ///
         /// # Safety
-        /// `message_offset + HEADER_LENGTH + max(acting_block_length,
-        /// min_readable_fixed_extent(acting_version))` must not overflow
-        /// and must be ≤ `buf.len()`.
+        /// `message_offset + HEADER_LENGTH` must not overflow and must be at
+        /// most `buf.len()`, even when the body has zero extent. The remaining
+        /// bytes must cover both `acting_block_length` and
+        /// `min_readable_fixed_extent(acting_version)`.
         #[inline]
         pub const unsafe fn wrap_unchecked(
             buf: &'a [u8],
@@ -429,10 +388,6 @@ pub(crate) fn generate_message_decoder(
         let hs = syn::LitInt::new(&header_size.to_string(), proc_macro2::Span::call_site());
         let header_short = super::region_exceeds_buffer(header_size, "offset");
         let hp = syn::Ident::new(&header_pascal, proc_macro2::Span::call_site());
-        let hsi = syn::Ident::new(&header_si, proc_macro2::Span::call_site());
-        let hti = syn::Ident::new(&header_ti, proc_macro2::Span::call_site());
-        let hbl = syn::Ident::new(&header_bl, proc_macro2::Span::call_site());
-        let hvr = syn::Ident::new(&header_vr, proc_macro2::Span::call_site());
         let en = syn::LitStr::new(&schema_name, proc_macro2::Span::call_site());
         let mn = syn::LitStr::new(&name, proc_macro2::Span::call_site());
         let template_id_validation = if header_ti_constant {
@@ -463,6 +418,47 @@ pub(crate) fn generate_message_decoder(
                 }
             }
         };
+        // `&`, not `&&`: the two ids become one masked compare of the header
+        // word. The cold arm tests them one by one, in wire order, for the error.
+        let identity_validation = quote::quote! {
+            let expected = (header.template_id() as u64 == Self::TEMPLATE_ID as u64)
+                & (header.schema_id() as u64 == Self::SCHEMA_ID as u64);
+            if !expected {
+                sbe_rt::cold();
+                let template_id = sbe_rt::checked_header_u16(
+                    "templateId",
+                    header.template_id() as u64,
+                )?;
+                #template_id_validation
+                let schema_id = sbe_rt::checked_header_u16(
+                    "schemaId",
+                    header.schema_id() as u64,
+                )?;
+                #schema_id_validation
+            }
+        };
+        let template_id_assert = if header_ti_constant {
+            quote::quote! {}
+        } else {
+            quote::quote! {
+                debug_assert_eq!(
+                    header.template_id() as u64,
+                    Self::TEMPLATE_ID as u64,
+                    "decode_unchecked: wrong template id"
+                );
+            }
+        };
+        let schema_id_assert = if header_si_constant {
+            quote::quote! {}
+        } else {
+            quote::quote! {
+                debug_assert_eq!(
+                    header.schema_id() as u64,
+                    Self::SCHEMA_ID as u64,
+                    "decode_unchecked: wrong schema id"
+                );
+            }
+        };
         impl_body.extend(quote::quote! {
             /// Decode a framed message at **message start** (`offset` = first
             /// byte of the header). Validates header fields and the
@@ -480,23 +476,14 @@ pub(crate) fn generate_message_decoder(
                 }
                 let header_bytes: [u8; #hs] = read_bytes::<#hs>(buf, offset);
                 let header = #hp(header_bytes);
-                let template_id = sbe_rt::checked_header_u16(
-                    "templateId",
-                    header.#hti() as u64,
-                )?;
-                #template_id_validation
-                let schema_id = sbe_rt::checked_header_u16(
-                    "schemaId",
-                    header.#hsi() as u64,
-                )?;
-                #schema_id_validation
+                #identity_validation
                 let acting_block_length = sbe_rt::checked_header_usize(
                     "blockLength",
-                    header.#hbl() as u64,
+                    header.block_length() as u64,
                 )?;
                 let acting_version = sbe_rt::checked_header_u16(
                     "version",
-                    header.#hvr() as u64,
+                    header.version() as u64,
                 )?;
                 // Shared path with try_wrap: version-aware min fixed extent.
                 Self::try_wrap(buf, offset, acting_block_length, acting_version)
@@ -518,63 +505,47 @@ pub(crate) fn generate_message_decoder(
                 // Header read panics if the header region is short.
                 let header_bytes: [u8; #hs] = read_bytes::<#hs>(buf, offset);
                 let header = #hp(header_bytes);
-                let template_id = sbe_rt::checked_header_u16(
-                    "templateId",
-                    header.#hti() as u64,
-                )?;
-                #template_id_validation
-                let schema_id = sbe_rt::checked_header_u16(
-                    "schemaId",
-                    header.#hsi() as u64,
-                )?;
-                #schema_id_validation
+                #identity_validation
                 let acting_block_length = sbe_rt::checked_header_usize(
                     "blockLength",
-                    header.#hbl() as u64,
+                    header.block_length() as u64,
                 )?;
                 let acting_version = sbe_rt::checked_header_u16(
                     "version",
-                    header.#hvr() as u64,
+                    header.version() as u64,
                 )?;
                 // Body extent: panic (trusted tier), not Err.
                 Ok(Self::wrap(buf, offset, acting_block_length, acting_version))
             }
 
-            /// Unchecked **extent**, checked **identity**.
-            ///
-            /// Header/body bytes are read without bounds checks (**UB** if the
-            /// caller has not proven the frame fits). Template/schema identity
-            /// still returns `Err` (same hybrid policy as [`Self::decode`]).
+            /// Decode with no check at all: no bounds check, no template or
+            /// schema test, no `Result`. Debug builds `debug_assert!` the
+            /// header; a release build reads the header fields with plain
+            /// casts. Route on the header before calling.
             ///
             /// # Safety
-            /// Header and version-readable fixed body for this template must
-            /// be fully in-bounds at `offset`.
+            /// The frame at `offset` must be a complete message of this
+            /// template and schema: header, fixed body and every group and
+            /// var-data in bounds, and the header's template and schema ids
+            /// equal to this decoder's. The header's `version` must fit in
+            /// `u16` and its `blockLength` in `usize` (the checks
+            /// [`Self::try_decode`] makes), and the bytes after the header
+            /// must cover what [`Self::wrap_unchecked`] requires for that
+            /// block length and version.
             #[inline]
-            pub unsafe fn decode_unchecked(buf: &'a [u8], offset: usize) -> Result<Self, sbe_rt::DecodeError> {
+            pub unsafe fn decode_unchecked(buf: &'a [u8], offset: usize) -> Self {
                 // SAFETY: caller guarantees header bytes are in-bounds.
                 let header_bytes: [u8; #hs] = unsafe { read_bytes_unchecked::<#hs>(buf, offset) };
                 let header = #hp(header_bytes);
-                let template_id = sbe_rt::checked_header_u16(
-                    "templateId",
-                    header.#hti() as u64,
-                )?;
-                #template_id_validation
-                let schema_id = sbe_rt::checked_header_u16(
-                    "schemaId",
-                    header.#hsi() as u64,
-                )?;
-                #schema_id_validation
-                let acting_block_length = sbe_rt::checked_header_usize(
-                    "blockLength",
-                    header.#hbl() as u64,
-                )?;
-                let acting_version = sbe_rt::checked_header_u16(
-                    "version",
-                    header.#hvr() as u64,
-                )?;
-                Ok(unsafe {
-                    Self::wrap_unchecked(buf, offset, acting_block_length, acting_version)
-                })
+                #template_id_assert
+                #schema_id_assert
+                debug_assert!(
+                    sbe_rt::checked_header_usize("blockLength", header.block_length() as u64).is_ok()
+                        && sbe_rt::checked_header_u16("version", header.version() as u64).is_ok(),
+                    "decode_unchecked: block length or version out of range"
+                );
+                // SAFETY: caller guarantees the whole frame is in-bounds.
+                unsafe { Self::wrap_unchecked(buf, offset, header.block_length() as usize, header.version() as u16) }
             }
         });
     }
@@ -881,12 +852,24 @@ pub(crate) fn generate_message_decoder(
                     proc_macro2::Span::call_site(),
                 );
                 // Past the block, the flyweight reads the encoder's null image.
+                // SAFETY (the three `wrap_unchecked` calls below): the null image
+                // is exactly the composite's size. In the buffer, `try_wrap`/`wrap`
+                // proved `max(acting_block_length, min_readable_fixed_extent)`
+                // bytes in bounds after the header. A `sinceVersion` composite is
+                // read only when the version test and `end <= acting_block_length`
+                // pass; an optional one only past the block-length guard; a
+                // required since-0 one lies within `min_readable_fixed_extent`.
                 let null_image =
                     absent_composite_image(f, comp_name, *comp_size, byte_order, elements);
+                let wrap_ctor = super::runtime::composite_decoder_ctor_of(
+                    elements,
+                    comp_name,
+                    "wrap_unchecked",
+                );
                 let flyweight_guard = block_length_guard(
                     f,
                     offset + comp_size,
-                    &quote::quote! { #target_decoder_name { buf: &#null_image, offset: 0 } },
+                    &quote::quote! { unsafe { #target_decoder_name::#wrap_ctor(&#null_image, 0) } },
                 );
                 let value_guard = block_length_guard(
                     f,
@@ -908,7 +891,7 @@ pub(crate) fn generate_message_decoder(
                             if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
                                 return None;
                             }
-                            Some(#target_decoder_name { buf: self.buf, offset: self.offset + #offset_lit })
+                            Some(unsafe { #target_decoder_name::#wrap_ctor(self.buf, self.offset + #offset_lit) })
                         }
                     });
                 } else {
@@ -917,7 +900,7 @@ pub(crate) fn generate_message_decoder(
                         #[inline]
                         pub const fn #fname_ident(&self) -> #target_decoder_name<'_> {
                             #flyweight_guard
-                            #target_decoder_name { buf: self.buf, offset: self.offset + #offset_lit }
+                            unsafe { #target_decoder_name::#wrap_ctor(self.buf, self.offset + #offset_lit) }
                         }
                     });
                 }
@@ -1043,21 +1026,20 @@ pub(crate) fn generate_message_decoder(
                         // two shapes differently is what once let the domain
                         // DTO call an accessor that did not exist.
                         let fname_bool = quote::format_ident!("{}_bool", fname_snake);
+                        let body = versioned_bool_body(
+                            f,
+                            &target_ident,
+                            &fname_ident,
+                            &raw_ident,
+                            &quote::quote! { stringify!(#fname_ident) },
+                        );
                         impl_body.extend(quote::quote! {
                             /// Returns `Some(true)` / `Some(false)` for valid
                             /// boolean values, or `None` when the field is absent
-                            /// from the acting version or the wire carries `NullVal`.
+                            /// from the acting version or is optional and null.
                             #[inline]
                             pub fn #fname_bool(&self) -> Result<Option<bool>, sbe_rt::DecodeError> {
-                                match self.#fname_ident() {
-                                    None => Ok(None),
-                                    Some(v) => v.as_bool().map(Some).ok_or(
-                                        sbe_rt::DecodeError::InvalidBoolean {
-                                            field: stringify!(#fname_ident),
-                                            discriminant: v as u64,
-                                        }
-                                    ),
-                                }
+                                #body
                             }
                         });
                     }
@@ -1372,7 +1354,9 @@ pub(crate) fn generate_message_decoder(
                 #version_check
                 let offset = self.#vd_tail_call?;
                 #vd_cache_hit
-                if #prefix_size_lit > self.buf.len().saturating_sub(offset) {
+                // No overflow: the walk above returned a proven end within `buf`,
+                // and a slice is never longer than `isize::MAX` bytes.
+                if offset + #prefix_size_lit > self.buf.len() {
                     sbe_rt::cold();
                     return Err(sbe_rt::DecodeError::BufferTooShort {
                         field: stringify!(#vd_snake_ident),
@@ -1380,8 +1364,7 @@ pub(crate) fn generate_message_decoder(
                         available: self.buf.len().saturating_sub(offset),
                     });
                 }
-                // SAFETY: the saturating check above proves
-                // `offset + prefix <= buf.len()` without an overflowing add.
+                // SAFETY: the test above proves `offset + prefix <= buf.len()`.
                 let bytes: [u8; #prefix_size_lit] = unsafe {
                     core::ptr::read_unaligned(
                         self.buf.as_ptr().add(offset) as *const [u8; #prefix_size_lit]
@@ -1469,15 +1452,26 @@ pub(crate) fn generate_message_decoder(
 
     let hs_lit = syn::LitInt::new(&header_size.to_string(), proc_macro2::Span::call_site());
     let hp_ident = syn::Ident::new(&header_pascal, proc_macro2::Span::call_site());
-    let hbl_ident = syn::Ident::new(&header_bl, proc_macro2::Span::call_site());
 
     let mut verify_stmts: Vec<proc_macro2::TokenStream> = Vec::new();
+    let verify_tail = |since_version: u16, checks| {
+        if since_version == 0 {
+            checks
+        } else {
+            quote::quote! {
+                if acting_version >= #since_version {
+                    #checks
+                }
+            }
+        }
+    };
 
     // Header + block_length preamble. The acting version is read first so
     // the block-length floor can be the same version-aware decision
     // `try_wrap` makes (shared `min_block_length`), rather than always the
     // compiled `BLOCK_LENGTH` — which would reject a legal older-version
     // frame before its version is ever looked at.
+    let offset_mut = super::runtime::mut_if(!msg.groups.is_empty() || !msg.var_data.is_empty());
     verify_stmts.push(quote::quote! {
         if buf.len() < #hs_lit {
             sbe_rt::cold();
@@ -1487,11 +1481,11 @@ pub(crate) fn generate_message_decoder(
         let header = #hp_ident(header_bytes);
         let acting_version = sbe_rt::checked_header_u16(
             "version",
-            header.#header_vr_ident() as u64,
+            header.version() as u64,
         )?;
         let block_length = sbe_rt::checked_header_usize(
             "blockLength",
-            header.#hbl_ident() as u64,
+            header.block_length() as u64,
         )?;
         let min_block = Self::min_block_length(acting_version);
         if block_length < min_block {
@@ -1514,7 +1508,7 @@ pub(crate) fn generate_message_decoder(
                 available: buf.len(),
             });
         }
-        let mut offset = body_end;
+        let #offset_mut offset = body_end;
     });
 
     // Group dimension checks. Both the tailed skip and the fixed-stride
@@ -1554,10 +1548,12 @@ pub(crate) fn generate_message_decoder(
                 #group_dec_ident::min_readable_fixed_extent(acting_version),
             )?;
         };
-        if has_tails {
-            verify_stmts.push(quote::quote! {
+        // The running offset is already in the buffer. The dimension check
+        // also proves that adding its size cannot overflow.
+        let checks = if has_tails {
+            quote::quote! {
                 {
-                    if offset + #ds_lit > buf.len() {
+                    if #ds_lit > buf.len().saturating_sub(offset) {
                         sbe_rt::cold();
                         return Err(sbe_rt::VerifyError::GroupDimOutOfBounds {
                             field: #g_snake,
@@ -1567,29 +1563,17 @@ pub(crate) fn generate_message_decoder(
                     let bytes: [u8; #ds_lit] = read_bytes::<#ds_lit>(buf, offset);
                     let dim = #dn_ident(bytes);
                     #wire_block
-                    let mut entry_offset = match offset.checked_add(#ds_lit) {
-                        Some(v) => v,
-                        None => {
-                            sbe_rt::cold();
-                            return Err(sbe_rt::VerifyError::GroupDimOutOfBounds {
-                                field: #g_snake,
-                                offset,
-                            });
-                        }
-                    };
+                    let mut entry_offset = offset + #ds_lit;
                     for _ in 0..count {
-                        match #entry_dec_ident::skip(buf, entry_offset, group_block_length, acting_version) {
-                            Ok(next) => entry_offset = next,
-                            Err(e) => return Err(sbe_rt::VerifyError::DecodeError(e)),
-                        }
+                        entry_offset = #entry_dec_ident::skip(buf, entry_offset, group_block_length, acting_version)?;
                     }
                     offset = entry_offset;
                 }
-            });
+            }
         } else {
-            verify_stmts.push(quote::quote! {
+            quote::quote! {
                 {
-                    if offset + #ds_lit > buf.len() {
+                    if #ds_lit > buf.len().saturating_sub(offset) {
                         sbe_rt::cold();
                         return Err(sbe_rt::VerifyError::GroupDimOutOfBounds {
                             field: #g_snake,
@@ -1599,16 +1583,7 @@ pub(crate) fn generate_message_decoder(
                     let bytes: [u8; #ds_lit] = read_bytes::<#ds_lit>(buf, offset);
                     let dim = #dn_ident(bytes);
                     #wire_block
-                    let dim_end = match offset.checked_add(#ds_lit) {
-                        Some(v) => v,
-                        None => {
-                            sbe_rt::cold();
-                            return Err(sbe_rt::VerifyError::GroupDimOutOfBounds {
-                                field: #g_snake,
-                                offset,
-                            });
-                        }
-                    };
+                    let dim_end = offset + #ds_lit;
                     let entries = match count.checked_mul(group_block_length) {
                         Some(v) => v,
                         None => {
@@ -1638,8 +1613,9 @@ pub(crate) fn generate_message_decoder(
                     }
                     offset = entries_end;
                 }
-            });
-        }
+            }
+        };
+        verify_stmts.push(verify_tail(g.since_version, checks));
     }
 
     // VarData checks
@@ -1651,7 +1627,7 @@ pub(crate) fn generate_message_decoder(
         let header_expr = vardata_header_expr(elements, &vd.type_name, &tp_ident);
         let lf_ident = syn::Ident::new(&len_field, proc_macro2::Span::call_site());
         let max_lit = super::runtime::var_data_max_lit(vd.max_length);
-        verify_stmts.push(quote::quote! {
+        let checks = quote::quote! {
             {
                 if #ps_lit > buf.len().saturating_sub(offset) {
                     sbe_rt::cold();
@@ -1691,10 +1667,16 @@ pub(crate) fn generate_message_decoder(
                 };
                 offset = data_end;
             }
-        });
+        };
+        verify_stmts.push(verify_tail(vd.since_version, checks));
     }
 
     impl_body.extend(quote::quote! {
+        /// Verify the header extent, fixed block, and tails present in the acting version.
+        ///
+        /// # Errors
+        ///
+        /// Returns a verification error when the frame has invalid lengths or truncated fields.
         #[inline]
         pub fn verify(buf: &[u8]) -> Result<(), sbe_rt::VerifyError> {
             #(#verify_stmts)*
@@ -1943,6 +1925,7 @@ pub(crate) fn generate_message_decoder(
             byte_order,
             conversions,
             domain_types,
+            &gen_ctx.generated_bools,
             domain_var_data,
             hooks,
             schema,
@@ -2022,7 +2005,7 @@ pub(crate) fn vardata_text_helpers(
             #[inline]
             pub fn #str_ident(&self) -> Result<&'a str, sbe_rt::DecodeError> {
                 let bytes = self.#vd_ident()?;
-                if bytes.iter().any(|b| *b > 0x7F) {
+                if !bytes.is_ascii() {
                     sbe_rt::cold();
                     return Err(sbe_rt::DecodeError::InvalidAscii { field: #field_lit });
                 }

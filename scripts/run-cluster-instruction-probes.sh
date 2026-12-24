@@ -136,8 +136,8 @@ for profile in "${PROFILES[@]}"; do
     fi
     binary="$target_dir/release/cluster_perf_probe"
 
-    # rusteron's `static` feature (workspace Cargo.toml) links Aeron into the
-    # binary, so Valgrind and the --list check below run it with no loader path.
+    # ergo-aeron links Aeron statically into the binary, so Valgrind and the
+    # --list check below run it with no loader path.
 
     # The binary's own registry must match the checked-in manifest exactly.
     "$binary" --list > "$profile_dir/probes-actual.tsv"

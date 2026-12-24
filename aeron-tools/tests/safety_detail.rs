@@ -15,7 +15,6 @@ use common::driver::{Fixture, now_ms};
 use ergo_aeron_tools::log::stream_fields;
 use ergo_aeron_tools::safe;
 use ergo_aeron_tools::{Action, Monitor, TABS, Tab};
-use rusteron_client::Handlers;
 
 /// The files this process holds open or mapped.
 #[cfg(target_os = "linux")]
@@ -53,13 +52,7 @@ fn the_streams_detail_keeps_the_header_only_and_holds_no_file() -> TestResult {
     let fx = Fixture::start("detail-header")?;
     let (_ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let _sub = aeron.add_subscription(
-        uri,
-        4101,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let _sub = aeron.add_subscription(uri, 4101, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, 4101, Duration::from_secs(5))?;
     let message = [b"SECRET-PAYLOAD-".as_slice(), &[b'x'; 4000]].concat();
     let until = Instant::now() + Duration::from_secs(5);

@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusteron_client::AeronContext;
+use ergo_aeron::AeronContext;
 use serde::Serialize;
 
+use crate::Error;
+use crate::budget::{self, Allowance};
 use crate::cnc::{self, Cnc};
-use crate::{Error, guard};
 
 /// Counter type ids whose key is Aeron's stream position layout
 /// (`aeron_stream_position_counter_key_layout_t`): publisher limit, sender
@@ -25,7 +26,7 @@ pub struct Snapshot {
     pub taken_ms: i64,
     /// `CnC` metadata and the driver's heartbeat.
     pub driver: Driver,
-    /// Every allocated counter, in id order.
+    /// Allocated counters from the scanned prefix, in id order.
     pub counters: Vec<Counter>,
     /// The driver's distinct-error log.
     pub errors: Vec<ErrorEntry>,
@@ -200,10 +201,9 @@ pub fn default_dir() -> Result<String, Error> {
 ///
 /// [`Error::Open`] when there is no `CnC` file there, or its major version
 /// differs from the one this tool was built for (Aeron refuses it), or the
-/// driver's heartbeat cannot be read, or a counter's label length is outside
-/// its record (Aeron's reader does not check it, so this reads the bytes first). A
-/// bad error log or loss report does not fail the read: it is left out and
-/// named in [`Snapshot::notes`].
+/// driver's heartbeat cannot be read, or the counter metadata length, a
+/// scanned label or a scanned value slot is invalid. An unreadable error
+/// log or loss report adds an explanation to [`Snapshot::notes`].
 pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
     let open = |reason: String| Error::Open {
         dir: dir.display().to_string(),
@@ -214,7 +214,7 @@ pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
     // A to-driver buffer that is not a valid ring buffer has no heartbeat
     // to read. A driver that closed cleanly leaves -1 in a valid one, and
     // that is a gone driver, which the health line says.
-    if !guard::ring_buffer_valid(to_driver_buffer) {
+    if !cnc::ring_buffer_valid(to_driver_buffer) {
         return Err(open("cannot read the driver heartbeat".into()));
     }
     let heartbeat_ms = cnc.heartbeat_ms().map_err(open)?;
@@ -235,41 +235,56 @@ pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
         error_log_buffer: errors_length,
     };
     let mut notes = Vec::new();
-    let bad_labels = guard::counters(dir).map_err(open)?;
-    notes.extend(
-        bad_labels
-            .iter()
-            .map(|b| format!("counter {}: the label is not UTF-8", b.id)),
-    );
     let mut counters = Vec::new();
     let mut details = BTreeMap::new();
-    for r in cnc.counters().map_err(open)? {
-        let stream = STREAM_TYPES
-            .contains(&r.type_id)
-            .then(|| stream_key(&r.key))
-            .flatten();
-        counters.push(Counter {
-            id: r.id,
-            type_id: r.type_id,
-            value: r.value,
-            label: String::from_utf8_lossy(&r.label).into_owned(),
-            stream,
-        });
-        details.insert(
-            r.id,
-            CounterDetail {
-                key: r.key,
-                registration_id: r.registration_id,
-                owner_id: r.owner_id,
-            },
-        );
-    }
+    // The error log and the loss report are read first, from a share of
+    // their own, so a driver with more counters than a sample holds is still
+    // diagnosed; the counters get what they leave.
+    // Reserve room for loss observations even under a flood of errors.
+    // Errors can use the loss report's unused share.
+    let reserved = budget::REPORTS / 2;
+    let mut loss_room = Allowance::new(reserved);
+    let (losses, loss_note) = cnc::losses(&dir.join(LOSS_REPORT_FILE), &mut loss_room);
+    let mut reports = Allowance::new(budget::REPORTS - reserved + loss_room.left());
+    let (errors, error_note) = cnc.errors(&mut reports);
+    let mut allowance = Allowance::new(budget::SAMPLE - (budget::REPORTS - reports.left()));
+    let counter_note = cnc
+        .counters(&mut allowance, |r| {
+            let stream = STREAM_TYPES
+                .contains(&r.type_id)
+                .then(|| stream_key(&r.key))
+                .flatten();
+            let label = match String::from_utf8(r.label) {
+                Ok(label) => label,
+                Err(e) => {
+                    notes.push(format!("counter {}: the label is not UTF-8", r.id));
+                    String::from_utf8_lossy(e.as_bytes()).into_owned()
+                }
+            };
+            counters.push(Counter {
+                id: r.id,
+                type_id: r.type_id,
+                value: r.value,
+                label,
+                stream,
+            });
+            details.insert(
+                r.id,
+                CounterDetail {
+                    key: r.key,
+                    registration_id: r.registration_id,
+                    owner_id: r.owner_id,
+                },
+            );
+        })
+        .map_err(open)?;
+    notes.extend(counter_note);
     driver.aeron_version = counters
         .iter()
         .find(|c| c.type_id == 0 && c.label.starts_with(AERON_VERSION_LABEL))
         .map(|c| c.value);
-    let errors = read_errors(&cnc, dir, &mut notes);
-    let losses = read_losses(dir, &mut notes);
+    notes.extend(error_note);
+    notes.extend(loss_note);
     Ok(Snapshot {
         taken_ms: now_ms,
         driver,
@@ -330,7 +345,7 @@ pub fn pulse(dir: &Path) -> Result<Pulse, Error> {
         reason,
     };
     let cnc = Cnc::open(dir).map_err(open)?;
-    if !guard::ring_buffer_valid(i32::try_from(cnc.to_driver_length()).unwrap_or(-1)) {
+    if !cnc::ring_buffer_valid(i32::try_from(cnc.to_driver_length()).unwrap_or(-1)) {
         return Err(open("cannot read the driver heartbeat".into()));
     }
     Ok(Pulse {
@@ -341,53 +356,27 @@ pub fn pulse(dir: &Path) -> Result<Pulse, Error> {
     })
 }
 
-/// What a walk of a log says when it stopped before the log's end.
-fn cut_note(what: &str) -> String {
-    format!(
-        "the {what} is longer than the {} MiB read at most: the rest is left out",
-        cnc::WALK_MAX >> 20
-    )
-}
-
-/// The error log, or nothing and a note when its entries do not fit it.
-fn read_errors(cnc: &Cnc, dir: &Path, notes: &mut Vec<String>) -> Vec<ErrorEntry> {
-    let read = guard::error_log(dir).and_then(|()| cnc.errors());
-    match read {
-        Ok((errors, cut)) => {
-            if cut {
-                notes.push(cut_note("error log"));
-            }
-            errors
-        }
-        Err(why) => {
-            notes.push(format!("cannot read the error log: {why}"));
-            Vec::new()
-        }
-    }
-}
-
-/// The loss report alone (none of [`read`]'s counter and error-log walks), or
-/// `None` when it will not read.
+/// The loss report alone, or `None` when it is incomplete.
 pub(crate) fn losses(dir: &Path) -> Option<Vec<LossEntry>> {
     Cnc::open(dir).ok()?;
-    let mut notes = Vec::new();
-    let losses = read_losses(dir, &mut notes);
-    notes.is_empty().then_some(losses)
+    let (losses, note) = cnc::losses(
+        &dir.join(LOSS_REPORT_FILE),
+        &mut Allowance::new(budget::SAMPLE),
+    );
+    note.is_none().then_some(losses)
 }
 
-/// The loss report, or nothing and a note when it will not read.
-fn read_losses(dir: &Path, notes: &mut Vec<String>) -> Vec<LossEntry> {
-    let report = dir.join(LOSS_REPORT_FILE);
-    match guard::loss_report(&report).and_then(|()| cnc::losses(&report)) {
-        Ok((losses, cut)) => {
-            if cut {
-                notes.push(cut_note("loss report"));
-            }
-            losses
-        }
-        Err(why) => {
-            notes.push(format!("cannot read the loss report: {why}"));
-            Vec::new()
+#[derive(Debug)]
+pub(crate) struct Delta {
+    pub(crate) taken_ms: i64,
+    pub(crate) values: std::collections::HashMap<i32, i64>,
+}
+
+impl From<&Snapshot> for Delta {
+    fn from(snapshot: &Snapshot) -> Self {
+        Self {
+            taken_ms: snapshot.taken_ms,
+            values: snapshot.counters.iter().map(|c| (c.id, c.value)).collect(),
         }
     }
 }

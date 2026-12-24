@@ -1,13 +1,9 @@
-//! The archive tabs' online source (spec 9.1): read requests on an Aeron
-//! Archive's control session, and the recording lag of C4.
+//! The archive tabs' online source (spec 9.1) and recording lag (C4).
 //!
-//! `Online` (feature `archive`) keeps the archive client private and offers only the read
-//! requests of 9.1's read rows (list recordings, list one recording, the
-//! four position queries, the archive id, and a replay of a recording back to
-//! this tool, [`replay`]), so nothing a front end does can send a request
-//! that changes the archive: [`READ_REQUESTS`] lists every request this
-//! module makes, and a test reads this file and `replay`'s to hold them to
-//! that list.
+//! `Online` (feature `archive`) keeps the archive client private. The
+//! request gate checks [`READ_REQUESTS`] and one narrow exception in
+//! [`replay`]. Cancellation can stop an unfinished replay using the full
+//! session ID returned when this tool started it.
 //!
 //! The session is not passive. Connecting adds an Aeron client to the driver
 //! it goes through (the tool's own with `--embedded`, even when `--aeron-dir`
@@ -33,16 +29,17 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "archive")]
-use rusteron_archive::bindings::aeron_archive_recording_descriptor_t;
+use ergo_aeron::bindings::aeron_archive_recording_descriptor_t;
 #[cfg(feature = "archive")]
-use rusteron_archive::{
-    Aeron, AeronArchive, AeronArchiveAsyncConnect, AeronArchiveContext,
-    AeronArchiveRecordingDescriptor, AeronContext, Borrowed,
+use ergo_aeron::{
+    Aeron, AeronArchive, AeronArchiveContext, AeronArchiveRecordingDescriptor, AeronContext,
+    Borrowed,
 };
 use serde::Serialize;
 
 use crate::archive_dir::{
-    Descriptor, NULL_POSITION, RECORDING_COLUMNS, fixed_line, recording_cells,
+    Descriptor, NULL_POSITION, RECORDING_COLUMNS, fixed_line, position_cell, recording_cells,
+    time_cell,
 };
 #[cfg(feature = "archive")]
 use crate::archive_dir::{State, StateField};
@@ -77,7 +74,8 @@ pub const READ_REQUESTS: [&str; 8] = [
 
 /// What a build without the `archive` feature says when a command or tab
 /// needs the control reader.
-pub const NO_READER: &str = "built without the archive control reader (rebuild with the `archive` cargo feature, which needs a JDK 17 or newer to build)";
+pub const NO_READER: &str =
+    "built without the archive control reader (rebuild with the `archive` cargo feature)";
 
 /// Why a connect that was told to close ended.
 #[cfg(feature = "archive")]
@@ -222,6 +220,8 @@ pub struct Online {
     // Dropped after the archive: the archive's session uses the client.
     aeron: Aeron,
     _context: AeronContext,
+    driver_dir: std::path::PathBuf,
+    attached: Option<crate::snapshot::Pulse>,
     /// The control channel as printed ([`Control::shown`]).
     channel: String,
     /// Where a replay is sent: the control response channel.
@@ -241,6 +241,17 @@ impl std::fmt::Debug for Online {
             .field("channel", &self.channel)
             .finish_non_exhaustive()
     }
+}
+
+#[cfg(feature = "archive")]
+fn native_descriptor_bytes(
+    d: &AeronArchiveRecordingDescriptor<Borrowed<aeron_archive_recording_descriptor_t>>,
+) -> usize {
+    let text_size = |n: usize| if n == 0 { 0 } else { n.max(NOT_UTF8.len()) };
+    let text = text_size(d.stripped_channel_length())
+        .saturating_add(text_size(d.original_channel_length()))
+        .saturating_add(text_size(d.source_identity_length()));
+    DESCRIPTOR_OVERHEAD.saturating_add(text.saturating_mul(2))
 }
 
 #[cfg(feature = "archive")]
@@ -271,7 +282,7 @@ fn descriptor(
     }
 }
 
-/// A descriptor's text. rusteron's getters return "" for bytes that are not
+/// A descriptor's text. ergo-aeron's getters return "" for bytes that are not
 /// UTF-8 (reading them lossily needs `unsafe`, which this crate forbids), so
 /// a text that is empty with a length above 0 says so instead of showing as
 /// empty.
@@ -307,11 +318,144 @@ mod tests {
     }
 
     #[test]
-    fn text_that_rusteron_could_not_read_is_marked_not_shown_as_empty() {
+    fn text_the_getter_could_not_read_is_marked_not_shown_as_empty() {
         assert_eq!(text("aeron:ipc", 9), "aeron:ipc");
         assert_eq!(text("", 0), "");
         assert_eq!(text("", 3), NOT_UTF8);
     }
+}
+
+/// How often a connect that is waiting looks at the driver's heartbeat.
+#[cfg(feature = "archive")]
+const DRIVER_LOOK: Duration = Duration::from_millis(100);
+
+#[cfg(feature = "archive")]
+const DRIVER_STOPPED: &str = "the driver closed or is not responding (its heartbeat is older than its liveness timeout): no client is kept on it";
+
+/// Whether the driver in `dir` has stopped, for a client already made on it
+/// (`attached` is the header it attached to, if one could be read, moved on
+/// by [`attached_after`] once a driver is seen beating): a closed
+/// driver (negative heartbeat), one whose heartbeat is older than its
+/// liveness timeout, a `cnc.dat` that is gone (a driver that deletes its
+/// directory when it closes) or another driver in the directory (a different
+/// pid or start time) all count, because the client holds the first driver's
+/// files. Reads the header by offset; no client is made. The heartbeat is one
+/// aligned 8-byte `pread` against the driver's store: a kernel copy, which
+/// POSIX does not promise is atomic against the driver's store. A torn value
+/// is read as another number: one that is not a valid beat can end one
+/// connect early (the feed retries), and one that looks fresh only delays the
+/// finding by one 100 ms look.
+#[cfg(feature = "archive")]
+fn driver_stopped(dir: &Path, attached: &mut Option<crate::snapshot::Pulse>) -> bool {
+    crate::snapshot::pulse(dir).map_or_else(
+        |_| cnc_gone(dir),
+        |p| {
+            let stopped = pulse_stopped(&p, attached.as_ref(), crate::snapshot::now_ms());
+            *attached = attached_after(*attached, &p);
+            stopped
+        },
+    )
+}
+
+/// Whether `dir` has no `cnc.dat` (a driver that deletes its directory when
+/// it closes). A file that cannot be looked at is not "gone".
+#[cfg(feature = "archive")]
+fn cnc_gone(dir: &Path) -> bool {
+    matches!(dir.join("cnc.dat").try_exists(), Ok(false))
+}
+
+/// Whether the driver changed while the client attached: `before` is the
+/// header read before the client was made, `after` the one read as soon as
+/// the client had started, and `gone` whether `cnc.dat` is missing (only
+/// looked at when `after` could not be read). With no readable `before` (a
+/// driver that is starting) the client is held to no identity, but a closed,
+/// stale or missing driver is still a stopped one.
+#[cfg(feature = "archive")]
+fn stopped_across_start(
+    before: Option<&crate::snapshot::Pulse>,
+    after: Option<&crate::snapshot::Pulse>,
+    gone: bool,
+    now_ms: i64,
+) -> bool {
+    after.map_or(gone, |a| pulse_stopped(a, before, now_ms))
+}
+
+/// The archive client's context for `control`'s session on `aeron`: the
+/// channels, the stream, and an error handler that only stores into
+/// `last_error`. The error is the text of what failed.
+#[cfg(feature = "archive")]
+fn archive_context(
+    aeron: &Aeron,
+    control: &Control,
+    last_error: &Arc<ClientErrors>,
+) -> Result<AeronArchiveContext, String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let ctx = AeronArchiveContext::new().map_err(|e| text(&e))?;
+    ctx.set_message_timeout(ctx.get_message_timeout().min(Duration::from_secs(5)))
+        .map_err(|e| text(&e))?;
+    ctx.set_aeron(aeron).map_err(|e| text(&e))?;
+    let request = CString::new(control.channel.as_str()).map_err(|e| text(&e))?;
+    // No viewer guards on this channel: its one subscriber is this
+    // session, so nobody else shares the stream, and a response lost to
+    // `reliable=false` would fail the request that asked for it.
+    let response = CString::new(lossless(&control.response_channel())).map_err(|e| text(&e))?;
+    ctx.set_control_request_channel(&request)
+        .map_err(|e| text(&e))?;
+    ctx.set_control_request_stream_id(control.stream_id)
+        .map_err(|e| text(&e))?;
+    ctx.set_control_response_channel(&response)
+        .map_err(|e| text(&e))?;
+    let kept = Arc::clone(last_error);
+    ctx.set_error_handler(Some(move |code: i32, message: &str| {
+        kept.record(code, message);
+    }))
+    .map_err(|e| text(&e))?;
+    Ok(ctx)
+}
+
+/// The header a client is held to after one look: `p` replaces `attached`
+/// once the driver the client attached to (the same pid and start time) is
+/// seen beating, so a heartbeat back at 0 afterwards is a cleared header.
+/// With nothing readable at attach, the first pulse seen beating is latched
+/// for the same reason: a later read cannot un-attach it.
+#[cfg(feature = "archive")]
+const fn attached_after(
+    attached: Option<crate::snapshot::Pulse>,
+    p: &crate::snapshot::Pulse,
+) -> Option<crate::snapshot::Pulse> {
+    match attached {
+        Some(a)
+            if a.heartbeat_ms == 0
+                && p.heartbeat_ms > 0
+                && a.pid == p.pid
+                && a.start_ms == p.start_ms =>
+        {
+            Some(*p)
+        }
+        None if p.heartbeat_ms > 0 => Some(*p),
+        other => other,
+    }
+}
+
+/// [`driver_stopped`] on a header `p` already read. A heartbeat of 0 is a
+/// header written but not yet beaten: a driver that is starting, but only
+/// while it started within its liveness timeout and the client (if one is
+/// made) never saw it beat. A header that stays at 0 longer than that, or
+/// goes back to 0 after a beat, belongs to a driver that is gone.
+#[cfg(feature = "archive")]
+fn pulse_stopped(
+    p: &crate::snapshot::Pulse,
+    attached: Option<&crate::snapshot::Pulse>,
+    now_ms: i64,
+) -> bool {
+    let starting = p.heartbeat_ms == 0
+        && attached.is_none_or(|a| a.heartbeat_ms == 0)
+        && p.start_ms > 0
+        && now_ms.saturating_sub(p.start_ms) <= p.liveness_ms();
+    p.heartbeat_ms < 0
+        || attached.is_some_and(|a| a.pid != p.pid || a.start_ms != p.start_ms)
+        || (p.heartbeat_ms > 0 && p.heartbeat_age_ms(now_ms) > p.liveness_ms())
+        || (p.heartbeat_ms == 0 && !starting)
 }
 
 #[cfg(feature = "archive")]
@@ -323,7 +467,13 @@ impl Online {
     ///
     /// [`ArchiveError::Refused`] for a channel [`Control::check`] refuses;
     /// [`ArchiveError::Aeron`] when the client or the session cannot be made
-    /// in time.
+    /// in time, or at once when the driver's header says it closed or its
+    /// heartbeat is older than its liveness timeout (before the client is
+    /// made, and every 100 ms while the session connects, when the driver's
+    /// `cnc.dat` is gone or another driver is in the directory as well). A
+    /// driver that was killed leaves its heartbeat as it was, so it is found
+    /// once that heartbeat is older than the liveness timeout (10 s by
+    /// default), not at once.
     pub fn connect(
         aeron_dir: &Path,
         control: &Control,
@@ -339,7 +489,8 @@ impl Online {
     ///
     /// # Errors
     ///
-    /// As [`Self::connect`]; [`ArchiveError::Refused`] when `stop` was set.
+    /// As [`Self::connect`] (the driver check included);
+    /// [`ArchiveError::Refused`] when `stop` was set.
     pub fn connect_until(
         aeron_dir: &Path,
         control: &Control,
@@ -358,12 +509,22 @@ impl Online {
             channel: channel.clone(),
             reason: hide(&e.to_string(), &hidden),
         };
+        // A client made on a driver that has stopped waits out its whole
+        // connect time with the driver's files mapped: make none.
+        // The header is kept: the client is held to this driver below.
+        let before = crate::snapshot::pulse(aeron_dir).ok();
+        if before
+            .as_ref()
+            .is_some_and(|p| pulse_stopped(p, None, crate::snapshot::now_ms()))
+        {
+            return Err(fail(&DRIVER_STOPPED));
+        }
         let last_error = Arc::new(ClientErrors::default());
         let context = AeronContext::new().map_err(|e| fail(&e))?;
         let cdir = CString::new(aeron_dir.as_os_str().as_encoded_bytes()).map_err(|e| fail(&e))?;
         context.set_dir(&cdir).map_err(|e| fail(&e))?;
         context
-            .set_client_name(c"ergo-aeron archive reader")
+            .set_client_name(c"ergo-aeron-tools archive reader")
             .map_err(|e| fail(&e))?;
         // Aeron's default handler ends the process. This one only stores into
         // atomics: it runs on the conductor thread, where nothing may block or
@@ -376,32 +537,29 @@ impl Online {
             .map_err(|e| fail(&e))?;
         let aeron = Aeron::new(&context).map_err(|e| fail(&e))?;
         aeron.start().map_err(|e| fail(&e))?;
-        let ctx = AeronArchiveContext::new().map_err(|e| fail(&e))?;
-        ctx.set_aeron(&aeron).map_err(|e| fail(&e))?;
-        let request = CString::new(control.channel.as_str()).map_err(|e| fail(&e))?;
-        // No viewer guards on this channel (spec 8.7): its one subscriber is this
-        // session, so nobody else shares the stream, and a response lost to
-        // `reliable=false` would fail the request that asked for it.
-        let response = CString::new(lossless(&control.response_channel())).map_err(|e| fail(&e))?;
-        ctx.set_control_request_channel(&request)
-            .map_err(|e| fail(&e))?;
-        ctx.set_control_request_stream_id(control.stream_id)
-            .map_err(|e| fail(&e))?;
-        ctx.set_control_response_channel(&response)
-            .map_err(|e| fail(&e))?;
-        let kept = Arc::clone(&last_error);
-        ctx.set_error_handler(Some(move |code: i32, message: &str| {
-            kept.record(code, message);
-        }))
-        .map_err(|e| fail(&e))?;
+        // The driver this client attached to, for the looks below: the one
+        // seen before the client was made, or the client holds files nobody
+        // serves.
+        let after = crate::snapshot::pulse(aeron_dir).ok();
+        if stopped_across_start(
+            before.as_ref(),
+            after.as_ref(),
+            after.is_none() && cnc_gone(aeron_dir),
+            crate::snapshot::now_ms(),
+        ) {
+            return Err(fail(&DRIVER_STOPPED));
+        }
+        let mut attached = after.or(before);
+        let ctx = archive_context(&aeron, control, &last_error).map_err(|e| fail(&e))?;
         if stop.load(Ordering::Relaxed) {
             return Err(stopped());
         }
-        let connecting =
-            AeronArchiveAsyncConnect::new_with_aeron(&ctx, &aeron).map_err(|e| fail(&e))?;
+        // The context holds `aeron`, so the connect uses it.
+        let connecting = ctx.async_connect().map_err(|e| fail(&e))?;
         // Polled here, not with `poll_blocking`, so the stop is seen between
         // polls (the client's own conductor thread does the work).
         let until = Instant::now() + timeout;
+        let mut next_look = Instant::now() + DRIVER_LOOK;
         let archive = loop {
             let polled = connecting.poll().map_err(|e| {
                 let why = last_error.summary();
@@ -420,12 +578,22 @@ impl Online {
                     |w| format!("timed out: {w}"),
                 )));
             }
+            // A driver that stops mid-connect would otherwise keep this
+            // client, and its files, until `timeout`.
+            if Instant::now() >= next_look {
+                if driver_stopped(aeron_dir, &mut attached) {
+                    return Err(fail(&DRIVER_STOPPED));
+                }
+                next_look = Instant::now() + DRIVER_LOOK;
+            }
             std::thread::sleep(Duration::from_millis(1));
         };
         Ok(Self {
             archive,
             aeron,
             _context: context,
+            driver_dir: aeron_dir.to_path_buf(),
+            attached,
             replay_channel: control.response_channel(),
             channel,
             hidden,
@@ -433,6 +601,11 @@ impl Online {
             #[cfg(feature = "test-seams")]
             refuse_replay: AtomicBool::new(false),
         })
+    }
+
+    fn driver_lost(&self) -> bool {
+        let mut attached = self.attached;
+        self.aeron.is_closed() || driver_stopped(&self.driver_dir, &mut attached)
     }
 
     /// Test seam (feature `test-seams`): fail the next replay subscription.
@@ -471,25 +644,53 @@ impl Online {
         count: i32,
         filter: Option<(&str, i32)>,
     ) -> Result<Vec<Descriptor>, ArchiveError> {
+        let (found, partial) = self.list_with_budget(from, count, filter, LIST_BYTES)?;
+        if partial {
+            return Err(ArchiveError::Refused(
+                "recording descriptions exceeded the listing byte limit; request a smaller range"
+                    .into(),
+            ));
+        }
+        Ok(found)
+    }
+
+    fn list_with_budget(
+        &self,
+        from: i64,
+        count: i32,
+        filter: Option<(&str, i32)>,
+        mut bytes: usize,
+    ) -> Result<(Vec<Descriptor>, bool), ArchiveError> {
         let count = count.clamp(0, MAX_LIST);
         let mut found = Vec::new();
-        let mut n = 0;
+        let mut partial = false;
+        let mut retain = |d: &AeronArchiveRecordingDescriptor<
+            Borrowed<aeron_archive_recording_descriptor_t>,
+        >| {
+            if partial {
+                return;
+            }
+            if let Some(left) = bytes.checked_sub(native_descriptor_bytes(d)) {
+                found.push(descriptor(d));
+                bytes = left;
+            } else {
+                partial = true;
+            }
+        };
         match filter {
             Some((channel, stream)) => {
                 let channel = CString::new(channel).map_err(|e| self.fail(&e))?;
                 self.archive
-                    .list_recordings_for_uri_fn(&mut n, from, count, &channel, stream, |d| {
-                        found.push(descriptor(d));
-                    })
+                    .list_recordings_for_uri_fn(from, count, &channel, stream, &mut retain)
                     .map_err(|e| self.fail(&e))?;
             }
             None => {
                 self.archive
-                    .list_recordings_fn(&mut n, from, count, |d| found.push(descriptor(d)))
+                    .list_recordings_fn(from, count, &mut retain)
                     .map_err(|e| self.fail(&e))?;
             }
         }
-        Ok(found)
+        Ok((found, partial))
     }
 
     /// The descriptor of recording `id`, if the archive has it.
@@ -499,10 +700,20 @@ impl Online {
     /// [`ArchiveError::Aeron`] when the request fails.
     pub fn recording(&self, id: i64) -> Result<Option<Descriptor>, ArchiveError> {
         let mut found = None;
-        let mut n = 0;
+        let mut too_large = false;
         self.archive
-            .list_recording_fn(&mut n, id, |d| found = Some(descriptor(d)))
+            .list_recording_fn(id, |d| {
+                too_large = native_descriptor_bytes(d) > LIST_BYTES;
+                if !too_large {
+                    found = Some(descriptor(d));
+                }
+            })
             .map_err(|e| self.fail(&e))?;
+        if too_large {
+            return Err(ArchiveError::Refused(
+                "recording description exceeded the listing byte limit".into(),
+            ));
+        }
         Ok(found)
     }
 
@@ -520,11 +731,13 @@ impl Online {
             stop: self
                 .archive
                 .get_stop_position(id)
-                .map_err(|e| self.fail(&e))?,
+                .map_err(|e| self.fail(&e))?
+                .unwrap_or(NULL_POSITION),
             recording: self
                 .archive
                 .get_recording_position(id)
-                .map_err(|e| self.fail(&e))?,
+                .map_err(|e| self.fail(&e))?
+                .unwrap_or(NULL_POSITION),
             max_recorded: self
                 .archive
                 .get_max_recorded_position(id)
@@ -542,6 +755,21 @@ pub trait RecordingSource {
     /// [`ArchiveError`] when the request fails.
     fn list(&self, from: i64, count: i32) -> Result<Vec<Descriptor>, ArchiveError>;
 
+    /// List descriptors up to a byte allowance and report whether it cut the list.
+    /// The default source lets the listing apply the allowance on retention.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError`] when the request fails.
+    fn list_bounded(
+        &self,
+        from: i64,
+        count: i32,
+        _bytes: usize,
+    ) -> Result<(Vec<Descriptor>, bool), ArchiveError> {
+        self.list(from, count).map(|list| (list, false))
+    }
+
     /// The descriptor of recording `id`, if the archive still has it.
     ///
     /// # Errors
@@ -556,6 +784,15 @@ impl RecordingSource for Online {
         Self::list(self, from, count, None)
     }
 
+    fn list_bounded(
+        &self,
+        from: i64,
+        count: i32,
+        bytes: usize,
+    ) -> Result<(Vec<Descriptor>, bool), ArchiveError> {
+        self.list_with_budget(from, count, None, bytes)
+    }
+
     fn recording(&self, id: i64) -> Result<Option<Descriptor>, ArchiveError> {
         Self::recording(self, id)
     }
@@ -567,6 +804,16 @@ pub const FULL_RELIST: Duration = Duration::from_secs(60);
 /// The shortest wait between two refreshes of the Recordings tab, whatever
 /// `--interval` says.
 pub const MIN_REFRESH: Duration = Duration::from_secs(1);
+
+const LIST_BYTES: usize = crate::budget::ARCHIVE;
+const DESCRIPTOR_OVERHEAD: usize = 320;
+
+const fn descriptor_bytes(d: &Descriptor) -> usize {
+    DESCRIPTOR_OVERHEAD
+        + 2 * (d.stripped_channel.capacity()
+            + d.original_channel.capacity()
+            + d.source_identity.capacity())
+}
 
 /// The recordings the Recordings tab shows, kept between refreshes so that a
 /// refresh does not list the archive again.
@@ -590,6 +837,8 @@ pub struct Listing {
     /// When each recording that had not stopped was last asked about.
     asked: BTreeMap<i64, Instant>,
     cut: bool,
+    bytes: usize,
+    byte_cut: bool,
 }
 
 /// The least time between two requests about one recording that has not
@@ -614,9 +863,13 @@ impl Listing {
             .full_at
             .is_none_or(|at| now.saturating_duration_since(at) >= FULL_RELIST);
         if full {
-            let list = source.list(0, MAX_LIST)?;
-            self.cut = list.len() >= usize::try_from(MAX_LIST).unwrap_or(usize::MAX);
-            self.known = list.into_iter().map(|d| (d.recording_id, d)).collect();
+            let (list, cut) = source.list_bounded(0, MAX_LIST, LIST_BYTES)?;
+            self.known.clear();
+            self.bytes = 0;
+            self.cut = false;
+            self.byte_cut = false;
+            self.add(list);
+            self.byte_cut |= cut;
             self.full_at = Some(now);
             self.stepped_at = Some(now);
             let known = &self.known;
@@ -627,23 +880,48 @@ impl Listing {
         {
             self.stepped_at = Some(now);
             // Past a cut listing nothing is added: the note says where it ends.
-            if !self.cut {
-                for d in source.list(self.next, MAX_LIST)? {
-                    self.known.insert(d.recording_id, d);
-                }
+            if !self.cut && !self.byte_cut {
+                let remaining = MAX_LIST - i32::try_from(self.known.len()).unwrap_or(MAX_LIST);
+                let (list, cut) =
+                    source.list_bounded(self.next, remaining, LIST_BYTES - self.bytes)?;
+                self.add(list);
+                self.byte_cut |= cut;
             }
             for id in self.due() {
                 self.asked.insert(id, now);
-                if let Some(d) = source.recording(id)? {
-                    self.known.insert(id, d);
+                if let Some(d) = source.recording(id)?.filter(|d| d.recording_id == id) {
+                    self.retain(d);
                 } else {
-                    self.known.remove(&id);
+                    if let Some(d) = self.known.remove(&id) {
+                        self.bytes -= descriptor_bytes(&d);
+                    }
                     self.asked.remove(&id);
                 }
             }
         }
         self.next = self.known.keys().next_back().map_or(0, |id| id + 1);
         Ok(())
+    }
+
+    fn add(&mut self, entries: Vec<Descriptor>) {
+        for descriptor in entries {
+            if self.cut || !self.retain(descriptor) {
+                break;
+            }
+            self.cut = self.known.len() >= usize::try_from(MAX_LIST).unwrap_or(usize::MAX);
+        }
+    }
+
+    fn retain(&mut self, d: Descriptor) -> bool {
+        let old = self.known.get(&d.recording_id).map_or(0, descriptor_bytes);
+        let next = self.bytes - old + descriptor_bytes(&d);
+        if next > LIST_BYTES {
+            self.byte_cut = true;
+            return false;
+        }
+        self.known.insert(d.recording_id, d);
+        self.bytes = next;
+        true
     }
 
     /// The recordings that have not stopped and are due a request: at most
@@ -699,6 +977,12 @@ impl Listing {
     /// What to say when the archive holds more than the listing shows.
     #[must_use]
     pub fn note(&self) -> Option<String> {
+        if self.byte_cut {
+            return Some(format!(
+                "partial data: {} recordings fit the listing byte budget",
+                self.len()
+            ));
+        }
         self.cut.then(|| {
             format!(
                 "the first {MAX_LIST}; the archive may hold more: `recordings --from ID` lists the rest"
@@ -754,11 +1038,10 @@ pub(crate) struct Label {
     /// counter's label buffer cuts a long channel short, so this may be only
     /// the start of it.
     pub channel: Option<String>,
-    /// The archive that records it, when the label names one.
+    /// The archive that records it, when the label names one. A label that
+    /// names none may have been cut short, so its channel may be only the
+    /// start of the stream's.
     pub archive_id: Option<i64>,
-    /// Whether the label names no archive, so it may have been cut short and
-    /// its channel may be only the start of the stream's.
-    pub cut: bool,
 }
 
 /// The ids in a recording position counter's label
@@ -794,7 +1077,6 @@ pub(crate) fn label_ids(label: &str) -> Option<Label> {
         stream_id,
         channel: (!channel.is_empty()).then_some(channel),
         archive_id,
-        cut: archive_id.is_none(),
     })
 }
 
@@ -835,7 +1117,7 @@ fn named_stream<'a>(streams: &'a [Stream], label: &Label) -> (Option<&'a Stream>
             continue;
         }
         if let Some(ch) = &label.channel
-            && !names_channel(ch, &st.channel, label.cut)
+            && !names_channel(ch, &st.channel, label.archive_id.is_none())
         {
             continue;
         }
@@ -1004,13 +1286,6 @@ pub fn lag_line(l: &Lag) -> String {
 /// positions and lag.
 #[must_use]
 pub fn detail(d: &Descriptor, p: Option<&Positions>, lag: Option<&Lag>) -> Vec<(String, String)> {
-    let pos = |v: i64| {
-        if v == NULL_POSITION {
-            "-".into()
-        } else {
-            v.to_string()
-        }
-    };
     let mut out = vec![
         ("recording id".to_owned(), d.recording_id.to_string()),
         ("stream".into(), d.stream_id.to_string()),
@@ -1019,19 +1294,12 @@ pub fn detail(d: &Descriptor, p: Option<&Positions>, lag: Option<&Lag>) -> Vec<(
         ("stripped channel".into(), d.stripped_channel.clone()),
         ("source".into(), d.source_identity.clone()),
         ("start position".into(), d.start_position.to_string()),
-        ("stop position".into(), pos(d.stop_position)),
+        ("stop position".into(), position_cell(d.stop_position)),
         (
             "started (UTC)".into(),
             crate::tables::utc(d.start_timestamp),
         ),
-        (
-            "stopped (UTC)".into(),
-            if d.stop_timestamp == NULL_POSITION {
-                "-".into()
-            } else {
-                crate::tables::utc(d.stop_timestamp)
-            },
-        ),
+        ("stopped (UTC)".into(), time_cell(d.stop_timestamp)),
         ("initial term id".into(), d.initial_term_id.to_string()),
         ("term length".into(), d.term_buffer_length.to_string()),
         (
@@ -1041,8 +1309,11 @@ pub fn detail(d: &Descriptor, p: Option<&Positions>, lag: Option<&Lag>) -> Vec<(
         ("MTU".into(), d.mtu_length.to_string()),
     ];
     if let Some(p) = p {
-        out.push(("recording position".into(), pos(p.recording)));
-        out.push(("max recorded position".into(), pos(p.max_recorded)));
+        out.push(("recording position".into(), position_cell(p.recording)));
+        out.push((
+            "max recorded position".into(),
+            position_cell(p.max_recorded),
+        ));
     }
     if let Some(l) = lag {
         out.push((
@@ -1060,28 +1331,35 @@ pub fn detail(d: &Descriptor, p: Option<&Positions>, lag: Option<&Lag>) -> Vec<(
 /// [`crate::Monitor`] adds from the driver's counters).
 #[must_use]
 pub fn recordings_table<'a>(list: impl IntoIterator<Item = &'a Descriptor>) -> Table {
+    let mut room = crate::budget::Allowance::new(LIST_BYTES);
+    let rows = list
+        .into_iter()
+        .map(|d| recording_cells(d).iter().map(|c| clean(c)).collect())
+        .take_while(|row| room.take(crate::budget::row_bytes(row)))
+        .collect();
     Table {
         columns: RECORDING_COLUMNS.iter().map(|c| c.0).collect(),
         numeric: RECORDING_COLUMNS.iter().map(|c| c.2).collect(),
-        rows: list
-            .into_iter()
-            .map(|d| recording_cells(d).iter().map(|c| clean(c)).collect())
-            .collect(),
+        rows,
     }
 }
 
 /// What an [`ArchiveFeed`] reads: an archive tab's rows and status line.
 pub type TabRead = (Tab, Table, String);
 
+/// An archive tab refresh and any partial-data notes from its scans.
+pub type TabUpdate = (TabRead, Vec<String>);
+
 /// The archive tabs' reader: a thread per source.
 ///
-/// A slow or dead archive never stalls the screen. Each sends its tab's rows every `interval`; a
-/// read that fails sends its reason as the status line and is tried again.
+/// A slow or dead archive never stalls the screen. Each sends its tab's rows
+/// with at least the requested interval and one second between scans. A read
+/// that fails sends its reason as the status line and is tried again.
 /// Dropping the feed stops the threads and waits for them, at most
 /// [`JOIN_WITHIN`] (the online one closes its session first).
 #[derive(Debug)]
 pub struct ArchiveFeed {
-    rx: Receiver<TabRead>,
+    rx: Receiver<TabUpdate>,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -1101,7 +1379,8 @@ impl ArchiveFeed {
         archive_dir: Option<&Path>,
         interval: Duration,
     ) -> Self {
-        let (tx, rx) = sync_channel(4);
+        // One waiting table: each is up to `budget::ARCHIVE` of rows.
+        let (tx, rx) = sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
         #[cfg(feature = "archive")]
@@ -1116,7 +1395,10 @@ impl ArchiveFeed {
         #[cfg(not(feature = "archive"))]
         if let Some(_control) = control {
             // Nothing to read with: say so once, in place of the rows.
-            let _ = tx.send((Tab::Recordings, recordings_table(&[]), NO_READER.into()));
+            let _ = tx.send((
+                (Tab::Recordings, recordings_table(&[]), NO_READER.into()),
+                Vec::new(),
+            ));
         }
         #[cfg(not(feature = "archive"))]
         let _ = aeron_dir;
@@ -1125,26 +1407,40 @@ impl ArchiveFeed {
             threads.push(std::thread::spawn(move || {
                 let mut before = None;
                 while !stop.load(Ordering::Relaxed) {
-                    let (table, status, disk) = crate::archive_dir::dir_tab(
+                    let read = crate::archive_dir::read_dir_tab(
                         &dir,
                         before.as_ref(),
                         crate::snapshot::now_ms(),
                     );
-                    before = disk;
-                    if tx.send((Tab::ArchiveDir, table, status)).is_err() {
+                    before = read.disk.filter(|_| read.disk_complete);
+                    if tx
+                        .send(((Tab::ArchiveDir, read.table, read.status), read.partial))
+                        .is_err()
+                    {
                         return;
                     }
-                    nap(interval, &stop);
+                    nap(interval.max(MIN_REFRESH), &stop);
                 }
             }));
         }
         Self { rx, stop, threads }
     }
 
-    /// What the readers sent since the last call.
+    /// The refresh waiting, if any: at most one table per call, whatever the
+    /// readers have sent since the last call (a caller loops until it is
+    /// empty).
     #[must_use]
     pub fn drain(&self) -> Vec<TabRead> {
-        self.rx.try_iter().collect()
+        self.take_update()
+            .into_iter()
+            .map(|(read, _)| read)
+            .collect()
+    }
+
+    /// Take the waiting refresh, including its structured partial-data notes.
+    #[must_use]
+    pub fn take_update(&self) -> Option<TabUpdate> {
+        self.rx.try_recv().ok()
     }
 
     /// Tell the readers to stop and hand back their threads without waiting
@@ -1214,50 +1510,316 @@ fn online_reader(
     dir: &Path,
     control: &Control,
     interval: Duration,
-    tx: &SyncSender<TabRead>,
+    tx: &SyncSender<TabUpdate>,
     stop: &AtomicBool,
 ) {
     let empty = || recordings_table(&[]);
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !crate::embedded::interrupted() {
         let session = match Online::connect_until(dir, control, Duration::from_secs(10), stop) {
             Ok(s) => s,
             Err(e) => {
                 if stop.load(Ordering::Relaxed)
-                    || tx.send((Tab::Recordings, empty(), e.to_string())).is_err()
+                    || matches!(
+                        tx.try_send(((Tab::Recordings, empty(), e.to_string()), Vec::new())),
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                    )
                 {
                     return;
                 }
-                nap(interval, stop);
+                nap(interval.max(MIN_REFRESH), stop);
                 continue;
             }
         };
         let (shown, _) = control.shown();
         let mut listing = Listing::default();
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && !crate::embedded::interrupted() {
             let (read, failed) = match listing.refresh(&session, Instant::now()) {
                 Ok(()) => {
+                    let table = listing.table();
+                    let output_cut = (table.rows.len() < listing.len()).then(|| {
+                        format!(
+                            "partial data: {} rows fit the table byte budget",
+                            table.rows.len()
+                        )
+                    });
                     let note = listing
                         .note()
+                        .or(output_cut)
                         .map_or_else(String::new, |n| format!(" ({n})"));
                     let status = format!(
-                        "archive {} on {shown} stream {}: {} recordings{note} (read requests only; this tool is a client of the driver it goes through)",
+                        "archive {} on {shown} stream {}: {} recordings{note} (listing uses read requests; this tool is a client of the driver it goes through)",
                         session.archive_id(),
                         control.stream_id,
                         listing.len()
                     );
-                    ((Tab::Recordings, listing.table(), clean(&status)), false)
+                    ((Tab::Recordings, table, clean(&status)), false)
                 }
                 Err(e) => ((Tab::Recordings, empty(), e.to_string()), true),
             };
-            if tx.send(read).is_err() {
+            if matches!(
+                tx.try_send((read, Vec::new())),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_))
+            ) {
                 return;
             }
-            nap(interval.max(MIN_REFRESH), stop);
             if failed {
-                // Connect again: the session may be gone with its archive.
+                drop(session);
+                nap(MIN_REFRESH, stop);
+                break;
+            }
+            if lost_while_waiting(&session, interval.max(MIN_REFRESH), stop) {
+                drop(session);
+                let _ = tx.try_send((
+                    (Tab::Recordings, empty(), DRIVER_STOPPED.into()),
+                    Vec::new(),
+                ));
+                nap(MIN_REFRESH, stop);
                 break;
             }
         }
+    }
+}
+
+#[cfg(feature = "archive")]
+fn lost_while_waiting(session: &Online, interval: Duration, stop: &AtomicBool) -> bool {
+    let start = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) || crate::embedded::interrupted() {
+            return false;
+        }
+        if session.driver_lost() {
+            return true;
+        }
+        let remaining = interval.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        nap(DRIVER_LOOK.min(remaining), stop);
+    }
+}
+
+#[cfg(all(test, feature = "archive"))]
+mod driver_stopped_tests {
+    use super::{attached_after, pulse_stopped, stopped_across_start};
+    use crate::snapshot::Pulse;
+
+    const NOW: i64 = 1_000_000;
+
+    const fn pulse(heartbeat_ms: i64) -> Pulse {
+        Pulse {
+            pid: 7,
+            start_ms: 500_000,
+            heartbeat_ms,
+            client_liveness_timeout_ns: 10_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_fresh_heartbeat_is_a_running_driver() {
+        assert!(!pulse_stopped(&pulse(NOW - 9_000), None, NOW));
+        assert!(!pulse_stopped(
+            &pulse(NOW - 9_000),
+            Some(&pulse(NOW - 50)),
+            NOW
+        ));
+    }
+
+    #[test]
+    fn a_cleared_or_stale_heartbeat_is_a_stopped_driver() {
+        assert!(pulse_stopped(&pulse(-1), None, NOW));
+        assert!(pulse_stopped(&pulse(NOW - 10_001), None, NOW));
+        assert!(!pulse_stopped(&pulse(NOW - 10_000), None, NOW));
+    }
+
+    /// A header with a version but no beat yet, started within the liveness
+    /// window, is a driver that is starting, not one whose heartbeat is 56
+    /// years old.
+    #[test]
+    fn a_heartbeat_not_yet_written_is_a_starting_driver() {
+        let starting = Pulse {
+            start_ms: NOW - 9_000,
+            ..pulse(0)
+        };
+        assert!(!pulse_stopped(&starting, None, NOW));
+        // The client attached to this same header, before its first beat.
+        assert!(!pulse_stopped(&starting, Some(&starting), NOW));
+        // The window is the liveness timeout, as for a heartbeat.
+        let edge = Pulse {
+            start_ms: NOW - 10_000,
+            ..pulse(0)
+        };
+        assert!(!pulse_stopped(&edge, None, NOW));
+    }
+
+    /// A driver that crashed while starting, or an abandoned `cnc.dat`, keeps
+    /// a header with no heartbeat for ever: once it started longer ago than
+    /// the liveness timeout (or never recorded when) it is stopped.
+    #[test]
+    fn a_heartbeat_never_written_by_an_old_header_is_a_stopped_driver() {
+        let old = Pulse {
+            start_ms: NOW - 10_001,
+            ..pulse(0)
+        };
+        let unstamped = Pulse {
+            start_ms: 0,
+            ..pulse(0)
+        };
+        assert!(pulse_stopped(&old, None, NOW));
+        assert!(pulse_stopped(&unstamped, None, NOW));
+    }
+
+    /// The client attached to a driver that was beating: a heartbeat of 0 now
+    /// is a cleared header, not a driver that has yet to start.
+    #[test]
+    fn a_heartbeat_zeroed_after_the_client_saw_one_is_a_stopped_driver() {
+        let started = NOW - 1_000;
+        let beaten = Pulse {
+            start_ms: started,
+            ..pulse(NOW - 50)
+        };
+        let zeroed = Pulse {
+            start_ms: started,
+            ..pulse(0)
+        };
+        assert!(pulse_stopped(&zeroed, Some(&beaten), NOW));
+    }
+
+    /// The header read before the client was made is the one the client is
+    /// held to: if the driver changed while the client attached, the client
+    /// holds files nobody serves, whatever the new header says.
+    #[test]
+    fn a_driver_that_changed_while_the_client_attached_is_a_stopped_one() {
+        let before = pulse(NOW - 50);
+        let beating = Pulse {
+            start_ms: before.start_ms + 1,
+            ..pulse(NOW)
+        };
+        assert!(stopped_across_start(
+            Some(&before),
+            Some(&beating),
+            false,
+            NOW
+        ));
+        // The first driver closed and took its directory: no header to read.
+        assert!(stopped_across_start(Some(&before), None, true, NOW));
+        assert!(!stopped_across_start(
+            Some(&before),
+            Some(&pulse(NOW)),
+            false,
+            NOW
+        ));
+        // A header that cannot be read but is there is not "gone".
+        assert!(!stopped_across_start(Some(&before), None, false, NOW));
+        // Nothing was readable before (a driver starting): no identity to hold
+        // it to, but a driver that is beating is not stopped.
+        assert!(!stopped_across_start(None, Some(&beating), false, NOW));
+        assert!(!stopped_across_start(None, None, false, NOW));
+        // And one that closed, went stale or took its directory with it by the
+        // time the client had started is.
+        assert!(stopped_across_start(None, Some(&pulse(-1)), false, NOW));
+        assert!(stopped_across_start(
+            None,
+            Some(&pulse(NOW - 10_001)),
+            false,
+            NOW
+        ));
+        assert!(stopped_across_start(None, None, true, NOW));
+    }
+
+    /// A client attached to a header with no beat yet: once the same driver is
+    /// seen beating, a heartbeat back at 0 is a cleared header, not a driver
+    /// that is still starting.
+    #[test]
+    fn a_driver_seen_beating_after_the_client_attached_is_held_to_it() {
+        let started = NOW - 1_000;
+        let starting = Pulse {
+            start_ms: started,
+            ..pulse(0)
+        };
+        let beating = Pulse {
+            start_ms: started,
+            ..pulse(NOW - 50)
+        };
+        let zeroed = starting;
+        // Still starting: nothing to note, and not stopped.
+        assert_eq!(attached_after(Some(starting), &zeroed), Some(starting));
+        assert!(!pulse_stopped(&zeroed, Some(&starting), NOW));
+        // It beats: the client is now held to a driver that was seen beating.
+        let attached = attached_after(Some(starting), &beating);
+        assert_eq!(attached, Some(beating));
+        assert!(pulse_stopped(&zeroed, attached.as_ref(), NOW));
+        // Another driver's beat is not the one the client attached to.
+        let other = Pulse {
+            start_ms: started + 1,
+            ..beating
+        };
+        assert_eq!(attached_after(Some(starting), &other), Some(starting));
+        // Nothing was readable at attach: the first pulse seen beating is
+        // latched (its own case is the test below).
+        assert_eq!(attached_after(None, &beating), Some(beating));
+    }
+
+    /// Nothing was readable when the client attached: the first pulse seen
+    /// beating is latched, so a later read cannot un-attach it. Without the
+    /// latch, a heartbeat back at 0 after a beat reads as a driver that is
+    /// still starting.
+    #[test]
+    fn the_first_pulse_seen_beating_is_latched_when_none_was_read_at_attach() {
+        let started = NOW - 1_000;
+        let beating = Pulse {
+            start_ms: started,
+            ..pulse(NOW - 50)
+        };
+        let zeroed = Pulse {
+            start_ms: started,
+            ..pulse(0)
+        };
+        // Before the latch takes hold, a zeroed header reads as starting.
+        assert!(!pulse_stopped(&zeroed, None, NOW));
+        let attached = attached_after(None, &beating);
+        assert_eq!(attached, Some(beating));
+        // The latch holds: the heartbeat back at 0 is a cleared header.
+        assert!(pulse_stopped(&zeroed, attached.as_ref(), NOW));
+        // A pulse that has not beaten, or one that closed, is not a live one.
+        assert_eq!(attached_after(None, &zeroed), None);
+        assert_eq!(attached_after(None, &pulse(-1)), None);
+        // And another driver's beat does not take the latch off the first.
+        let other = Pulse {
+            start_ms: started + 1,
+            ..pulse(NOW)
+        };
+        assert_eq!(attached_after(attached, &other), Some(beating));
+        assert!(pulse_stopped(&other, attached.as_ref(), NOW));
+    }
+
+    /// With a client made, a driver that is gone for good is told from one
+    /// that is merely the same driver, on every field of the identity.
+    #[test]
+    fn a_client_on_a_cleared_or_other_header_has_a_stopped_driver() {
+        let attached = pulse(NOW - 50);
+        // Cleared by a clean close (the heartbeat goes negative).
+        assert!(pulse_stopped(&pulse(-1), Some(&attached), NOW));
+        assert!(pulse_stopped(&pulse(NOW - 10_001), Some(&attached), NOW));
+        assert!(!pulse_stopped(&pulse(NOW - 10), Some(&attached), NOW));
+    }
+
+    /// The client attached to one driver; another now answers in the same
+    /// directory: the client holds files nobody serves.
+    #[test]
+    fn another_driver_in_the_directory_is_a_stopped_one() {
+        let attached = pulse(NOW - 10);
+        let replaced_start = Pulse {
+            start_ms: attached.start_ms + 1,
+            ..pulse(NOW)
+        };
+        let replaced_pid = Pulse {
+            pid: attached.pid + 1,
+            ..pulse(NOW)
+        };
+        assert!(pulse_stopped(&replaced_start, Some(&attached), NOW));
+        assert!(pulse_stopped(&replaced_pid, Some(&attached), NOW));
+        // Before a client is made there is nothing to be replaced.
+        assert!(!pulse_stopped(&replaced_start, None, NOW));
     }
 }
 

@@ -18,8 +18,10 @@ const fn only_on(action: Action) -> Option<&'static [Tab]> {
     match action {
         Action::Watch => Some(&[Tab::Streams, Tab::Messages, Tab::Recordings]),
         Action::Interpret | Action::Zoom | Action::Copy => Some(&[Tab::Messages, Tab::Payload]),
+        Action::RawPayload => Some(&[Tab::Streams, Tab::Messages, Tab::Payload]),
         Action::Related | Action::Follow | Action::Mark => Some(&[Tab::Counters]),
         Action::DetailUp | Action::DetailDown => Some(&[Tab::Counters, Tab::Streams]),
+        Action::ArchiveStreams => Some(&[Tab::Streams]),
         _ => None,
     }
 }
@@ -87,7 +89,7 @@ pub fn modes(posture: &Posture, safe: bool) -> Vec<String> {
     }
     if !matches!(posture, Posture::Embedded | Posture::EmbeddedClient { .. }) {
         lines.push(
-            "To EMBEDDED: not from a running screen (it starts a driver of its own). Quit, then: ergo-aeron --embedded --channel URI --stream N"
+            "To EMBEDDED: not from a running screen (it starts a driver of its own). Quit, then: ergo-aeron-tools --embedded --channel URI --stream N"
                 .into(),
         );
     }

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Step 22: a hot pod that passes every rule of the chart's admission policy
+# except the priority one (limit-priorityclass.yaml is below ergon-helper's
+# 100). Only ever sent with --dry-run=server.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: limit-priority
+  namespace: ergon-e2e
+  labels:
+    ergon.io/latency: hot
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+spec:
+  # No restartPolicy: Never here: the API refuses it beside resizePolicy
+  # RestartContainer, before the policy is asked.
+  priorityClassName: ergon-e2e-low
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resizePolicy:
+        - resourceName: cpu
+          restartPolicy: RestartContainer
+      resources:
+        requests:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "250"
+        limits:
+          cpu: "1"
+          memory: 32Mi
+          ergon.io/shared-millicpus: "250"

@@ -72,7 +72,7 @@ fn compile_and_run_proptest(test_label: &str, module_name: &str, source: &str, t
          edition = \"2024\"\n\
          \n\
          [dependencies]\n\
-         ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"chrono\"] }}\n\
+         ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"jiff\"] }}\n\
          \n\
          [dev-dependencies]\n\
          proptest = \"=1.11.0\"\n",

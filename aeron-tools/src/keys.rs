@@ -146,7 +146,7 @@ pub const KEYS: &[Binding] = &[
     },
     Binding {
         action: Action::Watch,
-        help: "selected stream's messages or replay; Messages tab: pick a stream",
+        help: "tap selected channel or replay. Messages tab: pick a stream",
         vim: &[&[Char('w')]],
         plain: &[Key::F(4)],
     },
@@ -155,6 +155,12 @@ pub const KEYS: &[Binding] = &[
         help: "Messages, Payload: hide or show what the values mean (shown at start)",
         vim: &[&[Char('i')]],
         plain: &[Key::Char('i')],
+    },
+    Binding {
+        action: Action::RawPayload,
+        help: "toggle hex and ASCII in the message preview or Streams detail",
+        vim: &[&[Char('x')]],
+        plain: &[Char('x')],
     },
     Binding {
         action: Action::Related,
@@ -236,7 +242,7 @@ pub const KEYS: &[Binding] = &[
     },
     Binding {
         action: Action::Connect,
-        help: "attach a client to the archive in the counters (asks first)",
+        help: "attach or detach an archive client (asks first)",
         vim: &[&[Char('c')]],
         plain: &[Key::F(12)],
     },
@@ -257,6 +263,12 @@ pub const KEYS: &[Binding] = &[
         help: "Messages, Payload: copy the open preview to the clipboard (OSC 52)",
         vim: &[&[Char('y')]],
         plain: &[Char('y')],
+    },
+    Binding {
+        action: Action::ArchiveStreams,
+        help: "Streams: identified Archive shown, last or hidden if healthy",
+        vim: &[&[Char('A')]],
+        plain: &[Char('A')],
     },
     Binding {
         action: Action::Mouse,

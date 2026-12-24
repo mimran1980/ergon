@@ -18,9 +18,9 @@ every helper on it.
 
 Source: `k8s/nri-shared-cpus/`.
 
-Status: published as tag `0.1.6`. Anyone can pull the image and the chart.
+Status: published as tag `0.1.7`. Anyone can pull the image and the chart.
 The kind e2e passed at its source. **Verified on EKS AL2023** (Kubernetes
-1.36, `c8g.xlarge`) with the same plugin and chart source as published 0.1.2 (`85098f8b`; 0.1.3 to 0.1.5 leave CPU placement unchanged, 0.1.6 adds the shared-burst resource; not re-run on EKS), built from that source and pushed to the run's ECR: the NRI socket, nodeadm's TOML
+1.36, `c8g.xlarge`) with the same plugin and chart source as published 0.1.2 (`85098f8b`; 0.1.3 to 0.1.5 leave CPU placement unchanged, 0.1.6 adds the shared-burst resource; neither it nor 0.1.7 was re-run on EKS), built from that source and pushed to the run's ECR: the NRI socket, nodeadm's TOML
 merge, the kubelet drop-in merge, `/opt` writable, `system-node-critical`
 outside `kube-system`. Latency of the spin loop is measured on one Azure VM.
 Related projects (credited): `k8s/nri-shared-cpus/README.md`.
@@ -41,7 +41,7 @@ the node, and it does not install the hot-pod admission policy.
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.6 \
+  --version 0.1.7 \
   --namespace ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set 'config.namespaces={trading}' \
@@ -59,7 +59,7 @@ kubelet does (lexical order, JSON merge patch):
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.6 \
+  --version 0.1.7 \
   --namespace ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set 'config.namespaces={trading}' \
@@ -88,17 +88,18 @@ Check the pulled image. This prints the index digest
 `sha256:2b384eded978bf638bc5da981fda0538ef24edffb35229889e284e5bd1bbff91`:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.6
+docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.7
 ```
 
 Chart digest
 `sha256:407602c1216952c71076c21cac4becd69c0f43841c9b0591815a6f428514bc8d`.
 `image.digest` renders `repository@digest`; an empty digest keeps
-`repository:tag`, and the default tag is the chart's `appVersion` (`0.1.6`).
+`repository:tag`, and the default tag is the chart's `appVersion` (`0.1.7`).
 
 The chart renders every field `config.File` accepts, with
-`seccomp.ioUring` and `ptp` quoted `"off"`. The plugin leaves
-them off. A later edit of the ConfigMap can turn a key on, and the pod
+`seccomp.ioUring` and `ptp` quoted `"off"`: a pod that asks for one is
+refused.
+[Step 2](#2-allow-the-grants-you-need) allows them, and the pod
 still has to opt in. Aeron's C media driver does not use io_uring.
 
 `admission.create` defaults to false and renders a ConfigMap whose
@@ -107,8 +108,8 @@ files (the policy, its binding, and the `ergon-hot` and `ergon-helper`
 PriorityClasses). A ConfigMap edit does not roll the DaemonSet. Drain
 first, then set `layoutRevision`.
 
-`helm install` prints NOTES that say the chart is not published. It is
-published; ignore that line.
+`helm install` prints NOTES that say EKS is not verified and latency is not
+measured. Both are out of date: see the status above.
 
 3. Apply the hot-pod policy. These two files only, from
    `k8s/nri-latency-pods/admission/`:
@@ -118,11 +119,16 @@ kubectl apply -f priority-class.yaml -f validating-admission-policy.yaml
 ```
 
 Leave `examples/` and `mutating-admission-policy.yaml` unapplied.
-A pod labelled `ergon.io/latency: hot` is refused when it has an exec
-probe, a container with `restartPolicy: Always`, no
-`ergon.io/shared-millicpus` request, no
-`required-plugins.noderesource.dev` annotation naming `ergon-shared-cpus`,
-or no `priorityClassName` with a value above 100.
+A pod labelled `ergon.io/latency: hot` is refused for any of these:
+
+- an exec probe, or a `postStart` or `preStop` exec handler;
+- a container with `restartPolicy: Always`;
+- a container without `ergon.io/shared-millicpus`;
+- a container whose `cpu` is not a whole number, or with a request that is
+  not equal to its limit;
+- a container without `resizePolicy` `RestartContainer` for `cpu`;
+- no `required-plugins.noderesource.dev` annotation naming `ergon-shared-cpus`;
+- no `priorityClassName` with a value above 100.
 
 4. Run a Guaranteed pod in an allowlisted namespace. Whole-number `cpu`,
    requests equal limits, `ergon.io/shared-millicpus`. The pod spec is
@@ -133,7 +139,7 @@ or no `priorityClassName` with a value above 100.
 
 Flux: a `HelmRepository` of type `oci` at
 `oci://ghcr.io/mimran1980/charts`, chart `ergon-shared-cpus` version
-`0.1.6`, `targetNamespace: ergon-system`, and the same `config` and
+`0.1.7`, `targetNamespace: ergon-system`, and the same `config` and
 `hostContract` values.
 Copy the two admission files into the Git repo Flux already applies.
 Do not point Flux at the whole `admission/` directory: that directory
@@ -164,7 +170,7 @@ sample does not ask for those grants.
 
 Run end to end on kind against the published chart 0.1.6 (2026-12-01).
 
-The 21-step `test/e2e.sh` is a different run. It builds
+The 23-step `test/e2e.sh` is a different run. It builds
 `ergon-shared-cpus:dev` from this tree. It does not pull the public chart.
 
 ## What it gives
@@ -262,14 +268,14 @@ later step names one of them.
 
 | set | who | example (8 CPUs) |
 |---|---|---|
-| exclusive | the pod's busy-spin loops | `2,3` (and `4,5` for a second pod) |
+| exclusive | the pods' busy-spin loops: every other CPU, because the kubelet may give any of them to a pod | `2-7` |
 | shared | helpers, kubelet, containerd, system | `0` |
 | IRQ | NIC interrupts | `1` |
 
 **Kernel boot line.** Isolate the exclusive CPUs only. Never the shared one.
 
 ```
-nohz_full=2-5 rcu_nocbs=2-5 isolcpus=managed_irq,domain,2-5
+nohz_full=2-7 rcu_nocbs=2-7 isolcpus=managed_irq,domain,2-7
 ```
 
 **kubelet**: `reservedSystemCPUs: "0,1"` (shared + IRQ) with the policy
@@ -338,22 +344,28 @@ The order to work in, on one node:
 3. Install the chart ([Use the public chart](#use-the-public-chart)).
 4. `ergon-cpus explain` in the plugin pod: every failed hot-node check with
    its fix.
-5. The app's start-up check: `ERGON_HOST_CHECKS=require` ([the
-   switch](../tune/overview.md#where-the-checks-run)) refuses to start on a
-   node that fails.
+5. The app's start-up check: call ergon-tune's checks and refuse to start on
+   a finding whose `is_warning()` is true. `ERGON_HOST_CHECKS=require` is not
+   for a pod: it also refuses what a pod
+   [cannot prove](../tune/overview.md#where-the-checks-run).
 
 Step 4, in the plugin pod on that node:
 
 ```sh
 kubectl -n ergon-system exec pod/<plugin pod> -- /ergon-cpus explain \
   --config /etc/ergon-shared-cpus/config.yaml \
-  --kubelet-config /host/kubelet-config --host-sys /host/sys --host-proc /host/proc
+  --kubelet-config /host/kubelet-config \
+  --kubelet-config-host-path /var/lib/kubelet/config.yaml \
+  --host-sys /host/sys --host-proc /host/proc
 ```
 
-On EKS AL2023 the kubelet settings sit in a drop-in directory, so add
-`--kubelet-config-dir /host/kubelet-config-dir` (the chart mounts it when
-`hostContract.kubeletConfigDir.enabled` is set), or `explain` reports different
-kubelet settings from the ones the plugin reads.
+`--kubelet-config-host-path` is the chart's `hostContract.kubeletConfig.path`.
+On EKS AL2023 that is `/etc/kubernetes/kubelet/config.json`, and the settings
+sit in a drop-in directory, so add
+`--kubelet-config-dir /host/kubelet-config-dir --kubelet-config-dir-host-path
+/etc/kubernetes/kubelet/config.json.d`. Without the plugin's own flags
+`explain` can print PASS where the plugin refuses. `helm install` prints the
+command with your values.
 
 ## Install on Kubernetes
 
@@ -361,13 +373,12 @@ The plugin is public. No image pull secret.
 
 | what | address |
 |---|---|
-| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.6` (and `:latest`) |
-| digest of `0.1.6` and `latest` | `sha256:2b384eded978bf638bc5da981fda0538ef24edffb35229889e284e5bd1bbff91` |
-| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6` |
+| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.7` (and `:latest`) |
+| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7` |
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.6 \
+  --version 0.1.7 \
   --namespace ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set 'config.namespaces={trading}' \
@@ -396,11 +407,19 @@ kubectl label node <node> ergon.io/shared-cpus=true
 Only labelled nodes run the DaemonSet. A pod that asks for the device on an
 unlabelled node stays pending.
 
-### 2. Edit `deploy/configmap.yaml`
+### 2. Allow the grants you need
 
-This is the step people get wrong. The file is
-`k8s/nri-shared-cpus/deploy/configmap.yaml`, and it becomes
-`/etc/ergon-shared-cpus/config.yaml` in the plugin's container.
+With the chart, every field is a value under `config`. To allow io_uring and
+the NIC's clock, add this to the `helm install`:
+
+```sh
+  --set-string config.seccomp.ioUring=allow --set-string config.ptp=auto
+```
+
+The chart writes its own ConfigMap, so an edit of `deploy/configmap.yaml`
+does nothing there. Edit that file (in `k8s/nri-shared-cpus/`) only for the
+local manifests of step 4. Either way the result is
+`/etc/ergon-shared-cpus/config.yaml` in the plugin's container:
 
 ```yaml
 sharedCpus: "0"          # the node's shared CPUs, kernel cpulist
@@ -411,9 +430,9 @@ annotationOptIn: false
 devRoot: /host/dev       # where the DaemonSet mounts the host's /dev; without
                          # it the plugin finds no PHC and refuses ptp grants
 
-# These three are "off" by default. A latency node turns the first two on.
-# Each one is a node-level permission: the pod still opts in by annotation,
-# and a pod that asks for a grant this field does not allow is refused.
+# Both are "off" by default. Each one is a node-level permission: the pod
+# still opts in by annotation, and a pod that asks for a grant this field does
+# not allow is refused.
 seccomp:
   ioUring: "allow"       # default "off". Without it, a pod asking for
                          # seccomp.ergon.io/<ctr>: "io-uring" is refused.
@@ -441,8 +460,8 @@ Rules:
 
 ### 3. Install the public chart
 
-Use the `helm install` at the top of this section. One Helm release per
-shared-CPU layout: the chart has one ConfigMap.
+Use the `helm install` at the top of this section, with the values of step 2.
+One Helm release per shared-CPU layout: the chart has one ConfigMap.
 
 The plugin is root on the node and installs an executable at
 `/opt/ergon/bin/ergon-cpus`. Only this repository's publish workflow pushes.
@@ -511,10 +530,10 @@ stay as they were at create.
 | `metricsAddress` | `:9466` | serves `/metrics`, `/healthz` and `/readyz` |
 | `rlimits.memlock`, `.nofile`, `.rtPrio`, `.nice` | unset | the ceiling a pod may ask for by kind. `"inf"` or a positive count. The pod asks for kinds, never values |
 | `seccomp.ioUring` (nested: `seccomp:` then `ioUring:`) | `off` | `allow` widens the container's seccomp profile for `io_uring_*`. See [Latency Pods](latency-pods.md) |
-| `seccompProfilePath` | `/etc/ergon-shared-cpus/ergon-io-uring.json` | the shipped io_uring profile on the node, the fallback for a pod that cannot take the NRI grant |
+| `seccompProfilePath` | `/etc/ergon-shared-cpus/ergon-io-uring.json` | no effect: nothing reads it. For the `Localhost` fallback, copy `k8s/nri-latency-pods/admission/profiles/ergon-io-uring.json` to `/var/lib/kubelet/seccomp/` on the node |
 | `devRoot` | `/dev` | where this process sees the host's `/dev`. The DaemonSet mounts it read-only at `/host/dev` so the plugin can stat the PHC and PM QoS nodes; granted paths stay `/dev/...` |
-| `ptp` | `off` | `off`, `auto`, or a `/dev/ptp*` path the node has. `auto` grants the NIC's PHC |
-| `hugepagesAeronDir` | unset | absolute `AERON_DIR` to export when the pod mounts a sized hugetlbfs |
+| `ptp` | `off` | `off`, `auto`, or a `/dev/ptp*` path the node has. `auto` allows the NIC's PHC |
+| `hugepagesAeronDir` | unset | no effect: it must be an absolute path, and nothing uses it. The app sets `AERON_DIR` itself |
 
 `cgroupRoot` is not a field. The parser rejects it. The binary uses
 `/sys/fs/cgroup`, and the DaemonSet mounts the host cgroup tree read-only
@@ -634,8 +653,8 @@ and which chart value enables each source.
 Two pinned cores (sender and receiver) plus the conductor on the shared
 CPU, with huge pages. This is the layout a latency node wants.
 
-**Node boot line** (from the table above), for exclusive CPUs 2 and 3,
-shared 0, IRQ 1:
+**Node boot line**, for a node with 4 CPUs: shared 0, IRQ 1, exclusive 2
+and 3. With more CPUs, list every one outside `reservedSystemCPUs`:
 
 ```
 nohz_full=2-3 rcu_nocbs=2-3 isolcpus=managed_irq,domain,2-3 hugepagesz=2M hugepages=512
@@ -644,8 +663,11 @@ nohz_full=2-3 rcu_nocbs=2-3 isolcpus=managed_irq,domain,2-3 hugepagesz=2M hugepa
 **ConfigMap** (`sharedCpus: "0"`), **kubelet**
 (`reservedSystemCPUs: "0,1"`), and a namespace in the allowlist.
 
-**Pod.** Three grants on top of the shared CPU: a sized hugetlbfs for
-`AERON_DIR`, io_uring seccomp, and the NIC PHC. The isolation of CPUs 2-3
+**Hugepages on the node:** a sized hugetlbfs at `/mnt/huge-aeron`
+([the mount](hosts.md#memory)).
+
+**Pod.** The hot-pod policy of [step 3](#use-the-public-chart) accepts it,
+and it asks for no grant beyond the shared CPU. The isolation of CPUs 2-3
 comes from the **boot line**, not from a grant: `cpu-partition` needs the
 program to move its own threads between cgroups
 ([Latency Pods](latency-pods.md#2-isolated-partition)), and the media
@@ -660,9 +682,6 @@ metadata:
   labels: { ergon.io/latency: "hot" }
   annotations:
     required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
-    hugepages.ergon.io/app: "2M"          # sized hugetlbfs for AERON_DIR
-    seccomp.ergon.io/app: "io-uring"      # for apps that use io_uring; Aeron does not
-    ptp.ergon.io/app: "auto"              # the NIC's PHC
 spec:
   nodeSelector: { ergon.io/shared-cpus: "true" }
   priorityClassName: ergon-hot              # k8s/nri-latency-pods/admission/priority-class.yaml
@@ -672,14 +691,26 @@ spec:
     command: ["ergon-cpus",
               "--env", "AERON_SENDER_CPU_AFFINITY=isolated:0",
               "--env", "AERON_RECEIVER_CPU_AFFINITY=isolated:1",
-              "--", "media_driver"]       # rusteron-media-driver's binary
+              "--", "media_driver"]       # ergo-aeron-driver's binary
     env:
     - { name: AERON_THREADING_MODE, value: DEDICATED }
-    - { name: AERON_DIR, value: /dev/hugepages/aeron }   # set by the app, see below
+    - { name: AERON_DIR, value: /mnt/huge-aeron/aeron }
+    - { name: AERON_FILE_PAGE_SIZE, value: "2097152" }
+    - { name: AERON_TERM_BUFFER_SPARSE_FILE, value: "false" }
     resources:
       requests: { cpu: "2", memory: 2Gi, ergon.io/shared-millicpus: "250", hugepages-2Mi: 256Mi }
       limits:   { cpu: "2", memory: 2Gi, ergon.io/shared-millicpus: "250", hugepages-2Mi: 256Mi }
+    resizePolicy:
+    - { resourceName: cpu, restartPolicy: RestartContainer }
+    volumeMounts:
+    - { name: huge, mountPath: /mnt/huge-aeron }
+  volumes:
+  - name: huge
+    hostPath: { path: /mnt/huge-aeron, type: Directory }
 ```
+
+A namespace under Pod Security `baseline` refuses `hostPath`: this one needs
+`privileged`.
 
 **What each piece does:**
 
@@ -689,17 +720,25 @@ spec:
 | `ergon.io/shared-millicpus: "250"` | the plugin adds the shared CPU and starts every thread there |
 | `AERON_SENDER_CPU_AFFINITY=isolated:0` | sender on the pod's first exclusive CPU |
 | `AERON_RECEIVER_CPU_AFFINITY=isolated:1` | receiver on its second |
-| `media_driver` | the C media driver, as built by [rusteron-media-driver](https://crates.io/crates/rusteron-media-driver) (`cargo install rusteron-media-driver --features static`); it reads the same `AERON_*` variables as Aeron's `aeronmd`, which works here too |
+| `media_driver` | the C media driver, as built by [ergo-aeron-driver](https://crates.io/crates/ergo-aeron-driver) (`cargo install ergo-aeron-driver`); it reads the same `AERON_*` variables as Aeron's `aeronmd`, which the same package also installs |
 | `AERON_CONDUCTOR_CPU_AFFINITY` unset | the conductor stays on the shared CPU |
 | `AERON_THREADING_MODE=DEDICATED` | sender, receiver and conductor on their own threads |
-| `hugepages.ergon.io/app: "2M"` + `hugepages-2Mi` | a **sized** hugetlbfs mounted at `/dev/hugepages` |
-| `AERON_DIR` on that hugetlbfs | the CnC file and the terms are 2 MiB pages, not 4 KiB |
-| `seccomp.ergon.io/app: "io-uring"` | the profile gains the `io_uring_*` calls an app that uses io_uring needs; never `Unconfined` |
-| `ptp.ergon.io/app: "auto"` | the NIC's PHC, for clock work |
-| `ergon.io/latency: "hot"` (pod label) | the admission policy refuses exec probes and `restartPolicy: Always` sidecars |
+| `/mnt/huge-aeron` + `hugepages-2Mi` | the node's **sized** hugetlbfs, and the container's share of its pages. An app pod mounts the same path and sets the same `AERON_DIR` ([app pod](hft.md#copy-paste)) |
+| `AERON_DIR` on that hugetlbfs, with the two variables after it | the CnC file and the terms are 2 MiB pages, not 4 KiB |
+| `resizePolicy` | a change of `cpu` restarts the container, so the CPU variables stay right |
+| `ergon.io/latency: "hot"` (pod label) | the plugin checks the node at every create, and the [admission policy](latency-pods.md#4-admission) checks the pod |
 | `isolcpus=managed_irq,domain,2-3` on the boot line | CPUs 2-3 leave the scheduler's load-balancing domains ([settings](hft.md#settings)) |
 
-**The app sets `AERON_DIR` itself.** The plugin exports
+**Grants to add when you need them** ([Latency Pods](latency-pods.md)). A
+grant that the node does not allow or cannot give stops the pod:
+
+| pod annotation | what it gives | needs |
+|---|---|---|
+| `ptp.ergon.io/app: "auto"` | the NIC's PHC, for clock work | `config.ptp=auto` and a node that has a PHC |
+| `seccomp.ergon.io/app: "io-uring"` | the `io_uring_*` calls, for an app that uses them; Aeron does not | `config.seccomp.ioUring=allow`, containerd 2.3 or later, and `seccompProfile: { type: RuntimeDefault }` on the pod |
+| `hugepages.ergon.io/app: "2M"` + `hugepages-2Mi` | a sized hugetlbfs at `/dev/hugepages`, for this container only: a driver and its apps in other pods cannot share it | 2 MiB pages on the node and a `hugepages-2Mi` request and limit |
+
+**With the hugepages grant the app sets `AERON_DIR` itself.** The plugin exports
 `ERGON_HUGEPAGES_DIR`, `ERGON_HUGEPAGE_SIZE`, `AERON_FILE_PAGE_SIZE=2097152`
 and `AERON_TERM_BUFFER_SPARSE_FILE=false`. It does not set `AERON_DIR`,
 because the app must create the subdirectory:
@@ -710,7 +749,7 @@ export AERON_DIR="$ERGON_HUGEPAGES_DIR/aeron"
 ```
 
 An unsized hugetlbfs (what `emptyDir: {medium: HugePages}` gives you) is
-rejected by Aeron. That is why the size comes from the annotation.
+rejected by Aeron. That is why both mounts name a size.
 
 **Affinity variables:**
 
@@ -743,12 +782,12 @@ the driver starts there.
 
 ```sh
 kubectl exec aeron-driver -- sh -c 'echo isolated=$ERGON_ISOLATED_CPUS shared=$ERGON_SHARED_CPUS'
-kubectl exec aeron-driver -- sh -c 'echo hugepages=$ERGON_HUGEPAGES_DIR size=$ERGON_HUGEPAGE_SIZE'
+kubectl exec aeron-driver -- grep huge-aeron /proc/mounts
 kubectl exec aeron-driver -- sh -c 'ps -L -o pid,tid,psr,comm | head'
 ```
 
 `psr` must show the sender and receiver on 2 and 3 and every other thread on
-0. `mount | grep hugepages` must show a size, not just `hugetlbfs`.
+0. The mount must show a `size=`, not just `hugetlbfs`.
 
 ## Fractional shared CPUs
 
@@ -781,7 +820,7 @@ kubectl exec aeron-driver -- sh -c 'ps -L -o pid,tid,psr,comm | head'
 | kubelet restart, plugin up | the re-write keeps the union | the plugin re-widens in `UpdateContainer` |
 | kubelet restart, plugin down | cpuset shrinks to the exclusive CPUs; helpers fall onto them until the plugin is back | nothing prevents it. The pod detects it and leaves Ready (below); `Synchronize` re-widens on reconnect |
 | `sharedCpus` outside `reservedSystemCPUs` | every shared-CPU opt-in is refused, hot or not | the kubelet config, when mounted. `hotContract.mode: warn` lets it go on |
-| a node check overruns the NRI request timeout | the create is refused (warned in `warn` mode) | the plugin cuts the check off in time |
+| a node check overruns the NRI request timeout | the create is refused, or warned in `warn` mode | the plugin cuts the check off in time |
 | host drift | a new hot create is refused | the plugin stays connected. `/healthz` stays up. This is not a liveness restart |
 | hook binary missing | the create fails | the DaemonSet installs the binary before it connects |
 
@@ -855,10 +894,10 @@ The contract:
 - **EKS AL2023**: the kubelet settings are in a `config.json.d/` drop-in,
   so hot pods need `kubeletConfigDir`
   ([Use the public chart](#use-the-public-chart)). Without it every hot
-  pod is refused there; unlabelled pods get the grants.
-- The plugin cannot see the kubelet's command line. A `kubeletConfigDir`
-  the kubelet does not read (no `--config-dir`) makes the check trust
-  drop-ins the kubelet ignores; `kubeletConfigZ` with a fresh `/configz`
+  pod is refused there.
+- The plugin reads the kubelet's flags from the host proc, but it does not
+  notice a mounted `kubeletConfigDir` that the kubelet does not use (no
+  `--config-dir`). The check then trusts drop-ins the kubelet ignores; `kubeletConfigZ` with a fresh `/configz`
   copy cross-checks.
 - **Measured on one Azure Cobalt VM:** the exclusive core with the plugin
   on, helpers on the shared CPU and the quiet-CPU settings: p50 0.02 µs,

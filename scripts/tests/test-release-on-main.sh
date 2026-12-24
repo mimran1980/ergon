@@ -136,10 +136,13 @@ fi
     exit 1
 }
 
-# The shared release gate runs the check first, before any slow step.
-first=$(just --justfile "$repo_root/justfile" --show _release-pre |
+# The shared release gate runs the check first, before any slow step. The
+# first line is taken after the pipeline: `grep -m1` stopped reading early, so
+# `sed` sometimes died of SIGPIPE and pipefail failed the test (exit 141).
+body=$(just --justfile "$repo_root/justfile" --show _release-pre |
     sed -n '/^_release-pre:/,$p' | sed 1d |
-    grep -m1 -v -e '^ *#' -e '^ *$')
+    grep -v -e '^ *#' -e '^ *$')
+first=${body%%$'\n'*}
 [[ "$first" == *check-release-on-main.sh* ]] || {
     echo "_release-pre must start with check-release-on-main.sh; starts with: $first" >&2
     exit 1

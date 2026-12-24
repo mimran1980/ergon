@@ -126,7 +126,7 @@ fn mapped_types_round_trip_without_changing_wire_bytes() -> Result<(), Box<dyn s
         };
         let wire_leg = <dm::app::Leg as TryToSbe<dm::Leg>>::try_to_sbe(&leg)?;
         let plain_leg = plain::Leg::new(
-            plain::Price::new(12_345, -2), plain::Side::Sell, 10, 4, 0.5, plain::Flags(1), *b"XLON",
+            plain::Price::new(12_345, -2), plain::Side::Sell, 10, Some(4), Some(0.5), plain::Flags(1), *b"XLON",
         );
         assert_eq!(wire_leg.0, plain_leg.0, "mapping must not change the wire image");
         assert_eq!(wire_leg.leg_version(), 1, "constant member stays the schema constant");
@@ -150,7 +150,7 @@ fn mapped_types_round_trip_without_changing_wire_bytes() -> Result<(), Box<dyn s
         }
 
         // A nested enum holding NullVal fails the whole composite.
-        let null_side = dm::Leg::new(dm::Price::new(1, 0), dm::Side::NullVal, 1, 1, 0.5, dm::Flags(0), *b"XLON");
+        let null_side = dm::Leg::new(dm::Price::new(1, 0), dm::Side::NullVal, 1, Some(1), Some(0.5), dm::Flags(0), *b"XLON");
         assert_eq!(
             <dm::app::Leg as TryFromSbe<dm::Leg>>::try_from_sbe(null_side),
             Err(dm::sbe_rt::MappingError::NullEnum { enum_name: "Side" })
@@ -439,6 +439,79 @@ fn a_mapped_enum_on_an_optional_field_needs_null_as_option()
         let mut again = [2u8; 64];
         let n = dto.encode(&mut again)?;
         assert_eq!(&again[..n], &buf[..len]);
+        "#,
+    );
+    Ok(())
+}
+
+/// The same for a field with `sinceVersion`, in a group and a nested group: an
+/// unset entry field is the enum's null, which `with_null_as_option` reads as
+/// `None`, not as a malformed `NullVal`.
+#[test]
+fn a_mapped_versioned_group_enum_reads_null_as_none() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = r#"<messageSchema package="vopt" id="12" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <enum name="Side" encodingType="uint8" presence="optional" nullValue="200">
+      <validValue name="Buy">1</validValue>
+      <validValue name="Sell">2</validValue>
+    </enum>
+  </types>
+  <message name="Amend" id="2">
+    <field name="id" id="1" type="uint32"/>
+    <group name="legs" id="2" dimensionType="groupSizeEncoding">
+      <field name="side" id="3" type="Side" sinceVersion="1"/>
+      <group name="fills" id="4" dimensionType="groupSizeEncoding">
+        <field name="side" id="5" type="Side" sinceVersion="1"/>
+      </group>
+    </group>
+  </message>
+</messageSchema>"#;
+    let schema = Schema::from_ir(ergo_sbe::parse(ergo_sbe::SchemaSource::xml(xml))?);
+    let source = Generator::new(
+        GenerationConfig::new("vopt")
+            .with_domain_objects(DomainVarData::Bytes)
+            .with_enum_mapping(EnumMapping::new("Side", "app::Side"))
+            .with_null_as_option(ConversionSelector::named_type("Side")),
+    )
+    .generate(&schema)?
+    .modules()
+    .next()
+    .ok_or("no module")?
+    .source
+    .clone()
+        + "pub mod app { #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum Side { Buy, Sell } }\n";
+    compile_and_run_modules(
+        "type_mapping_versioned_optional",
+        &[("vopt", &source)],
+        r#"
+        // Every byte of the buffer reads as `Sell` until it is written.
+        let mut buf = [2u8; 64];
+        let len = vopt::AmendEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&vopt::AmendFixedFields { id: 1 })
+            .legs(2, |g| {
+                g.add(|e| e.fills(1, |f| f.add(|_| Ok(()))))?;
+                g.add(|mut e| {
+                    e.side_wire(vopt::Side::Sell);
+                    e.fills(1, |f| f.add(|e| { e.side_wire(vopt::Side::Buy); Ok(()) }))
+                })
+            })?
+            .encoded_length_with_header();
+        let dto = vopt::AmendDomain::try_from_slice_with_header(&buf[..len], 0)?;
+        let sides: Vec<_> = dto.legs.iter().map(|l| (l.side, l.fills[0].side)).collect();
+        assert_eq!(
+            sides,
+            vec![(None, None), (Some(vopt::app::Side::Sell), Some(vopt::app::Side::Buy))]
+        );
         "#,
     );
     Ok(())

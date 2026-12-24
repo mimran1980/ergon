@@ -32,9 +32,9 @@ compact_str = ["dep:compact_str"]
 smol_str = ["dep:smol_str"]
 # Domain DTO var-data: zero-copy shared buffer slices via the `bytes` crate.
 bytes = ["dep:bytes"]
-# Converter: `chrono::DateTime<Utc>` / `chrono::NaiveDateTime` for timestamp
-# semantic types. Use `with_domain_type(SemanticType("UTCTimestamp"), "chrono::DateTime<chrono::Utc>")`.
-chrono = ["dep:chrono"]
+# Converter: `jiff::Timestamp` helpers for timestamp fields. The built-in domain
+# type needs no feature: `with_domain_type(SemanticType("UTCTimestamp"), "jiff::Timestamp")`.
+jiff = ["dep:jiff"]
 
 [dependencies]
 roxmltree = "0.21"
@@ -48,7 +48,7 @@ sha2 = "0.11"
 compact_str = { version = "0.10", optional = true }
 smol_str = { version = "0.3", optional = true }
 bytes = { version = "1", optional = true }
-chrono = { version = "0.4", optional = true }
+jiff = { version = "1", default-features = false, optional = true }
 
 [[test]]
 name = "smoke_test"

@@ -968,6 +968,7 @@ fn version_absent_groups_and_var_data() -> Result<(), Box<dyn std::error::Error>
         buf[23..25].copy_from_slice(b"hi");
         let encoded = &buf[..25];
 
+        VersionedTailsDecoder::verify(encoded)?;
         let dec = VersionedTailsDecoder::wrap(encoded, 0, 4, 0);
         assert_eq!(dec.seq(), 7);
         match dec.extra_figures() {

@@ -46,7 +46,7 @@ fn small(taken_ms: i64, bytes_sent: i64) -> Snapshot {
             id: 34,
             type_id: 0,
             value: VERSION,
-            label: "Aeron software: version=1.54.3".into(),
+            label: "Aeron software: version=1.54.4".into(),
             stream: None,
         },
     ];
@@ -136,7 +136,7 @@ fn sort_cycles_through_columns_and_sorts_numbers_as_numbers() {
     assert_eq!(
         column(&m, 5),
         [
-            "Aeron software: version=1.54.3",
+            "Aeron software: version=1.54.4",
             "Bytes received",
             "Bytes sent",
             "Invalid packets"
@@ -469,6 +469,18 @@ fn c1_a_healthy_driver_is_ok() {
 }
 
 #[test]
+fn health_warns_when_an_ipc_publisher_hits_its_limit_with_a_subscriber_behind() {
+    let mut now = three_streams();
+    assert_eq!(judge(None, &now, no_mark(), BUILT).verdict, Verdict::Ok);
+    set(&mut now, 110, 1000);
+    let health = judge(None, &now, no_mark(), BUILT);
+    assert_eq!(health.verdict, Verdict::Warn);
+    assert!(health.to_string().contains("IPC stream 2 session 12"));
+    set(&mut now, 112, 1000);
+    assert_eq!(judge(None, &now, no_mark(), BUILT).verdict, Verdict::Ok);
+}
+
+#[test]
 fn c1_a_stale_heartbeat_is_an_alarm() {
     let mut now = healthy(10_000);
     now.driver.heartbeat_ms = 10_000 - 10_001;
@@ -543,7 +555,7 @@ fn c7_the_version_guard_names_each_difference() {
         version_guard(&other, BUILT),
         [
             "CnC version 1.0.0 differs from the 0.2.0 this tool was built for",
-            "driver runs Aeron 1.55.0, this tool was built for 1.54.3: counter labels may not match",
+            "driver runs Aeron 1.55.0, this tool was built for 1.54.4: counter labels may not match",
             "driver has 45 system counters, this tool knows 46",
         ]
     );
@@ -719,7 +731,7 @@ fn every_tab_as_a_table() {
     assert_eq!(
         text[0],
         "id  type  value  per s  since mark  label
-34     0  79363      -           -  Aeron software: version=1.54.3 commit=0
+34     0  79364      -           -  Aeron software: version=1.54.4 commit=0
 50     1   4000      -           -  type 1: 5 77 1001 aeron:ipc
 51    12   3000      -           -  type 12: 5 77 1001 aeron:ipc
 52     4   2500      -           -  type 4: 9 77 1001 aeron:ipc
@@ -744,7 +756,7 @@ fn every_tab_as_a_table() {
    2         640  1970-01-02 00:00:00.000  1970-01-02 00:00:00.001       77    1001  aeron:udp?endpoint=h:1  10.0.0.2:5000  -      -
 "
     );
-    assert!(text[4].starts_with("field                       value\naeron dir                   /dev/shm/aeron-test\npid                         4121\nAeron version               1.54.3\nCnC version                 0.2.0\n"), "{}", text[4]);
+    assert!(text[4].starts_with("field                       value\naeron dir                   /dev/shm/aeron-test\npid                         4121\nAeron version               1.54.4\nCnC version                 0.2.0\n"), "{}", text[4]);
     assert!(text[4].contains("heartbeat age ms            3\n"));
 }
 
@@ -767,6 +779,7 @@ fn every_tab_as_json() {
     assert_eq!(st[0]["slowest"], 7);
     assert_eq!(st[0]["subscribers"][0]["position"], 1000);
     let driver = json(Tab::Driver, src);
+    assert_eq!(driver[0]["alive"], true);
     assert_eq!(driver[0]["heartbeat_age_ms"], 3);
     assert_eq!(driver[0]["driver"]["pid"], 4121);
     assert_eq!(json(Tab::Errors, src), Vec::<serde_json::Value>::new());

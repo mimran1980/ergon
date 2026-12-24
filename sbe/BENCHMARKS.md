@@ -116,8 +116,17 @@ setters is not read as scalar-field speed.
 | decode scalar/array/composite | accessors only | prebuilt decoder | prebuilt decoder |
 | decode entry wrap | body wrap | `wrap_unchecked(…, 8, …)`, extent proved untimed | body decoder at `msg+8` |
 | decode full / batch 10k | body wrap + same fields | same | same |
+| partial read: `car_header`, `test_message1_header` | header only | `MessageHeader` template, schema, version | `MessageHeaderDecoder` template, schema, version |
+| partial read: `car_fields`, `test_message1_fields` | fixed fields, body wrap | `wrap_unchecked(…)`, extent proved untimed, first fields | body decoder, same fields |
 | cluster encode (all 3) | body only | `wrap(0)` + fields | `wrap(8)` + fields, no header |
 | cluster decode | header+body parse | `wrap_and_apply_header` | MessageHeaderDecoder + body + equal checks |
+
+The four partial-read pairs (`parity/partial_read/*`) are in class `none` and
+are diagnostics for now: `check-bench-gate.sh` does not read their Criterion
+arms. They are also registered in `sbe/benchmarks/probes.tsv`, so the Ir judge
+(`scripts/compare-sbe-probe-pairs.py`) grades each at `ergon Ir/op <= sbe-tool
+Ir/op`, with no documented exception, the first time the Linux probe runner
+records them.
 
 Scalar body encoding writes 1,024 successive fixed-block destinations in one
 preallocated slab (`MICRO_BATCH_SIZE`, `perf_parity_bench.rs`). Inputs become
@@ -219,6 +228,33 @@ compare them with the previous run by hand. Skipping a group checks each
 entry's var-data length against `maxValue`: one branch per var-data entry
 (`decode_vardata`: 61 to 64 branches/op for its three fuel-figures entries,
 266 to 267 Ir/op on x86, both profiles).
+
+## Instruction ceilings
+
+A sbe-tool ratio does not see one encoder method getting slower: `add_struct`
+once went from 195 to 306 instructions for a 20-entry group and still beat
+sbe-tool's 585. So each generated hot method has a recorded maximum:
+
+```sh
+just check-instructions    # Linux + Valgrind, both LTO profiles, about 3 minutes on 4 CPUs
+```
+
+It counts every `fast_groups_bench` arm under Callgrind: each way to write a
+group, holders, var-data, nested groups and every decode lane, checked and
+unchecked, next to the same work written by hand. One instruction over
+[`instruction-ceilings.tsv`](benchmarks/instruction-ceilings.tsv) fails, as does
+an arm with no ceiling. CI runs it on x86-64 and aarch64, and `just test` runs it on
+Linux.
+
+- **A count rose:** read the assembly, fix the generator. Raising a ceiling needs
+  the repository owner's yes.
+- **A count fell, or an arm is new:** run
+  `scripts/check-instruction-ceilings.py --tighten` on both architectures. It
+  records lower counts and never raises one.
+- The counts hold for the pinned compiler on Ubuntu 24.04, whose C library and
+  Valgrind CI uses.
+- Instructions are not time. A rise that is faster on hardware is still a
+  decision for the owner, with timed figures.
 
 ## Compare against your previous release
 

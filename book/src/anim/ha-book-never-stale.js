@@ -1,25 +1,22 @@
 // HA order book: the LeadershipAwareBook never serves a stale price.
 //
 // Sources:
-//   samples/cluster-ha-orderbook/src/ha_book.rs:14   StaleReason: NotReady, LeadershipRelease, SequenceGap, TermMismatch
-//   samples/cluster-ha-orderbook/src/ha_book.rs:81   stale_reason() is None while serving
-//   samples/cluster-ha-orderbook/src/ha_book.rs:97   live_image() is None unless serving; frozen_image() at :107 always
-//   samples/cluster-ha-orderbook/src/ha_book.rs:112  on_leadership_release: serving = false, stale = LeadershipRelease,
-//                                                    term, last_seq and image kept
-//   samples/cluster-ha-orderbook/src/ha_book.rs:120  apply_snapshot: no checks, installs image, term, seq, serving = true
-//   samples/cluster-ha-orderbook/src/ha_book.rs:143  apply_increment: serving? then term, then seq == last_seq + 1
-//   samples/cluster-ha-orderbook/src/ha_book.rs:174  SequenceGap { expected, got }
-//   samples/cluster-ha-orderbook/src/ha_book.rs:178  an applied increment replaces the bids and asks Vecs whole
-//   samples/cluster-ha-orderbook/src/follower.rs:42  release counts a resync; :48 snapshot; :67 increment counters
-//   samples/cluster-ha-orderbook/src/follower.rs:123 on the wire path a payload is a snapshot whenever not serving
-//   samples/cluster-ha-orderbook/tests/ha_offline_pipeline.rs:49  release, dropped old-term increment, term-2 snapshot
-//   samples/cluster-ha-orderbook/tests/ha_kill_leader.rs:94       the wire path passes the listener's current term
-//   samples/cluster-ha-orderbook/tests/ha_kill_leader.rs:186      prices 5.00/5.01 before, 5.10/5.09/5.11 after
-//   samples/cluster-ha-orderbook/src/publish.rs:144  publish_l2_snapshot: the leader sends whole L2 books
-// Terms, sequences and the increments' levels are illustrative; every outcome
-// follows ha_book.rs. An applied increment moves the caller's Vecs in and
-// frees the old ones: no per-level copy, but a heap free per side.
-// Costs are compares and field writes read from the code, not timings: the
+//   samples/cluster-ha-orderbook/src/ha_book.rs:34   StaleReason: NotReady, SessionLost
+//   samples/cluster-ha-orderbook/src/ha_book.rs:43   RejectReason: SessionDown, StaleEpoch, OldSequence
+//   samples/cluster-ha-orderbook/src/ha_book.rs:96   stale_reason() is None while serving
+//   samples/cluster-ha-orderbook/src/ha_book.rs:108  live_image() is None unless serving; frozen_image() at :118 always
+//   samples/cluster-ha-orderbook/src/ha_book.rs:127  on_session_up: session up, min_epoch = max(min_epoch, epoch)
+//   samples/cluster-ha-orderbook/src/ha_book.rs:143  on_session_lost: session down, serving = false, image kept
+//   samples/cluster-ha-orderbook/src/ha_book.rs:150  apply: session up? epoch >= min_epoch? newer within the epoch?
+//   samples/cluster-ha-orderbook/src/ha_book.rs:177  Applied { missed }: a gap is counted, never refused
+//   samples/cluster-ha-orderbook/src/follower.rs:47  a loss is counted; :53 applied, rejected and missed
+//   samples/cluster-ha-orderbook/src/follower.rs:71  on_app_payload: the epoch comes from the message
+//   samples/cluster-ha-orderbook/tests/ha_offline_pipeline.rs:121  a gap applies the image and counts missed
+//   samples/cluster-ha-orderbook/tests/ha_offline_pipeline.rs:142  loss, late old-epoch images, recovery
+//   samples/cluster-ha-orderbook/tests/ha_kill_leader.rs:211       prices 5.00/5.01 before; :285 5.10/5.09/5.11 after
+//   samples/cluster-ha-orderbook/src/publish.rs:147  publish_snapshot: the leader sends whole L2 books
+// Epochs, sequences and the levels of seq 11 and 14 are illustrative; every
+// outcome follows ha_book.rs. Costs are read from the code, not timings: the
 // book records no timings for this sample.
 Anim.register('ha-book-never-stale', (stage, api) => {
   const el = api.el;
@@ -66,7 +63,7 @@ Anim.register('ha-book-never-stale', (stage, api) => {
     outText = el('text', { x: 0, y: 28, 'font-size': g.outFont, class: 'ea-mono' }, svg, '');
 
     // Book image: asks above bids, two rows each, as a price ladder.
-    panel(0, g.py, g.bw, g.bh, 'BookImage (L2)');
+    panel(0, g.py, g.bw, g.bh, 'L2Snapshot');
     el('text', { x: g.bw - 6, y: g.py + 13, 'font-size': 8.5, 'text-anchor': 'end', class: 'ea-muted ea-mono' },
       svg, 'size ×10⁻⁴');
     image = el('g', {}, svg);
@@ -86,19 +83,17 @@ Anim.register('ha-book-never-stale', (stage, api) => {
     // LeadershipAwareBook state.
     panel(g.sx, g.sy, g.sw, g.sh, 'LeadershipAwareBook');
     fields = {};
-    const names = [['term', 'leadership_term_id'], ['seq', 'last_seq'], ['serving', 'is_serving()'], ['live', 'live_image()'], ['stale', 'stale_reason()']];
+    const names = [['up', 'session up'], ['min', 'min_epoch()'], ['image', 'image epoch, seq'],
+      ['serving', 'is_serving()'], ['live', 'live_image()'], ['stale', 'stale_reason()']];
     names.forEach(([key, label], i) => {
-      const y = g.sy + 19 + i * 19;
-      const tall = key === 'stale';
-      const rect = el('rect', { x: g.sx + 4, y, width: g.sw - 8, height: tall ? 33 : 17, rx: 2, fill: 'none', stroke: 'none' }, svg);
+      const y = g.sy + 18 + i * 19;
+      const rect = el('rect', { x: g.sx + 4, y, width: g.sw - 8, height: 17, rx: 2, fill: 'none', stroke: 'none' }, svg);
       el('text', { x: g.sx + 9, y: y + 12, 'font-size': 9, class: 'ea-muted ea-mono' }, svg, label);
-      const value = tall
-        ? el('text', { x: g.sx + 9, y: y + 27, 'font-size': g.foot2 ? 8.5 : 7.5, class: 'ea-mono ea-strong' }, svg, '')
-        : el('text', { x: g.sx + g.sw - 9, y: y + 12, 'font-size': 9.5, 'text-anchor': 'end', class: 'ea-mono ea-strong' }, svg, '');
+      const value = el('text', { x: g.sx + g.sw - 9, y: y + 12, 'font-size': 9.5, 'text-anchor': 'end', class: 'ea-mono ea-strong' }, svg, '');
       fields[key] = { rect, value };
     });
 
-    // apply_increment's checks, in code order, then the result.
+    // apply's checks, in code order, then the result.
     checkHead = el('text', { x: 0, y: g.cy - 4, 'font-size': 9, class: 'ea-muted' }, svg, '');
     checks = [0, 1, 2, 3].map((i) => {
       const x = i * (g.cw + g.cg);
@@ -131,8 +126,9 @@ Anim.register('ha-book-never-stale', (stage, api) => {
     stamp.textContent = s.serving || empty ? '' : 'frozen_image() only: not live';
 
     const values = {
-      term: s.term === null ? 'None' : `Some(${s.term})`,
-      seq: String(s.seq),
+      up: s.up ? 'true' : 'false',
+      min: s.min === null ? 'i64::MIN' : String(s.min),
+      image: s.seq === null ? 'None' : `${s.epoch}, ${s.seq}`,
       serving: s.serving ? 'true' : 'false',
       live: s.serving ? 'Some(&image)' : 'None',
       stale: s.serving ? 'None' : `Some(${s.stale})`,
@@ -145,11 +141,8 @@ Anim.register('ha-book-never-stale', (stage, api) => {
       else { f.rect.removeAttribute('fill'); f.rect.removeAttribute('stroke'); }
     }
 
-    const snap = s.call.includes('apply_snapshot');
-    const isInc = s.call.includes('apply_increment');
-    checkHead.textContent = snap ? 'apply_snapshot runs none of the increment checks:'
-      : isInc ? 'apply_increment checks, in order:' : 'No apply checks run on this step:';
-    const labels = ['serving?', `term == ${s.checkTerm ?? 'book'}?`, `seq == ${s.checkSeq ?? 'next'}?`, 'result'];
+    checkHead.textContent = s.checks ? 'apply checks, in order:' : 'No apply checks run on this step:';
+    const labels = ['session up?', `epoch ≥ ${s.checkMin ?? 'min'}?`, `seq > ${s.checkSeq ?? 'last'}?`, 'result'];
     checks.forEach((c, i) => {
       c.top.textContent = labels[i];
       const r = (s.checks || [])[i];
@@ -163,93 +156,84 @@ Anim.register('ha-book-never-stale', (stage, api) => {
       c.bottom.textContent = text;
     });
 
-    const [sn, inc, dr, rs] = s.counters;
+    const [ap, rj, ms, ls] = s.counters;
     if (g.foot2) {
-      counterText[0].textContent = `snapshots ${sn} · increments ${inc}`;
-      counterText[1].textContent = `dropped ${dr} · resyncs ${rs}`;
+      counterText[0].textContent = `applied ${ap} · rejected ${rj}`;
+      counterText[1].textContent = `missed ${ms} · losses ${ls}`;
     } else {
-      counterText[0].textContent = `BookFollower: snapshots ${sn} · increments ${inc} · dropped ${dr} · resyncs ${rs}`;
+      counterText[0].textContent = `BookFollower: applied ${ap} · rejected ${rj} · missed ${ms} · losses ${ls}`;
     }
     costText.textContent = s.cost;
   }
 
-  const S1 = { bids: [[500, 1]], asks: [[501, 2]] }; // ha_kill_leader.rs:186
-  const I11 = { bids: [[500, 1], [499, 4]], asks: [[501, 2]] };
-  const I12 = { bids: [[500, 2], [499, 4]], asks: [[501, 2], [502, 6]] };
-  const S2 = { bids: [[510, 3], [509, 4]], asks: [[511, 5]] }; // ha_kill_leader.rs:237
+  const A10 = { epoch: 1, seq: 10, bids: [[500, 1]], asks: [[501, 2]] }; // ha_kill_leader.rs:211
+  const A11 = { epoch: 1, seq: 11, bids: [[500, 1], [499, 4]], asks: [[501, 2]] };
+  const A14 = { epoch: 1, seq: 14, bids: [[500, 2], [499, 4]], asks: [[501, 2], [502, 6]] };
+  const B1 = { epoch: 2, seq: 1, bids: [[510, 3], [509, 4]], asks: [[511, 5]] }; // ha_kill_leader.rs:285
+  const EMPTY = { epoch: null, seq: null, bids: [], asks: [] };
+  const APPLY = 'Two to four compares; the new image moves in, the old one is freed.';
   const states = [
     {
-      ms: 4500, call: 'LeadershipAwareBook::new()', out: '', term: null, seq: 0, serving: false, stale: 'NotReady',
-      bids: [], asks: [], counters: [0, 0, 0, 0], cost: 'No image yet.',
-      caption: 'A follower starts not serving: no term, last_seq 0, stale reason NotReady. live_image() is None, so a reader gets no price at all rather than a made-up one.',
+      ms: 4500, call: 'BookFollower::new()', out: '', up: false, min: null, serving: false, stale: 'NotReady', ...EMPTY,
+      counters: [0, 0, 0, 0], cost: 'No image yet.',
+      caption: 'A follower starts not serving, with the reason NotReady. live_image() is None, so a reader gets no price at all rather than a made-up one.',
     },
     {
-      ms: 5000, call: 'follower.apply_snapshot(term 1, seq 10, ..)', out: 'SnapshotApplied',
-      term: 1, seq: 10, serving: true, stale: 'NotReady', ...S1, replaced: true, checks: [null, null, null, '✓ install'],
-      changed: ['term', 'seq', 'serving', 'live', 'stale'], counters: [1, 0, 0, 0],
-      cost: 'No checks; 4 field writes, both level Vecs moved in.',
-      caption: 'A snapshot is a whole L2 book for a term. apply_snapshot checks nothing: it installs the image, the term and the sequence and starts serving. Prices are the kill-leader test\'s pre-failover book, bid 5.00 and ask 5.01.',
+      ms: 4500, call: 'follower.on_session_up(1)', out: '', up: true, min: 1, serving: false, stale: 'NotReady', ...EMPTY,
+      changed: ['up', 'min'], counters: [0, 0, 0, 0], cost: 'Two field writes.',
+      caption: 'The cluster session is connected on leadership term 1. From now on the book takes images of epoch 1 or later. It still has none, so it still serves nothing.',
     },
     {
-      ms: 4500, call: 'follower.apply_increment(term 1, seq 11, ..)', out: 'IncrementApplied',
-      term: 1, seq: 11, serving: true, stale: 'NotReady', ...I11, replaced: true,
-      checkTerm: 1, checkSeq: 11, checks: ['pass', 'pass', 'pass', '✓ apply'],
-      changed: ['seq'], counters: [1, 1, 0, 0],
-      cost: '3 compares; Vecs moved in, old ones freed; seq, ts written.',
-      caption: 'Seq 11 passes all three checks: serving, same term, and exactly last_seq + 1. The sample then replaces the bids and asks Vecs whole, rather than editing single levels, and records seq 11.',
+      ms: 5000, call: 'follower.apply(epoch 1, seq 10, ..)', out: 'Applied { missed: 0 }', up: true, min: 1, serving: true, ...A10, replaced: true,
+      checkMin: 1, checks: ['pass', 'pass', null, '✓ apply'], changed: ['image', 'serving', 'live', 'stale'], counters: [1, 0, 0, 0],
+      cost: APPLY,
+      caption: 'Every frame is a whole L2 book. The session is up and epoch 1 is allowed; there is no earlier image to compare the sequence with. The image goes in and the book serves it: bid 5.00, ask 5.01.',
     },
     {
-      ms: 4000, call: 'follower.apply_increment(term 1, seq 12, ..)', out: 'IncrementApplied',
-      term: 1, seq: 12, serving: true, stale: 'NotReady', ...I12, replaced: true,
-      checkTerm: 1, checkSeq: 12, checks: ['pass', 'pass', 'pass', '✓ apply'],
-      changed: ['seq'], counters: [1, 2, 0, 0],
-      cost: '3 compares; Vecs moved in, old ones freed; seq, ts written.',
-      caption: 'Seq 12 is the next in line, so it applies the same way. Every applied increment costs the same three compares before it touches the image.',
+      ms: 4500, call: 'follower.apply(epoch 1, seq 11, ..)', out: 'Applied { missed: 0 }', up: true, min: 1, serving: true, ...A11, replaced: true,
+      checkMin: 1, checkSeq: 10, checks: ['pass', 'pass', 'pass', '✓ apply'], changed: ['image'], counters: [2, 0, 0, 0],
+      cost: APPLY,
+      caption: 'Seq 11 is newer than seq 10 of the same epoch, so it replaces the image whole. Nothing is merged level by level. A repeated or older sequence would be rejected, and the book would go on serving.',
     },
     {
-      ms: 5500, call: 'follower.apply_increment(term 1, seq 14, ..)', out: 'ResyncRequired(SequenceGap { expected: 13, got: 14 })',
-      term: 1, seq: 12, serving: false, stale: 'SequenceGap{expected:13, got:14}', ...I12,
-      checkTerm: 1, checkSeq: 13, checks: ['pass', 'pass', 'fail', '✗ resync'],
-      changed: ['serving', 'live', 'stale'], counters: [1, 2, 0, 1],
-      cost: '3 compares; 2 field writes. The image and last_seq are left as they were.',
-      caption: 'Seq 13 never arrived, so seq 14 fails the sequence check. The book stops serving at once: live_image() returns None. The last image is kept, greyed here, for frozen_image(), which is for debugging only.',
+      ms: 6000, call: 'follower.apply(epoch 1, seq 14, ..)', out: 'Applied { missed: 2 }', up: true, min: 1, serving: true, ...A14, replaced: true,
+      checkMin: 1, checkSeq: 11, checks: ['pass', 'pass', 'pass', '✓ missed 2'], changed: ['image'], counters: [3, 0, 2, 0],
+      cost: APPLY,
+      caption: 'Seq 12 and 13 never arrived. That is no reason to stop: seq 14 is a whole image, and the lost frames held nothing it lacks. The book applies it and reports two missed.',
     },
     {
-      ms: 5500, call: 'NewLeaderEvent → follower.on_leadership_release()', out: 'stale = LeadershipRelease',
-      term: 1, seq: 12, serving: false, stale: 'LeadershipRelease', ...I12,
-      changed: ['stale'], counters: [1, 2, 0, 2],
-      cost: 'No compares; 2 field writes; term 1 kept to name late messages.',
-      caption: 'The leader dies and a new one is elected. on_leadership_release sets serving false (already false here) and the reason to LeadershipRelease, replacing the gap. It keeps the term, last_seq and image. The follower counts it as a resync.',
+      ms: 6000, call: 'NewLeader → follower.on_session_lost()', out: '', up: false, min: 1, serving: false, stale: 'SessionLost', ...A14,
+      changed: ['up', 'serving', 'live', 'stale'], counters: [3, 0, 2, 1],
+      cost: 'Three field writes. The image is kept.',
+      caption: 'The leader dies. The caller reports the loss as soon as it sees it, and the book stops serving at once: live_image() is None. The last image, greyed here, is left for frozen_image(), which is for debugging only. Until the session is up again every image is rejected with SessionDown.',
     },
     {
-      ms: 5000, call: 'follower.apply_increment(term 1, seq 13, ..)', out: 'DroppedNotServing',
-      term: 1, seq: 12, serving: false, stale: 'LeadershipRelease', ...I12,
-      checkTerm: 1, checkSeq: 13, checks: ['fail', null, null, '✗ drop'],
-      changed: [], counters: [1, 2, 1, 2],
-      cost: '1 compare; nothing written to the book.',
-      caption: 'Even the missing seq 13 is dropped: the book has not served since the gap, and while not serving an increment is refused after one compare. It cannot patch a frozen image back to life. Only a snapshot can.',
+      ms: 5000, call: 'follower.on_session_up(2)', out: '', up: true, min: 2, serving: false, stale: 'SessionLost', ...A14,
+      changed: ['up', 'min'], counters: [3, 0, 2, 1], cost: 'min_epoch rises; the held image is below it and stays unserved.',
+      caption: 'The client is connected to the new leader, on term 2. That raises min_epoch to 2. A session alone brings no prices: the book waits for an image of the new term.',
     },
     {
-      ms: 5500, call: 'follower.apply_snapshot(term 2, seq 1, ..)', out: 'SnapshotApplied',
-      term: 2, seq: 1, serving: true, stale: 'LeadershipRelease', ...S2, replaced: true, checks: [null, null, null, '✓ install'],
-      changed: ['term', 'seq', 'serving', 'live', 'stale'], counters: [2, 2, 1, 2],
-      cost: 'No checks; 4 field writes, both level Vecs moved in.',
-      caption: 'The new leader sends a full term-2 book: bids 5.10 and 5.09, ask 5.11, as in the kill-leader test. It replaces the frozen image whole, so the old 5.00 bid cannot survive the failover. The book serves again.',
+      ms: 5500, call: 'follower.apply(epoch 1, seq 15, ..)  // late', out: 'Rejected(StaleEpoch { min_epoch: 2, got: 1 })', up: true, min: 2, serving: false, stale: 'SessionLost', ...A14,
+      checkMin: 2, checks: ['pass', 'fail', null, '✗ reject'], counters: [3, 1, 2, 1],
+      cost: 'Two compares; nothing written.',
+      caption: 'An image from the old leader arrives late. Its epoch is below min_epoch, so it is rejected and changes nothing. It cannot bring the frozen book back to life.',
     },
     {
-      ms: 6000, call: 'follower.apply_increment(term 1, seq 13, ..)  // late', out: 'ResyncRequired(TermMismatch { book_term: 2, msg_term: 1 })',
-      term: 2, seq: 1, serving: false, stale: 'TermMismatch{book_term:2, msg_term:1}', ...S2,
-      checkTerm: 2, checkSeq: 2, checks: ['pass', 'fail', null, '✗ resync'],
-      changed: ['serving', 'live', 'stale'], counters: [2, 2, 1, 3],
-      cost: '2 compares; 2 field writes. The term-2 image is kept but not served.',
-      caption: 'A term-1 increment from the old leader arrives late. It fails the term check, so it is never merged into the term-2 book. The book stops serving again and waits for the next snapshot: a stale message costs a resync, never a wrong price.',
+      ms: 5500, call: 'follower.apply(epoch 2, seq 1, ..)', out: 'Applied { missed: 0 }', up: true, min: 2, serving: true, ...B1, replaced: true,
+      checkMin: 2, checks: ['pass', 'pass', null, '✓ apply'], changed: ['image', 'serving', 'live', 'stale'], counters: [4, 1, 2, 1],
+      cost: APPLY,
+      caption: 'The new leader sends its first image: bids 5.10 and 5.09, ask 5.11, as in the kill-leader test. A new epoch may start at any sequence. It replaces the old image whole, so the 5.00 bid cannot survive the failover. The book serves again.',
     },
     {
-      ms: 7000, call: 'The rule the kill-leader test proves', out: 'live_image() is Some only while serving',
-      term: 2, seq: 1, serving: false, stale: 'TermMismatch{book_term:2, msg_term:1}', ...S2,
-      counters: [2, 2, 1, 3],
-      cost: 'Counts above come from the code; the book has no timings for this sample.',
-      caption: 'Why this wins here: one to three integer compares per increment buy a hard rule, no silent last-good price across a gap or a leader change. When it loses: any gap or late message stops quoting until a full snapshot lands, and each increment swaps in caller-built Vecs and frees the old ones, which suits a sample, not a hot path.',
+      ms: 5500, call: 'follower.apply(epoch 1, seq 16, ..)  // late', out: 'Rejected(StaleEpoch { min_epoch: 2, got: 1 })', up: true, min: 2, serving: true, ...B1,
+      checkMin: 2, checks: ['pass', 'fail', null, '✗ reject'], counters: [4, 2, 2, 1],
+      cost: 'Two compares; nothing written.',
+      caption: 'Another late image from the old term. It is rejected the same way, and the book goes on serving the term-2 image: a stale frame costs nothing but the check.',
+    },
+    {
+      ms: 7000, call: 'The rule the kill-leader test proves', out: 'live_image() is Some only while serving', up: true, min: 2, serving: true, ...B1,
+      counters: [4, 2, 2, 1], cost: 'The book has no timings for this sample.',
+      caption: 'Why this wins here: a few integer compares per image give a hard rule, no old price after a leader change, and a lost frame needs no resync. When it loses: every frame carries the whole book, so it costs more bytes than deltas, and nothing is served from the loss until the new leader\'s first image.',
     },
   ];
 

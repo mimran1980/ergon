@@ -7,7 +7,7 @@
 use crate::ir::{ByteOrder, Presence, PrimitiveType};
 use crate::structured_ir::{
     FieldType, MessageGroup, SchemaElements, get_dimension_info, get_vardata_info, is_bool_enum,
-    rust_type, vardata_header_expr,
+    rust_type, var_data_after_short_block, vardata_header_expr,
 };
 
 use super::conversion_helpers::{
@@ -20,6 +20,7 @@ use super::generate_entry_consuming_stages;
 use super::runtime::{
     absent_composite_image, apply_set_choice_version_mask, block_length_guard, constant_value_expr,
     doc_attr_tokens, emit_field_consts, float_null_check, to_pascal_case, to_snake_case,
+    versioned_bool_body,
 };
 
 /// Pure flyweight observers — discarding the return is almost always a mistake.
@@ -134,8 +135,19 @@ pub(crate) fn generate_group_decoder(
     // stride below the acting-version minimum whenever the group has an entry,
     // and every proof below runs only for an entry (count or index in range).
     // So the per-entry cost is one subtraction and one comparison.
+    //
+    // The subtraction cannot wrap: `self.offset <= self.buf.len()` is an
+    // invariant of the private fields whenever `count > 0`. The four
+    // constructors are all here: `wrap_with_parent` (and the detached `wrap`
+    // built from it) checks the dimension header end, `wrap_trusted`'s
+    // contract requires it, and `wrap_absent_parent` has no entries. `rewind`
+    // returns to that start. Here the cursor only advances by an entry extent,
+    // whose tail walk returns an end within `buf` (each walker checks its own
+    // extent). The one other writer, the consuming walk in `tail_stages.rs`,
+    // takes the decoder by value and keeps its own cursor test, so no iterator
+    // runs after it. Offsets that enter from outside (`skip`) keep their test.
     let dynamic_entry_extent_proof = quote::quote! {
-        let __available = self.buf.len().saturating_sub(self.offset);
+        let __available = self.buf.len() - self.offset;
         if self.acting_block_length > __available {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
@@ -145,6 +157,45 @@ pub(crate) fn generate_group_decoder(
             });
         }
     };
+
+    // What `next()` tests before it hands out an entry, and the error it stores.
+    let block_error = quote::quote! {
+        sbe_rt::DecodeError::BufferTooShort {
+            field: #g_name_lit,
+            needed: self.acting_block_length,
+            available,
+        }
+    };
+    let (next_entry_too_short, next_entry_error) =
+        if let Some(vd) = var_data_after_short_block(g, elements) {
+            // One test for the block and the first length prefix after it. It is
+            // written as the entry's own walk writes the prefix test, so the
+            // compiler drops that one. The cold arm reports what the two would.
+            let (_, prefix_size, _, _) = get_vardata_info(elements, &vd.type_name);
+            let prefix_size_lit = syn::LitInt::new(&prefix_size.to_string(), span);
+            let vd_name_lit = syn::LitStr::new(&vd.name, span);
+            (
+                quote::quote! {
+                    self.offset + self.acting_block_length + #prefix_size_lit > self.buf.len()
+                },
+                quote::quote! {
+                    if self.acting_block_length > available {
+                        #block_error
+                    } else {
+                        sbe_rt::DecodeError::BufferTooShort {
+                            field: #vd_name_lit,
+                            needed: #prefix_size_lit,
+                            available: available - self.acting_block_length,
+                        }
+                    }
+                },
+            )
+        } else {
+            (
+                quote::quote! { self.acting_block_length > self.buf.len() - self.offset },
+                block_error,
+            )
+        };
 
     // A dynamic group whose entry fails to decode has lost its framing: every
     // later offset in the group is derived from the failed entry's length. The
@@ -437,23 +488,51 @@ pub(crate) fn generate_group_decoder(
             let f_offset = syn::Index::from(f.offset);
             let f_size = syn::LitInt::new(&f.field_type.size().to_string(), span);
             match &f.field_type {
+                // A composite of constants takes no wire space: there is nothing to read.
+                FieldType::Composite { size: 0, .. } => {
+                    let f_ty = field_type_ident(&f.field_type, span);
+                    field_reads.extend(quote::quote! { #f_name: #f_ty([]), });
+                }
                 FieldType::Composite { .. } => {
                     let f_ty = field_type_ident(&f.field_type, span);
                     field_reads.extend(quote::quote! {
                         #f_name: {
                             let mut bytes = [0u8; #f_size];
-                            bytes.copy_from_slice(&self.buf[offset + #f_offset..offset + #f_offset + #f_size]);
+                            bytes.copy_from_slice(&block[#f_offset..#f_offset + #f_size]);
                             #f_ty(bytes)
                         },
                     });
                 }
-                FieldType::Enum { encoding_type, .. } | FieldType::Set { encoding_type, .. } => {
+                FieldType::Enum { encoding_type, .. } => {
                     let r_ty = syn::Ident::new(&rust_type(*encoding_type), span);
                     field_reads.extend(quote::quote! {
                         #f_name: {
                             let raw = #r_ty::#order_fn(
-                                self.buf[offset + #f_offset..offset + #f_offset + #f_size].try_into().unwrap()
+                                block[#f_offset..#f_offset + #f_size].try_into().unwrap()
                             );
+                            raw.into()
+                        },
+                    });
+                }
+                FieldType::Set {
+                    name: set_name,
+                    encoding_type,
+                } => {
+                    let r_ty: syn::Type = syn::parse_str(rust_type(*encoding_type)).unwrap();
+                    // The getter's version mask, so both ways of reading agree.
+                    let word = apply_set_choice_version_mask(
+                        elements,
+                        set_name,
+                        &r_ty,
+                        quote::quote! {
+                            #r_ty::#order_fn(
+                                block[#f_offset..#f_offset + #f_size].try_into().unwrap()
+                            )
+                        },
+                    );
+                    field_reads.extend(quote::quote! {
+                        #f_name: {
+                            let raw = #word;
                             raw.into()
                         },
                     });
@@ -466,9 +545,9 @@ pub(crate) fn generate_group_decoder(
                             let mut arr = [0 as #r_ty; #len_lit];
                             let mut i = 0usize;
                             while i < #len_lit {
-                                let elem_offset = offset + #f_offset + i * core::mem::size_of::<#r_ty>();
+                                let elem_offset = #f_offset + i * core::mem::size_of::<#r_ty>();
                                 arr[i] = #r_ty::#order_fn(
-                                    self.buf[elem_offset..][..core::mem::size_of::<#r_ty>()].try_into().unwrap()
+                                    block[elem_offset..][..core::mem::size_of::<#r_ty>()].try_into().unwrap()
                                 );
                                 i += 1;
                             }
@@ -480,7 +559,7 @@ pub(crate) fn generate_group_decoder(
                     let r_ty = syn::Ident::new(&rust_type(*pt), span);
                     field_reads.extend(quote::quote! {
                         #f_name: #r_ty::#order_fn(
-                            self.buf[offset + #f_offset..offset + #f_offset + #f_size].try_into().unwrap()
+                            block[#f_offset..#f_offset + #f_size].try_into().unwrap()
                         ),
                     });
                 }
@@ -495,6 +574,27 @@ pub(crate) fn generate_group_decoder(
         // encoder is not generated, and it owns the `{Group}Entry` struct that
         // `bulk_decode` names. Under default generation every group qualifies.
         let bulk_methods = if bulk_decode_eligible {
+            let zero_width = g
+                .fields
+                .iter()
+                .all(|f| f.presence == Presence::Constant || f.field_type.size() == 0);
+            let copy_entries = if zero_width {
+                // No entry has a byte to read, whatever the strides say: the count decides.
+                quote::quote! { dst.extend((0..cap).map(|_| #entry_struct_ident { #field_reads })); }
+            } else {
+                quote::quote! {
+                    let read = |block: &[u8]| #entry_struct_ident { #field_reads };
+                    if self.acting_block_length == #block_len_lit {
+                        // Entries of this schema's own size: with a constant length the
+                        // field reads need no bounds check.
+                        let (blocks, _) = region.as_chunks::<#block_len_lit>();
+                        dst.extend(blocks.iter().map(|block| read(block)));
+                    } else {
+                        // `max(1)`: only an empty group may declare a zero stride.
+                        dst.extend(region.chunks_exact(self.acting_block_length.max(1)).map(read));
+                    }
+                }
+            };
             quote::quote! {
                 /// Bulk-decode all remaining entries into a caller-owned `Vec`.
                 /// Zero-allocation after warm-up — the caller reuses the
@@ -504,37 +604,25 @@ pub(crate) fn generate_group_decoder(
                     &mut self,
                     dst: &mut Vec<#entry_struct_ident>,
                 ) -> Result<usize, sbe_rt::DecodeError> {
-                    let needed = self.count.checked_mul(self.acting_block_length)
-                        .ok_or(sbe_rt::DecodeError::BufferTooShort {
-                            field: #g_name_lit,
-                            needed: usize::MAX,
-                            available: 0,
-                        })?;
-                    if self.offset + needed > self.buf.len() {
+                    let needed = self.count.saturating_mul(self.acting_block_length);
+                    let region = self.buf.get(self.offset..).and_then(|rest| rest.get(..needed));
+                    let Some(region) = region else {
                         sbe_rt::cold();
                         return Err(sbe_rt::DecodeError::BufferTooShort {
                             field: #g_name_lit,
                             needed,
                             available: self.buf.len().saturating_sub(self.offset),
                         });
-                    }
+                    };
                     let cap = self.count;
                     dst.clear();
-                    dst.reserve(cap);
-                    for _ in 0..cap {
-                        let offset = self.offset;
-                        self.offset += self.acting_block_length;
-                        dst.push(#entry_struct_ident { #field_reads });
-                    }
+                    #copy_entries
+                    self.offset += needed;
                     self.count = 0;
                     Ok(cap)
                 }
 
-                /// Bulk-decode all remaining entries into a new `Vec`.
-                /// Convenience wrapper around [`Self::bulk_decode_into`].
-                /// One bounds check for the whole batch — faster than
-                /// iterating with [`Iterator::next`] when materialising
-                /// the entire group (DTO construction, snapshots).
+                /// [`Self::bulk_decode_into`] for a caller with no `Vec` to reuse.
                 #[inline]
                 pub fn bulk_decode(&mut self) -> Result<Vec<#entry_struct_ident>, sbe_rt::DecodeError> {
                     let mut out = Vec::new();
@@ -581,9 +669,11 @@ pub(crate) fn generate_group_decoder(
                     }
                     for _ in 0..n {
                         #dynamic_entry_extent_proof
-                        // SAFETY: acting fixed block proven in-bounds directly
-                        // above; encoded_length re-validates the dynamic tail,
-                        // var-data maxima included.
+                        // SAFETY: `self.offset <= buf.len()` by the cursor
+                        // invariant (`dynamic_entry_extent_proof`) and the
+                        // acting fixed block after it is checked directly above;
+                        // encoded_length re-validates the dynamic tail, var-data
+                        // maxima included.
                         let entry = unsafe {
                             #entry_decoder_ident::wrap(
                                 self.buf,
@@ -616,29 +706,15 @@ pub(crate) fn generate_group_decoder(
                             available: self.total.saturating_mul(self.acting_block_length),
                         });
                     }
-                    let byte_offset = idx.checked_mul(self.acting_block_length).ok_or(
-                        sbe_rt::DecodeError::BufferTooShort {
-                            field: #g_name_lit,
-                            needed: usize::MAX,
-                            available: self.buf.len().saturating_sub(self.start),
-                        },
-                    )?;
-                    let offset = self.start.checked_add(byte_offset).ok_or(
-                        sbe_rt::DecodeError::BufferTooShort {
-                            field: #g_name_lit,
-                            needed: usize::MAX,
-                            available: self.buf.len().saturating_sub(self.start),
-                        },
-                    )?;
-                    if self.acting_block_length > self.buf.len().saturating_sub(offset) {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::DecodeError::BufferTooShort {
-                            field: #g_name_lit,
-                            needed: self.acting_block_length,
-                            available: self.buf.len().saturating_sub(offset),
-                        });
-                    }
-                    // SAFETY: acting block at offset proven above.
+                    let offset = self.start + idx * self.acting_block_length;
+                    debug_assert!(
+                        self.acting_block_length <= self.buf.len() - offset,
+                        "fixed-stride group extent was proven at wrap"
+                    );
+                    // SAFETY: every constructor proves that `total` blocks fit
+                    // after `start` (`next` walks the same region), and
+                    // `idx < total`, so this block is within the slice and
+                    // neither the product nor the sum overflows.
                     Ok(unsafe {
                         #entry_decoder_ident::wrap(
                             self.buf,
@@ -675,7 +751,7 @@ pub(crate) fn generate_group_decoder(
                         )?;
                     }
                     let available = self.buf.len().saturating_sub(offset);
-                    if self.acting_block_length > available {
+                    if offset > self.buf.len() || self.acting_block_length > available {
                         sbe_rt::cold();
                         return Err(sbe_rt::DecodeError::BufferTooShort {
                             field: #g_name_lit,
@@ -755,15 +831,12 @@ pub(crate) fn generate_group_decoder(
                         return None;
                     }
                     // `count > 0`, so the wrap proved the acting block holds
-                    // every required field: the hot path is a subtraction and
-                    // a comparison.
-                    let available = self.buf.len().saturating_sub(self.offset);
-                    if self.acting_block_length > available {
-                        let error = sbe_rt::DecodeError::BufferTooShort {
-                            field: #g_name_lit,
-                            needed: self.acting_block_length,
-                            available,
-                        };
+                    // every required field: the hot path is one test. No cursor
+                    // test: `self.offset <= buf.len()` is a field invariant (see
+                    // `dynamic_entry_extent_proof`).
+                    if #next_entry_too_short {
+                        let available = self.buf.len() - self.offset;
+                        let error = #next_entry_error;
                         // Zero the count with the poison so `remaining()`,
                         // `is_empty()`, and `size_hint()` all agree with what
                         // iteration will actually yield. `rewind()` restores it
@@ -773,9 +846,11 @@ pub(crate) fn generate_group_decoder(
                         sbe_rt::cold();
                         return Some(Err(error));
                     }
-                    // SAFETY: acting fixed block at offset proven directly above;
-                    // iter_extent() re-validates the dynamic tail's bounds
-                    // before advancing. Getters check their own maxima.
+                    // SAFETY: `self.offset <= buf.len()` by the cursor invariant
+                    // (`dynamic_entry_extent_proof`) and the acting fixed block
+                    // after it is checked directly above; iter_extent()
+                    // re-validates the dynamic tail's bounds before advancing.
+                    // Getters check their own maxima.
                     let entry = unsafe {
                         #entry_decoder_ident::wrap(
                             self.buf,
@@ -855,9 +930,13 @@ pub(crate) fn generate_group_decoder(
             /// has proven the acting fixed block is in-bounds at `offset`.
             ///
             /// # Safety
-            /// `offset + max(acting_block_length, ENTRY_BLOCK_LENGTH)` (and any
-            /// field offset used by accessors) must not overflow and must be
-            /// ≤ `buf.len()`. Fixed-field getters may then use unchecked reads.
+            /// `offset <= buf.len()` and `acting_block_length <= buf.len() - offset`,
+            /// and `acting_block_length` covers the minimum readable fixed extent
+            /// at `acting_version` (the group's dimension check proves this for
+            /// every entry it hands out). Fixed-field getters read unchecked only
+            /// within the proven acting block: required fields lie within the
+            /// minimum readable extent, and any other field is read only behind
+            /// its version and block-length guards.
             #[inline]
             const unsafe fn wrap(
                 buf: &'a [u8],
@@ -880,8 +959,17 @@ pub(crate) fn generate_group_decoder(
             /// Private entry wrap after the group iterator has proven extents.
             ///
             /// # Safety
-            /// Fixed block at `offset` and every dynamic tail extent this entry
-            /// will traverse must be fully in-bounds in `buf`.
+            /// `offset <= buf.len()` and `acting_block_length <= buf.len() - offset`.
+            /// Before any fixed-field getter runs, `acting_block_length` must also
+            /// cover the minimum readable fixed extent at `acting_version` (the
+            /// group's dimension check proves this for every entry it hands out;
+            /// `skip_with` uses the entry only for its tail walk). Fixed-field
+            /// getters then read unchecked only within the proven acting block,
+            /// any field past the minimum behind its version and block-length
+            /// guards. The tail walk starts at `offset + acting_block_length`
+            /// unchecked on the strength of this contract. The dynamic tails need
+            /// no proof here: they are read with checked bounds when traversed,
+            /// and only then cached.
             #[inline]
             const unsafe fn wrap(
                 buf: &'a [u8],
@@ -1122,12 +1210,25 @@ pub(crate) fn generate_group_decoder(
                 let since_lit =
                     syn::LitInt::new(&f.since_version.to_string(), proc_macro2::Span::call_site());
                 // Past the block, the flyweight reads the encoder's null image.
+                // SAFETY (the three `wrap_unchecked` calls below): the null image
+                // is exactly the composite's size. The entry's acting block is
+                // proven in bounds, and a group whose `blockLength` is below the
+                // entry's minimum fixed extent is rejected when it has entries. A
+                // `sinceVersion` composite is read only when the version test and
+                // `end <= acting_block_length` pass; an optional one only past the
+                // block-length guard; a required since-0 one lies within the
+                // minimum fixed extent.
                 let null_image =
                     absent_composite_image(f, comp_name, *comp_size, byte_order, elements);
+                let wrap_ctor = super::runtime::composite_decoder_ctor_of(
+                    elements,
+                    comp_name,
+                    "wrap_unchecked",
+                );
                 let flyweight_guard = block_length_guard(
                     f,
                     f.offset + comp_size,
-                    &quote::quote! { #target_decoder_name { buf: &#null_image, offset: 0 } },
+                    &quote::quote! { unsafe { #target_decoder_name::#wrap_ctor(&#null_image, 0) } },
                 );
                 let value_guard = block_length_guard(
                     f,
@@ -1147,7 +1248,7 @@ pub(crate) fn generate_group_decoder(
                                 return None;
                             }
                             let offset = self.offset + #offset_lit;
-                            Some(#target_decoder_name { buf: self.buf, offset: offset })
+                            Some(unsafe { #target_decoder_name::#wrap_ctor(self.buf, offset) })
                         }
                     });
                 } else {
@@ -1157,7 +1258,7 @@ pub(crate) fn generate_group_decoder(
                         pub const fn #f_name_ident(&self) -> #target_decoder_name<'_> {
                             #flyweight_guard
                             let offset = self.offset + #offset_lit;
-                            #target_decoder_name { buf: self.buf, offset: offset }
+                            unsafe { #target_decoder_name::#wrap_ctor(self.buf, offset) }
                         }
                     });
                 }
@@ -1254,6 +1355,18 @@ pub(crate) fn generate_group_decoder(
                         });
                     }
                 } else if f.since_version > 0 {
+                    let value = quote::quote! {
+                        #target_ident::from_raw(#r_type_ty::#order_fn(
+                            unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, offset) }
+                        ))
+                    };
+                    let value =
+                        if enum_uses_null_as_option(enum_name, null_as_option, all_enums_as_option)
+                        {
+                            quote::quote! { #value.as_option() }
+                        } else {
+                            quote::quote! { Some(#value) }
+                        };
                     entry_body.extend(quote::quote! {
                         #mu
                         #[inline]
@@ -1264,9 +1377,7 @@ pub(crate) fn generate_group_decoder(
                                 return None;
                             }
                             let offset = self.offset + #offset_lit;
-                            Some(#target_ident::from_raw(#r_type_ty::#order_fn(
-                                unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, offset) }
-                            )))
+                            #value
                         }
 
                         #mu
@@ -1348,35 +1459,25 @@ pub(crate) fn generate_group_decoder(
                         } else {
                             quote::quote! { self.#f_name_ident().as_bool() }
                         };
-                    // ── Boolean matrix for group entries (same contract as message-level) ──
-                    // `presence="optional"` alone does NOT make the raw enum
-                    // accessor `Option`: an optional enum carries `NullVal` as
-                    // a variant. Only version-gating (or `null_as_option`)
-                    // does. Treating optional as `Option` here matched on a
-                    // plain `BooleanType` and did not compile.
                     // Only version-gating makes the boolean accessor
-                    // `Option`-returning, at group-entry level exactly as at
-                    // message level. `presence="optional"` does not (an
-                    // optional enum carries `NullVal` as a variant) and neither
-                    // does `null_as_option` — the boolean accessor still
-                    // rejects `NullVal`; `plain_bool_read` unwraps the
-                    // `Option<T>` raw accessor that option produces.
+                    // `Option`-returning, as at message level:
+                    // `presence="optional"` does not (an optional enum carries
+                    // `NullVal` as a variant) and neither does `null_as_option`,
+                    // whose `Option<T>` raw accessor `plain_bool_read` unwraps.
                     if f.since_version > 0 {
-                        // Required but not yet present → None means
-                        // absent from the acting version. A present
-                        // non-boolean value → InvalidBoolean.
+                        // None means absent from the acting version, or the
+                        // null of an optional field.
+                        let body = versioned_bool_body(
+                            f,
+                            &target_ident,
+                            &f_name_ident,
+                            &raw_ident,
+                            &quote::quote! { #f_name_lit },
+                        );
                         entry_body.extend(quote::quote! {
                             #[inline]
                             pub fn #bool_ident(&self) -> Result<Option<bool>, sbe_rt::DecodeError> {
-                                match self.#f_name_ident() {
-                                    None => Ok(None),
-                                    Some(v) => v.as_bool().map(Some).ok_or(
-                                        sbe_rt::DecodeError::InvalidBoolean {
-                                            field: #f_name_lit,
-                                            discriminant: v as u64,
-                                        }
-                                    ),
-                                }
+                                #body
                             }
                         });
                     } else {
@@ -1491,15 +1592,13 @@ pub(crate) fn generate_group_decoder(
         &g.var_data,
         elements,
         &nested_entry_skip,
+        // No check: entry `wrap`'s contract (`offset <= buf.len()` and
+        // `acting_block_length <= buf.len() - offset`) is proven at every
+        // call site: here `skip_n`, `entry_at`, `scan_entry_at`, both
+        // iterators and `skip_with`, and the consuming walk in
+        // `tail_stages.rs`. So the fixed block's end is within `buf` and the
+        // sum cannot overflow.
         quote::quote! {
-            if self.acting_block_length > self.buf.len().saturating_sub(self.offset) {
-                sbe_rt::cold();
-                return Err(sbe_rt::DecodeError::BufferTooShort {
-                    field: "group entry",
-                    needed: self.acting_block_length,
-                    available: self.buf.len().saturating_sub(self.offset),
-                });
-            }
             Ok(self.offset + self.acting_block_length)
         },
         quote::quote! { self.offset },
@@ -1629,6 +1728,8 @@ pub(crate) fn generate_group_decoder(
         let tail_nvd_call = super::tail_cache::tail_offset_call(nvd_idx, &quote::quote! { false });
         let vd_snake_str = vd_snake.clone();
         let max_lit = super::runtime::var_data_max_lit(vd.max_length);
+        let read_prefix =
+            super::tail_cache::read_prefix(nvd_idx, &prefix_size_lit, &quote::quote! { offset });
         let version_check = if vd.since_version > 0 {
             let since_lit = syn::LitInt::new(
                 &vd.since_version.to_string(),
@@ -1662,7 +1763,7 @@ pub(crate) fn generate_group_decoder(
                             self.offset + self.acting_block_length + #prefix_size_lit;
                         sbe_rt::check_var_data_max::<#max_lit>(
                             stringify!(#vd_snake_ident),
-                            end.saturating_sub(data_offset) as u64,
+                            (end - data_offset) as u64,
                         )?;
                         return Ok(unsafe { self.buf.get_unchecked(data_offset..end) });
                     }
@@ -1676,17 +1777,13 @@ pub(crate) fn generate_group_decoder(
             // validated; the maximum is checked here.
             let nvd_cache_hit_last = quote::quote! {
                 if let Some(end) = self.tail_end.get() {
-                    let data_offset = offset.checked_add(#prefix_size_lit).ok_or(
-                        sbe_rt::DecodeError::BufferTooShort {
-                            field: stringify!(#vd_snake_ident),
-                            needed: usize::MAX,
-                            available: self.buf.len().saturating_sub(offset),
-                        },
-                    )?;
+                    // The same sum as the walk that set `end`, so the compiler
+                    // sees that `end - data_offset` is the length it loaded.
+                    let data_offset = offset + #prefix_size_lit;
                     // The extent walk checked bounds only.
                     sbe_rt::check_var_data_max::<#max_lit>(
                         stringify!(#vd_snake_ident),
-                        end.saturating_sub(data_offset) as u64,
+                        (end - data_offset) as u64,
                     )?;
                     // SAFETY: a warm `tail_end` proves this entry's extent was
                     // bounds-validated when the iterator computed it.
@@ -1701,11 +1798,9 @@ pub(crate) fn generate_group_decoder(
                     #cached_first_tail
                     let offset = self.#tail_nvd_call?;
                     #nvd_cache_hit_last
-                    // First proof of this field's prefix: upstream extent
-                    // walks make a miss near-unreachable but do not dominate
-                    // locally, so the typed check replaces the slice check
-                    // (a latent panic) with the documented typed error.
-                    if #prefix_size_lit > self.buf.len().saturating_sub(offset) {
+                    // First local proof of this field's prefix: a typed error,
+                    // not a slice panic. `offset` is within `buf`, so no overflow.
+                    if offset + #prefix_size_lit > self.buf.len() {
                         sbe_rt::cold();
                         return Err(sbe_rt::DecodeError::BufferTooShort {
                             field: stringify!(#vd_snake_ident),
@@ -1716,9 +1811,7 @@ pub(crate) fn generate_group_decoder(
                     // SAFETY: the typed check above proves
                     // `offset + prefix_size <= buf.len()` (no overflow
                     // possible).
-                    let bytes: [u8; #prefix_size_lit] = unsafe {
-                        read_bytes_unchecked::<#prefix_size_lit>(self.buf, offset)
-                    };
+                    let bytes: [u8; #prefix_size_lit] = unsafe { #read_prefix };
                     let header = #header_expr;
                     let wire_length = header.#len_field_ident() as u64;
                     let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
@@ -1743,11 +1836,9 @@ pub(crate) fn generate_group_decoder(
                     #version_check
                     let offset = self.#tail_nvd_call?;
                     #nvd_cache_hit_mid
-                    // First proof of this field's prefix: upstream extent
-                    // walks make a miss near-unreachable but do not dominate
-                    // locally, so the typed check replaces the slice check
-                    // (a latent panic) with the documented typed error.
-                    if #prefix_size_lit > self.buf.len().saturating_sub(offset) {
+                    // First local proof of this field's prefix: a typed error,
+                    // not a slice panic. `offset` is within `buf`, so no overflow.
+                    if offset + #prefix_size_lit > self.buf.len() {
                         sbe_rt::cold();
                         return Err(sbe_rt::DecodeError::BufferTooShort {
                             field: stringify!(#vd_snake_ident),
@@ -1758,9 +1849,7 @@ pub(crate) fn generate_group_decoder(
                     // SAFETY: the typed check above proves
                     // `offset + prefix_size <= buf.len()` (no overflow
                     // possible).
-                    let bytes: [u8; #prefix_size_lit] = unsafe {
-                        read_bytes_unchecked::<#prefix_size_lit>(self.buf, offset)
-                    };
+                    let bytes: [u8; #prefix_size_lit] = unsafe { #read_prefix };
                     let header = #header_expr;
                     let wire_length = header.#len_field_ident() as u64;
                     let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
@@ -1804,7 +1893,7 @@ pub(crate) fn generate_group_decoder(
             }
             #[inline]
             pub const fn skip(buf: &'a [u8], offset: usize, block_len: usize, _acting_version: u16) -> Result<usize, sbe_rt::DecodeError> {
-                if block_len > buf.len().saturating_sub(offset) {
+                if offset > buf.len() || block_len > buf.len() - offset {
                     sbe_rt::cold();
                     return Err(sbe_rt::DecodeError::BufferTooShort {
                         field: "group entry",
@@ -1856,7 +1945,7 @@ pub(crate) fn generate_group_decoder(
                 block_len: usize,
                 acting_version: u16,
             ) -> Result<usize, sbe_rt::DecodeError> {
-                if block_len > buf.len().saturating_sub(offset) {
+                if offset > buf.len() || block_len > buf.len() - offset {
                     sbe_rt::cold();
                     return Err(sbe_rt::DecodeError::BufferTooShort {
                         field: "group entry",
@@ -1864,8 +1953,9 @@ pub(crate) fn generate_group_decoder(
                         available: buf.len().saturating_sub(offset),
                     });
                 }
-                // SAFETY: fixed block length proven above; tail_total validates
-                // nested groups and var-data extents before returning the end.
+                // SAFETY: the cursor and the block after it are within the
+                // slice (checked above); the tail walk validates nested groups
+                // and var-data extents before returning the end.
                 let entry = unsafe { Self::wrap(buf, offset, block_len, acting_version) };
                 entry.#forwarded_total
             }
@@ -1886,7 +1976,11 @@ pub(crate) fn generate_group_decoder(
     let mut entry_debug_body = proc_macro2::TokenStream::new();
     for f in &g.fields {
         let f_name = to_snake_case(&f.name);
-        let f_ident = syn::Ident::new(&f_name, proc_macro2::Span::call_site());
+        // The raw getter, named as the entry decoder names it: a conversion
+        // renames it to `*_wire` even without a domain type (entries step
+        // past no reserved names).
+        let wire_name = field_has_conversion_free(f, conversions).then(|| format!("{f_name}_wire"));
+        let f_ident = super::conversion_helpers::resolve_field_ident(&f_name, &wire_name, &[]);
         let name_lit = syn::LitStr::new(&f.name, proc_macro2::Span::call_site());
         match &f.field_type {
             FieldType::Primitive(prim, length) => {
@@ -1900,15 +1994,8 @@ pub(crate) fn generate_group_decoder(
                 if find_domain_type(f, domain_types).is_some() {
                     entry_debug_body.extend(domain_debug_field(&f_name, &f.name));
                 } else {
-                    // A conversion renames the raw getter to `*_wire` even
-                    // without a domain type, so the bare name may not exist.
-                    let raw_ident = if field_has_conversion_free(f, conversions) {
-                        syn::Ident::new(&format!("{f_name}_wire"), proc_macro2::Span::call_site())
-                    } else {
-                        f_ident.clone()
-                    };
                     entry_debug_body.extend(quote::quote! {
-                        d.field(#name_lit, &self.#raw_ident());
+                        d.field(#name_lit, &self.#f_ident());
                     });
                 }
             }

@@ -276,6 +276,25 @@ pub(crate) const ENCODER_RESERVED: &[&str] = &[
     "buffer_too_short",
 ];
 
+/// The one way a generated name steps aside: the first of `name`,
+/// `name + suffix`, `name + suffix + suffix`, … that `taken` does not hold.
+///
+/// Every step is checked, so the result meets no name in `taken` however many
+/// schema names spell the earlier steps (`tryWrap`, `tryWrapField`,
+/// `tryWrapFieldField`, …). `taken` must hold finitely many names.
+///
+/// The rule for what moves: a name the base release already emitted keeps it,
+/// so a name added since (a composite decoder's constructors, the encoder's
+/// private tier conversion, a message holder) is the one that steps aside.
+pub(crate) fn free_name(name: &str, suffix: &str, taken: impl Fn(&str) -> bool) -> String {
+    debug_assert!(!suffix.is_empty(), "an empty suffix never frees a name");
+    let mut candidate = name.to_owned();
+    while taken(&candidate) {
+        candidate.push_str(suffix);
+    }
+    candidate
+}
+
 /// Inherent method names a message's encoder type gets from the message
 /// itself: every non-constant field's setters (raw, domain, `*_from`,
 /// `*_str`, `*_bool`) and the method its first group, else its first
@@ -294,34 +313,43 @@ pub(crate) fn encoder_inherent_names(
     conversions: &[crate::ConversionSelector],
     domain_types: &[(crate::ConversionSelector, String)],
 ) -> Vec<String> {
-    let mut names = Vec::new();
-    for f in msg
-        .fields
-        .iter()
-        .filter(|f| f.presence != Presence::Constant)
-    {
-        let snake = to_snake_case(&f.name);
-        let converted = field_has_conversion_free(f, conversions);
-        let wire_name = converted.then(|| format!("{snake}_wire"));
-        let raw = resolve_field_ident(&snake, &wire_name, ENCODER_RESERVED).to_string();
-        let method_name = wire_name.clone().unwrap_or_else(|| snake.clone());
-        names.push(format!("{method_name}_str"));
-        names.push(format!("{snake}_bool"));
-        names.push(raw);
-        if converted {
-            if find_domain_type(f, domain_types).is_some() {
-                names.push(domain_accessor_ident(&snake, ENCODER_RESERVED).to_string());
-            } else {
-                names.push(format!("{snake}_from"));
-            }
-        }
-    }
+    let mut names = setter_names(&msg.fields, conversions, domain_types, ENCODER_RESERVED);
     names.extend(
         msg.groups
             .first()
             .map(|g| to_snake_case(&g.name))
             .or_else(|| msg.var_data.first().map(|vd| to_snake_case(&vd.name))),
     );
+    names
+}
+
+/// Every setter name the non-constant `fields` give an encoder (raw, domain,
+/// `*_from`, `*_str`, `*_bool`), renamed against `reserved` as the setters
+/// are: [`ENCODER_RESERVED`] for a message, empty for a group entry.
+pub(crate) fn setter_names(
+    fields: &[MessageField],
+    conversions: &[crate::ConversionSelector],
+    domain_types: &[(crate::ConversionSelector, String)],
+    reserved: &[&str],
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for f in fields.iter().filter(|f| f.presence != Presence::Constant) {
+        let snake = to_snake_case(&f.name);
+        let converted = field_has_conversion_free(f, conversions);
+        let wire_name = converted.then(|| format!("{snake}_wire"));
+        let raw = resolve_field_ident(&snake, &wire_name, reserved).to_string();
+        let method_name = wire_name.clone().unwrap_or_else(|| snake.clone());
+        names.push(format!("{method_name}_str"));
+        names.push(format!("{snake}_bool"));
+        names.push(raw);
+        if converted {
+            if find_domain_type(f, domain_types).is_some() {
+                names.push(domain_accessor_ident(&snake, reserved).to_string());
+            } else {
+                names.push(format!("{snake}_from"));
+            }
+        }
+    }
     names
 }
 
@@ -352,23 +380,22 @@ pub(crate) const PLACEMENT_NOT_RESERVED: &[&str] = &[
     "as_fixed_region_with_header",
 ];
 
-/// Resolve a field accessor name, appending `_field` when it clashes
-/// with a reserved method name on the decoder/encoder.
+/// Resolve a field accessor name: the `_wire` name when the field converts,
+/// else the field name stepped past `reserved` by [`free_name`] (`_field`).
+///
+/// Only `reserved` is checked, not the owner's other fields, so this is the
+/// base release's one-step `_field` rename: a field `wrap` beside a field
+/// `wrapField` still meets it (a gap the base release already has).
 pub(crate) fn resolve_field_ident(
     snake_name: &str,
     wire_name: &Option<String>,
     reserved: &[&str],
 ) -> syn::Ident {
-    let method_name = wire_name.as_deref().unwrap_or(snake_name);
-    let resolved: &str = match () {
-        _ if wire_name.is_some() => method_name,
-        _ if reserved.contains(&snake_name) => {
-            // Allocate only on collision (rare, build-time only).
-            Box::leak(format!("{snake_name}_field").into_boxed_str())
-        }
-        _ => snake_name,
+    let resolved = match wire_name {
+        Some(wire) => wire.clone(),
+        None => free_name(snake_name, "_field", |n| reserved.contains(&n)),
     };
-    syn::Ident::new(resolved, proc_macro2::Span::call_site())
+    syn::Ident::new(&resolved, proc_macro2::Span::call_site())
 }
 
 /// Accessor names an owner already occupies: its fixed fields (after `_wire`
@@ -614,6 +641,26 @@ pub(crate) fn find_domain_type<'a>(
     best_match(field, domain_types).map(|(_, ty)| ty.as_str())
 }
 
+/// The wire type the built-in jiff conversion serves `field` with: a scalar
+/// `uint64` or `int64` whose winning selector maps to `jiff::Timestamp`, not
+/// through a manual impl. Validation (which rejects such a field that is no
+/// `UTCTimestamp`), impl emission and the `timeUnit` rescale all ask here, so
+/// a 64-bit accessor never lacks its impl.
+pub(crate) fn builtin_timestamp_wire(
+    field: &MessageField,
+    domain_types: &[(crate::ConversionSelector, String)],
+    manual_selectors: &[crate::ConversionSelector],
+) -> Option<PrimitiveType> {
+    let FieldType::Primitive(wire @ (PrimitiveType::UInt64 | PrimitiveType::Int64), None) =
+        field.field_type
+    else {
+        return None;
+    };
+    best_match(field, domain_types)
+        .filter(|(sel, ty)| ty == "jiff::Timestamp" && !manual_selectors.contains(sel))
+        .map(|_| wire)
+}
+
 /// Same match as [`find_domain_type`], but returns the matched selector
 /// itself (to look up a per-selector value, e.g. a manual-impl snippet)
 /// rather than the mapped type path.
@@ -686,7 +733,8 @@ pub(crate) fn domain_encode_setter_name(
     } else if field_has_conversion_free(field, conversions) {
         format!("{field_snake}_wire")
     } else {
-        field_snake.to_string()
+        // The raw setter, `_field` past a reserved name as the encoder emits it.
+        domain_accessor_ident(field_snake, reserved).to_string()
     }
 }
 
@@ -736,5 +784,39 @@ mod reserved_list_tests {
             }
             assert!(dups.is_empty(), "{label} has duplicates: {dups:?}");
         }
+    }
+
+    /// A reserved name that ended in `_field` would be one a displaced field
+    /// steps onto, so two displaced fields could meet there.
+    #[test]
+    fn no_reserved_name_ends_in_the_rename_suffix() {
+        for name in DECODER_RESERVED.iter().chain(ENCODER_RESERVED) {
+            assert!(!name.ends_with("_field"), "`{name}` ends in `_field`");
+        }
+    }
+
+    #[test]
+    fn free_name_steps_until_the_name_is_free() {
+        let taken = ["try_wrap", "try_wrap_x", "try_wrap_x_x"];
+        let is_taken = |n: &str| taken.contains(&n);
+        assert_eq!(free_name("try_wrap", "_x", is_taken), "try_wrap_x_x_x");
+        assert_eq!(free_name("wrap", "_x", is_taken), "wrap");
+        assert_eq!(
+            free_name("try_wrap_x_x_x", "_x", is_taken),
+            "try_wrap_x_x_x"
+        );
+    }
+
+    #[test]
+    fn resolve_field_ident_keeps_the_base_rename() {
+        let reserved = ["wrap"];
+        let name = |snake: &str| resolve_field_ident(snake, &None, &reserved).to_string();
+        assert_eq!(name("wrap"), "wrap_field");
+        assert_eq!(name("into_checked"), "into_checked");
+        let wire = Some("wrap_wire".to_owned());
+        assert_eq!(
+            resolve_field_ident("wrap", &wire, &reserved).to_string(),
+            "wrap_wire"
+        );
     }
 }

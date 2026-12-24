@@ -12,9 +12,9 @@ use ergo_aeron_tools::counter_docs::{
 };
 use ergo_aeron_tools::{Built, Counter};
 
-/// `tests/counter-ids-aeron-1.54.3.txt`: the id constants of Aeron's
+/// `tests/counter-ids-aeron-1.54.4.txt`: the id constants of Aeron's
 /// `AeronCounters.java`, one `namespace id NAME` per line.
-const IDS: &str = include_str!("counter-ids-aeron-1.54.3.txt");
+const IDS: &str = include_str!("counter-ids-aeron-1.54.4.txt");
 
 /// The fixture's `(id, constant)` pairs of one namespace (`system` or `type`).
 fn fixture(namespace: &str) -> BTreeMap<i32, String> {
@@ -55,7 +55,7 @@ fn the_fixture_is_whole_and_has_no_shared_id_per_namespace() {
             "{ns}: two constants share an id, or a line does not parse"
         );
     }
-    // Aeron 1.54.3: system counters 0..=45, and 189 counter type ids.
+    // Aeron 1.54.4: system counters 0..=45, and 189 counter type ids.
     assert_eq!(fixture("system").len(), 46);
     assert_eq!(fixture("type").len(), 189);
     assert!(
@@ -108,14 +108,16 @@ fn every_system_counter_of_the_aeron_source_has_an_entry_by_id() -> TestResult {
 
 #[test]
 fn the_catalogue_is_for_the_aeron_this_tool_is_built_against() {
+    let expected = "1.54.4";
     // An Aeron bump changes the built version: the catalogue and the id
     // fixture must be re-read against the new `AeronCounters.java`.
+    assert_eq!(AERON_VERSION, expected);
     let built = ergo_aeron_tools::health::semver(Built::linked().aeron_version);
-    assert_eq!(AERON_VERSION, built);
+    assert_eq!(built, expected);
 }
 
 /// Type ids that appear in `AeronCounters.java` and nowhere else in Aeron
-/// 1.54.3's Java and C sources: `EF_VI`, `VMA`, `ATS`, `DPDK`, standby and
+/// 1.54.4's Java and C sources: `EF_VI`, `VMA`, `ATS`, `DPDK`, standby and
 /// transition module, selector and sequencer counters.
 const fn listed_only(id: i32) -> bool {
     matches!(
@@ -208,14 +210,14 @@ fn a_state_counter_shows_the_state_its_value_stands_for() {
         Some("not a state this Aeron defines: 9")
     );
     // The version counter composes major, minor and patch.
-    let v = (1 << 16) | (54 << 8) | 3;
+    let v = (1 << 16) | (54 << 8) | 4;
     let e = explain(&counter(
         34,
         0,
         v,
-        "Aeron software: version=1.54.3 commit=0",
+        "Aeron software: version=1.54.4 commit=0",
     ));
-    assert_eq!(e.value_text.as_deref(), Some("1.54.3"));
+    assert_eq!(e.value_text.as_deref(), Some("1.54.4"));
     // A channel status.
     let e = explain(&counter(8, 6, 1, "snd-channel: aeron:udp?endpoint=a:1"));
     assert_eq!(e.value_text.as_deref(), Some("ACTIVE"));

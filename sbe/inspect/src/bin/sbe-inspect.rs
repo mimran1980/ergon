@@ -3,6 +3,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ergo_sbe_inspect::filter::{self, DEFAULT_MAX_BUFFER, Format, Input, Options};
@@ -26,6 +27,11 @@ options:
                                 'length-prefix u32 little-endian payload-only',
                                 'skip-then 10 + single'
   --strict                      exit 1 when any input was not recognised
+  --lenient                     recover safe schema duplicates and skip bad
+                                files during a --schema-dir scan
+  --schema-dir DIR              load schemas from a bounded directory scan
+  --recursive                   scan subdirectories of --schema-dir
+  --glob PATTERN                match basenames with * and ? (default: *.xml)
   --max-buffer BYTES            most bytes held for an incomplete record
                                 (default 4194304)
   --allow-http                  fetch http:// schema URLs too (http feature)
@@ -41,6 +47,7 @@ error.
 /// The parsed command line.
 struct Args {
     sources: Vec<OsString>,
+    schema: SchemaOptions,
     format: Option<Format>,
     input: Input,
     framing: Option<Framing>,
@@ -48,6 +55,14 @@ struct Args {
     max_buffer: usize,
     allow_http: bool,
     offline: bool,
+}
+
+#[derive(Default)]
+struct SchemaOptions {
+    dir: Option<PathBuf>,
+    recursive: bool,
+    glob: Option<String>,
+    lenient: bool,
 }
 
 fn main() -> ExitCode {
@@ -136,6 +151,7 @@ fn warn(message: &str) {
 fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
     let mut args = Args {
         sources: Vec::new(),
+        schema: SchemaOptions::default(),
         format: None,
         input: Input::Auto,
         framing: None,
@@ -197,13 +213,24 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Option<Args>, String>
                     .ok_or_else(|| format!("--max-buffer {text:?} is not a positive number"))?;
             }
             "--strict" if inline.is_none() => args.strict = true,
+            "--lenient" if inline.is_none() => args.schema.lenient = true,
+            "--schema-dir" if args.schema.dir.is_none() => {
+                args.schema.dir = Some(PathBuf::from(value()?));
+            }
+            "--recursive" if inline.is_none() => args.schema.recursive = true,
+            "--glob" if args.schema.glob.is_none() => args.schema.glob = Some(value()?),
             "--allow-http" if inline.is_none() => args.allow_http = true,
             "--offline" if inline.is_none() => args.offline = true,
             _ => return Err(format!("unknown option {text:?}")),
         }
     }
-    if args.sources.is_empty() {
-        return Err("no schema given".into());
+    if args.schema.dir.is_none() {
+        if args.schema.recursive || args.schema.glob.is_some() {
+            return Err("--recursive and --glob require --schema-dir".into());
+        }
+        if args.sources.is_empty() {
+            return Err("no schema given".into());
+        }
     }
     Ok(Some(args))
 }
@@ -214,12 +241,30 @@ fn url_of(source: &OsStr) -> Option<&str> {
 }
 
 fn load(args: &Args) -> Result<Catalogue, CatalogueError> {
-    let mut builder = Catalogue::builder();
+    let mut builder = Catalogue::builder().lenient(args.schema.lenient);
     for source in &args.sources {
         builder = match url_of(source) {
             Some(url) => load_url(builder, url, args)?,
             None => builder.path(source)?,
         };
+        for warning in builder.take_warnings() {
+            warn(&format!("warning: {warning}"));
+        }
+    }
+    if let Some(dir) = &args.schema.dir {
+        let result = builder.add_directory(
+            dir,
+            args.schema.recursive,
+            args.schema.glob.as_deref(),
+            |path, result| match result {
+                Ok(()) => warn(&format!("loaded {}", path.display())),
+                Err(error) => warn(&format!("skipped {error}")),
+            },
+        );
+        for warning in builder.take_warnings() {
+            warn(&format!("warning: {warning}"));
+        }
+        result?;
     }
     builder.build()
 }

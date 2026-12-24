@@ -147,6 +147,10 @@ pub struct Encoding {
     pub offset: Option<usize>,
     /// Presence of the value.
     pub presence: Presence,
+    /// An `<enum>`'s own `presence` attribute, which a field of the enum takes
+    /// when it declares none. [`Self::presence`] on the enum also counts its
+    /// `encodingType` typedef's. `Required` for every other token.
+    pub own_presence: Presence,
     /// Schema version in which this token was introduced.
     pub since_version: u16,
     /// Null sentinel for optional fields; `None` when not applicable.

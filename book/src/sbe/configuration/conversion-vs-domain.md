@@ -12,7 +12,7 @@ Do not call both for the same selector: a domain type already enables conversion
 |--|---------------------------|---------------------------|
 | Idea | Generic convert API; you plug in any app type | Always use this Rust path |
 | **build.rs** | `.with_conversion(named_type("Decimal"))` | `.with_domain_type(…, "rust_decimal::Decimal")` |
-| **You write** | `TryFromSbe<Decimal>` / `TryToSbe<Decimal>` for your type | Usually nothing for bool / rust_decimal / chrono |
+| **You write** | `TryFromSbe<Decimal>` / `TryToSbe<Decimal>` for your type | Usually nothing for bool / rust_decimal / jiff |
 | **Decode** | `let p: Cents = dec.price_as()?` | `let p: rust_decimal::Decimal = dec.price()?` |
 | **Encode** | `enc.price_from(&cents)?` | `enc.price(rust_decimal::Decimal::new(12345, 2))?` |
 | **Raw wire** | `price_value()` / `price_wire(...)` | same when conversion is active |
@@ -28,7 +28,7 @@ them in. Paths are `"Message.field"`, extended with group names inside a group
 
 `extension_attr("exponent")` selects fields whose schema carries a namespaced
 `exponent` attribute (any prefix); `extension_attr_value("exponent", "price")`
-additionally requires that exact value. Marks select fields only — the Rust
+also requires that exact value. Marks select fields only: the Rust
 type always comes from `build.rs`, never from the schema. `ExtensionAttr`
 reaches message and group fields (nested group entries included); marks on
 `<data>`, `<group>` elements and type-level declarations are visible to
@@ -49,6 +49,8 @@ A selector that cannot apply fails generation instead of being skipped:
 | a domain-type selector whose every field a higher-precedence selector takes | `InvalidConversion`: "every field it matches takes a higher-precedence selector" |
 | two extension domain selectors tie on one field with different types | `InvalidConversion`: "ambiguous extension selectors for field …" |
 | `with_null_as_option` on anything but `named_type(<enum>)` | `InvalidConfiguration` |
+| `with_domain_type(.., "jiff::Timestamp")` on a 64-bit integer that is no `UTCTimestamp` | `InvalidConversion`: "field `M.f` has no `semanticType="UTCTimestamp"`, …" |
+| a manual and a built-in conversion to one type over one wire type | `InvalidConversion`: "field `M.f` has your own `T` impl, …" |
 
 When the schema has names close to an unknown one, the reason ends
 `(did you mean …?)` with up to three of them.
@@ -116,7 +118,7 @@ Both styles on different fields:
 
 `with_domain_type(selector, path)` is the common case: ergo-sbe also generates
 the `TryFromSbe`/`TryToSbe` impl for `bool` / `rust_decimal::Decimal` /
-`chrono::DateTime<Utc>`. If you need different conversion behaviour for one of
+`jiff::Timestamp`. If you need different conversion behaviour for one of
 those exact three types (a custom rounding rule, stricter validation,
 different null handling), call additive [`with_manual_domain_type`](https://docs.rs/ergo-sbe/latest/ergo_sbe/struct.GenerationConfig.html#method.with_manual_domain_type)
 instead: same generated `price(...)?` / `price()?` signatures, but you
@@ -135,6 +137,12 @@ write the impl:
 auto-generated impl regardless of `DomainImpl`; the setting only matters for
 opting those three in or out.)*
 
+A module (or shared module) has one impl per type and wire type, so a built-in
+field and a manual field of the same pair, such as two `uint64` timestamps,
+cannot share one. Map your
+field to a type of your own, or switch the built-in mapping to manual too (for
+`bool` and `Decimal`, one manual `named_type` mapping and no other of the type).
+
 If you forget the impl, two things soften it. First, the compile error names the
 missing impl directly instead of the default trait-bound message:
 
@@ -147,18 +155,22 @@ error[E0277]: `rust_decimal::Decimal` has no `TryFromSbe<Decimal>` impl
           accessor's doc comment has a ready-to-paste starting point
 ```
 
-Second, for the three built-ins, that pointer is real: the generated
-`price` method's own doc comment (visible on hover, or in `cargo doc`)
-carries the *exact* impl `DomainImpl::Generated` would have written; copy it
-out and adjust. `sbe/tests/baseline_test.rs`'s
+Second, for the three built-ins that pointer is real on a message's own
+fields: the generated `price` method's doc comment (visible on hover, or in
+`cargo doc`) carries the *exact* impl `DomainImpl::Generated` would have
+written; copy it out and adjust. It is there when you select `bool` or
+`Decimal` with `named_type`, and `jiff::Timestamp` with
+`semantic_type("UTCTimestamp")`. A field inside a group has no such comment. `sbe/tests/baseline_test.rs`'s
 `domain_type_manual_impl_doc_comment_has_generated_snippet` asserts this
 snippet is present in the generated source.
 
 ### What your domain type must implement
 
-Only `Debug`. The generated `Display`/`Debug` bodies format domain values with
-`{:?}`, so a plain `#[derive(Debug)]` struct works; `Display` is never
-required. Note that `TryFromSbe::Error` / `TryToSbe::Error` is a separate
+For the codec alone, only `Debug`: the generated `Display`/`Debug` bodies format
+domain values with `{:?}`, so a plain `#[derive(Debug)]` struct works. With
+`with_domain_objects` also `Clone`, `Copy` and `PartialEq`: the owned `*Domain`
+struct derives `Clone` and `PartialEq`, and its `encode` copies the value out.
+`Display` is never required. `TryFromSbe::Error` / `TryToSbe::Error` is a separate
 associated type and *does* need `Debug + Display`; `&'static str` satisfies it.
 
 ### Option C: generated mappings for enums and composites

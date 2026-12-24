@@ -406,26 +406,12 @@ fn restore_backed_up(backed_up: &[(PathBuf, PathBuf)]) -> Result<(), BuildError>
     )
 }
 
-/// Include a module written by [`GeneratedModuleSet::write_to_out_dir`].
-///
-/// After `generate(source, GenerationConfig::new("messages"))?.write_to_out_dir()?`,
-/// `ergo_sbe::include_sbe!("messages");` expands to
-/// `include!(concat!(env!("OUT_DIR"), "/messages.rs"))`. See
-/// [`samples/sbe-feature-tour/build.rs`](https://github.com/mimran1980/ergon/blob/main/samples/sbe-feature-tour/build.rs).
-#[macro_export]
-macro_rules! include_sbe {
-    ($module:literal) => {
-        include!(concat!(env!("OUT_DIR"), "/", $module, ".rs"));
-    };
-    ($module:ident) => {
-        include!(concat!(env!("OUT_DIR"), "/", stringify!($module), ".rs"));
-    };
-}
-
 /// Declare a module that includes generated SBE codecs from `OUT_DIR`.
 ///
 /// The module allows the lints generated code trips (naming, unused items,
-/// clippy).
+/// clippy). It holds only the generated code: the decoders read without
+/// bounds checks and rely on their fields being private to that module, so
+/// never include the file into a module that also holds hand-written code.
 ///
 /// | Call | Module | Includes |
 /// |---|---|---|

@@ -18,9 +18,10 @@ For a fixed-only message like `Heartbeat`, `wrap*` returns
 `HeartbeatEncoder<'_, H, FieldsUnfixed>`. `.fixed(&HeartbeatFixedFields { … })`
 consumes that value and returns `FieldsFixed`, which is the only phase that
 exposes `as_bytes_with_header` / `as_body_bytes` / `encoded_length*` /
-`into_remaining_mut`. Individual field setters stay
-on the unfixed phase and on [`raw_fixed()`](encode-decode.md); they are not on
-that complete view.
+`into_remaining_mut`. The individual field setters exist in both phases, so a
+conversion setter can overwrite a field after `fixed()`. The
+[`raw_fixed()`](encode-decode.md) writer has them too, but never reaches
+`FieldsFixed`.
 
 **Avoid (interrupted chain, rebinding):**
 

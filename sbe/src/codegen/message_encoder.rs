@@ -13,8 +13,9 @@ use crate::ir::{ByteOrder, Presence};
 use crate::structured_ir::*;
 
 use super::conversion_helpers::{
-    ENCODER_RESERVED, FixedArrayTextKind, encoder_helper_ident, field_has_conversion_free,
-    fixed_array_text_kind, named_accessor_ident, owner_accessor_names, resolve_field_ident,
+    ENCODER_RESERVED, FixedArrayTextKind, encoder_helper_ident, encoder_inherent_names,
+    field_has_conversion_free, fixed_array_text_kind, free_name, named_accessor_ident,
+    owner_accessor_names, resolve_field_ident, tail_accessor_ident,
 };
 use super::encoded_length;
 use super::field_type::field_type_ident;
@@ -23,6 +24,8 @@ use super::message_header_template::message_header_template;
 use super::nullification::{generate_nullification, null_image_stmts_for_field};
 use super::runtime::{doc_attr_tokens, emit_field_consts, to_pascal_case, to_snake_case};
 
+/// The message's encoder items, and what its holder needs; the caller emits
+/// the holder after the rest of the module.
 pub(crate) fn generate_message_encoder(
     msg: &MessageStructure,
     elements: &SchemaElements,
@@ -36,9 +39,17 @@ pub(crate) fn generate_message_encoder(
     enable_meta_attributes: bool,
     enable_display_debug: bool,
     gen_ctx: &super::runtime::GenerationContext,
-) -> proc_macro2::TokenStream {
+) -> (proc_macro2::TokenStream, super::message_holder::HolderSpec) {
     let raw_name = &msg.name;
     let name = to_pascal_case(raw_name);
+    let first_stage_names = encoder_inherent_names(msg, conversions, domain_types);
+    // The private tier conversion was added after those names: it steps aside.
+    let into_checked = syn::Ident::new(
+        &free_name("into_checked", "_tier", |n| {
+            ENCODER_RESERVED.contains(&n) || first_stage_names.iter().any(|s| s == n)
+        }),
+        proc_macro2::Span::call_site(),
+    );
     let order_suffix = match byte_order {
         ByteOrder::LittleEndian => "le",
         ByteOrder::BigEndian => "be",
@@ -156,10 +167,13 @@ pub(crate) fn generate_message_encoder(
                     #[doc = concat!("Encoder stage `", #stage_name_lit, "` — call `fixed(&FixedFields)` before `as_bytes_with_header` / `as_body_bytes`.")]
                 }
             };
+            let checked_doc = syn::LitStr::new(super::group_encoder::CHECKED_DOC, span);
             ts.extend(quote::quote! {
                 #root_doc
+                #[doc = ""]
+                #[doc = #checked_doc]
                 #[must_use = "encoder must be consumed to write the message"]
-                pub struct #stage<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent, F: sbe_rt::FieldsState = sbe_rt::FieldsUnfixed> {
+                pub struct #stage<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent, F: sbe_rt::FieldsState = sbe_rt::FieldsUnfixed, const CHECKED: bool = true> {
                     buf: &'a mut [u8],
                     msg_offset: usize,
                     offset: usize,
@@ -171,7 +185,7 @@ pub(crate) fn generate_message_encoder(
             ts.extend(quote::quote! {
                 #[doc = concat!("Encoder stage `", #stage_name_lit, "` — write tail elements in wire order.")]
                 #[must_use = "encoder must be consumed to write the message"]
-                pub struct #stage<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent> {
+                pub struct #stage<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent, const CHECKED: bool = true> {
                     buf: &'a mut [u8],
                     msg_offset: usize,
                     offset: usize,
@@ -183,7 +197,7 @@ pub(crate) fn generate_message_encoder(
         if enable_display_debug {
             if is_root {
                 ts.extend(quote::quote! {
-                    impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> core::fmt::Display for #stage<'a, H, F> {
+                    impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState, const CHECKED: bool> core::fmt::Display for #stage<'a, H, F, CHECKED> {
                         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                             match #name_decoder_ident::decode(self.buf, self.msg_offset) {
                                 Ok(dec) => core::fmt::Display::fmt(&dec, f),
@@ -191,7 +205,7 @@ pub(crate) fn generate_message_encoder(
                             }
                         }
                     }
-                    impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> core::fmt::Debug for #stage<'a, H, F> {
+                    impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState, const CHECKED: bool> core::fmt::Debug for #stage<'a, H, F, CHECKED> {
                         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                             match #name_decoder_ident::decode(self.buf, self.msg_offset) {
                                 Ok(dec) => core::fmt::Debug::fmt(&dec, f),
@@ -206,7 +220,7 @@ pub(crate) fn generate_message_encoder(
                 });
             } else {
                 ts.extend(quote::quote! {
-                    impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for #stage<'a, H> {
+                    impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Display for #stage<'a, H, CHECKED> {
                         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                             match #name_decoder_ident::decode(self.buf, self.msg_offset) {
                                 Ok(dec) => core::fmt::Display::fmt(&dec, f),
@@ -214,7 +228,7 @@ pub(crate) fn generate_message_encoder(
                             }
                         }
                     }
-                    impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for #stage<'a, H> {
+                    impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Debug for #stage<'a, H, CHECKED> {
                         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                             match #name_decoder_ident::decode(self.buf, self.msg_offset) {
                                 Ok(dec) => core::fmt::Debug::fmt(&dec, f),
@@ -281,13 +295,9 @@ pub(crate) fn generate_message_encoder(
             // the constant would be wrong. Callers use EncodedLength instead.
             quote::quote! {}
         } else {
+            let max_doc = encoded_length::max_encoded_length_doc(msg);
             quote::quote! {
-                #[doc = " Size of one encoding that has exactly one entry per group and each \
-                         var-data field at its schema `maxLength` (0 when the schema declares \
-                         none). An upper bound only when the message has no groups and every \
-                         var-data field declares a `maxLength`. Otherwise size exactly with \
-                         `Self::compute_length()` / the staged `*EncodedLength` builder; a \
-                         stack `[0u8; Self::MAX_ENCODED_LENGTH]` is then too small."]
+                #max_doc
                 pub const MAX_ENCODED_LENGTH: usize = #max_encoded_capped_lit;
                 const _MAX_ENCODED_LEN: () = assert!(Self::MAX_ENCODED_LENGTH >= Self::BLOCK_LENGTH);
             }
@@ -365,8 +375,11 @@ pub(crate) fn generate_message_encoder(
                 sbe_rt::cold();
                 return Err(Self::buffer_too_short(buf, msg_offset, #needed_lit));
             }
-            // SAFETY: extent check above proved header + fixed body fit.
-            Ok(unsafe { Self::wrap_unchecked(buf, msg_offset) })
+            // SAFETY: extent check above proved header + fixed body fit, which is all
+            // the checked tier relies on. `wrap_unchecked`'s stronger whole-frame and
+            // exact-count contract is never relied on: `into_checked` returns the
+            // checked tier at once, so every group and tail check stays.
+            Ok(unsafe { Self::wrap_unchecked(buf, msg_offset) }.#into_checked())
         }
 
         /// Trusted body-only wrap. Proves header + fixed-body extent then
@@ -382,22 +395,28 @@ pub(crate) fn generate_message_encoder(
             if #msg_offset_short {
                 panic!("{}", Self::buffer_too_short(buf, msg_offset, #needed_lit));
             }
-            // SAFETY: extent check above proved header + fixed body fit.
-            unsafe { Self::wrap_unchecked(buf, msg_offset) }
+            // SAFETY: extent check above proved header + fixed body fit, which is all
+            // the checked tier relies on. `wrap_unchecked`'s stronger whole-frame and
+            // exact-count contract is never relied on: `into_checked` returns the
+            // checked tier at once, so every group and tail check stays.
+            unsafe { Self::wrap_unchecked(buf, msg_offset) }.#into_checked()
         }
 
         /// Zero-check body-only wrap — raw pointer ops, **UB** on OOB.
         /// Only for proven-tight hot loops where the panic machinery is
-        /// measurable in the critical path.
+        /// measurable in the critical path. Fixed-stride groups skip their
+        /// checks (`debug_assert!` only).
         ///
         /// # Safety
         /// `msg_offset + HEADER_LENGTH + BLOCK_LENGTH` must not overflow
-        /// and must be ≤ `buf.len()` for the lifetime of the encoder.
+        /// and must be ≤ `buf.len()` for the lifetime of the encoder. The
+        /// buffer must hold the whole frame and every group must receive
+        /// exactly its declared count of entries, at most its `numInGroup` `maxValue`.
         #[inline]
         pub const unsafe fn wrap_unchecked(
             buf: &'a mut [u8],
             msg_offset: usize,
-        ) -> #name_encoder_ident<'a, sbe_rt::HeaderAbsent> {
+        ) -> #name_encoder_ident<'a, sbe_rt::HeaderAbsent, sbe_rt::FieldsUnfixed, false> {
             let body_offset = msg_offset + #header_size_lit;
             #name_encoder_ident {
                 buf,
@@ -425,8 +444,11 @@ pub(crate) fn generate_message_encoder(
                 sbe_rt::cold();
                 return Err(Self::buffer_too_short(buf, offset, #needed_lit));
             }
-            // SAFETY: extent check above proved header + fixed body fit.
-            Ok(unsafe { Self::wrap_and_apply_header_unchecked(buf, offset) })
+            // SAFETY: extent check above proved header + fixed body fit, which is all
+            // the checked tier relies on. `wrap_and_apply_header_unchecked`'s stronger
+            // whole-frame and exact-count contract is never relied on: `into_checked`
+            // returns the checked tier at once, so every group and tail check stays.
+            Ok(unsafe { Self::wrap_and_apply_header_unchecked(buf, offset) }.#into_checked())
         }
 
         /// Trusted full-frame wrap + header. Proves header + fixed-body extent
@@ -444,21 +466,27 @@ pub(crate) fn generate_message_encoder(
             if #offset_short {
                 panic!("{}", Self::buffer_too_short(buf, offset, #needed_lit));
             }
-            // SAFETY: extent check above proved header + fixed body fit.
-            unsafe { Self::wrap_and_apply_header_unchecked(buf, offset) }
+            // SAFETY: extent check above proved header + fixed body fit, which is all
+            // the checked tier relies on. `wrap_and_apply_header_unchecked`'s stronger
+            // whole-frame and exact-count contract is never relied on: `into_checked`
+            // returns the checked tier at once, so every group and tail check stays.
+            unsafe { Self::wrap_and_apply_header_unchecked(buf, offset) }.#into_checked()
         }
 
         /// Zero-check full-frame wrap + header — `copy_nonoverlapping`, **UB**
-        /// on OOB. Only for proven-tight hot loops.
+        /// on OOB. Only for proven-tight hot loops. Fixed-stride groups skip
+        /// their checks (`debug_assert!` only).
         ///
         /// # Safety
         /// `offset + HEADER_LENGTH + BLOCK_LENGTH` must not overflow and must be
-        /// ≤ `buf.len()` for the lifetime of the encoder.
+        /// ≤ `buf.len()` for the lifetime of the encoder. The buffer must hold
+        /// the whole frame and every group must receive exactly its declared
+        /// count of entries, at most its `numInGroup` `maxValue`.
         #[inline]
         pub const unsafe fn wrap_and_apply_header_unchecked(
             buf: &'a mut [u8],
             offset: usize,
-        ) -> #name_encoder_ident<'a, sbe_rt::HeaderPresent> {
+        ) -> #name_encoder_ident<'a, sbe_rt::HeaderPresent, sbe_rt::FieldsUnfixed, false> {
             // SAFETY: caller guarantees offset + HEADER_LENGTH ≤ buf.len().
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -872,31 +900,14 @@ pub(crate) fn generate_message_encoder(
                 // Boolean fields get an additional setter that accepts bool directly
                 if crate::structured_ir::is_bool_enum(elements, enum_name) {
                     let f_name_bool = syn::Ident::new(&format!("{}_bool", f_name), span);
-                    impl_contents.extend(quote::quote! {
+                    let bool_setter = quote::quote! {
                         #[inline]
-                        pub const fn #f_name_bool(&mut self, val: bool) -> &mut Self {
-                            // SAFETY: wrap/wrap_and_apply_header validates
-                            // buf.len() >= msg_offset + HEADER + BLOCK, and a
-                            // single bool byte sits within BLOCK_LENGTH (same
-                            // argument as the primitive setters). Raw-pointer
-                            // form keeps this setter `const`.
-                            unsafe {
-                                *self.buf.as_mut_ptr().add(#abs_offset) = val as u8;
-                            }
-                            self
+                        pub fn #f_name_bool(&mut self, val: bool) -> &mut Self {
+                            self.#f_ident(#target_type::from(val))
                         }
-                    });
-                    raw_impl_contents.extend(quote::quote! {
-                        #[inline]
-                        pub const fn #f_name_bool(&mut self, val: bool) -> &mut Self {
-                            // SAFETY: same wrap proof as the message setter;
-                            // the raw offset only drops the header term.
-                            unsafe {
-                                *self.buf.as_mut_ptr().add(#raw_abs) = val as u8;
-                            }
-                            self
-                        }
-                    });
+                    };
+                    impl_contents.extend(bool_setter.clone());
+                    raw_impl_contents.extend(bool_setter);
                 }
             }
             FieldType::Set {
@@ -1076,6 +1087,7 @@ pub(crate) fn generate_message_encoder(
              composite members). Returns the encoder ready for ordered tail methods."
         );
         let fixed_doc_tokens = crate::codegen::runtime::doc_lines_tokens(&fixed_doc);
+        let self_mut = super::runtime::mut_if(!write_stmts.is_empty());
         phase_contents.extend(quote::quote! {
             #fixed_doc_tokens
             // `inline(always)`, not `inline`: T-13 added a null-image `else`
@@ -1088,7 +1100,7 @@ pub(crate) fn generate_message_encoder(
             // this.
             #[inline(always)]
             #[must_use]
-            pub fn fixed(mut self, fixed: &#fixed_name) -> #name_encoder_ident<'a, H, sbe_rt::FieldsFixed> {
+            pub fn fixed(#self_mut self, fixed: &#fixed_name) -> #name_encoder_ident<'a, H, sbe_rt::FieldsFixed, CHECKED> {
                 #write_stmts
                 #name_encoder_ident {
                     buf: self.buf,
@@ -1155,9 +1167,26 @@ pub(crate) fn generate_message_encoder(
     // `optional_enum_nullify`), and a generic `impl<H, F>` makes both slower
     // than sbe-tool. Keep this block concrete and unsplit.
     ts.extend(quote::quote! {
-        impl<'a, H: sbe_rt::HeaderState> #name_encoder_ident<'a, H, sbe_rt::FieldsUnfixed> {
+        impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #name_encoder_ident<'a, H, sbe_rt::FieldsUnfixed, CHECKED> {
             #impl_contents
             #phase_contents
+        }
+    });
+    // The unchecked tier is entered only through the `unsafe` `wrap_*_unchecked`
+    // constructors; this private conversion is the one way back to the checked
+    // tier, so no safe path can produce an unchecked encoder.
+    ts.extend(quote::quote! {
+        impl<'a, H: sbe_rt::HeaderState> #name_encoder_ident<'a, H, sbe_rt::FieldsUnfixed, false> {
+            #[inline]
+            const fn #into_checked(self) -> #name_encoder_ident<'a, H, sbe_rt::FieldsUnfixed, true> {
+                #name_encoder_ident {
+                    buf: self.buf,
+                    msg_offset: self.msg_offset,
+                    offset: self.offset,
+                    _header: core::marker::PhantomData,
+                    _fields: core::marker::PhantomData,
+                }
+            }
         }
     });
     // Fixed phase: the same individual setters again, so a conversion setter
@@ -1167,7 +1196,7 @@ pub(crate) fn generate_message_encoder(
     // stays one-way, so terminal methods remain locked until every required
     // field is written.
     ts.extend(quote::quote! {
-        impl<'a, H: sbe_rt::HeaderState> #name_encoder_ident<'a, H, sbe_rt::FieldsFixed> {
+        impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #name_encoder_ident<'a, H, sbe_rt::FieldsFixed, CHECKED> {
             #impl_contents
         }
     });
@@ -1253,7 +1282,7 @@ pub(crate) fn generate_message_encoder(
             }
         });
         ts.extend(quote::quote! {
-            impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> #name_encoder_ident<'a, H, F> {
+            impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState, const CHECKED: bool> #name_encoder_ident<'a, H, F, CHECKED> {
                 #[must_use = "discarding this value is almost always a mistake"]
                 #[inline]
                 pub const fn get_metadata(&self) -> #enc_metadata_ident<'_, H, F> {
@@ -1304,7 +1333,7 @@ pub(crate) fn generate_message_encoder(
             }
         });
         ts.extend(quote::quote! {
-            impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> #name_encoder_ident<'a, H, F> {
+            impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState, const CHECKED: bool> #name_encoder_ident<'a, H, F, CHECKED> {
                 #[must_use = "discarding this value is almost always a mistake"]
                 #[inline]
                 pub const fn get_metadata(&self) -> #enc_metadata_ident<'_, H> {
@@ -1321,6 +1350,15 @@ pub(crate) fn generate_message_encoder(
 
     if total_tail > 0 {
         let mut tail_idx = 0;
+        // The first tail's `_from` shares its stage with the field setters: a
+        // field that owns the name keeps it and the method is left out.
+        let tail_from_ident = |snake: &str, idx: usize| {
+            if idx == 0 {
+                tail_accessor_ident(snake, "from", &first_stage_names)
+            } else {
+                Some(syn::Ident::new(&format!("{snake}_from"), span))
+            }
+        };
 
         for g in &msg.groups {
             let current_stage = &stage_idents[tail_idx];
@@ -1340,6 +1378,72 @@ pub(crate) fn generate_message_encoder(
             let num_offset_lit = syn::LitInt::new(&num_offset.to_string(), span);
             let num_size_lit = syn::LitInt::new(&num_size.to_string(), span);
             let count_ty: syn::Type = syn::parse_str(rust_type(num_prim)).unwrap();
+            let count_max =
+                super::group_encoder::count_max_tokens(elements, &g.dimension_type, &count_ty);
+            // The unchecked tier trusts a fixed-size group's count, as it trusts its extent.
+            let count_max_check = super::group_encoder::count_max_check(
+                elements,
+                &g.dimension_type,
+                g.has_fixed_stride(),
+            );
+            // A fixed-stride group's whole extent is known from its count: check it
+            // once, before anything is written, then hand the group exactly that region.
+            // Only a fixed-stride group has an unchecked tier; a group whose entries
+            // carry tails stays checked even on an encoder from `wrap_*_unchecked`.
+            let extent_count = super::group_encoder::extent_count(g);
+            let count_mismatch = quote::quote! {
+                if written != count {
+                    sbe_rt::cold();
+                    return Err(sbe_rt::EncodeError::GroupCountMismatch {
+                        declared: sbe_rt::group_diag_count(count as u64)?,
+                        actual: sbe_rt::group_diag_count(written as u64)?,
+                    });
+                }
+            };
+            let (extent_check, attach_known, count_check, group_ty) = if g.has_fixed_stride() {
+                (
+                    quote::quote! {
+                        let __end = if CHECKED {
+                            sbe_rt::group_extent(
+                                self.buf.len(),
+                                self.offset + #dim_size_lit,
+                                #extent_count,
+                                #g_pascal_enc::ENTRY_BLOCK_LENGTH,
+                            )?
+                        } else {
+                            sbe_rt::group_extent_trusted(
+                                self.buf.len(),
+                                self.offset + #dim_size_lit,
+                                count as usize,
+                                #g_pascal_enc::ENTRY_BLOCK_LENGTH,
+                            )
+                        };
+                    },
+                    quote::quote! {
+                        #g_pascal_enc::attach_to(&mut *self.buf, self.offset + #dim_size_lit, __end, count)
+                    },
+                    quote::quote! {
+                        if CHECKED {
+                            #count_mismatch
+                        } else {
+                            debug_assert_eq!(
+                                written, count,
+                                "unchecked group: fewer entries added than declared"
+                            );
+                        }
+                    },
+                    quote::quote! { #g_pascal_enc<'b, sbe_rt::Attached, CHECKED> },
+                )
+            } else {
+                (
+                    quote::quote! {},
+                    quote::quote! {
+                        #g_pascal_enc::attach(&mut *self.buf, self.offset + #dim_size_lit, count)
+                    },
+                    count_mismatch,
+                    quote::quote! { #g_pascal_enc<'b> },
+                )
+            };
 
             let g_snake_unknown =
                 syn::Ident::new(&format!("{}_unknown_size", to_snake_case(&g.name)), span);
@@ -1349,8 +1453,9 @@ pub(crate) fn generate_message_encoder(
                 "Encode this group without knowing the count up front.\n\n\
                  The dimension header is written with a zero placeholder; after \
                  the closure returns, the actual entry count is back-patched \
-                 into the header. No `GroupFull` check — overflow is the \
-                 caller's responsibility.\n\n\
+                 into the header. An entry past the `numInGroup` maximum \
+                 (its declared `maxValue`, else its type's maximum) is \
+                 `GroupFull`.\n\n\
                  Prefer [`Self::{g_snake}`] when the count is known at compile \
                  time or from a small input."
             );
@@ -1360,15 +1465,28 @@ pub(crate) fn generate_message_encoder(
             // Root stage (first group) only available after fixed(&FixedFields).
             let root_impl_header = if tail_idx == 0 {
                 quote::quote! {
-                    impl<'a, H: sbe_rt::HeaderState> #current_stage<'a, H, sbe_rt::FieldsFixed>
+                    impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #current_stage<'a, H, sbe_rt::FieldsFixed, CHECKED>
                 }
             } else {
                 quote::quote! {
-                    impl<'a, H: sbe_rt::HeaderState> #current_stage<'a, H>
+                    impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #current_stage<'a, H, CHECKED>
                 }
+            };
+            let g_from = if tail_from_ident(&to_snake_case(&g.name), tail_idx).is_some() {
+                super::group_encoder::group_from_method(&super::group_encoder::GroupFromSpec {
+                    snake: to_snake_case(&g.name),
+                    scoped: scoped_enc.clone(),
+                    count_max: count_max.clone(),
+                    next_stage: quote::quote! { #next_stage<'a, H, CHECKED> },
+                    fixed: g.has_fixed_stride(),
+                })
+            } else {
+                proc_macro2::TokenStream::new()
             };
             ts.extend(quote::quote! {
                 #root_impl_header {
+                    #g_from
+
                     /// Encode this group with a known count up front.
                     /// Closures return [`sbe_rt::GroupResult`]
                     /// (`Result<(), EncodeError>`); `?` works — there is no
@@ -1376,13 +1494,13 @@ pub(crate) fn generate_message_encoder(
                     #[inline]
                     #[must_use]
                     pub fn #g_snake<F>(
-                        mut self,
+                        self,
                         count: #count_ty,
                         f: F,
-                    ) -> Result<#next_stage<'a, H>, sbe_rt::EncodeError>
+                    ) -> Result<#next_stage<'a, H, CHECKED>, sbe_rt::EncodeError>
                     where
                         // `for<'b>`: two encodes in flight cannot trade groups.
-                        F: for<'b> FnOnce(&mut #g_pascal_enc<'b>) -> sbe_rt::GroupResult,
+                        F: for<'b> FnOnce(&mut #group_ty) -> sbe_rt::GroupResult,
                     {
                         if self.offset + #dim_size_lit > self.buf.len() {
                             sbe_rt::cold();
@@ -1393,26 +1511,24 @@ pub(crate) fn generate_message_encoder(
                             }
                             .into());
                         }
+                        #count_max_check
+                        #extent_check
                         self.buf[self.offset..self.offset + #dim_size_lit]
                             .copy_from_slice(&#g_pascal_enc::GROUP_DIM_TEMPLATE);
                         self.buf
                             [self.offset + #num_offset_lit..self.offset + #num_offset_lit + #num_size_lit]
                             .copy_from_slice(&count.#to_endian());
-                        let mut group =
-                            #g_pascal_enc::attach(self.buf, self.offset + #dim_size_lit, count);
-                        f(&mut group)?;
-                        let written = group.written();
-                        if written != count {
-                            sbe_rt::cold();
-                            return Err(sbe_rt::EncodeError::GroupCountMismatch {
-                                declared: sbe_rt::group_diag_count(count as u64)?,
-                                actual: sbe_rt::group_diag_count(written as u64)?,
-                            });
-                        }
+                        let offset = {
+                            let mut group = #attach_known;
+                            f(&mut group)?;
+                            let written = group.written();
+                            #count_check
+                            group.cursor()
+                        };
                         Ok(#next_stage {
-                            buf: group.buf,
+                            buf: self.buf,
                             msg_offset: self.msg_offset,
-                            offset: group.offset,
+                            offset,
                             _header: core::marker::PhantomData,
                         })
                     }
@@ -1421,11 +1537,12 @@ pub(crate) fn generate_message_encoder(
                     #[inline]
                     #[must_use]
                     pub fn #g_snake_unknown<F>(
-                        mut self,
+                        self,
                         f: F,
-                    ) -> Result<#next_stage<'a, H>, sbe_rt::EncodeError>
+                    ) -> Result<#next_stage<'a, H, CHECKED>, sbe_rt::EncodeError>
                     where
                         // `for<'b>`: two encodes in flight cannot trade groups.
+                        // Always the checked group: its region is only the buffer tail.
                         F: for<'b> FnOnce(&mut #g_pascal_enc<'b>) -> sbe_rt::GroupResult,
                     {
                         if self.offset + #dim_size_lit > self.buf.len() {
@@ -1441,22 +1558,21 @@ pub(crate) fn generate_message_encoder(
                             .copy_from_slice(&#g_pascal_enc::GROUP_DIM_TEMPLATE);
                         let count_offset = self.offset + #num_offset_lit;
                         self.buf[count_offset..count_offset + #num_size_lit].fill(0);
-                        // Use MAX count to skip GroupFull checks during add().
+                        // The most entries the group may hold: `add` is GroupFull past it.
                         // Run in a block so group's reborrow of self.buf ends
                         // before we back-patch the count.
-                        let (buf, offset, actual) = {
+                        let (offset, actual) = {
                             let mut group = #g_pascal_enc::attach(
-                                self.buf, self.offset + #dim_size_lit, #count_ty::MAX,
+                                &mut *self.buf, self.offset + #dim_size_lit, #count_max,
                             );
                             f(&mut group)?;
-                            let n = group.written();
-                            (group.buf, group.offset, n)
+                            (group.cursor(), group.written())
                         };
                         // Back-patch the actual count.
-                        buf[count_offset..count_offset + #num_size_lit]
+                        self.buf[count_offset..count_offset + #num_size_lit]
                             .copy_from_slice(&actual.#to_endian());
                         Ok(#next_stage {
-                            buf,
+                            buf: self.buf,
                             msg_offset: self.msg_offset,
                             offset,
                             _header: core::marker::PhantomData,
@@ -1476,6 +1592,47 @@ pub(crate) fn generate_message_encoder(
             let vd_snake_unchecked =
                 syn::Ident::new(&format!("{}_unchecked", to_snake_case(&vd.name)), span);
             let vd_snake_with = syn::Ident::new(&format!("{}_with", to_snake_case(&vd.name)), span);
+            // A US-ASCII field's bytes are tested once written, whatever the source was; the
+            // unchecked tier trusts the source.
+            let from_ascii_check = if matches!(
+                super::runtime::text_encoding_kind(vd.character_encoding.as_deref()),
+                Some(super::runtime::TextEncoding::Ascii)
+            ) {
+                let field_lit = syn::LitStr::new(&vd.name, span);
+                quote::quote! {
+                    if CHECKED && !dst.is_ascii() {
+                        sbe_rt::cold();
+                        return Err(sbe_rt::EncodeError::InvalidAscii { field: #field_lit });
+                    }
+                }
+            } else {
+                proc_macro2::TokenStream::new()
+            };
+            let vd_from_method = match tail_from_ident(&to_snake_case(&vd.name), tail_idx) {
+                Some(vd_snake_from) => quote::quote! {
+                    /// Encode this var-data field from any [`sbe_rt::VarData`]
+                    /// source: `&[u8]`, `&str`, [`sbe_rt::Lazy`] or a generated
+                    /// message holder. The source states its length first, then
+                    /// fills exactly that region of the frame. The length prefix
+                    /// maximum and `maxValue` are checked before a byte is written;
+                    /// a US-ASCII field's bytes are checked once written (on the
+                    /// checked tier only).
+                    #[inline]
+                    #[must_use]
+                    pub fn #vd_snake_from<V: sbe_rt::VarData>(
+                        self,
+                        src: V,
+                    ) -> Result<#next_stage<'a, H, CHECKED>, sbe_rt::EncodeError> {
+                        let exact_len = src.len();
+                        self.#vd_snake_with(exact_len, |dst| {
+                            src.write(dst)?;
+                            #from_ascii_check
+                            Ok(())
+                        })
+                    }
+                },
+                None => proc_macro2::TokenStream::new(),
+            };
             let taken = owner_accessor_names(
                 &msg.fields,
                 conversions,
@@ -1487,20 +1644,20 @@ pub(crate) fn generate_message_encoder(
                 &vd_snake,
                 &vd.name,
                 vd.character_encoding.as_deref(),
-                &quote::quote! { #next_stage<'a, H> },
+                &quote::quote! { #next_stage<'a, H, CHECKED> },
                 &taken,
             );
             let (_, prefix_size, _, len_type) = get_vardata_info(elements, &vd.type_name);
             let prefix_size_lit = syn::LitInt::new(&prefix_size.to_string(), span);
             let len_rust_type: syn::Type = syn::parse_str(rust_type(len_type)).unwrap();
 
-            // Checked body: conditionally includes max_length guard.
-            let mut checked_body = proc_macro2::TokenStream::new();
+            // The schema maximum, which the `_unchecked` setter skips.
+            let mut max_check = proc_macro2::TokenStream::new();
             let mut with_checked_body = proc_macro2::TokenStream::new();
             if let Some(max) = vd.max_length {
                 let max_lit = syn::LitInt::new(&max.to_string(), span);
                 let vd_name_str = &vd.name;
-                checked_body.extend(quote::quote! {
+                max_check.extend(quote::quote! {
                     if data.len() > #max_lit {
                         sbe_rt::cold();
                         return Err(sbe_rt::EncodeError::VarDataTooLong {
@@ -1522,43 +1679,13 @@ pub(crate) fn generate_message_encoder(
                 });
             }
 
-            let shared_body = quote::quote! {
-                let needed = #prefix_size_lit + data.len();
-                if self.offset + needed > self.buf.len() {
-                    sbe_rt::cold();
-                    return Err(sbe_rt::EncodeError::BufferTooShort {
-                        field: stringify!(#vd_snake),
-                        needed,
-                        available: self.buf.len().saturating_sub(self.offset),
-                    });
-                }
-                let wire_length = <#len_rust_type>::try_from(data.len()).map_err(|_| {
-                    sbe_rt::EncodeError::VarDataTooLong {
-                        field: stringify!(#vd_snake),
-                        max_length: <#len_rust_type>::MAX as usize,
-                        actual: data.len(),
-                    }
-                })?;
-                let len_bytes = wire_length.#to_endian();
-                self.buf[self.offset..self.offset + #prefix_size_lit]
-                    .copy_from_slice(&len_bytes);
-                let start = self.offset + #prefix_size_lit;
-                self.buf[start..start + data.len()].copy_from_slice(data);
-                Ok(#next_stage {
-                    buf: self.buf,
-                    msg_offset: self.msg_offset,
-                    offset: start + data.len(),
-                    _header: core::marker::PhantomData,
-                })
-            };
-
             let vd_impl_header = if tail_idx == 0 {
                 quote::quote! {
-                    impl<'a, H: sbe_rt::HeaderState> #current_stage<'a, H, sbe_rt::FieldsFixed>
+                    impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #current_stage<'a, H, sbe_rt::FieldsFixed, CHECKED>
                 }
             } else {
                 quote::quote! {
-                    impl<'a, H: sbe_rt::HeaderState> #current_stage<'a, H>
+                    impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #current_stage<'a, H, CHECKED>
                 }
             };
             ts.extend(quote::quote! {
@@ -1566,20 +1693,46 @@ pub(crate) fn generate_message_encoder(
                     #[inline]
                     #[must_use]
                     pub fn #vd_snake(
-                        mut self,
+                        self,
                         data: &[u8],
-                    ) -> Result<#next_stage<'a, H>, sbe_rt::EncodeError> {
-                        #checked_body
-                        #shared_body
+                    ) -> Result<#next_stage<'a, H, CHECKED>, sbe_rt::EncodeError> {
+                        #max_check
+                        self.#vd_snake_unchecked(data)
                     }
 
                     #[inline]
                     #[must_use]
                     pub fn #vd_snake_unchecked(
-                        mut self,
+                        self,
                         data: &[u8],
-                    ) -> Result<#next_stage<'a, H>, sbe_rt::EncodeError> {
-                        #shared_body
+                    ) -> Result<#next_stage<'a, H, CHECKED>, sbe_rt::EncodeError> {
+                        let needed = #prefix_size_lit + data.len();
+                        if self.offset + needed > self.buf.len() {
+                            sbe_rt::cold();
+                            return Err(sbe_rt::EncodeError::BufferTooShort {
+                                field: stringify!(#vd_snake),
+                                needed,
+                                available: self.buf.len().saturating_sub(self.offset),
+                            });
+                        }
+                        let wire_length = <#len_rust_type>::try_from(data.len()).map_err(|_| {
+                            sbe_rt::EncodeError::VarDataTooLong {
+                                field: stringify!(#vd_snake),
+                                max_length: <#len_rust_type>::MAX as usize,
+                                actual: data.len(),
+                            }
+                        })?;
+                        let len_bytes = wire_length.#to_endian();
+                        self.buf[self.offset..self.offset + #prefix_size_lit]
+                            .copy_from_slice(&len_bytes);
+                        let start = self.offset + #prefix_size_lit;
+                        sbe_rt::copy_payload(&mut self.buf[start..start + data.len()], data);
+                        Ok(#next_stage {
+                            buf: self.buf,
+                            msg_offset: self.msg_offset,
+                            offset: start + data.len(),
+                            _header: core::marker::PhantomData,
+                        })
                     }
 
                     /// Lend exactly `exact_len` bytes of the var-data region
@@ -1604,24 +1757,23 @@ pub(crate) fn generate_message_encoder(
                     #[inline]
                     #[must_use]
                     pub fn #vd_snake_with<E, F>(
-                        mut self,
+                        self,
                         exact_len: usize,
                         f: F,
-                    ) -> Result<#next_stage<'a, H>, E>
+                    ) -> Result<#next_stage<'a, H, CHECKED>, E>
                     where
                         E: From<sbe_rt::EncodeError>,
                         F: FnOnce(&mut [u8]) -> Result<(), E>,
                     {
                         #with_checked_body
-                        let needed = #prefix_size_lit + exact_len;
-                        if self.offset + needed > self.buf.len() {
-                            sbe_rt::cold();
-                            return Err(sbe_rt::EncodeError::BufferTooShort {
-                                field: stringify!(#vd_snake),
-                                needed,
-                                available: self.buf.len().saturating_sub(self.offset),
-                            }.into());
-                        }
+                        // `exact_len` is any caller's or source's number: no unchecked add.
+                        let end = sbe_rt::var_data_extent(
+                            self.buf.len(),
+                            self.offset,
+                            #prefix_size_lit,
+                            exact_len,
+                            stringify!(#vd_snake),
+                        )?;
                         let wire_length = <#len_rust_type>::try_from(exact_len).map_err(|_| {
                             sbe_rt::EncodeError::VarDataTooLong {
                                 field: stringify!(#vd_snake),
@@ -1633,14 +1785,16 @@ pub(crate) fn generate_message_encoder(
                         self.buf[self.offset..self.offset + #prefix_size_lit]
                             .copy_from_slice(&len_bytes);
                         let start = self.offset + #prefix_size_lit;
-                        f(&mut self.buf[start..start + exact_len])?;
+                        f(&mut self.buf[start..end])?;
                         Ok(#next_stage {
                             buf: self.buf,
                             msg_offset: self.msg_offset,
-                            offset: start + exact_len,
+                            offset: end,
                             _header: core::marker::PhantomData,
                         })
                     }
+
+                    #vd_from_method
 
                     #str_setter
                 }
@@ -1651,7 +1805,7 @@ pub(crate) fn generate_message_encoder(
         // Complete state: body methods on any H; header bytes only on HeaderPresent.
         let complete_ident = &stage_idents[total_tail];
         ts.extend(quote::quote! {
-            impl<'a, H: sbe_rt::HeaderState> #complete_ident<'a, H> {
+            impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #complete_ident<'a, H, CHECKED> {
                 /// SBE message body bytes (excluding the message header).
                 #[must_use = "discarding this value is almost always a mistake"]
                 #[inline]
@@ -1684,7 +1838,7 @@ pub(crate) fn generate_message_encoder(
                 }
             }
 
-            impl<'a> #complete_ident<'a, sbe_rt::HeaderPresent> {
+            impl<'a, const CHECKED: bool> #complete_ident<'a, sbe_rt::HeaderPresent, CHECKED> {
                 /// Header-inclusive bytes. Only available when the encoder was
                 /// constructed via `wrap_and_apply_header` (not raw `wrap`).
                 #[must_use = "discarding this value is almost always a mistake"]
@@ -1696,7 +1850,7 @@ pub(crate) fn generate_message_encoder(
         });
     } else {
         ts.extend(quote::quote! {
-            impl<'a, H: sbe_rt::HeaderState> #name_encoder_ident<'a, H, sbe_rt::FieldsFixed> {
+            impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #name_encoder_ident<'a, H, sbe_rt::FieldsFixed, CHECKED> {
                 /// SBE message body bytes (excluding the message header).
                 /// Only available after `fixed(&FixedFields)`.
                 #[must_use = "discarding this value is almost always a mistake"]
@@ -1730,7 +1884,7 @@ pub(crate) fn generate_message_encoder(
                 }
             }
 
-            impl<'a> #name_encoder_ident<'a, sbe_rt::HeaderPresent, sbe_rt::FieldsFixed> {
+            impl<'a, const CHECKED: bool> #name_encoder_ident<'a, sbe_rt::HeaderPresent, sbe_rt::FieldsFixed, CHECKED> {
                 /// Header-inclusive bytes. Only available after
                 /// `wrap_and_apply_header` **and** `fixed(&FixedFields)`.
                 #[must_use = "discarding this value is almost always a mistake"]
@@ -1745,13 +1899,13 @@ pub(crate) fn generate_message_encoder(
     // Every FieldsState / HeaderState combination is a generated message type.
     // `fixed()` returns `Encoder<_, FieldsFixed>`, which must stay `SbeMessage`.
     ts.extend(quote::quote! {
-        impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> #sealed_path::Sealed
-            for #name_encoder_ident<'a, H, F>
+        impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState, const CHECKED: bool> #sealed_path::Sealed
+            for #name_encoder_ident<'a, H, F, CHECKED>
         {
         }
 
-        impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> sbe_rt::SbeMessage
-            for #name_encoder_ident<'a, H, F>
+        impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState, const CHECKED: bool> sbe_rt::SbeMessage
+            for #name_encoder_ident<'a, H, F, CHECKED>
         {
             const TEMPLATE_ID: u16 = #msg_id_lit;
             const BLOCK_LENGTH: usize = #block_length_lit;
@@ -1819,7 +1973,16 @@ pub(crate) fn generate_message_encoder(
 
     ts.extend(encoded_len_gen.standalone);
 
-    ts
+    // The holder is emitted after the whole module, so its name sees every type.
+    let holder = super::message_holder::HolderSpec {
+        name,
+        msg: msg.clone(),
+        multi_message,
+        header_size,
+        block_length,
+        first_stage_names,
+    };
+    (ts, holder)
 }
 
 /// `<name>_as_str`, the encode-side counterpart of the decode-side

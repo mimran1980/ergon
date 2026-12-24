@@ -303,6 +303,59 @@ fn encode_into_caller_buffer_zero_alloc() -> Result<(), Box<dyn std::error::Erro
 
 #[test]
 #[serial(alloc_count)]
+fn from_iter_no_alloc() -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = [0u8; 512];
+    measure("<group>_from over array iterators", || {
+        let car = CarEncoder::try_wrap_and_apply_header(black_box(&mut buf), 0)
+            .unwrap()
+            .fixed(&CarFixedFields {
+                serial_number: 1234,
+                model_year: 2013,
+                available: BooleanType::T,
+                code: Model::A,
+                some_numbers: [1u32, 2, 3, 4],
+                vehicle_code: [97, 98, 99, 100, 101, 102],
+                extras: OptionalExtras(0),
+                engine: Engine::new(
+                    2000,
+                    4,
+                    [78, 57, 48],
+                    35,
+                    BooleanType::T,
+                    Booster::new(BoostType::TURBO, 200),
+                ),
+            });
+        let car = car
+            .fuel_figures_from([(30u16, 35.9f32), (55, 49.0)], |mut e, (speed, mpg)| {
+                e.speed(speed).mpg(mpg);
+                e.usage_description(b"Urban")
+            })
+            .unwrap();
+        let car = car
+            .performance_figures_from([95u8, 91], |mut e, octane| {
+                e.octane_rating(octane);
+                e.acceleration_from([
+                    PerformanceFiguresAccelerationEntry {
+                        mph: 30,
+                        seconds: 4.0,
+                    },
+                    PerformanceFiguresAccelerationEntry {
+                        mph: 60,
+                        seconds: 7.5,
+                    },
+                ])
+            })
+            .unwrap();
+        let car = car.manufacturer(b"Honda").unwrap();
+        let car = car.model(b"Civic").unwrap();
+        let encoded = car.activation_code(b"abc").unwrap();
+        black_box(encoded.as_bytes_with_header());
+    });
+    Ok(())
+}
+
+#[test]
+#[serial(alloc_count)]
 fn domain_encode_flat_nested_group_zero_alloc() -> Result<(), Box<dyn std::error::Error>> {
     let dto = CarDomain::try_from_decoder(CarDecoder::try_from(BASELINE)?)?;
     let len = dto.encoded_length_with_header()?;

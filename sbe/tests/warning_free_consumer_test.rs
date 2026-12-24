@@ -43,16 +43,14 @@ fn generated_lean_and_full_consumers_are_warning_free() -> Result<(), Box<dyn Er
 // fixture consuming a full generated module:
 // - dead_code: not every public type is exercised
 // - unused_imports: wildcard import from generated module
-// The generated module carries its own #![allow(...)] for internal
-// shape-dependent warnings (unused_mut, unused_variables, etc.).
 #![deny(warnings)]
 #![allow(dead_code, unused_imports)]
 
-// Wrap generated source with the same allows sbe_mod! applies.
+// sbe_mod!'s allows without unused_mut: a plain `mod` or `include!` has none,
+// and a schema without versioned fields, like this one, must not need it.
 #[allow(
     unused_unsafe,
     unused_variables,
-    unused_mut,
     unused_assignments,
     unused_must_use,
     unused_comparisons,
@@ -111,7 +109,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ergo-sbe = {{ path = "{sbe_path}", features = ["compact_str", "smol_str", "bytes", "chrono"] }}
+ergo-sbe = {{ path = "{sbe_path}", features = ["compact_str", "smol_str", "bytes", "jiff"] }}
 "#,
                 name = krate.name(),
             ),

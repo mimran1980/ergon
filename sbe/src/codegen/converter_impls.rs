@@ -2,39 +2,41 @@
 //! decoders and encoders (including nested group entries).
 
 use super::conversion_helpers::{
-    DECODER_RESERVED, ENCODER_RESERVED, constant_converts, domain_accessor_ident,
-    field_has_conversion_free, find_domain_selector, find_domain_type,
+    DECODER_RESERVED, ENCODER_RESERVED, builtin_timestamp_wire, constant_converts,
+    domain_accessor_ident, field_has_conversion_free, find_domain_selector, find_domain_type,
 };
 use super::runtime::{to_pascal_case, to_snake_case};
+use crate::ir::PrimitiveType;
 use crate::structured_ir::{FieldType, MessageField, MessageGroup, MessageStructure, rust_type};
 
-/// Nanoseconds per wire tick of a `UTCTimestamp` field whose `timeUnit` is
-/// coarser than the nanoseconds the generated `chrono::DateTime<Utc>`
-/// conversion works in. `None` passes the wire value through unchanged: any
-/// other field or domain type, a nanosecond (or unit-less) field, and
-/// `DomainImpl::Manual`, whose impl the caller writes and which therefore
-/// receives the field's own unit. Shared by the message-level and group-entry
-/// paths so the rescale decision cannot drift between them.
-fn chrono_ns_per_tick(
-    f: &MessageField,
-    domain_type: &str,
-    domain_types: &[(crate::ConversionSelector, String)],
-    manual_impl_snippets: &[(crate::ConversionSelector, String)],
-) -> Option<u64> {
-    let manual = find_domain_selector(f, domain_types)
-        .is_some_and(|sel| manual_impl_snippets.iter().any(|(s, _)| s == sel));
-    if manual
-        || !domain_type.starts_with("chrono::DateTime")
-        || f.semantic_type.as_deref() != Some("UTCTimestamp")
-    {
-        return None;
-    }
+/// Nanoseconds per wire tick, for a `timeUnit` coarser than nanoseconds.
+pub(super) fn ns_per_tick(f: &MessageField) -> Option<u32> {
     match f.time_unit.as_deref()? {
         "second" => Some(1_000_000_000),
         "millisecond" => Some(1_000_000),
         "microsecond" => Some(1_000),
         _ => None,
     }
+}
+
+/// [`ns_per_tick`], as a literal of the wire type, of a field the
+/// built-in jiff conversion serves ([`builtin_timestamp_wire`]) whose `timeUnit`
+/// is coarser than the nanoseconds that conversion works in. `None` passes the
+/// wire value through unchanged: every other field, a manual impl included, gets
+/// its own unit. Shared by the message-level and group-entry paths so the rescale
+/// decision cannot drift between them.
+fn jiff_ns_per_tick(
+    f: &MessageField,
+    domain_types: &[(crate::ConversionSelector, String)],
+    manual_selectors: &[crate::ConversionSelector],
+) -> Option<proc_macro2::Literal> {
+    let wire = builtin_timestamp_wire(f, domain_types, manual_selectors)?;
+    let ns = ns_per_tick(f)?;
+    Some(if wire == PrimitiveType::Int64 {
+        proc_macro2::Literal::i64_suffixed(ns.into())
+    } else {
+        proc_macro2::Literal::u64_suffixed(ns.into())
+    })
 }
 
 /// The token pieces of a domain accessor pair around `TryFromSbe` /
@@ -54,7 +56,7 @@ fn domain_bodies(
     dt_ty: &syn::Type,
     wire_ty: &syn::Type,
     raw_decoder_getter: &syn::Ident,
-    ns_per_tick: Option<u64>,
+    ns_per_tick: Option<proc_macro2::Literal>,
 ) -> DomainBodies {
     let convert = quote::quote! { <#dt_ty as TryFromSbe<#wire_ty>>::try_from_sbe };
     let Some(ns) = ns_per_tick else {
@@ -126,6 +128,34 @@ pub(crate) fn is_optional_domain_field(
     }
 }
 
+/// The arm of an optional `sinceVersion` getter that reads the null of an enum
+/// mapped to the generated `bool` as `None`, as `versioned_bool_body` does. A
+/// hand-written conversion gets the null and decides. The raw value tells the
+/// null from an undeclared one, which the enum getter folds into `NullVal` and
+/// the conversion refuses.
+fn bool_null_arm(
+    f: &MessageField,
+    domain_type: &str,
+    generated_bools: &[String],
+) -> proc_macro2::TokenStream {
+    let FieldType::Enum { name, .. } = &f.field_type else {
+        return proc_macro2::TokenStream::new();
+    };
+    if domain_type != "bool"
+        || !generated_bools.contains(name)
+        || f.presence != crate::ir::Presence::Optional
+        || f.since_version == 0
+    {
+        return proc_macro2::TokenStream::new();
+    }
+    let span = proc_macro2::Span::call_site();
+    let enum_ident = syn::Ident::new(&to_pascal_case(name), span);
+    let raw_getter = syn::Ident::new(&format!("raw_{}", to_snake_case(&f.name)), span);
+    quote::quote! {
+        Some(#enum_ident::NullVal) if self.#raw_getter() == Some(#enum_ident::NullVal.raw()) => Ok(None),
+    }
+}
+
 /// A generated named type (composite/enum/set) as a `syn::Type`.
 fn pascal_type(name: &str, span: proc_macro2::Span) -> syn::Type {
     let ident = syn::Ident::new(&to_pascal_case(name), span);
@@ -154,6 +184,8 @@ pub(crate) fn generate_converter_impls(
     conversions: &[crate::ConversionSelector],
     domain_types: &[(crate::ConversionSelector, String)],
     manual_impl_snippets: &[(crate::ConversionSelector, String)],
+    manual_selectors: &[crate::ConversionSelector],
+    generated_bools: &[String],
     _multi_message: bool,
     null_as_option: &[crate::ConversionSelector],
     all_enums_as_option: bool,
@@ -231,9 +263,10 @@ pub(crate) fn generate_converter_impls(
                 &dt_ty,
                 &wire_type_ident,
                 &raw_decoder_getter,
-                chrono_ns_per_tick(f, dt, domain_types, manual_impl_snippets),
+                jiff_ns_per_tick(f, domain_types, manual_selectors),
             );
             if is_optional {
+                let null_arm = bool_null_arm(f, dt, generated_bools);
                 decoder_methods.extend(quote::quote! {
                     #manual_impl_doc
                     #[inline]
@@ -241,6 +274,7 @@ pub(crate) fn generate_converter_impls(
                         &self,
                     ) -> Result<Option<#dt_ty>, <#dt_ty as TryFromSbe<#wire_type_ident>>::Error> {
                         match self.#raw_decoder_getter() {
+                            #null_arm
                             Some(wire) => #decode_some,
                             None => Ok(None),
                         }
@@ -329,6 +363,8 @@ pub(crate) fn generate_converter_impls(
         conversions: &[crate::ConversionSelector],
         domain_types: &[(crate::ConversionSelector, String)],
         manual_impl_snippets: &[(crate::ConversionSelector, String)],
+        manual_selectors: &[crate::ConversionSelector],
+        generated_bools: &[String],
         null_as_option: &[crate::ConversionSelector],
         all_enums_as_option: bool,
         out: &mut String,
@@ -379,15 +415,17 @@ pub(crate) fn generate_converter_impls(
                     &dt_ty,
                     &wire_type_ident,
                     &raw_decoder_getter,
-                    chrono_ns_per_tick(f, dt, domain_types, manual_impl_snippets),
+                    jiff_ns_per_tick(f, domain_types, manual_selectors),
                 );
                 if is_optional {
+                    let null_arm = bool_null_arm(f, dt, generated_bools);
                     dec_methods.extend(quote::quote! {
                         #[inline]
                         pub fn #get_ident(
                             &self,
                         ) -> Result<Option<#dt_ty>, <#dt_ty as TryFromSbe<#wire_type_ident>>::Error> {
                             match self.#raw_decoder_getter() {
+                                #null_arm
                                 Some(wire) => #decode_some,
                                 None => Ok(None),
                             }
@@ -471,6 +509,8 @@ pub(crate) fn generate_converter_impls(
                 &conversions,
                 domain_types,
                 manual_impl_snippets,
+                manual_selectors,
+                generated_bools,
                 null_as_option,
                 all_enums_as_option,
                 out,
@@ -491,6 +531,8 @@ pub(crate) fn generate_converter_impls(
             &conversions,
             domain_types,
             manual_impl_snippets,
+            manual_selectors,
+            generated_bools,
             null_as_option,
             all_enums_as_option,
             &mut entry_impls,
@@ -515,10 +557,10 @@ pub(crate) fn generate_converter_impls(
             impl<'a> #decoder_ident<'a> {
                 #decoder_methods
             }
-            impl<'a, H: sbe_rt::HeaderState> #encoder_ident<'a, H, sbe_rt::FieldsUnfixed> {
+            impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #encoder_ident<'a, H, sbe_rt::FieldsUnfixed, CHECKED> {
                 #encoder_methods
             }
-            impl<'a, H: sbe_rt::HeaderState> #encoder_ident<'a, H, sbe_rt::FieldsFixed> {
+            impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #encoder_ident<'a, H, sbe_rt::FieldsFixed, CHECKED> {
                 #encoder_methods
             }
         }

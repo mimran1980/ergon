@@ -170,7 +170,7 @@ fractional sidecar can run on the reserved CPUs. `strict-cpu-reservation:
 when nothing but the system (and threads you pin there yourself) may use
 them: it breaks anything that needs the shared pool by default, such as a
 fractional sidecar in a latency pod or a helper thread left on the shared pool. The
-shared-CPU NRI plugin (`ghcr.io/mimran1980/ergon-shared-cpus:0.1.6`; chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6`)
+shared-CPU NRI plugin (`ghcr.io/mimran1980/ergon-shared-cpus:0.1.7`; chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7`)
 lends shared CPUs from `reservedSystemCPUs` to a pod's helper threads and expects the
 default, so leave `strict-cpu-reservation` off while using it.
 
@@ -314,8 +314,8 @@ cannot read there as unknown, never as a warning. Run the NIC checks on the
 node, or in a pod on the host's network. T9 reads the container's own cgroup;
 the pod's quota shows only in `cpu.stat.local` ([verify](#verify)).
 
-Under `ERGON_HOST_CHECKS=require`, a caller refuses a stock
-static-CPU-manager pod: K2 cannot prove exclusive CPUs from the kubelet's
-cpuset, so it reports unknown. An isolated cpuset partition, as the
-[latency pods](latency-pods.md) plugin
-grants, passes it ([ergon-tune](../tune/overview.md#where-the-checks-run)).
+Do not start a pod's app under `ERGON_HOST_CHECKS=require`: it refuses an
+ordinary pod on a good node too, because the pod cannot prove K1 (its QoS)
+and K2 (that its CPUs are exclusive)
+([why](../tune/overview.md#where-the-checks-run)). Use `require` on the node,
+and in the pod refuse on a finding whose `is_warning()` is true.

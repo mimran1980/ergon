@@ -21,10 +21,10 @@ use std::hint::black_box;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ergo_aeron::AeronExclusivePublication;
 use ergo_aeron_cluster::cluster_codec_types::SessionMessageHeaderDecoder;
 use ergo_aeron_cluster::egress::{ControlledAction, ControlledEgressListener, EgressListener};
 use ergo_aeron_cluster::{AeronCluster, IngressSessionDecorator, SessionBuilder};
-use rusteron_client::AeronExclusivePublication;
 use serial_test::serial;
 
 use common::launch_own_driver;
@@ -179,7 +179,7 @@ fn claim_round(client: &mut AeronCluster, cluster: &FakeCluster) -> Result<u64, 
     let mut received = 0;
     wait_until(
         || {
-            let _ = cluster.members[0].poll_fn(
+            let _ = cluster.members[0].poll_fragments(
                 |data, _| {
                     if let Ok(header) = SessionMessageHeaderDecoder::decode(data, 0)
                         && header.cluster_session_id() == CLUSTER_SESSION_ID
@@ -199,8 +199,8 @@ fn claim_round(client: &mut AeronCluster, cluster: &FakeCluster) -> Result<u64, 
     Ok(allocations)
 }
 
-/// A warm session polls egress (plain and controlled) and claims ingress
-/// without a heap allocation on its thread.
+/// Warm sessions poll egress in each mode and claim ingress without a heap
+/// allocation on the polling thread.
 #[test]
 #[serial]
 fn warm_poll_and_claim_do_not_allocate() -> Result<(), Box<dyn Error>> {
@@ -214,27 +214,33 @@ fn warm_poll_and_claim_do_not_allocate() -> Result<(), Box<dyn Error>> {
         .ingress_channel(MEMBER_INGRESS[0])?
         .egress_channel(CLIENT_EGRESS)?
         .message_timeout(Duration::from_secs(10))?;
+    // The first nonzero poll pins the session's fragment assembler. Use a
+    // fresh session for each mode and warm up each path before asserting.
+    {
+        let (mut client, egress) = cluster.connect(builder.clone(), &client_driver.dir)?;
+        poll_round(&mut client, &egress)?;
+        claim_round(&mut client, &cluster)?;
+
+        assert_eq!(
+            poll_round(&mut client, &egress)?,
+            0,
+            "AeronCluster::poll allocated"
+        );
+        assert_eq!(
+            claim_round(&mut client, &cluster)?,
+            0,
+            "AeronCluster::try_claim + commit allocated"
+        );
+        client.close()?;
+    }
+
     let (mut client, egress) = cluster.connect(builder, &client_driver.dir)?;
-
-    // Warm-up: the first round of each path may settle lazy state.
-    poll_round(&mut client, &egress)?;
     controlled_round(&mut client, &egress)?;
-    claim_round(&mut client, &cluster)?;
 
-    assert_eq!(
-        poll_round(&mut client, &egress)?,
-        0,
-        "AeronCluster::poll allocated"
-    );
     assert_eq!(
         controlled_round(&mut client, &egress)?,
         0,
         "AeronCluster::controlled_poll_egress allocated"
-    );
-    assert_eq!(
-        claim_round(&mut client, &cluster)?,
-        0,
-        "AeronCluster::try_claim + commit allocated"
     );
     client.close()?;
     Ok(())

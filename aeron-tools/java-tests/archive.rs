@@ -176,9 +176,9 @@ fn files(dir: &Path, skip: &[&str]) -> Result<Files, Box<dyn Error>> {
 
 /// The control requests a subscription on the archive's control stream saw,
 /// by template id.
-fn drain(sub: &rusteron_archive::AeronSubscription, into: &mut Vec<u16>) -> TestResult {
+fn drain(sub: &ergo_aeron::AeronSubscription, into: &mut Vec<u16>) -> TestResult {
     for _ in 0..50 {
-        let n = sub.poll_fn(
+        let n = sub.poll_fragments(
             |bytes: &[u8], _header| {
                 if let Some(t) = bytes.get(2..4) {
                     into.push(u16::from_le_bytes([t[0], t[1]]));
@@ -253,13 +253,9 @@ fn the_online_reader_matches_the_catalogue_and_sends_only_read_requests() -> Tes
     let (stopped, _p0) = rec.record(2001, &messages, true)?;
     let (active, live) = rec.record(2002, &messages, false)?;
     // Everything the test's own client sends goes before this spy drains.
-    let spy = rec.aeron.add_subscription(
-        c"aeron:ipc",
-        10,
-        rusteron_archive::Handlers::NONE,
-        rusteron_archive::Handlers::NONE,
-        Duration::from_secs(10),
-    )?;
+    let spy = rec
+        .aeron
+        .add_subscription(c"aeron:ipc", 10, Duration::from_secs(10))?;
     let mut seen = Vec::new();
     drain(&spy, &mut seen)?;
     seen.clear();
@@ -268,7 +264,7 @@ fn the_online_reader_matches_the_catalogue_and_sends_only_read_requests() -> Tes
 
     let dir = archive.aeron_dir();
     let run = |args: &[&str]| -> Result<String, Box<dyn Error>> {
-        let o = common::ergo_aeron()
+        let o = common::ergo_aeron_tools()
             .arg("--aeron-dir")
             .arg(&dir)
             .arg("--archive-dir")
@@ -278,7 +274,7 @@ fn the_online_reader_matches_the_catalogue_and_sends_only_read_requests() -> Tes
             .output()?;
         assert!(
             o.status.success(),
-            "ergo-aeron {args:?}: {}",
+            "ergo-aeron-tools {args:?}: {}",
             String::from_utf8_lossy(&o.stderr)
         );
         Ok(String::from_utf8(o.stdout)?)
@@ -344,7 +340,7 @@ fn a_count_that_cuts_the_list_says_how_many_more_there_are() -> TestResult {
         ids.push(rec.record(stream, &messages, true)?.0);
     }
     let run = |count: &str| -> Result<(String, String), Box<dyn Error>> {
-        let o = common::ergo_aeron()
+        let o = common::ergo_aeron_tools()
             .arg("--aeron-dir")
             .arg(archive.aeron_dir())
             .args(["--control", "aeron:ipc", "--format", "json"])
@@ -385,7 +381,7 @@ fn dump_of_an_active_recording_ending_on_a_segment_boundary_reads_to_its_end() -
     let messages = vec![vec![5_u8; 992]; 64];
     let (id, live) = rec.record(5001, &messages, false)?;
     assert_eq!(live.position(), 65536);
-    let o = common::ergo_aeron()
+    let o = common::ergo_aeron_tools()
         .arg("--archive-dir")
         .arg(archive.archive_dir())
         .args(["--format", "json", "archive-dir", "dump"])
@@ -600,20 +596,16 @@ fn a_replay_reads_the_recording_as_dump_does_and_changes_nothing() -> TestResult
     );
     let (id, live) = rec.record(7001, &messages, true)?;
     let dir = archive.aeron_dir();
-    let spy = rec.aeron.add_subscription(
-        c"aeron:ipc",
-        10,
-        rusteron_archive::Handlers::NONE,
-        rusteron_archive::Handlers::NONE,
-        Duration::from_secs(10),
-    )?;
+    let spy = rec
+        .aeron
+        .add_subscription(c"aeron:ipc", 10, Duration::from_secs(10))?;
     let mut seen = Vec::new();
     drain(&spy, &mut seen)?;
     seen.clear();
     let before = files(&archive.archive_dir(), &["archive-mark.dat"])?;
 
     let run = |args: &[&str]| -> Result<std::process::Output, Box<dyn Error>> {
-        Ok(common::ergo_aeron()
+        Ok(common::ergo_aeron_tools()
             .arg("--aeron-dir")
             .arg(&dir)
             .arg("--archive-dir")
@@ -626,7 +618,7 @@ fn a_replay_reads_the_recording_as_dump_does_and_changes_nothing() -> TestResult
         let o = run(args)?;
         assert!(
             o.status.success(),
-            "ergo-aeron {args:?}: {}",
+            "ergo-aeron-tools {args:?}: {}",
             String::from_utf8_lossy(&o.stderr)
         );
         Ok(o.stdout)
@@ -719,7 +711,7 @@ fn a_following_replay_sees_later_messages_and_holds_no_other_publisher() -> Test
             ergo_aeron_tools::archive::replay::REPLAY_STREAM,
         )?
         .poll_blocking(Duration::from_secs(10))?;
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .arg("--aeron-dir")
         .arg(&dir)
         .args(["--control", "aeron:ipc", "--format", "json", "replay"])
@@ -816,7 +808,7 @@ fn a_replay_over_udp_uses_a_port_of_the_tools_own() -> TestResult {
     let messages: Vec<Vec<u8>> = (0..200_u8).map(|i| vec![i; 500]).collect();
     // More than one 64 KiB term and segment.
     let (id, live) = rec.record(7201, &messages, true)?;
-    let ipc = common::ergo_aeron()
+    let ipc = common::ergo_aeron_tools()
         .arg("--aeron-dir")
         .arg(archive.aeron_dir())
         .args(["--control", "aeron:ipc", "--format", "raw", "replay"])
@@ -825,7 +817,7 @@ fn a_replay_over_udp_uses_a_port_of_the_tools_own() -> TestResult {
     assert_eq!(unframe(&ipc.stdout)?, messages, "over IPC");
     // Through the tool's own driver, whose subscriptions default to filling a
     // lost packet with padding: the replay must say otherwise.
-    let o = common::ergo_aeron()
+    let o = common::ergo_aeron_tools()
         .args([
             "--embedded",
             "--control",
@@ -853,7 +845,7 @@ fn a_replay_over_udp_uses_a_port_of_the_tools_own() -> TestResult {
     Ok(())
 }
 
-/// `ergo-aeron replay ID --follow` against `dir`, once its first line is out.
+/// `ergo-aeron-tools replay ID --follow` against `dir`, once its first line is out.
 fn following(
     dir: &Path,
     extra: &[&str],
@@ -862,7 +854,7 @@ fn following(
 ) -> Result<std::process::Child, Box<dyn Error>> {
     use std::io::BufRead as _;
 
-    let mut cmd = common::ergo_aeron();
+    let mut cmd = common::ergo_aeron_tools();
     cmd.arg("--aeron-dir")
         .arg(dir)
         .args(extra)
@@ -909,6 +901,36 @@ fn ipc_control() -> ergo_aeron_tools::archive::Control {
     }
 }
 
+#[test]
+fn f09_dropping_an_empty_following_replay_sends_a_stop_request() -> TestResult {
+    let root = scratch("stop-empty-replay");
+    let mut archive = JavaArchive::start(&root)?;
+    let rec = Recorder::connect(&archive)?;
+    let (id, publication) = rec.record(7305, &[], false)?;
+    let dir = archive.aeron_dir();
+    let observer = rec
+        .aeron
+        .add_subscription(c"aeron:ipc", 10, Duration::from_secs(10))?;
+    let online = Online::connect(&dir, &ipc_control(), Duration::from_secs(10))?;
+    let replay = online.replay(
+        id,
+        Wanted {
+            follow: true,
+            ..Wanted::default()
+        },
+    )?;
+    drop(replay);
+    let mut seen = Vec::new();
+    drain(&observer, &mut seen)?;
+    drop(observer);
+    drop(publication);
+    drop(rec);
+    archive.stop()?;
+    assert!(seen.contains(&6), "no start replay request: {seen:?}");
+    assert!(seen.contains(&7), "no stop replay request: {seen:?}");
+    Ok(())
+}
+
 /// A replay whose subscription fails asks the archive for nothing, so no
 /// replay session is left on it.
 #[test]
@@ -918,13 +940,9 @@ fn a_replay_that_cannot_subscribe_asks_the_archive_for_no_replay() -> TestResult
     let rec = Recorder::connect(&archive)?;
     let (id, live) = rec.record(7301, &[vec![1; 64]], true)?;
     let dir = archive.aeron_dir();
-    let spy = rec.aeron.add_subscription(
-        c"aeron:ipc",
-        10,
-        rusteron_archive::Handlers::NONE,
-        rusteron_archive::Handlers::NONE,
-        Duration::from_secs(10),
-    )?;
+    let spy = rec
+        .aeron
+        .add_subscription(c"aeron:ipc", 10, Duration::from_secs(10))?;
     let session = Online::connect(&dir, &ipc_control(), Duration::from_secs(10))?;
     session.refuse_replay_subscription();
     assert!(session.replay(id, Wanted::default()).is_err());
@@ -1123,6 +1141,44 @@ fn a_poll_of_empty_messages_is_bounded() -> TestResult {
 /// Dropping the archive tabs' feed ends its session without waiting out the
 /// refresh interval.
 #[test]
+fn f08_a_feed_releases_a_lost_driver_during_the_refresh_wait() -> TestResult {
+    use ergo_aeron_tools::archive::ArchiveFeed;
+
+    let root = scratch("feed-driver-loss");
+    let mut archive = JavaArchive::start(&root)?;
+    let dir = archive.aeron_dir();
+    let before = clients(&dir)?;
+    let feed = ArchiveFeed::start(&dir, Some(ipc_control()), None, Duration::from_secs(600));
+    until("the feed has an active archive session", || {
+        Ok(feed
+            .drain()
+            .iter()
+            .any(|(_, _, status)| status.contains("archive 42")))
+    })?;
+    assert!(clients(&dir)? > before);
+    let moved = root.join("previous-aeron");
+    std::fs::rename(&dir, &moved)?;
+    let gone = (|| -> Result<bool, Box<dyn Error>> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if clients(&moved)? == before {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(false)
+    })();
+    std::fs::rename(&moved, &dir)?;
+    drop(feed);
+    archive.stop()?;
+    assert!(
+        gone?,
+        "the feed retained its session throughout the refresh wait"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_dropped_archive_feed_closes_its_session_at_once() -> TestResult {
     let root = scratch("dropped-feed");
     let mut archive = JavaArchive::start(&root)?;
@@ -1193,7 +1249,7 @@ fn the_counter_id_fixture_is_the_aeron_source_constants() -> TestResult {
         }
         String::from_utf8(output.stdout)?
     };
-    let mut fixture: Vec<String> = include_str!("../tests/counter-ids-aeron-1.54.3.txt")
+    let mut fixture: Vec<String> = include_str!("../tests/counter-ids-aeron-1.54.4.txt")
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(str::to_owned)

@@ -9,6 +9,9 @@
 > `#[derive(...)]` to the item itself (that attribute would have to precede the
 > `struct`/`enum`). Emit the trait `impl` directly instead; that is what a
 > derive would expand to anyway.
+>
+> Hooks emit Rust in the codec module. Use the generated types through their
+> public API.
 
 Hooks let you append arbitrary Rust tokens after each generated item (enum, set,
 composite, message decoder/encoder, group entry decoder, domain struct). The
@@ -161,7 +164,7 @@ child elements that the SBE grammar does not own.
 | `EnumVariantInfo` / `SetChoiceInfo` | that `<validValue>` / `<choice>` element's marks |
 | `FieldInfo` | that `<field>` / `<group>` / `<data>` element's marks |
 
-Look marks up by local name — any prefix works: `extensions.attr("jsonValue")`,
+Look marks up by local name, with any prefix: `extensions.attr("jsonValue")`,
 `extensions.child("meta")`, `extensions.is_empty()`. Marks on `<data>`,
 `<group>` elements and type-level declarations reach hooks but are invisible
 to [`ConversionSelector::ExtensionAttr`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ConversionSelector.html),
@@ -173,8 +176,8 @@ which selects message and group fields only.
 {{#include ../../../../samples/exchange-example/build.rs:json_label_hook}}
 ```
 
-The exchange sample applies exactly this hook to its venue schema —
-[exchange example](../../samples/exchange-example.md).
+The exchange sample applies exactly this hook to its venue schema
+([exchange example](../../samples/exchange-example.md)).
 
 Capture rules, the consts switch, the example label and field-pair hooks
 and `ExtensionAttr` selectors: [Extension XML](extension-xml.md).

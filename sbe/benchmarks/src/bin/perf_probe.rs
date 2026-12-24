@@ -31,6 +31,9 @@
 
 use std::hint::black_box;
 
+use ergo_sbe_benchmarks::partial_read::{
+    CarBody, TestMessage1Body, ergo_header, header_prefix, test_message1_fixture, tool_header,
+};
 use ergo_sbe_benchmarks::{ergo_car::*, sbe_tool_car_body_decoder};
 
 /// Java-produced Car message (schema v0, template 1), the same fixture the
@@ -225,6 +228,62 @@ const PROBES: &[Probe] = &[
         pair: "decode_vardata",
         topic: "symmetry",
         run: run_ergo_decode_vardata,
+    },
+    Probe {
+        symbol: "ergo_probe_car_header",
+        arm: Arm::Ergon,
+        pair: "car_header",
+        topic: "partial-read",
+        run: || run_partial_car_header(ergo_probe_car_header),
+    },
+    Probe {
+        symbol: "tool_probe_car_header",
+        arm: Arm::SbeTool,
+        pair: "car_header",
+        topic: "partial-read",
+        run: || run_partial_car_header(tool_probe_car_header),
+    },
+    Probe {
+        symbol: "ergo_probe_car_fields",
+        arm: Arm::Ergon,
+        pair: "car_fields",
+        topic: "partial-read",
+        run: || run_partial_car_fields(ergo_probe_car_fields),
+    },
+    Probe {
+        symbol: "tool_probe_car_fields",
+        arm: Arm::SbeTool,
+        pair: "car_fields",
+        topic: "partial-read",
+        run: || run_partial_car_fields(tool_probe_car_fields),
+    },
+    Probe {
+        symbol: "ergo_probe_test_message1_header",
+        arm: Arm::Ergon,
+        pair: "test_message1_header",
+        topic: "partial-read",
+        run: || run_partial_group_header(ergo_probe_test_message1_header),
+    },
+    Probe {
+        symbol: "tool_probe_test_message1_header",
+        arm: Arm::SbeTool,
+        pair: "test_message1_header",
+        topic: "partial-read",
+        run: || run_partial_group_header(tool_probe_test_message1_header),
+    },
+    Probe {
+        symbol: "ergo_probe_test_message1_fields",
+        arm: Arm::Ergon,
+        pair: "test_message1_fields",
+        topic: "partial-read",
+        run: || run_partial_group_fields(ergo_probe_test_message1_fields),
+    },
+    Probe {
+        symbol: "tool_probe_test_message1_fields",
+        arm: Arm::SbeTool,
+        pair: "test_message1_fields",
+        topic: "partial-read",
+        run: || run_partial_group_fields(tool_probe_test_message1_fields),
     },
 ];
 
@@ -864,7 +923,7 @@ fn encode_optional_enum_fixture() -> ([u8; ergo_sbe_benchmarks::parity_optional_
         .fixed(&OptionalEnumNullifyFixedFields {
             optional_enum: Some(EnumType::One),
             required_enum_from_optional_type: OptionalEncodingEnumType::Alpha,
-            optional_composite: OptionalComposite::new(42u16),
+            optional_composite: OptionalComposite::new(Some(42u16)),
         })
         .encoded_length_with_header();
     (buf, len)
@@ -922,31 +981,6 @@ fn run_tool_optional_enum_nullify() -> u64 {
     )
 }
 
-fn encode_group_with_data_fixture() -> (Vec<u8>, usize) {
-    use ergo_sbe_benchmarks::parity_group_with_data::{
-        TestMessage1Encoder, TestMessage1FixedFields,
-    };
-    let var = b"test";
-    let len = TestMessage1Encoder::compute_length()
-        .entries(1)
-        .var_data_field(var.len())
-        .unwrap()
-        .encoded_length_with_header();
-    let mut buf = vec![0u8; len];
-    let actual = TestMessage1Encoder::wrap_and_apply_header(&mut buf, 0)
-        .fixed(&TestMessage1FixedFields { tag1: 42u32 })
-        .entries(1, |g| {
-            g.add(|mut e| {
-                e.tag_group1(*b"ABCDEFGHI").tag_group2(7);
-                e.var_data_field(var)
-            })?;
-            Ok(())
-        })
-        .unwrap()
-        .encoded_length_with_header();
-    (buf, actual)
-}
-
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub fn ergo_probe_group_with_data(buf: &[u8], block_length: usize, version: u16) -> u64 {
@@ -997,18 +1031,148 @@ pub fn tool_probe_group_with_data(buf: &[u8], block_length: u16, version: u16) -
 
 fn run_ergo_group_with_data() -> u64 {
     use ergo_sbe_benchmarks::parity_group_with_data::MessageHeader;
-    let (buf, len) = encode_group_with_data_fixture();
-    let encoded = &buf[..len];
+    let buf = require_probe_fixture(test_message1_fixture());
+    let encoded = buf.as_slice();
     let header = MessageHeader(read_bytes::<8>(encoded, 0));
     ergo_probe_group_with_data(encoded, header.block_length() as usize, header.version())
 }
 
 fn run_tool_group_with_data() -> u64 {
     use ergo_sbe_benchmarks::parity_group_with_data::MessageHeader;
-    let (buf, len) = encode_group_with_data_fixture();
-    let encoded = &buf[..len];
+    let buf = require_probe_fixture(test_message1_fixture());
+    let encoded = buf.as_slice();
     let header = MessageHeader(read_bytes::<8>(encoded, 0));
     tool_probe_group_with_data(encoded, header.block_length(), header.version())
+}
+
+// Distinct fixture addresses keep the two header probes independently
+// attributable even though both schemas use the same generated header layout.
+static CAR_HEADER: [u8; CarDecoder::HEADER_LENGTH] = [
+    BASELINE[0],
+    BASELINE[1],
+    BASELINE[2],
+    BASELINE[3],
+    BASELINE[4],
+    BASELINE[5],
+    BASELINE[6],
+    BASELINE[7],
+];
+static TEST_MESSAGE1_HEADER: [u8; CarDecoder::HEADER_LENGTH] = [16, 0, 1, 0, 1, 0, 0, 0];
+
+#[inline(always)]
+fn sum_partial_reads<Input: Copy>(input: Input, read: impl Fn(Input) -> u64) -> u64 {
+    let mut checksum = 0_u64;
+    for _ in 0..OPERATIONS {
+        checksum = checksum.wrapping_add(read(black_box(input)));
+    }
+    black_box(checksum)
+}
+
+fn pack_header((template, schema, version): (u16, u16, u16)) -> u64 {
+    (u64::from(template) << 32) | (u64::from(schema) << 16) | u64::from(version)
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn ergo_probe_car_header() -> u64 {
+    sum_partial_reads(&CAR_HEADER, |input| pack_header(ergo_header(input)))
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn tool_probe_car_header() -> u64 {
+    sum_partial_reads(&CAR_HEADER, |input| pack_header(tool_header(input)))
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn ergo_probe_test_message1_header() -> u64 {
+    sum_partial_reads(&TEST_MESSAGE1_HEADER, |input| {
+        pack_header(ergo_header(input))
+    })
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn tool_probe_test_message1_header() -> u64 {
+    sum_partial_reads(&TEST_MESSAGE1_HEADER, |input| {
+        pack_header(tool_header(input))
+    })
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn ergo_probe_car_fields(body: CarBody<'_>) -> u64 {
+    sum_partial_reads(body, |input| {
+        let (serial, year) = input.ergo_fields();
+        serial.wrapping_add(u64::from(year))
+    })
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn tool_probe_car_fields(body: CarBody<'_>) -> u64 {
+    sum_partial_reads(body, |input| {
+        let (serial, year) = input.tool_fields();
+        serial.wrapping_add(u64::from(year))
+    })
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn ergo_probe_test_message1_fields(body: TestMessage1Body<'_>) -> u64 {
+    sum_partial_reads(body, |input| u64::from(input.ergo_fields()))
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn tool_probe_test_message1_fields(body: TestMessage1Body<'_>) -> u64 {
+    sum_partial_reads(body, |input| u64::from(input.tool_fields()))
+}
+
+fn require_probe_fixture<T>(result: Result<T, impl std::fmt::Display>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("partial-read fixture: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_partial_header(
+    frame: &[u8],
+    measured_header: &[u8; CarDecoder::HEADER_LENGTH],
+    probe: fn() -> u64,
+) -> u64 {
+    assert_eq!(require_probe_fixture(header_prefix(frame)), measured_header);
+    assert_eq!(ergo_header(measured_header), (1, 1, 0));
+    assert_eq!(tool_header(measured_header), (1, 1, 0));
+    probe()
+}
+
+fn run_partial_car_header(probe: fn() -> u64) -> u64 {
+    run_partial_header(BASELINE, &CAR_HEADER, probe)
+}
+
+fn run_partial_group_header(probe: fn() -> u64) -> u64 {
+    let frame = require_probe_fixture(test_message1_fixture());
+    run_partial_header(&frame, &TEST_MESSAGE1_HEADER, probe)
+}
+
+fn run_partial_car_fields(probe: fn(CarBody<'_>) -> u64) -> u64 {
+    let body = require_probe_fixture(CarBody::try_from(BASELINE));
+    assert_eq!(body.ergo_fields(), (1234, 2013));
+    assert_eq!(body.tool_fields(), (1234, 2013));
+    probe(body)
+}
+
+fn run_partial_group_fields(probe: fn(TestMessage1Body<'_>) -> u64) -> u64 {
+    let frame = require_probe_fixture(test_message1_fixture());
+    let body = require_probe_fixture(TestMessage1Body::try_from(frame.as_slice()));
+    assert_eq!(body.ergo_fields(), 42);
+    assert_eq!(body.tool_fields(), 42);
+    probe(body)
 }
 
 fn usage() -> ! {

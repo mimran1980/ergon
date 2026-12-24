@@ -1,5 +1,5 @@
 //! What each Aeron counter is, what its value means and what support should
-//! read from it: a catalogue of every counter id Aeron 1.54.3 defines
+//! read from it: a catalogue of every counter id Aeron 1.54.4 defines
 //! (`AeronCounters.java`), with no I/O.
 //!
 //! Every entry names the constant it comes from and says how far Aeron's own
@@ -7,9 +7,9 @@
 //!
 //! - [`Class::Documented`]: the constant has a description in
 //!   `AeronCounters.java` and the counter is allocated by code in the Aeron
-//!   1.54.3 tree (its class, key layout and states are read from there).
+//!   1.54.4 tree (its class, key layout and states are read from there).
 //! - [`Class::Listed`]: the constant is in `AeronCounters.java`, but nothing
-//!   else in the 1.54.3 Java or C sources uses it (a transport, a module or
+//!   else in the 1.54.4 Java or C sources uses it (a transport, a module or
 //!   an application that is not in the tree allocates it), so the entry
 //!   repeats the constant's one line and claims nothing about its values.
 //! - [`Class::Unknown`]: any other id, from a newer Aeron or an application,
@@ -30,10 +30,10 @@ mod types;
 /// The Aeron release this catalogue was read from. A tool built against
 /// another release must have the catalogue re-read first (a test compares it
 /// with the built version).
-pub const AERON_VERSION: &str = "1.54.3";
+pub const AERON_VERSION: &str = "1.54.4";
 
 /// The text for a part of an entry that Aeron's source does not give.
-pub const NOT_STATED: &str = "Aeron 1.54.3 does not say.";
+pub const NOT_STATED: &str = "Aeron 1.54.4 does not say.";
 
 /// How far Aeron's source backs an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -236,7 +236,7 @@ impl Kind {
 
 /// How a counter's key is laid out, so the ids in it can be read.
 ///
-/// Layouts are those of Aeron 1.54.3's allocating classes; offsets are in
+/// Layouts are those of Aeron 1.54.4's allocating classes; offsets are in
 /// bytes and integers little-endian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum KeyLayout {
@@ -451,7 +451,7 @@ impl Doc {
     }
 }
 
-const LISTED_MEANING: &str = "Aeron 1.54.3 lists this id in AeronCounters.java with the line above and defines nothing else about it in its source: the code that allocates it is not in the tree.";
+const LISTED_MEANING: &str = "Aeron 1.54.4 lists this id in AeronCounters.java with the line above and defines nothing else about it in its source: the code that allocates it is not in the tree.";
 const LISTED_SUPPORT: &str = "Read the counter's label for what it counts, and the documentation of the module that allocates it (a transport, the cluster standby or an application).";
 
 /// The system counters (type id 0), indexed by id.
@@ -460,7 +460,7 @@ pub fn system_docs() -> &'static [Doc] {
     &system::DOCS
 }
 
-/// The entry of system counter `id`, if Aeron 1.54.3 defines it.
+/// The entry of system counter `id`, if Aeron 1.54.4 defines it.
 #[must_use]
 pub fn system_doc(id: i32) -> Option<&'static Doc> {
     usize::try_from(id).ok().and_then(|i| system::DOCS.get(i))
@@ -472,7 +472,7 @@ pub fn type_docs() -> &'static [Doc] {
     &types::DOCS
 }
 
-/// The entry of counter type id `type_id`, if Aeron 1.54.3 defines it.
+/// The entry of counter type id `type_id`, if Aeron 1.54.4 defines it.
 #[must_use]
 pub fn doc(type_id: i32) -> Option<&'static Doc> {
     types::DOCS
@@ -482,7 +482,7 @@ pub fn doc(type_id: i32) -> Option<&'static Doc> {
 }
 
 /// A counter explained: the catalogue's text, or an honest statement that
-/// Aeron 1.54.3 does not define it.
+/// Aeron 1.54.4 does not define it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Explanation {
     /// The counter's short name.
@@ -512,7 +512,7 @@ pub struct Explanation {
 
 /// Explain `c`: a system counter by its id, any other by its type id.
 ///
-/// An id Aeron 1.54.3 does not define gets an entry that says so, with the
+/// An id Aeron 1.54.4 does not define gets an entry that says so, with the
 /// type id and label, and never fails.
 #[must_use]
 pub fn explain(c: &Counter) -> Explanation {

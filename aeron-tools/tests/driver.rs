@@ -110,20 +110,14 @@ fn c3_an_unpolled_subscriber_shows_as_the_one_holding_the_publisher() -> TestRes
     let uri = c"aeron:ipc?term-length=65536";
     // The subscriber writes the channel without the publisher's parameter:
     // still one stream.
-    let _sub = aeron.add_subscription(
-        c"aeron:ipc",
-        1001,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(3),
-    )?;
+    let _sub = aeron.add_subscription(c"aeron:ipc", 1001, Duration::from_secs(3))?;
     let publication = aeron.add_publication(uri, 1001, Duration::from_secs(3))?;
     let msg = [7u8; 1000];
     let until = Instant::now() + Duration::from_secs(5);
     // Offer until back-pressured: the subscriber never polls.
     let mut refused = 0;
     while refused < 50 && Instant::now() < until {
-        if publication.offer_raw(&msg, rusteron_client::Handlers::NONE) < 0 {
+        if publication.offer(&msg).is_err() {
             refused += 1;
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -162,13 +156,7 @@ fn a_live_read_carries_keys_registration_ids_and_owners_for_the_links() -> TestR
     use ergo_aeron_tools::links::{Target, ids_of, related};
     let fx = Fixture::start("details")?;
     let (_ctx, aeron) = fx.client()?;
-    let _sub = aeron.add_subscription(
-        c"aeron:ipc",
-        1001,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(3),
-    )?;
+    let _sub = aeron.add_subscription(c"aeron:ipc", 1001, Duration::from_secs(3))?;
     let _publication = aeron.add_publication(c"aeron:ipc", 1001, Duration::from_secs(3))?;
     let s = fx.wait_for(|s| {
         s.counters.iter().any(|c| c.type_id == 12) && s.counters.iter().any(|c| c.type_id == 11)

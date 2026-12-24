@@ -1,6 +1,6 @@
 name: Binaries
 
-# Attaches ready-built ergo-aeron and sbe-inspect binaries, Linux packages and
+# Attaches ready-built ergo-aeron-tools and sbe-inspect binaries, Linux packages and
 # their checksums to a GitHub release once it is published. The Linux builds
 # gate the upload and the container image; a failed macOS build leaves the
 # workflow red (re-run the failed jobs to retry it, the upload replaces what is
@@ -27,17 +27,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      # The image installs its own JDK.
       - name: Build the archives
         env:
           IMAGE: ${{ matrix.image }}
-        run: docker run --rm -v "$PWD:/src" -w /src "$IMAGE" scripts/build-ergo-aeron-release.sh
+        run: docker run --rm -v "$PWD:/src" -w /src "$IMAGE" scripts/build-ergo-aeron-tools-release.sh
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries-${{ matrix.runner }}
           path: dist/*
@@ -47,19 +46,14 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: temurin
-          java-version: "25"
-
       - name: Build the archives
-        run: scripts/build-ergo-aeron-release.sh
+        run: scripts/build-ergo-aeron-tools-release.sh
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries-macos-15
           path: dist/*
@@ -82,7 +76,7 @@ jobs:
         run: '[ "$LINUX" = success ] || { echo "Linux build: $LINUX" >&2; exit 1; }'
 
       # Whatever macOS uploaded, if it built.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -102,11 +96,11 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           pattern: binaries-ubuntu-*
@@ -119,13 +113,13 @@ jobs:
         env:
           PUBLISH_IMAGE: ${{ vars.PUBLISH_IMAGE }}
           GHCR_TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/ergo-aeron
+          IMAGE: ghcr.io/${{ github.repository_owner }}/ergo-aeron-tools
           TAG: ${{ github.event.release.tag_name }}
         run: |
           set -eu
           for pair in amd64:x86_64 arm64:aarch64; do
             mkdir -p "context/${pair%:*}"
-            for tool in ergo-aeron sbe-inspect; do
+            for tool in ergo-aeron-tools sbe-inspect; do
               tar -xzf "dist/$tool-${pair#*:}-unknown-linux-gnu.tar.gz" -C "context/${pair%:*}" "$tool"
             done
           done
@@ -137,7 +131,7 @@ jobs:
             push=(--push)
           fi
           docker buildx build --platform linux/amd64,linux/arm64 \
-            -f k8s/ergo-aeron/Dockerfile --target release \
+            -f k8s/ergo-aeron-tools/Dockerfile --target release \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label org.opencontainers.image.licenses=Apache-2.0 \
             -t "$IMAGE:${TAG#v}" "${push[@]}" context

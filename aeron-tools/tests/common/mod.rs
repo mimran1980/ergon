@@ -10,19 +10,38 @@ use ergo_aeron_tools::{Built, Counter, Driver, Snapshot};
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// A loss report entry (5 gaps, 640 bytes, first at 10 ms, last at 20 ms) for
+/// session 7 and stream 9 as the driver lays it out.
+pub fn loss_entry(channel: &[u8], source: &[u8]) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    let mut e = Vec::new();
+    for v in [5_i64, 640, 10, 20] {
+        e.extend_from_slice(&v.to_le_bytes());
+    }
+    e.extend_from_slice(&7_i32.to_le_bytes());
+    e.extend_from_slice(&9_i32.to_le_bytes());
+    e.extend_from_slice(&i32::try_from(channel.len())?.to_le_bytes());
+    e.extend_from_slice(channel);
+    while e.len() % 4 != 0 {
+        e.push(0);
+    }
+    e.extend_from_slice(&i32::try_from(source.len())?.to_le_bytes());
+    e.extend_from_slice(source);
+    Ok(e)
+}
+
 /// Where the binary keeps its history in the tests: under the test scratch,
 /// never the user's own state directory.
 pub fn state_home() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("state")
 }
 
-/// The `ergo-aeron` binary with stdin closed and `XDG_STATE_HOME` set to
+/// The `ergo-aeron-tools` binary with stdin closed and `XDG_STATE_HOME` set to
 /// [`state_home`], so no test writes the user's history.
-pub fn ergo_aeron() -> std::process::Command {
+pub fn ergo_aeron_tools() -> std::process::Command {
     // `ERGO_AERON_BIN` runs the tests against another build (an older one,
     // to see a new test fail there first).
     let bin = std::env::var_os("ERGO_AERON_BIN")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ergo-aeron").into());
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ergo-aeron-tools").into());
     let mut command = std::process::Command::new(bin);
     // An exported colour variable would dress the tables the tests compare.
     command
@@ -39,8 +58,72 @@ pub fn ergo_aeron() -> std::process::Command {
     command
 }
 
-/// Aeron 1.54.3, composed as `major << 16 | minor << 8 | patch`.
-pub const VERSION: i64 = (1 << 16) | (54 << 8) | 3;
+/// Reads `pipe` to its end on a thread and gives everything it held. A child
+/// whose output nobody reads blocks in `write` once the pipe is full, and the
+/// kernel may give a fresh pipe only 512 bytes (macOS under pipe memory
+/// pressure): a test that waits for such a child must drain both streams.
+pub fn drain<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+/// Reads `pipe` to its end on a thread and keeps nothing: a tail no test
+/// asserts on, read only so that its writer is never stuck. Gives the number
+/// of bytes read. A read error is the thread's result, not lost.
+pub fn discard<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+) -> std::thread::JoinHandle<std::io::Result<u64>> {
+    std::thread::spawn(move || std::io::copy(&mut pipe, &mut std::io::sink()))
+}
+
+/// A spawned child whose stdout and stderr are drained from the start.
+pub struct Drained {
+    pub child: std::process::Child,
+    stdout: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    stderr: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+}
+
+/// Spawn `command` with stdout and stderr piped and drained on threads.
+pub fn spawn_drained(command: &mut std::process::Command) -> std::io::Result<Drained> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(std::io::Error::other("a piped stream was not there"));
+    };
+    Ok(Drained {
+        child,
+        stdout: drain(out),
+        stderr: drain(err),
+    })
+}
+
+impl Drained {
+    /// Everything the child printed, given its exit `status`. Call it after
+    /// the child has ended: the reader threads finish at the end of its pipes.
+    ///
+    /// # Errors
+    /// A reader thread panicked, or a pipe could not be read to its end.
+    pub fn output(
+        self,
+        status: std::process::ExitStatus,
+    ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(std::process::Output {
+            status,
+            stdout: self.stdout.join().map_err(|_| "stdout thread")??,
+            stderr: self.stderr.join().map_err(|_| "stderr thread")??,
+        })
+    }
+}
+
+/// Aeron 1.54.4, composed as `major << 16 | minor << 8 | patch`.
+pub const VERSION: i64 = (1 << 16) | (54 << 8) | 4;
 
 /// What the hand-built snapshots claim to be built against.
 pub const BUILT: Built = Built {
@@ -55,7 +138,7 @@ fn system_label(id: i32) -> String {
         14 => "Invalid packets".into(),
         18 => "Sender flow control limits, i.e. back-pressure events".into(),
         26 => "Conductor max cycle time doing its work in ns".into(),
-        34 => "Aeron software: version=1.54.3 commit=0".into(),
+        34 => "Aeron software: version=1.54.4 commit=0".into(),
         other => format!("system {other}"),
     }
 }

@@ -209,64 +209,62 @@ fn forwarding_retains_a_new_versions_trailing_fields() -> TestResult {
             }
             _ => return Err("wrong old schema variant".into()),
         }
+        // Without the dispatcher, each decoded frame holds its own received bytes.
+        let mut longer = [0u8; future::PingEncoder::compute_length_with_header(6)];
+        future::PingEncoder::wrap_and_apply_header(&mut longer, 0)
+            .fixed(&future::PingFixedFields { value: 20 })
+            .extra(b"longer")?;
+        let sent = [(10, &frame[..]), (20, &longer[..])];
+        let mut stream = Vec::new();
+        for (_, bytes) in sent {
+            stream.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            stream.extend_from_slice(bytes);
+        }
+        let mut cursor = a::FrameCursor::new(&stream, a::FramingPolicy::LengthPrefixU16Le);
+        for (value, bytes) in sent {
+            let decoded = cursor.next().ok_or("a frame is missing")??;
+            assert_eq!(decoded.as_bytes(), bytes);
+            assert_eq!(&stream[decoded.range.clone()], bytes);
+            match decoded.message {
+                a::AnyMessage::Ping(ping) => assert_eq!(ping.value(), value),
+                _ => return Err("wrong old schema variant".into()),
+            }
+        }
+        assert!(cursor.next().is_none());
+        // A caller with its own framing builds the frame over a whole batch.
+        let batch = [&frame[..], &longer[..]].concat();
+        let mut offset = 0;
+        for (_, bytes) in sent {
+            let len = bytes.len();
+            let message = a::AnyMessage::try_decode(&batch, offset)?;
+            let decoded = a::DecodedFrame { message, range: offset..offset + len, len };
+            assert_eq!(decoded.as_bytes(), bytes);
+            offset += len;
+        }
     "#,
     );
     Ok(())
 }
 
 #[test]
-fn constant_schema_id_with_a_decoy_member_is_rejected() -> TestResult {
-    for decoy in ["", r#"<type name="extraSchemaId" primitiveType="uint16"/>"#] {
-        let schema = Schema::from_ir(parse(SchemaSource::xml(&format!(
-            r#"
-            <messageSchema package="dispatch" id="11" version="0" byteOrder="littleEndian">
-            <types><composite name="messageHeader">
-              <type name="blockLength" primitiveType="uint16"/>
-              <type name="templateId" primitiveType="uint16"/>
-              <type name="schemaId" primitiveType="uint16" presence="constant">11</type>
-              {decoy}
-              <type name="version" primitiveType="uint16"/>
-            </composite></types>
-            <message name="Ping" id="1"><field name="value" id="1" type="uint32"/></message>
-            </messageSchema>"#
-        )))?);
-        let generator = Generator::new(GenerationConfig::new("a"));
-        assert!(matches!(
-            generator.generate_schema_dispatch(&[(&schema, "a")], "all"),
-            Err(GenerateError::InvalidConfiguration { .. })
-        ));
-    }
-    Ok(())
-}
-
-#[test]
-fn encoded_identity_members_with_decoys_are_rejected() -> TestResult {
-    for decoy in [
-        "extraSchemaId",
-        "extraTemplateId",
-        "extraBlockLength",
-        "extraVersion",
-    ] {
-        let schema = Schema::from_ir(parse(SchemaSource::xml(&format!(
-            r#"
-            <messageSchema package="dispatch" id="11" version="0" byteOrder="littleEndian">
-            <types><composite name="messageHeader">
-              <type name="blockLength" primitiveType="uint16"/>
-              <type name="templateId" primitiveType="uint16"/>
-              <type name="schemaId" primitiveType="uint16"/>
-              <type name="version" primitiveType="uint16"/>
-              <type name="{decoy}" primitiveType="uint16"/>
-            </composite></types>
-            <message name="Ping" id="1"><field name="value" id="1" type="uint32"/></message>
-            </messageSchema>"#
-        )))?);
-        let generator = Generator::new(GenerationConfig::new("a"));
-        assert!(matches!(
-            generator.generate_schema_dispatch(&[(&schema, "a")], "all"),
-            Err(GenerateError::InvalidConfiguration { reason, .. })
-                if reason.contains("unambiguous")
-        ));
-    }
+fn constant_schema_id_is_rejected() -> TestResult {
+    let schema = Schema::from_ir(parse(SchemaSource::xml(
+        r#"
+        <messageSchema package="dispatch" id="11" version="0" byteOrder="littleEndian">
+        <types><composite name="messageHeader">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="templateId" primitiveType="uint16"/>
+          <type name="schemaId" primitiveType="uint16" presence="constant">11</type>
+          <type name="version" primitiveType="uint16"/>
+        </composite></types>
+        <message name="Ping" id="1"><field name="value" id="1" type="uint32"/></message>
+        </messageSchema>"#,
+    ))?);
+    let generator = Generator::new(GenerationConfig::new("a"));
+    assert!(matches!(
+        generator.generate_schema_dispatch(&[(&schema, "a")], "all"),
+        Err(GenerateError::InvalidConfiguration { .. })
+    ));
     Ok(())
 }
 

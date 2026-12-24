@@ -1,6 +1,6 @@
-//! Every counter type id of `AeronCounters.java` (Aeron 1.54.3), in id order.
+//! Every counter type id of `AeronCounters.java` (Aeron 1.54.4), in id order.
 //! `tracks` is the constant's description there. Entries marked `lst` are
-//! listed in `AeronCounters.java` and used nowhere else in the 1.54.3 Java or C
+//! listed in `AeronCounters.java` and used nowhere else in the 1.54.4 Java or C
 //! sources, so they carry no claim about their values.
 
 use super::{Area, Doc, KeyLayout, Kind};
@@ -303,8 +303,8 @@ pub(super) static DOCS: [Doc; 189] = [
         .s("A persistent subscription replays from an archive and then joins the live stream: check that the archive is reachable (control sessions), the recording exists, and the channels in the label."),
     arc(115, "PERSISTENT_SUBSCRIPTION_JOIN_DIFFERENCE", "persistent subscription join difference", Kind::Gauge, K::None, "The join difference of a PersistentSubscription.")
         .m("Aeron names it the join difference of a persistent subscription; its source gives no unit or formula for the value.")
-        .n("Aeron 1.54.3 does not say.")
-        .w("Aeron 1.54.3 does not say.")
+        .n("Aeron 1.54.4 does not say.")
+        .w("Aeron 1.54.4 does not say.")
         .s("Read it with the persistent subscription's state and its live joined and left counts."),
     arc(116, "PERSISTENT_SUBSCRIPTION_LIVE_LEFT_COUNT", "persistent subscription live left", Kind::Total, K::None, "The number of times a PersistentSubscription has left the live stream.")
         .n("0, or flat.")

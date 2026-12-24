@@ -100,7 +100,7 @@ impl Run {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         use std::io::Read as _;
         let bin = std::env::var_os("ERGO_AERON_BIN")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_ergo-aeron").into());
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_ergo-aeron-tools").into());
         let pidfile = dir.with_extension("pid");
         let _ = std::fs::remove_file(&pidfile);
         let dyld = ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]

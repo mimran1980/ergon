@@ -5,7 +5,7 @@ favoured one long-lived conversation over many short ones, so the window could
 hold design decisions, failed benchmarks, and corrections across related work.
 
 That is not the same as “never compact and keep one pure million-token
-session.” Whenever I started a genuinely new task (something sufficiently
+session.” Whenever I started a new task (something sufficiently
 different from what the session had been doing) I compacted at that boundary if
 it was a natural handoff point. Continuity within a task was the goal; a single
 unbroken transcript across the whole project is not an accurate picture.
@@ -98,7 +98,7 @@ another model would actually consume.
 I originally compared models mainly through benchmark rank and ordinary
 input/output price. That missed the largest category in this workload:
 repeated context. In the [cumulative token table](cumulative-token-usage-since-2026-06-28.md#cumulative-token-usage-since-2026-06-28)
-about 96.8% of all tokens (116,000,090,411 of 119,884,861,874) are cache reads.
+about 96.8% of all tokens (116,361,341,066 of 120,261,192,909) are cache reads.
 
 DeepSeek's cache-hit rate was so low that keeping a large and useful context
 alive became affordable. This mattered more to my workflow than a modest

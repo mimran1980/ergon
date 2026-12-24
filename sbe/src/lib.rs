@@ -369,22 +369,19 @@ pub use schema::Schema;
 pub use xml::{IncludeCause, ParseError, SchemaSource, parse};
 pub use xsd::{SBE_XSD, XsdValidationError, validate_against_sbe_xsd};
 
-/// Chrono timestamp converters (feature `chrono`).
+/// jiff timestamp helpers (feature `jiff`).
 ///
-/// Standalone helpers over SBE timestamp wire values: `i64` nanoseconds and
-/// `chrono::DateTime<Utc>`, `i64` microseconds and `chrono::NaiveDateTime`.
-/// Generated accessors do not call them; use them in the `TryFromSbe` /
-/// `TryToSbe` impls you write.
+/// Standalone helpers over SBE timestamp wire values: `i64` nanoseconds or
+/// microseconds and `jiff::Timestamp`. Generated accessors do not call them; use
+/// them in the `TryFromSbe` / `TryToSbe` impls you write.
 ///
-/// The generator's only built-in chrono mapping is
-/// [`GenerationConfig::with_domain_type`] with
-/// `ConversionSelector::semantic_type("UTCTimestamp")` and
-/// `"chrono::DateTime<chrono::Utc>"`: fallible domain getters and setters
-/// over the field's `u64` wire value, honouring its `timeUnit`.
-/// `"chrono::NaiveDateTime"` has no built-in impl — write `TryFromSbe<u64>` /
-/// `TryToSbe<u64>` for it yourself.
-#[cfg(feature = "chrono")]
-pub mod chrono_converters;
+/// The generator's built-in mapping is [`GenerationConfig::with_domain_type`]
+/// with `ConversionSelector::semantic_type("UTCTimestamp")` and
+/// `"jiff::Timestamp"`: fallible domain getters and setters over the field's
+/// `uint64` or `int64` wire value, honouring its `timeUnit`. It needs no feature
+/// of this crate.
+#[cfg(feature = "jiff")]
+pub mod jiff_converters;
 
 // Re-export optional dependencies so generated codecs can name the types
 // without the consumer adding them directly. The matching codec methods

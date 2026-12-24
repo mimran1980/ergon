@@ -4,6 +4,9 @@ Schema errors use [`miette`](https://docs.rs/miette) for pinpointed diagnostics.
 The generator shows what went wrong, where in the XML, and a unique
 **error code** you can match on programmatically.
 
+To check a schema file without writing any Rust, see
+[Is my schema valid?](../../debugging.md#is-my-schema-valid) (`sbe-inspect`).
+
 ## Invalid type reference
 
 Referencing a type that doesn't exist:
@@ -26,7 +29,7 @@ ergo_sbe::schema_parse::invalid
 ```
 
 The error code `ergo_sbe::schema_parse::invalid` identifies the variant.
-The span points to the exact attribute. The source line and surrounding context
+The span covers the element that holds the mistake. The source line and surrounding context
 are rendered automatically.
 
 ## Missing required attribute
@@ -74,8 +77,7 @@ ergo_sbe::schema_parse::invalid
     ╰────
 ```
 
-Multi-line spans show the full element, with the label pointing to the
-offending attribute.
+An element of several lines is marked whole.
 
 ## Use in build scripts
 

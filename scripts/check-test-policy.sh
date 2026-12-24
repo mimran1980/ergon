@@ -124,7 +124,7 @@ if [[ ${#documentation_files[@]} -gt 0 ]]; then
     fi
     # In .md files: `rust,ignore` is always allowed: it gives syntax highlighting
     # without CI compilation requirement. Hand-written schematics and
-    # Aeron/rusteron-dependent examples cannot compile in the book-fence harness.
+    # Aeron-dependent examples cannot compile in the book-fence harness.
     :  # no-op: do not flag ignored fences in .md files
 fi
 if [[ ${#control_files[@]} -gt 0 ]]; then

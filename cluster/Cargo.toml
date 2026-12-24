@@ -1,8 +1,9 @@
 [package]
 name = "ergo-aeron-cluster"
 version.workspace = true
+authors.workspace = true
 edition = "2024"
-description = "Experimental Ergo Aeron Cluster client (rusteron transport + ergo-sbe codecs)"
+description = "Experimental Ergo Aeron Cluster client (ergo-aeron transport + ergo-sbe codecs)"
 keywords = ["aeron", "aeron-cluster", "cluster", "sbe"]
 categories = ["network-programming"]
 readme = "README.md"
@@ -26,17 +27,12 @@ exclude = [
 autobenches = false
 
 [dependencies]
-rusteron-client = { workspace = true }
+# Aeron's C is linked into the binary (ergo-aeron is static only).
+ergo-aeron = { workspace = true }
 thiserror = "2"
 # Runtime dep for `sbe_mod!` (generated codecs live in OUT_DIR).
 # fancy is disabled on the workspace dependency; Cargo rejects it on this line.
 ergo-sbe = { workspace = true }
-
-[features]
-# Aeron's C is linked into the binary, so it runs with no libaeron on the loader
-# path. `default-features = false` links it dynamically instead.
-default = ["static"]
-static = ["rusteron-client/static"]
 
 [lib]
 name = "ergo_aeron_cluster"
@@ -44,7 +40,7 @@ path = "src/lib.rs"
 
 [dev-dependencies]
 proptest = "1.11"
-rusteron-media-driver = { workspace = true, features = ["static"] }
+ergo-aeron = { workspace = true, features = ["media-driver"] }
 serial_test = { version = "4", features = ["file_locks"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 trybuild = "1"

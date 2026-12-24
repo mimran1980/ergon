@@ -66,7 +66,7 @@ fn lines(log: &Path) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error
 }
 
 fn run(args: &[&str]) -> Result<(Option<i32>, String, String), std::io::Error> {
-    let out = common::ergo_aeron().args(args).output()?;
+    let out = common::ergo_aeron_tools().args(args).output()?;
     Ok((
         out.status.code(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -137,7 +137,7 @@ fn w11_the_default_log_is_under_the_state_directory() -> TestResult {
     let state = scratch("state")?;
     let token = pulse(&fx.dir)?.confirm_token();
     let dir = fx.dir.display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("XDG_STATE_HOME", &state)
         .args(["driver", "terminate", "--aeron-dir", &dir, "--write"])
         .args(["--confirm", &token, "--wait", "100"])
@@ -182,7 +182,7 @@ fn dry_run_prints_the_prediction_the_token_and_the_command() -> TestResult {
     let (code, out, err) = cli(&fx.dir, &log, &["--dry-run"])?;
     assert_eq!(code, Some(0), "{err}");
     let command = format!(
-        "ergo-aeron driver terminate --aeron-dir {} --action-log {} --write --confirm {token}",
+        "ergo-aeron-tools driver terminate --aeron-dir {} --action-log {} --write --confirm {token}",
         fx.dir.display(),
         log.display()
     );
@@ -244,7 +244,7 @@ fn wd7_a_log_that_cannot_be_written_refuses_the_action() -> TestResult {
     assert!(!dir.join("target.log").exists(), "the link was followed");
     // Neither --action-log nor a home to default to.
     let aeron = fx.dir.display().to_string();
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env_remove("XDG_STATE_HOME")
         .env_remove("HOME")
         .args(["driver", "terminate", "--aeron-dir", &aeron, "--write"])
@@ -585,11 +585,17 @@ fn one_file_sends_the_request_and_few_open_a_file_for_writing() -> TestResult {
     let sends = scan(&src, |text| text.contains("request_driver_termination("))?;
     let writes = scan(&src, writes_a_file)?;
     assert_eq!(sends, ["actions.rs"]);
-    // The history file, the action log, the icon cache and the owner mark in
-    // an embedded driver's own directory: the tool's own.
+    // These files are owned by the tool: history, action log, icon cache,
+    // the embedded driver's owner mark, and newly created local snapshots.
     assert_eq!(
         writes,
-        ["action_log.rs", "embedded.rs", "history.rs", "style.rs"]
+        [
+            "action_log.rs",
+            "embedded.rs",
+            "history.rs",
+            "k8s/transfer.rs",
+            "style.rs"
+        ]
     );
     Ok(())
 }

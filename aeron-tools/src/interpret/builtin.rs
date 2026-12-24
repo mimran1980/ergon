@@ -35,9 +35,9 @@ pub fn epoch_ns() -> Converter {
 }
 
 /// A UTC timestamp from a count of `unit` since the epoch.
-fn epoch(unit: Unit) -> Converter {
+pub(super) fn epoch(unit: Unit) -> Converter {
     Arc::new(move |value| {
-        let raw = integer(&value)?;
+        let raw = value.as_integer()?;
         Some(Interpreted {
             value: stamp(raw, unit)?,
             kind: Kind::Timestamp,
@@ -123,7 +123,7 @@ pub fn flags() -> Converter {
 #[must_use]
 pub fn bps() -> Converter {
     Arc::new(|value| {
-        let raw = integer(&value)?;
+        let raw = value.as_integer()?;
         Some(Interpreted {
             value: format!("{raw} bps"),
             kind: Kind::Bps,
@@ -137,7 +137,7 @@ pub fn bps() -> Converter {
 #[must_use]
 pub fn percent() -> Converter {
     Arc::new(|value| {
-        let raw = integer(&value)?;
+        let raw = value.as_integer()?;
         Some(Interpreted {
             value: format!("{}%", plain_text(raw, 2)),
             kind: Kind::Percent,
@@ -151,7 +151,7 @@ pub fn percent() -> Converter {
 #[must_use]
 pub fn hex() -> Converter {
     Arc::new(|value| {
-        let raw = integer(&value)?;
+        let raw = value.as_integer()?;
         Some(Interpreted {
             value: format!("{raw:#x}"),
             kind: Kind::Hex,
@@ -161,30 +161,41 @@ pub fn hex() -> Converter {
     })
 }
 
-/// A duration in milliseconds: `1500` is `1.5ms`.
+/// A duration in milliseconds: `1500` is `1.5s`.
 #[must_use]
 pub fn duration_ms() -> Converter {
     duration(Unit::Millis)
 }
 
-/// A duration in microseconds: `1500` is `1.5us`.
+/// A duration in microseconds: `1500` is `1.5ms`.
 #[must_use]
 pub fn duration_us() -> Converter {
     duration(Unit::Micros)
 }
 
-/// A duration in nanoseconds: `1500` is `1.5ns`.
+/// A duration in nanoseconds: `1500` is `1.5us`.
 #[must_use]
 pub fn duration_ns() -> Converter {
     duration(Unit::Nanos)
 }
 
-/// A length of time, counted in `unit`.
-fn duration(unit: Unit) -> Converter {
+/// A length of time, counted in `unit`; from 1000 up it reads in the next
+/// larger unit, which seconds do not have.
+pub(super) fn duration(unit: Unit) -> Converter {
+    let larger = match unit {
+        Unit::Seconds => None,
+        Unit::Millis => Some("s"),
+        Unit::Micros => Some("ms"),
+        Unit::Nanos => Some("us"),
+    };
     Arc::new(move |value| {
-        let raw = integer(&value)?;
+        let raw = value.as_integer()?;
+        let text = larger.filter(|_| raw.unsigned_abs() >= 1000).map_or_else(
+            || format!("{raw}{}", unit.as_str()),
+            |larger| format!("{}{larger}", shift_point(&raw.to_string(), -3)),
+        );
         Some(Interpreted {
-            value: format!("{}{}", shift_point(&raw.to_string(), -3), unit.as_str()),
+            value: text,
             kind: Kind::Duration,
             how: How::Converter,
             unit: None,
@@ -267,32 +278,17 @@ fn by_kind_name(name: &str, description: Option<&str>) -> Option<Converter> {
         "UTCTimestampMicros" | "UTCTimestampMicroseconds" => Some(epoch_us()),
         "UTCTimestampMillis" | "UTCTimestampMilliseconds" => Some(epoch_ms()),
         "UTCTimestampSeconds" => Some(epoch_s()),
-        "Timestamp" | "Time" => Some(match unit_in(description.unwrap_or_default()) {
-            Some(Unit::Seconds) => epoch_s(),
-            Some(Unit::Millis) => epoch_ms(),
-            Some(Unit::Micros) => epoch_us(),
-            Some(Unit::Nanos) | None => epoch_ns(),
-        }),
+        "Timestamp" | "Time" => Some(epoch(
+            unit_in(description.unwrap_or_default()).unwrap_or(Unit::Nanos),
+        )),
         "Price" | "Qty" | "Quantity" | "Amount" | "Decimal" => {
             Some(scaled(scale_in(description.unwrap_or_default())?))
         }
         "Percentage" => Some(percent()),
         "BasisPoint" | "Bps" => Some(bps()),
-        "Duration" => Some(duration(match unit_in(description.unwrap_or_default()) {
-            Some(Unit::Seconds) => Unit::Seconds,
-            Some(Unit::Micros) => Unit::Micros,
-            Some(Unit::Nanos) => Unit::Nanos,
-            _ => Unit::Millis,
-        })),
-        _ => None,
-    }
-}
-
-/// The value as a whole number, if it is one.
-fn integer(value: &Value) -> Option<i128> {
-    match value {
-        Value::Int(x) => Some(i128::from(*x)),
-        Value::UInt(x) => Some(i128::from(*x)),
+        "Duration" => Some(duration(
+            unit_in(description.unwrap_or_default()).unwrap_or(Unit::Millis),
+        )),
         _ => None,
     }
 }
@@ -425,8 +421,9 @@ fn exponent(word: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        bps, by_description, by_semantic_type, by_type_name, duration_ms, enum_name, epoch_ms,
-        epoch_ns, epoch_s, epoch_us, flags, hex, ipv4, percent, plain, scaled,
+        Unit, bps, by_description, by_semantic_type, by_type_name, duration, duration_ms,
+        duration_ns, duration_us, enum_name, epoch_ms, epoch_ns, epoch_s, epoch_us, flags, hex,
+        ipv4, percent, plain, scaled,
     };
     use crate::interpret::{Kind, Value};
 
@@ -557,11 +554,20 @@ mod tests {
 
     #[test]
     fn a_duration_says_how_long_it_is() {
+        assert_eq!(value(&duration_ms(), Value::Int(1500)), Some("1.5s".into()));
+        assert_eq!(value(&duration_ms(), Value::Int(2000)), Some("2s".into()));
         assert_eq!(
-            value(&duration_ms(), Value::Int(1500)),
+            value(&duration_us(), Value::Int(1500)),
             Some("1.5ms".into())
         );
-        assert_eq!(value(&duration_ms(), Value::Int(2000)), Some("2ms".into()));
+        assert_eq!(
+            value(&duration_ns(), Value::Int(1500)),
+            Some("1.5us".into())
+        );
+        // Under 1000 it stays in its own unit; seconds have no larger one.
+        assert_eq!(value(&duration_ms(), Value::Int(-5)), Some("-5ms".into()));
+        let seconds = duration(Unit::Seconds);
+        assert_eq!(value(&seconds, Value::Int(1500)), Some("1500s".into()));
     }
 
     #[test]

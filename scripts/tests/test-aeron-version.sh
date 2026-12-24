@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Prove check-aeron-version.sh fails, naming the culprit, when any one Aeron
-# source drifts: a rusteron crate bundling another Aeron (in Cargo.lock or in
+# source drifts: an ergo-aeron crate bundling another Aeron (in Cargo.lock or in
 # a sample's own lock), a cached jar whose bytes are not the pinned ones or
 # that has no pin, and the fail-closed cases (.upstream-pins missing, with no
 # or two aeron= lines, a malformed or repeated line, or a missing jar pin; a
-# Cargo.lock missing or unreadable; a rusteron crate without aeron/version.txt;
-# no Aeron-bundling rusteron; a rusteron crate cargo cannot locate offline or
-# does not resolve from its lock). A consistent fixture passes, with and
+# Cargo.lock missing or unreadable; an ergo-aeron-src without aeron/version.txt;
+# no Aeron-bundling ergo-aeron; an ergo-aeron crate cargo cannot locate offline
+# or does not resolve from its lock). A consistent fixture passes, with and
 # without cached jars, so each failure comes from its one mutation.
-# The fixture is a throwaway git repo whose rusteron crates are path crates,
+# The fixture is a throwaway git repo whose ergo-aeron crates are path crates,
 # so cargo metadata runs offline.
 set -euo pipefail
 
@@ -40,14 +40,14 @@ edition = "2021"
 publish = false
 
 [dependencies]
-rusteron-client = { path = "../crates/rusteron-client" }
-rusteron-media-driver = { path = "../crates/rusteron-media-driver" }
-rusteron-code-gen = { path = "../crates/rusteron-code-gen" }
+ergo-aeron-src = { path = "../crates/ergo-aeron-src" }
+ergo-aeron-sys = { path = "../crates/ergo-aeron-sys" }
+ergo-aeron = { path = "../crates/ergo-aeron" }
 EOF
 : >"$base/app/src/lib.rs"
-crate "$base" rusteron-client 0.2.11 1.53.3
-crate "$base" rusteron-media-driver 0.2.11 1.53.3
-crate "$base" rusteron-code-gen 0.2.11 # bundles no Aeron, so it is not a source
+crate "$base" ergo-aeron-src 0.2.11 1.53.3
+crate "$base" ergo-aeron-sys 0.2.11 1.53.3
+crate "$base" ergo-aeron 0.2.11 # bundles no Aeron, so it is not a source
 cargo generate-lockfile --offline --quiet --manifest-path "$base/Cargo.toml"
 pins() { # dir -> a consistent .upstream-pins: every jar's bytes are its name
     printf '# fixture\naeron=1.53.3\n' >"$1/.upstream-pins"
@@ -100,12 +100,12 @@ expect_pass "consistent fixture" "$dir"
 printf 'sbe=1.41.0\nrusteron_aeron=1.53.3\n' >>"$dir/.upstream-pins"
 expect_pass "other upstream keys in the pin file" "$dir"
 
-# (a) rusteron bumped to a release bundling another Aeron.
-dir=$(fixture rusteron)
-crate "$dir" rusteron-media-driver 0.2.12 1.54.0
+# (a) ergo-aeron bumped to a release bundling another Aeron.
+dir=$(fixture ergo-aeron)
+crate "$dir" ergo-aeron-sys 0.2.12 1.54.0
 cargo generate-lockfile --offline --quiet --manifest-path "$dir/Cargo.toml"
-expect_fail "rusteron bundling another Aeron" "$dir" \
-    'version 1.54.0     rusteron-media-driver 0.2.12' 'version 1.53.3     rusteron-client 0.2.11' \
+expect_fail "ergo-aeron bundling another Aeron" "$dir" \
+    'version 1.54.0     ergo-aeron-sys 0.2.12' 'version 1.53.3     ergo-aeron-src 0.2.11' \
     'version 1.53.3     .upstream-pins' 'Aeron versions disagree: 1.53.3, 1.54.0'
 
 # (b) cached jars: the pinned bytes pass; changed bytes, or a jar with no pin
@@ -125,15 +125,15 @@ expect_fail "cached jar with no pin" "$dir" 'target/aeron-jars/1.52.2/aeron-all-
 
 # Fail closed: a bundling crate without aeron/version.txt.
 dir=$(fixture no-stamp)
-rm "$dir/crates/rusteron-client/aeron/version.txt"
-expect_fail "rusteron crate without aeron/version.txt" "$dir" \
-    'rusteron-client 0.2.11 has no' 'aeron/version.txt to read its Aeron version from'
+rm "$dir/crates/ergo-aeron-src/aeron/version.txt"
+expect_fail "ergo-aeron-src without aeron/version.txt" "$dir" \
+    'ergo-aeron-src 0.2.11 has no' 'aeron/version.txt to read its Aeron version from'
 
-# Fail closed when cargo cannot locate a rusteron crate offline: CI and a fresh
-# machine have no registry until something is fetched. A registry dependency
-# and an empty CARGO_HOME reproduce that without the network.
+# Fail closed when cargo cannot locate an ergo-aeron crate offline: CI and a
+# fresh machine have no registry until something is fetched. A registry
+# dependency and an empty CARGO_HOME reproduce that without the network.
 dir=$(fixture no-registry)
-printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[dependencies]\nrusteron-client = "=0.2.11"\n' >"$dir/app/Cargo.toml"
+printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[dependencies]\nergo-aeron-src = "=0.2.11"\n' >"$dir/app/Cargo.toml"
 cat >"$dir/Cargo.lock" <<'EOF'
 version = 4
 
@@ -141,11 +141,11 @@ version = 4
 name = "app"
 version = "0.1.0"
 dependencies = [
- "rusteron-client",
+ "ergo-aeron-src",
 ]
 
 [[package]]
-name = "rusteron-client"
+name = "ergo-aeron-src"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64491b3f092615e98d365c2398bd466aeba527e096bb8714545dc6d223d7eb06"
@@ -153,20 +153,20 @@ EOF
 mkdir -p "$work/empty-cargo-home"
 (
     export CARGO_HOME="$work/empty-cargo-home"
-    expect_fail "rusteron crate not downloaded (no registry)" "$dir" \
-        'cargo metadata --locked --offline failed for Cargo.lock' 'rusteron-client'
+    expect_fail "ergo-aeron crate not downloaded (no registry)" "$dir" \
+        'cargo metadata --locked --offline failed for Cargo.lock' 'ergo-aeron-src'
 )
 
-# Fail closed when cargo succeeds but does not resolve a lock's rusteron: a
+# Fail closed when cargo succeeds but does not resolve a lock's ergo-aeron: a
 # Cargo.lock left in a workspace member is ignored by cargo, which resolves
-# the member from the workspace's lock, so the Aeron of the rusteron it lists
+# the member from the workspace's lock, so the Aeron of the crate it lists
 # cannot be read.
 dir=$(fixture stranded-lock)
-printf 'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "rusteron-client",\n]\n\n[[package]]\nname = "rusteron-client"\nversion = "0.2.10"\n' >"$dir/app/Cargo.lock"
+printf 'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "ergo-aeron-src",\n]\n\n[[package]]\nname = "ergo-aeron-src"\nversion = "0.2.10"\n' >"$dir/app/Cargo.lock"
 expect_fail "lock cargo does not resolve from (stranded in a workspace member)" "$dir" \
-    'cargo metadata did not resolve rusteron-client 0.2.10 from app/Cargo.lock'
+    'cargo metadata did not resolve ergo-aeron-src 0.2.10 from app/Cargo.lock'
 
-# Fail closed: Cargo.lock missing, unreadable or without rusteron; the pin
+# Fail closed: Cargo.lock missing, unreadable or without ergo-aeron; the pin
 # file missing or malformed.
 dir=$(fixture no-lock)
 rm "$dir/Cargo.lock"
@@ -174,14 +174,14 @@ expect_fail "Cargo.lock missing" "$dir" 'Cargo.lock is missing'
 dir=$(fixture bad-lock)
 printf 'not toml [[\n' >"$dir/Cargo.lock"
 expect_fail "Cargo.lock unreadable" "$dir" 'cannot read Cargo.lock'
-dir=$(fixture no-rusteron)
+dir=$(fixture no-ergo-aeron)
 printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n' >"$dir/app/Cargo.toml"
 cargo generate-lockfile --offline --quiet --manifest-path "$dir/Cargo.toml"
-expect_fail "Cargo.lock without rusteron" "$dir" 'Cargo.lock lists no rusteron crate'
-dir=$(fixture code-gen-only)
-printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[dependencies]\nrusteron-code-gen = { path = "../crates/rusteron-code-gen" }\n' >"$dir/app/Cargo.toml"
+expect_fail "Cargo.lock without ergo-aeron" "$dir" 'Cargo.lock lists no ergo-aeron crate'
+dir=$(fixture wrapper-only)
+printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[dependencies]\nergo-aeron = { path = "../crates/ergo-aeron" }\n' >"$dir/app/Cargo.toml"
 cargo generate-lockfile --offline --quiet --manifest-path "$dir/Cargo.toml"
-expect_fail "Cargo.lock with no Aeron-bundling rusteron" "$dir" 'no rusteron crate in Cargo.lock bundles Aeron'
+expect_fail "Cargo.lock with no Aeron-bundling ergo-aeron" "$dir" 'no ergo-aeron crate in Cargo.lock bundles Aeron'
 dir=$(fixture no-pin)
 rm "$dir/.upstream-pins"
 expect_fail "pin file missing" "$dir" '.upstream-pins is missing'
@@ -202,22 +202,22 @@ grep -v '^aeron-cluster-' "$base/.upstream-pins" >"$dir/.upstream-pins"
 expect_fail "missing jar pin" "$dir" '.upstream-pins has no sha256 for aeron-cluster-1.53.3.jar'
 
 # A standalone crate's own Cargo.lock (the samples' are gitignored and resolved
-# by `just build`) counts too: sharing the root's rusteron passes, resolving a
-# rusteron that bundles another Aeron fails, naming that lock.
+# by `just build`) counts too: sharing the root's ergo-aeron passes, resolving
+# one that bundles another Aeron fails, naming that lock.
 dir=$(fixture sample)
 mkdir -p "$dir/samples/demo/src"
 : >"$dir/samples/demo/src/lib.rs"
-sample_manifest() { # dir rusteron-client-path
-    printf '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[workspace]\n\n[dependencies]\nrusteron-client = { path = "%s" }\n' "$2" >"$1/samples/demo/Cargo.toml"
+sample_manifest() { # dir ergo-aeron-src-path
+    printf '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[workspace]\n\n[dependencies]\nergo-aeron-src = { path = "%s" }\n' "$2" >"$1/samples/demo/Cargo.toml"
     cargo generate-lockfile --offline --quiet --manifest-path "$1/samples/demo/Cargo.toml"
 }
-sample_manifest "$dir" ../../crates/rusteron-client
-expect_pass "sample lock on the same rusteron" "$dir"
+sample_manifest "$dir" ../../crates/ergo-aeron-src
+expect_pass "sample lock on the same ergo-aeron" "$dir"
 grep -F -q 'samples/demo/Cargo.lock' <<<"$out" || { echo "pass output does not list the sample's lock: $out" >&2; exit 1; }
-crate "$dir/samples/demo/vendor" rusteron-client 0.2.12 1.54.0
-sample_manifest "$dir" vendor/crates/rusteron-client
+crate "$dir/samples/demo/vendor" ergo-aeron-src 0.2.12 1.54.0
+sample_manifest "$dir" vendor/crates/ergo-aeron-src
 expect_fail "sample lock bundling another Aeron" "$dir" \
-    'version 1.54.0     rusteron-client 0.2.12 (samples/demo/Cargo.lock)' 'Aeron versions disagree: 1.53.3, 1.54.0'
+    'version 1.54.0     ergo-aeron-src 0.2.12 (samples/demo/Cargo.lock)' 'Aeron versions disagree: 1.53.3, 1.54.0'
 
 # A directory git ignores (scratch copies of old checkouts) is not part of the
 # tree: the same stale lock inside it does not fail the check, and is not read.
@@ -225,8 +225,8 @@ dir=$(fixture ignored)
 printf 'scratch/\n' >"$dir/.gitignore"
 mkdir -p "$dir/scratch/old/src"
 : >"$dir/scratch/old/src/lib.rs"
-crate "$dir/scratch/old/vendor" rusteron-client 0.2.12 1.54.0
-printf '[package]\nname = "old"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[workspace]\n\n[dependencies]\nrusteron-client = { path = "vendor/crates/rusteron-client" }\n' >"$dir/scratch/old/Cargo.toml"
+crate "$dir/scratch/old/vendor" ergo-aeron-src 0.2.12 1.54.0
+printf '[package]\nname = "old"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[workspace]\n\n[dependencies]\nergo-aeron-src = { path = "vendor/crates/ergo-aeron-src" }\n' >"$dir/scratch/old/Cargo.toml"
 cargo generate-lockfile --offline --quiet --manifest-path "$dir/scratch/old/Cargo.toml"
 expect_pass "stale lock in a directory git ignores" "$dir"
 if grep -F -q 'scratch/' <<<"$out"; then

@@ -44,13 +44,12 @@ fn connect(aeron_dir: &str) -> Result<ergo_aeron_cluster::AeronCluster, ergo_aer
 Drive `poll` / `step` yourself when you need to inspect connect steps or plug
 in a custom idle strategy.
 
-No poll waits on the media driver. `AsyncClusterConnect::poll` adds the egress
-subscription and ingress publication, and the publication a REDIRECT asks
-for, with Aeron's async add and picks them up on later polls. `poll`
-handles a `NewLeaderEvent` the same way: the session stays `AwaitingNewLeader`
-until the new leader's publication has connected, for up to the message
-timeout. Only the first `poll`, which creates the Aeron client, can wait, and
-only while the media driver is not running yet.
+The first `AsyncClusterConnect::poll` can wait for the media driver while
+creating the Aeron client. It uses Aeron's async adds for the egress subscription
+and the ingress publications, including any publication a REDIRECT asks for.
+After a `NewLeaderEvent`, the established client's `poll` also uses an async
+add. It adopts the connected publication before `message_timeout` expires
+only while the new leader's egress image is open.
 
 Check message sizes once, at start-up: `offer` takes payloads up to
 `ingress_max_message_length()` and `try_claim` up to

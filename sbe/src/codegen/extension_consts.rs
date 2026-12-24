@@ -28,7 +28,7 @@ pub(crate) struct Marked<'a> {
 /// foreign child element (its text, each of its attributes, then its own
 /// foreign children, recursively) of every element in `rows`. Empty when
 /// nothing is marked. Repeated names are caught on the whole module by
-/// [`check_duplicate_consts`].
+/// [`check_duplicate_assoc_items`].
 ///
 /// # Errors
 ///
@@ -131,6 +131,8 @@ enum Origin {
     Variant,
     Mark,
     Generated,
+    /// An associated fn: shares the value namespace with the consts.
+    Method,
 }
 
 /// Fail generation when one type's inherent impls repeat a const name, or a
@@ -142,11 +144,26 @@ enum Origin {
 /// that spells a variant compiles and is left alone. Two consts clash only
 /// where rustc sees one item twice (see [`Seen::overlaps`]); cfgs that can
 /// both hold (`cfg(test)` and `cfg(all(test))`) are left to rustc.
-pub(crate) fn check_duplicate_consts(items: &[syn::Item]) -> Result<(), GenerateError> {
-    let defaults = struct_type_defaults(items);
+///
+/// On generator-made types, associated fns share that namespace, so a fn
+/// repeating a fn or const in overlapping impls fails too (a field `wrap` renamed past
+/// the reserved `wrap` to `wrap_field` beside a field `wrapField`); one
+/// method on two disjoint typestates is legal and passes.
+pub(crate) fn check_duplicate_assoc_items<'a>(
+    generated: &'a [syn::Item],
+    hooks: impl Iterator<Item = &'a syn::Item> + Clone,
+) -> Result<(), GenerateError> {
+    let items = generated.iter().chain(hooks);
+    let defaults = struct_type_defaults(items.clone());
+    let generated_types = super::names::type_names(generated);
     let mut seen: HashMap<String, Vec<Seen>> = HashMap::new();
-    for item in items {
+    let mut local_enums = std::collections::HashSet::new();
+    for item in items.clone() {
         if let syn::Item::Enum(e) = item {
+            if super::names::never(&e.attrs) {
+                continue;
+            }
+            local_enums.insert(e.ident.to_string());
             for v in &e.variants {
                 seen.entry(format!("{}::{}", e.ident, v.ident))
                     .or_default()
@@ -162,15 +179,33 @@ pub(crate) fn check_duplicate_consts(items: &[syn::Item]) -> Result<(), Generate
         let syn::Item::Impl(imp) = item else {
             continue;
         };
-        if imp.trait_.is_some() {
+        if imp.trait_.is_some() || super::names::never(&imp.attrs) {
             continue;
         }
-        let syn::Type::Path(ty) = &*imp.self_ty else {
+        let syn::Type::Path(mut ty) = (*imp.self_ty).clone() else {
             continue;
         };
-        let Some(owner) = ty.path.segments.last() else {
+        // Only direct references to local declarations can use this scope's
+        // generic defaults. `self::X` and bare `X` name the same local type.
+        if ty.qself.is_some() || ty.path.leading_colon.is_some() {
+            continue;
+        }
+        if ty.path.segments.len() == 2 && ty.path.segments[0].ident == "self" {
+            ty.path.segments = ty.path.segments.into_iter().skip(1).collect();
+        }
+        let Some(owner) = ty
+            .path
+            .segments
+            .first()
+            .filter(|_| ty.path.segments.len() == 1)
+        else {
             continue;
         };
+        let owner_name = owner.ident.to_string();
+        let type_defaults = defaults.get(&owner_name);
+        if type_defaults.is_none() && !local_enums.contains(&owner_name) {
+            continue;
+        }
         let vars: Vec<String> = imp
             .generics
             .params
@@ -181,17 +216,31 @@ pub(crate) fn check_duplicate_consts(items: &[syn::Item]) -> Result<(), Generate
                 syn::GenericParam::Lifetime(_) => None,
             })
             .collect();
-        let self_ty = pad_defaults(&imp.self_ty, defaults.get(&owner.ident.to_string()));
+        let self_ty = pad_defaults(&syn::Type::Path(ty), type_defaults);
         let pat = Some(ImplPat { ty: self_ty, vars });
-        for c in imp.items.iter().filter_map(|i| match i {
-            syn::ImplItem::Const(c) => Some(c),
+        for (ident, attrs, origin) in imp.items.iter().filter_map(|i| match i {
+            syn::ImplItem::Const(c) => Some((
+                &c.ident,
+                &c.attrs,
+                if is_mark_const(c) {
+                    Origin::Mark
+                } else {
+                    Origin::Generated
+                },
+            )),
+            syn::ImplItem::Fn(f) if generated_types.contains(&owner_name) => {
+                Some((&f.sig.ident, &f.attrs, Origin::Method))
+            }
             _ => None,
         }) {
-            let name = format!("{}::{}", owner.ident, c.ident);
+            if super::names::never(attrs) {
+                continue;
+            }
+            let name = format!("{owner_name}::{ident}");
             let mut cfgs: Vec<String> = imp
                 .attrs
                 .iter()
-                .chain(&c.attrs)
+                .chain(attrs)
                 .filter(|a| a.path().is_ident("cfg"))
                 .map(|a| a.to_token_stream().to_string())
                 .collect();
@@ -199,20 +248,12 @@ pub(crate) fn check_duplicate_consts(items: &[syn::Item]) -> Result<(), Generate
             let new = Seen {
                 pat: pat.clone(),
                 cfgs,
-                origin: if is_mark_const(c) {
-                    Origin::Mark
-                } else {
-                    Origin::Generated
-                },
+                origin,
             };
-            let prev = seen.entry(name).or_default();
+            let prev = seen.entry(name.clone()).or_default();
             for p in prev.iter().filter(|p| p.overlaps(&new)) {
-                if !(p.origin == Origin::Variant && new.origin == Origin::Generated) {
-                    return Err(clash(
-                        format!("{}::{}", owner.ident, c.ident),
-                        p.origin,
-                        new.origin,
-                    ));
+                if !(p.origin == Origin::Variant && new.origin != Origin::Mark) {
+                    return Err(clash(name, p.origin, new.origin));
                 }
             }
             prev.push(new);
@@ -509,12 +550,17 @@ fn erase_lifetimes_type(ty: &syn::Type) -> syn::Type {
 }
 
 /// Trailing type/const defaults per struct, by last path segment name.
-fn struct_type_defaults(items: &[syn::Item]) -> HashMap<String, Vec<Option<String>>> {
+fn struct_type_defaults<'a>(
+    items: impl Iterator<Item = &'a syn::Item>,
+) -> HashMap<String, Vec<Option<String>>> {
     let mut map = HashMap::new();
     for item in items {
         let syn::Item::Struct(s) = item else {
             continue;
         };
+        if super::names::never(&s.attrs) {
+            continue;
+        }
         let defaults = s
             .generics
             .params
@@ -533,7 +579,7 @@ fn struct_type_defaults(items: &[syn::Item]) -> HashMap<String, Vec<Option<Strin
                 syn::GenericParam::Lifetime(_) => None,
             })
             .collect();
-        map.insert(s.ident.to_string(), defaults);
+        map.entry(s.ident.to_string()).or_insert(defaults);
     }
     map
 }
@@ -553,6 +599,13 @@ fn clash(name: String, prev: Origin, origin: Origin) -> GenerateError {
             "an extension mark spells a const this type already has \
              (a generated const, another mark or a hook's)",
         ),
+        (Origin::Method, _) | (_, Origin::Method) => GenerateError::NameClash {
+            name,
+            reason: "two schema names map to this method (a field `wrap` renamed past the \
+                     reserved `wrap` to `wrap_field`, beside a field `wrapField`), or a hook \
+                     emits it again; rename one"
+                .into(),
+        },
         _ => GenerateError::NameClash {
             name,
             reason: "two schema names map to this const (a field named `template` gives \

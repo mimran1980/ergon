@@ -1,12 +1,12 @@
 # ── sample recipes ───────────────────────────────────────────────────────
 
 # On a terminal: an embedded driver, SBE publishers and consumers over IPC and
-# UDP, watched in `ergo-aeron`'s terminal UI until you quit it. Otherwise a
+# UDP, watched in `ergo-aeron-tools`'s terminal UI until you quit it. Otherwise a
 # bounded smoke. `mode` picks the setup: `live`, or `archive` (the same, with a
 # Java Aeron Archive recording every stream; JDK 17+). `write`, after the mode
 # or in its place, opens the viewer with `--write` and lets the sample's own
 # driver accept `driver terminate`; without it everything is read-only.
-# Live SBE publish/subscribe sample in `ergo-aeron`, optionally archived
+# Live SBE publish/subscribe sample in `ergo-aeron-tools`, optionally archived
 run-sample mode="live" access="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -19,17 +19,17 @@ run-sample mode="live" access="":
     esac
     # A new mode starts its own processes here and adds its flags to `view`.
     case "$mode" in
-        live) ergo_features=tui,static; sample_features="" ;;
-        archive) ergo_features=tui,static,archive; sample_features=archive; ./scripts/fetch-aeron-jars.sh ;;
+        live) ergo_features=tui; sample_features="" ;;
+        archive) ergo_features=tui,archive; sample_features=archive; ./scripts/fetch-aeron-jars.sh ;;
         *) echo "unknown mode '$mode' (modes: live, archive; add write for write mode)" >&2; exit 2 ;;
     esac
     # Each step says what it is doing, so a slow one does not look like a hang.
     say() { echo "run-sample: $*" >&2; }
-    say "building ergo-aeron (a first build compiles Aeron and takes minutes)"
+    say "building ergo-aeron-tools (a first build compiles Aeron and takes minutes)"
     cargo build -p ergo-aeron-tools --no-default-features --features "$ergo_features"
     say "building the sample"
     cargo build --manifest-path samples/exchange-example/Cargo.toml --example live --features "$sample_features"
-    ergo="${CARGO_TARGET_DIR:-target}/debug/ergo-aeron"
+    ergo="${CARGO_TARGET_DIR:-target}/debug/ergo-aeron-tools"
     live="${CARGO_TARGET_DIR:-samples/exchange-example/target}/debug/examples/live"
     run="$PWD/samples/exchange-example/target"
     mkdir -p "$run"

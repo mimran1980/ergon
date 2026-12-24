@@ -4,6 +4,8 @@
 //! Elsewhere than Linux every reader reports unknown and nothing fires.
 #![allow(missing_docs)]
 
+mod common;
+
 use std::path::Path;
 
 use ergon_tune::{
@@ -12,7 +14,7 @@ use ergon_tune::{
     t7_sched_policy, t8_smt_siblings, t9_cpu_quota, t10_smt_on, t13_workqueue_cpumask,
     t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm, t18_steal, t25_frequency,
     t28_socket_buffers, t29_udp_rcvbuf_errors, t30_irqbalance, t31_ena_allowance, t32_mtu,
-    thread_affinity, thread_policy,
+    t34_fair_server, t35_stat_interval, t36_host_stalls, thread_affinity, thread_policy,
 };
 
 // ANCHOR: run_all
@@ -38,6 +40,9 @@ fn run_all(host: &Host, cpus: &HotSet, interfaces: &[String]) -> Vec<Finding> {
     all.push(t16_instrumentation(host));
     all.push(t17_ksm(host));
     all.push(t18_steal(host, cpus));
+    all.extend(t34_fair_server(host));
+    all.push(t35_stat_interval(host));
+    all.extend(t36_host_stalls(host, cpus));
     all.push(t25_frequency(host));
     all.extend(k8s_checks(
         host,
@@ -46,7 +51,10 @@ fn run_all(host: &Host, cpus: &HotSet, interfaces: &[String]) -> Vec<Finding> {
     ));
     // A media driver passes its own environment. Sizes are given here, so
     // that both socket limits are read.
-    all.extend(t28_socket_buffers(host, |_| Some("1m".to_owned())));
+    all.extend(t28_socket_buffers(host, |name| match name {
+        "AERON_SOCKET_SO_RCVBUF" | "AERON_SOCKET_SO_SNDBUF" => Some("1m".to_owned()),
+        _ => None,
+    }));
     all.push(t29_udp_rcvbuf_errors(host));
     all.push(t30_irqbalance(host, cpus));
     for i in interfaces {
@@ -314,4 +322,24 @@ fn elsewhere_every_reader_is_unknown_and_nothing_fires() {
     for f in &all {
         assert!(f.is_unknown(), "{f}");
     }
+}
+
+/// `run_all` hands T28 a size for the two socket buffers only. A matcher that
+/// answered every name would size the initial window too, and every host with
+/// a modest `rmem_max` would be told its driver refuses to start. Run against
+/// a fixed tree, so it holds on any host.
+#[test]
+fn run_all_sizes_the_socket_buffers_and_nothing_else_for_t28()
+-> Result<(), Box<dyn std::error::Error>> {
+    let f = common::Fixture::empty("live-t28-matcher")?;
+    f.file("/proc/sys/net/core/rmem_max", "262144\n")?;
+    f.file("/proc/sys/net/core/wmem_max", "262144\n")?;
+    let all = run_all(&f.host(), &HotSet::new(), &[]);
+    let t28: Vec<&Finding> = all.iter().filter(|f| f.id == "T28").collect();
+    assert_eq!(t28.len(), 2, "{t28:#?}");
+    for f in t28 {
+        assert!(f.is_finding(), "1 MiB asked of a 256 KiB limit: {f}");
+        assert!(!f.message.contains("refuses to start"), "{f}");
+    }
+    Ok(())
 }

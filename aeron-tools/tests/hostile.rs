@@ -8,10 +8,14 @@
 
 mod common;
 
+use std::io::{BufRead as _, BufReader};
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
-use common::TestResult;
 use common::driver::Fixture;
+use common::{TestResult, loss_entry};
 use ergo_aeron_tools::{Verdict, judge, read};
 
 /// `AERON_CNC_VERSION_AND_META_DATA_LENGTH`: two cache lines.
@@ -61,6 +65,35 @@ impl Cnc {
         self.metadata() + index * RECORD
     }
 
+    /// Where counter `id` keeps its value: the values buffer follows the
+    /// metadata, one 128-byte slot per counter.
+    fn value(&self, id: usize) -> usize {
+        self.metadata() + self.length(2) + id * 128
+    }
+
+    /// The driver's heartbeat: 640 bytes into the 768-byte trailer that ends
+    /// the to-driver ring buffer. A killed driver leaves its last one there.
+    fn heartbeat(&self) -> usize {
+        HEADER + self.length(0) - 128
+    }
+
+    /// Write the first error log entry as the driver lays it out: the length
+    /// last, as it makes the entry real.
+    fn error_entry(
+        &mut self,
+        count: i32,
+        (first_ms, last_ms): (i64, i64),
+        text: &[u8],
+    ) -> Result<(), std::num::TryFromIntError> {
+        let at = self.errors();
+        self.put(at + 4, &count.to_le_bytes());
+        self.put(at + 8, &last_ms.to_le_bytes());
+        self.put(at + 16, &first_ms.to_le_bytes());
+        self.put(at + 24, text);
+        self.put(at, &i32::try_from(24 + text.len())?.to_le_bytes());
+        Ok(())
+    }
+
     /// Write the file into a directory of its own and return it.
     fn save(&self, fx: &Fixture, name: &str) -> Result<String, Box<dyn std::error::Error>> {
         let dir = fx.frozen(name)?;
@@ -91,7 +124,7 @@ impl Cnc {
 }
 
 fn run(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
-    common::ergo_aeron().args(args).output()
+    common::ergo_aeron_tools().args(args).output()
 }
 
 /// The binary refused the directory: status 2, nothing on stdout, one line
@@ -195,6 +228,219 @@ fn a_driver_heartbeat_that_cannot_be_read_is_not_a_gone_driver() -> TestResult {
     )
 }
 
+const STREAM: i32 = 3101;
+const STREAM_CHANNEL: &str = "aeron:ipc?term-length=65536";
+const ERROR_TEXT: &str = "java.lang.IllegalStateException: boom";
+const LOSS_CHANNEL: &str = "aeron:udp?endpoint=h:1";
+const LOSS_SOURCE: &str = "10.0.0.1:2";
+
+/// The `names` fields of `row`: the part of a row a test knows in advance.
+fn fields(row: &serde_json::Value, names: &[&str]) -> serde_json::Value {
+    names
+        .iter()
+        .map(|n| ((*n).to_owned(), row[*n].clone()))
+        .collect()
+}
+
+/// Copy a driver's files as a dead driver leaves them: `heartbeat` (ms since
+/// the epoch, or -1 once cleared) in the ring trailer, the error entry the
+/// test wrote into `cnc`, and one loss entry (see [`loss_entry`]).
+fn dead_copy(
+    fx: &Fixture,
+    cnc: &mut Cnc,
+    heartbeat: i64,
+    name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    cnc.put(cnc.heartbeat(), &heartbeat.to_le_bytes());
+    let dir = cnc.save(fx, name)?;
+    let loss = std::fs::OpenOptions::new()
+        .write(true)
+        .open(Path::new(&dir).join("loss-report.dat"))?;
+    let entry = loss_entry(LOSS_CHANNEL.as_bytes(), LOSS_SOURCE.as_bytes())?;
+    // The count is written last, as the driver does: it makes the entry real.
+    loss.write_all_at(&entry[8..], 8)?;
+    loss.write_all_at(&entry[..8], 0)?;
+    Ok(dir)
+}
+
+/// The rows a passive command prints for [`dead_copy`]'s directory, in JSON:
+/// the known fields of every row (`counters` is the number the files hold).
+fn check_json_rows(sub: &str, rows: &[serde_json::Value], counters: usize) -> TestResult {
+    use serde_json::json;
+    let (count, want) = match sub {
+        "streams" => (1, json!({"stream_id": STREAM, "channel": STREAM_CHANNEL})),
+        "counters" => (
+            counters,
+            json!({"id": 0, "type_id": 0, "label": "Bytes sent", "value": 0}),
+        ),
+        "errors" => (
+            1,
+            json!({"count": 3, "first_ms": 1_000, "last_ms": 2_000, "message": ERROR_TEXT}),
+        ),
+        "loss" => (
+            1,
+            json!({
+                "count": 5, "bytes": 640, "first_ms": 10, "last_ms": 20, "session_id": 7,
+                "stream_id": 9, "channel": LOSS_CHANNEL, "source": LOSS_SOURCE,
+            }),
+        ),
+        _ => return Err(format!("no rows known for {sub}").into()),
+    };
+    assert_eq!(rows.len(), count, "{sub}: {rows:?}");
+    let names: Vec<&str> = want
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(fields(&rows[0], &names), want, "{sub} first row");
+    Ok(())
+}
+
+/// The same rows as a table: its header, then one line per row with the
+/// known text in it.
+fn check_table_rows(sub: &str, text: &str, counters: usize) -> TestResult {
+    let (count, needle) = match sub {
+        "streams" => (1, STREAM.to_string()),
+        "counters" => (counters, "Bytes sent".to_owned()),
+        "errors" => (1, "boom".to_owned()),
+        "loss" => (1, LOSS_SOURCE.to_owned()),
+        _ => return Err(format!("no rows known for {sub}").into()),
+    };
+    assert_eq!(text.lines().count(), 1 + count, "{sub}:\n{text}");
+    assert!(
+        text.lines().skip(1).any(|l| l.contains(&needle)),
+        "{sub}: {needle:?} not in\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn passive_commands_report_a_gone_driver_and_still_print_its_last_rows() -> TestResult {
+    let fx = Fixture::start("expired")?;
+    let (_ctx, aeron) = fx.client()?;
+    let uri = std::ffi::CString::new(STREAM_CHANNEL)?;
+    let wait = Duration::from_secs(5);
+    let _subscriber = aeron.add_subscription(&uri, STREAM, wait)?;
+    let _publication = aeron.add_publication(&uri, STREAM, wait)?;
+    fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
+    let mut cnc = Cnc::of(&fx)?;
+    cnc.error_entry(3, (1_000, 2_000), ERROR_TEXT.as_bytes())?;
+    // A killed driver's last positive heartbeat stays in the ring trailer; a
+    // driver that closed cleanly clears it.
+    for heartbeat in [common::driver::now_ms() - 13_000, -1] {
+        let dir = dead_copy(&fx, &mut cnc, heartbeat, "expired-copy")?;
+        let counters = read(Path::new(&dir), common::driver::now_ms())?
+            .counters
+            .len();
+        assert!(counters > 30, "only {counters} counters");
+        for sub in ["driver", "streams", "counters", "errors", "loss"] {
+            for format in ["json", "table"] {
+                let out = run(&[sub, "--aeron-dir", &dir, "--format", format])?;
+                let err = String::from_utf8(out.stderr)?;
+                assert_eq!(out.status.code(), Some(1), "{sub} {format}: {err}");
+                assert!(err.contains("driver gone"), "{sub}: {err}");
+                // The last rows a dead driver left are the post-mortem:
+                // printed as read, with the exit status saying not live.
+                match (sub, format) {
+                    ("driver", "json") => {
+                        let row: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+                        assert_eq!(row["alive"], false);
+                    }
+                    ("driver", _) => {
+                        let table = String::from_utf8(out.stdout)?;
+                        assert!(
+                            table
+                                .lines()
+                                .any(|l| l.starts_with("alive") && l.ends_with("false"))
+                        );
+                    }
+                    (_, "json") => {
+                        let rows = String::from_utf8(out.stdout)?
+                            .lines()
+                            .map(serde_json::from_str::<serde_json::Value>)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        check_json_rows(sub, &rows, counters)?;
+                    }
+                    _ => check_table_rows(sub, &String::from_utf8(out.stdout)?, counters)?,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_watch_that_sees_the_driver_go_prints_that_sample_and_ends_with_exit_1() -> TestResult {
+    let fx = Fixture::start("expired-watch")?;
+    let mut cnc = Cnc::of(&fx)?;
+    cnc.put(cnc.heartbeat(), &common::driver::now_ms().to_le_bytes());
+    let dir = cnc.save(&fx, "expired-watch-copy")?;
+    let counters = read(Path::new(&dir), common::driver::now_ms())?
+        .counters
+        .len();
+    let mut child = common::ergo_aeron_tools()
+        .args([
+            "counters",
+            "--aeron-dir",
+            &dir,
+            "--watch",
+            "0.2",
+            "--format",
+            "json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let said = common::drain(child.stderr.take().ok_or("no stderr")?);
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    let mut first = String::new();
+    stdout.read_line(&mut first)?;
+    // The first sample is of a live driver: counter 0 reads 0.
+    let first: serde_json::Value = serde_json::from_str(&first)?;
+    assert_eq!(
+        fields(&first, &["id", "value"]),
+        serde_json::json!({"id": 0, "value": 0})
+    );
+    let rest = common::drain(stdout);
+    // The driver goes, in the copy the child reads: counter 0 moves on, then
+    // the heartbeat is cleared.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(Path::new(&dir).join("cnc.dat"))?;
+    file.write_all_at(&42_i64.to_le_bytes(), u64::try_from(cnc.value(0))?)?;
+    file.write_all_at(&(-1_i64).to_le_bytes(), u64::try_from(cnc.heartbeat())?)?;
+    let until = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() > until {
+            child.kill()?;
+            child.wait()?;
+            return Err("still watching 5 s after the driver went".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let said = String::from_utf8(said.join().map_err(|_| "stderr thread")??)?;
+    let rest = String::from_utf8(rest.join().map_err(|_| "stdout thread")??)?;
+    assert_eq!(status.code(), Some(1), "{said}");
+    // One sample saw the driver gone, said so once, and was the last.
+    assert_eq!(said.matches("driver gone").count(), 1, "{said}");
+    let rows = rest
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    // The row read above, then whole samples: at least the one that was gone.
+    assert!(rows.len() >= 2 * counters - 1, "{} rows", rows.len());
+    assert_eq!((rows.len() + 1) % counters, 0, "{} rows", rows.len());
+    let last = &rows[rows.len() - counters..];
+    assert_eq!(
+        fields(&last[0], &["id", "value"]),
+        serde_json::json!({"id": 0, "value": 42}),
+        "the gone driver's own sample was not printed"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_driver_that_closed_cleanly_is_a_gone_driver_not_an_unreadable_one() -> TestResult {
     let fx = Fixture::start("hostile-closed")?;
@@ -243,6 +489,27 @@ fn an_error_log_entry_longer_than_the_log_is_noted_not_read() -> TestResult {
 }
 
 #[test]
+fn a_short_error_log_length_field_is_reported() -> TestResult {
+    let fx = Fixture::start("error-log-length-field")?;
+    let mut cnc = Cnc::of(&fx)?;
+    cnc.counters_only(0, 0);
+    cnc.put(20, &3_i32.to_le_bytes());
+    cnc.bytes.extend([0; 3]);
+    let dir = cnc.save(&fx, "error-log-length-field")?;
+    let snapshot = read(Path::new(&dir), 0)?;
+    assert_eq!(snapshot.errors, []);
+    assert!(
+        snapshot
+            .notes
+            .iter()
+            .any(|note| note.contains("error log") && note.contains("length field")),
+        "{:?}",
+        snapshot.notes
+    );
+    Ok(())
+}
+
+#[test]
 fn a_counter_value_past_the_values_buffer_is_refused_not_read() -> TestResult {
     let fx = Fixture::start("hostile-values")?;
     let mut cnc = Cnc::of(&fx)?;
@@ -251,6 +518,42 @@ fn a_counter_value_past_the_values_buffer_is_refused_not_read() -> TestResult {
     cnc.counters_only(4000, 0);
     let dir = cnc.save(&fx, "hostile-values")?;
     refused(&["counters", "--aeron-dir", &dir], "counter values buffer")
+}
+
+#[test]
+fn incomplete_counter_metadata_records_are_refused() -> TestResult {
+    let fx = Fixture::start("counter-metadata-length")?;
+    let mut cnc = Cnc::of(&fx)?;
+    cnc.counters_only(1, 128);
+    let at = cnc.record(1);
+    cnc.bytes.insert(at, 0);
+    cnc.put(12, &513_i32.to_le_bytes());
+    let dir = cnc.save(&fx, "counter-metadata-length")?;
+    refused(
+        &["counters", "--aeron-dir", &dir],
+        "whole number of records",
+    )
+}
+
+#[test]
+fn passive_counters_bound_validation_and_retention() -> TestResult {
+    const LIMIT: usize = 8192;
+    let fx = Fixture::start("counter-budget")?;
+    let mut cnc = Cnc::of(&fx)?;
+    cnc.counters_only(LIMIT + 1, (LIMIT + 1) * 128);
+    let last = cnc.record(LIMIT);
+    cnc.put(last + LABEL_LENGTH, &381_i32.to_le_bytes());
+    let dir = cnc.save(&fx, "counter-budget")?;
+    let snapshot = read(Path::new(&dir), 0)?;
+    assert_eq!(snapshot.counters.len(), LIMIT);
+    assert_eq!(snapshot.details.len(), LIMIT);
+    assert!(
+        snapshot
+            .notes
+            .iter()
+            .any(|note| note.contains("partial counters"))
+    );
+    Ok(())
 }
 
 #[test]
@@ -287,6 +590,82 @@ fn a_counter_value_inside_a_sized_values_buffer_is_read() -> TestResult {
         4000,
         "expected one counter line per allocated record:\n{stdout}"
     );
+    Ok(())
+}
+
+/// The passive read keeps every counter it walks, so the walk is bounded like
+/// the error log's: a file that claims more counters than the limit (a
+/// sample's allowance over the charge for a full label) is read to the limit
+/// and says so, never held whole (a full 500 MiB values buffer would
+/// otherwise outgrow the shipped pod's 256 MiB).
+#[test]
+fn a_counter_table_longer_than_the_walk_limit_is_cut_and_noted() -> TestResult {
+    const LABEL_BYTES: usize = RECORD - LABEL;
+    const COST: usize = ergo_aeron_tools::budget::COUNTER + 12 * LABEL_BYTES;
+    const LIMIT: usize = ergo_aeron_tools::budget::SAMPLE / COST;
+    let fx = Fixture::start("hostile-counter-walk")?;
+    let mut cnc = Cnc::of(&fx)?;
+    let fill = |cnc: &mut Cnc, records: usize| {
+        cnc.counters_only(records, records * 128);
+        for id in 0..records {
+            let at = cnc.record(id);
+            cnc.put(at + LABEL_LENGTH, &380_i32.to_le_bytes());
+            cnc.put(at + LABEL, &[b'x'; LABEL_BYTES]);
+        }
+    };
+    fill(&mut cnc, LIMIT + 1_000);
+    let dir = cnc.save(&fx, "hostile-counter-walk")?;
+    let snapshot = read(Path::new(&dir), common::driver::now_ms())?;
+    assert_eq!(snapshot.counters.len(), LIMIT);
+    assert_eq!(snapshot.details.len(), LIMIT);
+    assert!(
+        snapshot
+            .notes
+            .iter()
+            .any(|n| n.contains("counter metadata")),
+        "{:?}",
+        snapshot.notes
+    );
+    // Exactly the limit is a whole table: nothing is cut, nothing noted.
+    fill(&mut cnc, LIMIT);
+    let dir = cnc.save(&fx, "hostile-counter-walk-whole")?;
+    let snapshot = read(Path::new(&dir), common::driver::now_ms())?;
+    assert_eq!(snapshot.counters.len(), LIMIT);
+    assert!(snapshot.notes.is_empty(), "{:?}", snapshot.notes);
+    Ok(())
+}
+
+#[test]
+fn counter_blocks_keep_record_identity_and_allow_an_unused_boundary() -> TestResult {
+    use ergo_aeron_tools::budget::{COUNTER, SAMPLE};
+
+    const LABEL_BYTES: usize = RECORD - LABEL;
+    const LIMIT: usize = SAMPLE / (COUNTER + 12 * LABEL_BYTES) + 1;
+    let fx = Fixture::start("counter-block-identity")?;
+    let mut cnc = Cnc::of(&fx)?;
+    cnc.counters_only(LIMIT + 1, LIMIT * 128);
+    // Use all but a few bytes of the sample allowance before the slot cap.
+    // The next slot has no value, so its unused state must end the read.
+    let mut label_room = SAMPLE - LIMIT * COUNTER;
+    let label = [b'x'; LABEL_BYTES];
+    for i in 0..LIMIT {
+        let at = cnc.record(i);
+        let bytes = (label_room / 12).min(label.len());
+        label_room -= 12 * bytes;
+        cnc.put(at + LABEL_LENGTH, &i32::try_from(bytes)?.to_le_bytes());
+        cnc.put(at + LABEL, &label[..bytes]);
+        cnc.put(at + 16, &u64::try_from(i)?.to_le_bytes());
+    }
+    assert!(label_room < COUNTER, "{label_room} bytes left");
+    cnc.put(cnc.record(LIMIT), &0_i32.to_le_bytes());
+    cnc.put(cnc.record(LIMIT) + LABEL_LENGTH, &i32::MAX.to_le_bytes());
+    let dir = cnc.save(&fx, "counter-block-identity")?;
+    let snapshot = read(Path::new(&dir), common::driver::now_ms())?;
+    assert!(snapshot.notes.is_empty(), "{:?}", snapshot.notes);
+    assert_eq!(snapshot.counters.len(), LIMIT);
+    for (id, detail) in snapshot.details {
+        assert_eq!(detail.key[..8], i64::from(id).to_le_bytes(), "counter {id}");
+    }
     Ok(())
 }
 

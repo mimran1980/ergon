@@ -401,7 +401,7 @@ fn mapped_setters_convert_into_encode_errors() -> Result<(), Box<dyn std::error:
             f64v: None,
             neg: None,
             units: None,
-            leg: rf::Leg::new(1, 0.5, 0.25),
+            leg: rf::Leg::new(1, Some(0.5), Some(0.25)),
             px: Px::new(1, -2),
             side: Side::Buy,
         };

@@ -43,6 +43,539 @@ fn os(s: &str) -> &std::ffi::OsStr {
     std::ffi::OsStr::new(s)
 }
 
+fn loading_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("schema-loading-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn loading_xml(types: &str, messages: &str) -> String {
+    format!(
+        r#"<messageSchema package="demo" id="9" version="0">
+        <types><composite name="messageHeader">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="templateId" primitiveType="uint16"/>
+          <type name="schemaId" primitiveType="uint16"/>
+          <type name="version" primitiveType="uint16"/>
+        </composite>{types}</types>
+        {messages}</messageSchema>"#
+    )
+}
+
+#[test]
+fn schema_loading_duplicate_field_preserves_following_offset() -> TestResult {
+    let path = loading_dir("field")?.join("schema.xml");
+    std::fs::write(
+        &path,
+        loading_xml(
+            "",
+            r#"<message name="Ping" id="1">
+            <field name="seq" id="1" type="uint8"/>
+            <field name="seq" id="2" type="uint16"/>
+            <field name="next" id="3" type="uint8"/>
+            </message>"#,
+        ),
+    )?;
+    assert_eq!(cli(&[path.as_os_str()], b"")?.status.code(), Some(2));
+    let bytes = [4, 0, 1, 0, 9, 0, 0, 0, 7, 99, 99, 42];
+    let out = cli(
+        &[os("--lenient"), path.as_os_str(), os("--input=bin")],
+        &bytes,
+    )?;
+    let err = String::from_utf8(out.stderr)?;
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.contains("kept") && err.contains("seq") && err.contains("Ping"),
+        "{err}"
+    );
+    let decoded = String::from_utf8(out.stdout)?;
+    assert!(
+        decoded.contains("seq: 7") && decoded.contains("next: 42"),
+        "{decoded}"
+    );
+    assert_eq!(decoded.matches("seq:").count(), 1, "{decoded}");
+    Ok(())
+}
+
+#[test]
+fn schema_loading_duplicate_ids_and_types_keep_equivalent_first() -> TestResult {
+    let path = loading_dir("id")?.join("schema.xml");
+    let types = r#"<type name="Seq" primitiveType="uint8"/>
+        <type primitiveType="uint8" name="Seq"/>"#;
+    let msg = r#"<message name="Ping" id="1"><field name="seq" id="1" type="Seq"/></message>"#;
+    let messages = format!("{msg}{}", msg.replace("Ping", "Copy"));
+    for (label, ty, msg) in [
+        ("Seq", types, msg),
+        (
+            "Ping",
+            r#"<type name="Seq" primitiveType="uint8"/>"#,
+            &messages,
+        ),
+    ] {
+        std::fs::write(&path, loading_xml(ty, msg))?;
+        let strict = cli(&[path.as_os_str()], b"")?;
+        assert_eq!(strict.status.code(), Some(2));
+        assert!(String::from_utf8(strict.stderr)?.contains("duplicate"));
+        let out = cli(
+            &[os("--lenient"), path.as_os_str(), os("--input=bin")],
+            &[1, 0, 1, 0, 9, 0, 0, 0, 7],
+        )?;
+        let err = String::from_utf8(out.stderr)?;
+        assert!(out.status.success(), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains("kept") && err.contains(label), "{err}");
+        assert!(String::from_utf8(out.stdout)?.contains("Ping { seq: 7 }"));
+    }
+    Ok(())
+}
+
+#[test]
+fn schema_loading_duplicate_field_id_with_shared_offset_keeps_first() -> TestResult {
+    let path = loading_dir("shared-slot")?.join("schema.xml");
+    let field = r#"<field name="seq" id="1" type="uint8" offset="0"/>"#;
+    let message = format!(r#"<message name="Ping" id="1">{field}{field}</message>"#);
+    std::fs::write(&path, loading_xml("", &message))?;
+    assert_eq!(cli(&[path.as_os_str()], b"")?.status.code(), Some(2));
+    let out = cli(
+        &[os("--lenient"), path.as_os_str(), os("--input=bin")],
+        &[1, 0, 1, 0, 9, 0, 0, 0, 7],
+    )?;
+    let err = String::from_utf8(out.stderr)?;
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("kept") && err.contains("seq"), "{err}");
+    assert!(String::from_utf8(out.stdout)?.contains("Ping { seq: 7 }"));
+    Ok(())
+}
+
+#[test]
+fn schema_loading_lenient_rejects_unsafe_definitions() -> TestResult {
+    let path = loading_dir("unsafe")?.join("schema.xml");
+    let first = r#"<message name="Ping" id="1"><field name="seq" id="1" type="uint8"/></message>"#;
+    for (types, messages, why) in [
+        (
+            "",
+            format!(
+                "{first}{}",
+                first.replace("Ping", "Copy").replace("uint8", "uint16")
+            ),
+            "conflicting template id",
+        ),
+        (
+            r#"<type name="T" primitiveType="uint8"/><type name="T" primitiveType="uint16"/>"#,
+            first.into(),
+            "conflicting type",
+        ),
+        (
+            "",
+            first.replace("type=\"uint8\"/", "type=\"unknown\"/"),
+            "unknown",
+        ),
+    ] {
+        std::fs::write(&path, loading_xml(types, &messages))?;
+        let out = cli(&[os("--lenient"), path.as_os_str()], b"")?;
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8(out.stderr)?;
+        assert!(
+            !err.contains("unknown option") && err.contains(why),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_recurses_filters_and_reports_in_order() -> TestResult {
+    let dir = loading_dir("tree")?;
+    let nested = dir.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    for file in ["z-schema.xml", "nested/a-schema.xml", "nested/ignored.xml"] {
+        std::fs::copy(car_xml(), dir.join(file))?;
+    }
+    std::fs::write(dir.join("a-schema.xml"), "<messageSchema")?;
+    std::fs::write(
+        dir.join("other-schema.xml"),
+        "<project><messageSchema/></project>",
+    )?;
+    let flags = [
+        os("--schema-dir"),
+        dir.as_os_str(),
+        os("--glob=*-schema.xml"),
+    ];
+    let flat = cli(&[flags.as_slice(), &[os("--lenient")]].concat(), b"")?;
+    let err = String::from_utf8(flat.stderr)?;
+    assert!(flat.status.success(), "{err}");
+    assert!(
+        err.contains("z-schema.xml") && !err.contains("nested/"),
+        "{err}"
+    );
+    let recursive = [flags.as_slice(), &[os("--recursive")]].concat();
+    let strict = cli(&recursive, b"")?;
+    assert_eq!(strict.status.code(), Some(2));
+    assert!(String::from_utf8(strict.stderr)?.contains("a-schema.xml"));
+    let lenient = cli(&[recursive.as_slice(), &[os("--lenient")]].concat(), b"")?;
+    let err = String::from_utf8(lenient.stderr)?;
+    assert!(lenient.status.success(), "{err}");
+    let lines: Vec<_> = err.lines().collect();
+    assert_eq!(lines.len(), 3, "{err}");
+    assert!(
+        lines[0].contains("skipped") && lines[0].contains("a-schema.xml"),
+        "{err}"
+    );
+    assert!(
+        lines[1].contains("loaded") && lines[1].contains("nested/a-schema.xml"),
+        "{err}"
+    );
+    assert!(
+        lines[2].contains("loaded") && lines[2].contains("z-schema.xml"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_expansion_budget_is_per_file() -> TestResult {
+    let dir = loading_dir("expansion-per-file")?;
+    let fixtures = repo().join("sbe/tests/fixtures/schemas");
+    let names = [
+        "FixBinary.xml",
+        "binance_spot_3_5.xml",
+        "cme_templates_FixBinary.xml",
+        "ilinkbinary.xml",
+    ];
+    for name in names {
+        std::fs::copy(fixtures.join(name), dir.join(name))?;
+    }
+    for lenient in [false, true] {
+        let mut args = vec![os("--schema-dir"), dir.as_os_str()];
+        if lenient {
+            args.push(os("--lenient"));
+        }
+        let out = cli(&args, b"")?;
+        let err = String::from_utf8(out.stderr)?;
+        assert!(out.status.success(), "{err}");
+        for name in names {
+            assert!(
+                err.lines()
+                    .any(|line| line.starts_with("sbe-inspect: loaded ") && line.ends_with(name)),
+                "{err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn schema_loading_lenient_accepts_explicit_file_with_include() -> TestResult {
+    let path = repo().join("sbe/tests/fixtures/schemas/example-schema.xml");
+    let strict = cli(&[path.as_os_str()], b"")?;
+    assert!(
+        strict.status.success(),
+        "{}",
+        String::from_utf8(strict.stderr)?
+    );
+    let lenient = cli(&[path.as_os_str(), os("--lenient")], b"")?;
+    assert!(
+        lenient.status.success(),
+        "{}",
+        String::from_utf8(lenient.stderr)?
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_lenient_accepts_explicit_file_over_four_mib() -> TestResult {
+    let path = loading_dir("large-explicit")?.join("car.xml");
+    let mut xml = std::fs::read_to_string(car_xml())?;
+    xml.push_str(&" ".repeat(4 << 20));
+    std::fs::write(&path, &xml)?;
+    let strict = cli(&[path.as_os_str()], b"")?;
+    assert!(
+        strict.status.success(),
+        "{}",
+        String::from_utf8(strict.stderr)?
+    );
+    let lenient = cli(&[path.as_os_str(), os("--lenient")], b"")?;
+    assert!(
+        lenient.status.success(),
+        "{}",
+        String::from_utf8(lenient.stderr)?
+    );
+    let catalogue = Catalogue::builder()
+        .lenient(true)
+        .xml("inline", &xml)?
+        .build()?;
+    assert_eq!(catalogue.schemas().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_counts_only_schema_roots() -> TestResult {
+    let dir = loading_dir("schema-roots")?;
+    for n in 0..162 {
+        std::fs::write(
+            dir.join(format!("{n:03}.xml")),
+            "<project><messageSchema/></project>",
+        )?;
+    }
+    std::fs::copy(car_xml(), dir.join("z-car.xml"))?;
+    let out = cli(&[os("--schema-dir"), dir.as_os_str()], b"")?;
+    let err = String::from_utf8(out.stderr)?;
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.starts_with("sbe-inspect: loaded ") && err.trim_end().ends_with("z-car.xml"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_lenient_scans_fixture_corpus() -> TestResult {
+    let dir = repo().join("sbe/tests/fixtures/schemas");
+    let out = cli(&[os("--schema-dir"), dir.as_os_str(), os("--lenient")], b"")?;
+    let err = String::from_utf8(out.stderr)?;
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.lines()
+            .any(|line| line.starts_with("sbe-inspect: loaded ")),
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .any(|line| line.contains("64 schema") && line.contains("--glob")),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_limits_candidate_count() -> TestResult {
+    let dir = loading_dir("count")?;
+    for n in 0..65 {
+        std::fs::copy(car_xml(), dir.join(format!("{n:02}.xml")))?;
+    }
+    let flags = [os("--schema-dir"), dir.as_os_str()];
+    let out = cli(&flags, b"")?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr)?;
+    assert!(err.contains("64") && err.contains("limit"), "{err}");
+    let out = cli(&[flags.as_slice(), &[os("--lenient")]].concat(), b"")?;
+    let err = String::from_utf8(out.stderr)?;
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.lines()
+            .filter(|line| line.starts_with("sbe-inspect: loaded "))
+            .count(),
+        64,
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .any(|line| line.contains("64 schema") && line.contains("--glob")),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_limits_size_and_include_reads() -> TestResult {
+    let dir = loading_dir("bytes")?;
+    std::fs::File::create(dir.join("big.xml"))?.set_len((4 << 20) + 1)?;
+    std::fs::write(
+        dir.join("include.xml"),
+        r#"<messageSchema xmlns:xi="http://www.w3.org/2001/XInclude" package="demo" id="9" version="0">
+        <xi:include href="never-open-this.xml"/>
+        </messageSchema>"#,
+    )?;
+    std::fs::copy(car_xml(), dir.join("ok.xml"))?;
+    let out = cli(&[os("--schema-dir"), dir.as_os_str(), os("--lenient")], b"")?;
+    let err = String::from_utf8(out.stderr)?;
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.lines()
+            .any(|l| l.contains("big.xml") && l.contains("limit")),
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .any(|l| l.contains("include.xml") && l.contains("self-contained")),
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .any(|l| l.contains("loaded") && l.contains("ok.xml")),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_limits_expanded_type_work() -> TestResult {
+    let dir = loading_dir("expansion")?;
+    let mut types =
+        r#"<composite name="LevelA"><type name="byte" primitiveType="uint8"/></composite>"#
+            .to_owned();
+    for (prev, next) in ('A'..='P').zip('B'..='Q') {
+        use std::fmt::Write as _;
+        write!(
+            types,
+            r#"<composite name="Level{next}"><ref name="first" type="Level{prev}"/><ref name="second" type="Level{prev}"/></composite>"#
+        )?;
+    }
+    std::fs::write(dir.join("expanded.xml"), loading_xml(&types, ""))?;
+    let out = cli(&[os("--schema-dir"), dir.as_os_str()], b"")?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr)?;
+    assert!(
+        err.contains("expanded.xml") && err.contains("expansion limit"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_limits_nested_definition_copies() -> TestResult {
+    use std::fmt::Write as _;
+
+    let dir = loading_dir("nested-expansion")?;
+    let mut types = String::new();
+    for n in 0..36 {
+        write!(types, r#"<composite name="Layer{n}">"#)?;
+    }
+    write!(
+        types,
+        r#"<type name="value" primitiveType="uint8" description="{}"/>"#,
+        "x".repeat(300_000)
+    )?;
+    types.push_str(&"</composite>".repeat(36));
+    std::fs::write(dir.join("nested.xml"), loading_xml(&types, ""))?;
+    let out = cli(&[os("--schema-dir"), dir.as_os_str()], b"")?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr)?;
+    assert!(
+        err.contains("nested.xml") && err.contains("expansion limit"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_limits_forward_reference_document_copies() -> TestResult {
+    use std::fmt::Write as _;
+
+    let dir = loading_dir("forward-expansion")?;
+    let mut blocks = String::new();
+    for n in 0..20 {
+        write!(
+            blocks,
+            r#"<types><composite name="Forward{n}"><ref name="item" type="Tail"/></composite></types>"#
+        )?;
+    }
+    blocks.push_str(r#"<types><composite name="Tail"><type name="value" primitiveType="uint8"/></composite></types>"#);
+    write!(blocks, "<!-- {} -->", "x".repeat(600_000))?;
+    std::fs::write(dir.join("forward.xml"), loading_xml("", &blocks))?;
+    let out = cli(&[os("--schema-dir"), dir.as_os_str()], b"")?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr)?;
+    assert!(
+        err.contains("forward.xml") && err.contains("expansion limit"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_limits_type_comment_copies() -> TestResult {
+    use std::fmt::Write as _;
+
+    let dir = loading_dir("comment-expansion")?;
+    let types = format!(
+        r#"<!-- {} --><type name="Value" primitiveType="uint8"/>"#,
+        "x".repeat(600_000)
+    );
+    let mut message = r#"<message name="Ping" id="1">"#.to_owned();
+    for n in 1..21 {
+        write!(message, r#"<field name="value{n}" id="{n}" type="Value"/>"#)?;
+    }
+    message.push_str("</message>");
+    std::fs::write(dir.join("comment.xml"), loading_xml(&types, &message))?;
+    let out = cli(&[os("--schema-dir"), dir.as_os_str()], b"")?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr)?;
+    assert!(
+        err.contains("comment.xml") && err.contains("expansion limit"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_unrelated_xml_leaves_schema_byte_budget() -> TestResult {
+    let dir = loading_dir("total")?;
+    let mut other = "<project>".to_owned();
+    other.push_str(&" ".repeat(3 << 20));
+    other.push_str("</project>");
+    for file in ["a.xml", "b.xml", "c.xml"] {
+        std::fs::write(dir.join(file), &other)?;
+    }
+    std::fs::copy(car_xml(), dir.join("z-car.xml"))?;
+    let out = cli(&[os("--schema-dir"), dir.as_os_str()], b"")?;
+    let err = String::from_utf8(out.stderr)?;
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.starts_with("sbe-inspect: loaded ") && err.trim_end().ends_with("z-car.xml"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_caps_xml_discovery_bytes() -> TestResult {
+    let dir = loading_dir("discovery-bytes")?;
+    let xml = format!("<project>{}</project>", " ".repeat((4 << 20) - 19));
+    assert_eq!(xml.len(), 4 << 20);
+    for n in 0..9 {
+        std::fs::write(dir.join(format!("{n:02}.xml")), &xml)?;
+    }
+    let out = cli(&[os("--schema-dir"), dir.as_os_str()], b"")?;
+    let err = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("08.xml") && err.contains("32 MiB XML discovery"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_loading_directory_caps_schema_bytes() -> TestResult {
+    let dir = loading_dir("schema-bytes")?;
+    let mut xml = std::fs::read_to_string(car_xml())?;
+    xml.push_str(&" ".repeat(3 << 20));
+    for file in ["a.xml", "b.xml", "c.xml"] {
+        std::fs::write(dir.join(file), &xml)?;
+    }
+    let out = cli(&[os("--schema-dir"), dir.as_os_str()], b"")?;
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr)?;
+    assert!(
+        err.contains("c.xml") && err.contains("total schema byte limit"),
+        "{err}"
+    );
+    assert_eq!(
+        err.lines()
+            .filter(|line| line.starts_with("sbe-inspect: loaded "))
+            .count(),
+        2,
+        "{err}"
+    );
+    Ok(())
+}
+
 /// Deterministic noise (xorshift).
 fn noise(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed | 1;

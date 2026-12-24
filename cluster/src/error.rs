@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use rusteron_client::{AeronCError, AeronOfferError};
+use ergo_aeron::{AeronCError, AeronOfferError};
 
 /// Wraps an [`AeronCError`] so [`ClusterError`] variants can hold it as a
 /// `#[source]`. Built through `From<AeronCError>`.
@@ -53,7 +53,7 @@ pub enum PublicationFailure {
     Closed,
     /// Maximum stream position reached (`-5`). Fatal: open a new publication.
     MaxPositionExceeded,
-    /// A vectored offer had more parts than Aeron supports. Rusteron detects
+    /// A vectored offer had more parts than Aeron supports. ergo-aeron detects
     /// this before Aeron returns a code, so there is no raw sentinel. Fatal for
     /// this offer shape: the same part count can never succeed.
     TooManyParts,
@@ -76,7 +76,7 @@ impl PublicationFailure {
         }
     }
 
-    /// Maps rusteron's typed offer error.
+    /// Maps ergo-aeron's typed offer error.
     #[inline]
     #[must_use]
     pub fn from_offer_error(e: &AeronOfferError) -> Self {
@@ -88,8 +88,8 @@ impl PublicationFailure {
             AeronOfferError::MaxPositionExceeded => Self::MaxPositionExceeded,
             AeronOfferError::TooManyParts => Self::TooManyParts,
             AeronOfferError::Error(c) => Self::Other(i64::from(c.code)),
-            // A variant added after rusteron 0.3: report Aeron's generic publication error.
-            _ => Self::Other(i64::from(rusteron_client::bindings::AERON_PUBLICATION_ERROR)),
+            // `MessageTooLong`, and any later variant: Aeron's generic publication error.
+            _ => Self::Other(ergo_aeron::bindings::AERON_PUBLICATION_ERROR),
         }
     }
 
@@ -159,12 +159,15 @@ pub enum ClusterError {
         /// Milliseconds elapsed before the timeout fired.
         after_ms: u64,
     },
-    /// The session is not connected.
+    /// The session has lost its leader and awaits the next one. Retryable.
     #[error("session is not connected")]
     NotConnected,
     /// The cluster or a call to `close()` closed the session.
     #[error("session has been closed")]
     SessionClosed,
+    /// The session already used the other egress poll mode with a nonzero limit.
+    #[error("cannot switch egress poll mode after polling fragments")]
+    EgressPollModeChanged,
     /// A connected session lost its link: the egress image closed, or the
     /// ingress publication reported closed or max position. The caller can
     /// reconnect to a new leader or treat the session as dead.
@@ -216,7 +219,7 @@ pub enum ClusterError {
         #[source]
         source: AeronErrorSource,
     },
-    /// An Aeron or rusteron call failed.
+    /// An Aeron or ergo-aeron call failed.
     #[error("aeron {context}: {message}")]
     Aeron {
         /// The failing step (`set_dir`, `add_subscription`, ...).
@@ -293,7 +296,7 @@ impl ClusterError {
         }
     }
 
-    /// A publication failure from rusteron's [`AeronOfferError`].
+    /// A publication failure from ergo-aeron's [`AeronOfferError`].
     #[inline]
     #[must_use]
     #[allow(
@@ -325,12 +328,16 @@ impl ClusterError {
         Self::ReconnectFailed { reason: reason.into() }
     }
 
-    /// Whether retrying after an idle can succeed.
+    /// Whether retrying can succeed. Idle and poll the session between
+    /// attempts: [`Self::NotConnected`] clears only when a poll reaches the new
+    /// leader, and a wait that expires turns it into [`Self::SessionClosed`].
+    /// Back pressure has no such limit, so stop at a deadline of your own.
     #[must_use = "the retry decision is the point of calling this"]
     #[inline]
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Publication { failure, .. } => failure.is_retryable(),
+            Self::NotConnected => true,
             _ => false,
         }
     }
@@ -410,7 +417,8 @@ mod tests {
 
     /// Every `AeronOfferError` variant maps to a `PublicationFailure`,
     /// retains its retryability, and `TooManyParts` gets no fabricated raw
-    /// sentinel: `-100` is not a real Aeron offer code.
+    /// sentinel: `-100` is not a real Aeron offer code. Only a publication can
+    /// make a `MessageTooLong`: `client::tests::a_message_too_long_maps_to_aerons_code`.
     #[test]
     fn every_offer_error_maps_with_correct_retryability_and_raw_code() {
         let cases: &[(AeronOfferError, PublicationFailure, bool, Option<i64>)] = &[
@@ -455,7 +463,7 @@ mod tests {
 
         // AeronOfferError::Error(_) carries a real code through unchanged.
         let inner = AeronCError::from_code(-42);
-        let mapped = PublicationFailure::from_offer_error(&AeronOfferError::Error(inner));
+        let mapped = PublicationFailure::from_offer_error(&AeronOfferError::from(inner));
         assert_eq!(mapped, PublicationFailure::Other(-42));
         assert!(!mapped.is_retryable());
         assert_eq!(mapped.raw_code(), Some(-42));

@@ -6,7 +6,6 @@
 //! own. A confirmed write is [`crate::actions::terminate`], as the command
 //! line's: the same gate, checks and action log.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +18,7 @@ use serde::Serialize;
 use crate::actions::{
     ActionInfo, Outcome, Plan, Refusal, Report, TERMINATE, Terminate, terminate, terminate_plan,
 };
+use crate::embedded::dir_id;
 use crate::monitor::{Action, Monitor};
 use crate::snapshot::{Pulse, now_ms, pulse};
 use crate::tables::{Tab, clean};
@@ -72,8 +72,7 @@ pub(crate) const OWN_DRIVER: &str = "no writes to the tool's own --embedded driv
 /// Whether `dir` is the tool's own driver directory `own`, under any name.
 /// When the two cannot be compared it counts as its own.
 pub(crate) fn own_driver(dir: &Path, own: &Path) -> bool {
-    let id = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
-    !matches!((id(dir), id(own)), (Ok(a), Ok(b)) if a != b)
+    !matches!((dir_id(dir), dir_id(own)), (Ok(a), Ok(b)) if a != b)
 }
 
 /// A confirmed write, to be run off the draw thread. Only the confirm box
@@ -424,7 +423,7 @@ impl InFlight {
         let flag = Arc::clone(&stop);
         let (tx, events) = channel();
         let spawned = std::thread::Builder::new()
-            .name("ergo-aeron-write".into())
+            .name("ergo-aeron-tools-write".into())
             .spawn(move || {
                 // A screen that has gone takes no events; the log still does.
                 let report = request.run(

@@ -11,8 +11,8 @@ Each is a mechanism; none has a measured latency effect. Real-time
 scheduling (`SCHED_FIFO`) is not built ([why](#deliberately-not-built)).
 
 Status: the grants ship in the public image
-`ghcr.io/mimran1980/ergon-shared-cpus:0.1.6`. Install it with the chart
-`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6`
+`ghcr.io/mimran1980/ergon-shared-cpus:0.1.7`. Install it with the chart
+`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7`
 ([Shared CPUs](shared-cpus.md#use-the-public-chart)). On EKS AL2023 a pod
 labelled `ergon.io/latency: hot` needs `kubeletConfigDir`, which lets the
 plugin read nodeadm's kubelet drop-in; the EKS install line is on that page. This page's admission
@@ -158,6 +158,16 @@ pod mid-trade) other than `ergon-helper` and with a value above 100, the
 form of that key NRI reads (`/container.<name>`, `/pod`) must name it too,
 as a plain list of quoted names with nothing after it.
 
+Three more rules, for every container of the pod:
+
+- no lifecycle `postStart` or `preStop` exec handler: it runs on any CPU of
+  the cpuset, like an exec probe;
+- a whole-number `cpu`, and every request equal to its limit;
+- `resizePolicy` with `RestartContainer` for `cpu`: a resize without a restart
+  leaves the CPU variables stale.
+
+A pod that passes: the [worked example](shared-cpus.md#worked-example-an-aeron-media-driver).
+
 A PriorityClass is cluster-wide, so keep `ergon-hot` out of other
 namespaces with a `ResourceQuota` (`k8s/nri-latency-pods/README.md`,
 item 4).
@@ -172,7 +182,9 @@ The NIC's PHC (`/dev/ptp*`) for clock work, and on x86
 when the node's `ptp` setting allows it (`"off"`, the default, refuses the
 annotation), and read-only: a device cgroup rule denies write, so even
 root in the pod cannot step the NIC clock. That needs containerd 2.2 or
-later; older runtimes drop the rule, so the grant is refused there. The cap's effect is not
+later; older runtimes drop the rule, so the grant is refused there.
+
+The cap's effect is not
 measured here, and a spinning core never idles, so treat the grant as
 access, not a latency win. On arm64 the plugin ignores
 the `cpuqos` annotation (`k8s/nri-latency-pods/README.md`, item 5).
@@ -199,7 +211,7 @@ The full check list is `k8s/nri-latency-pods/node-checks.md`. The short version:
 | Kubernetes | >= 1.33 (the labs ran 1.36) |
 | kubelet | `cpuManagerPolicy: static`; `reservedSystemCPUs` = the IRQ CPU(s) plus the shared CPUs; x86 `full-pcpus-only` |
 | `strict-cpu-reservation` | **off** (on, it empties the shared pool) |
-| kernel | >= 6.7, cgroup v2 (`cpuset.cpus.exclusive` is what the partition writes, and it is 6.7; a vendor backport of that file also works, because the plugin reads the file, not the version). Also `nohz_full`, `rcu_nocbs`, `isolcpus=managed_irq` on the exclusive CPUs, never the shared ones. 6.2 is enough for the shared CPUs only |
+| kernel | >= 6.7, cgroup v2 (`cpuset.cpus.exclusive` is what the partition writes, and it is 6.7; a vendor backport of that file also works, because the plugin reads the file, not the version). Also `nohz_full`, `rcu_nocbs`, `isolcpus=managed_irq,domain,<cpus>` on the exclusive CPUs, never the shared ones. Without `domain` the kernel does not list them as isolated, and the plugin refuses every hot pod. 6.2 is enough for the shared CPUs only |
 | `transparent_hugepage` | `never` |
 | fair server | `runtime` 0 on each isolated CPU at every boot, kernel 6.12+ ([shared CPUs](shared-cpus.md#quiet-isolated-cpus)). Nothing real-time may run there |
 | `net.core.rmem_max` / `wmem_max` | at least Aeron's `AERON_SOCKET_SO_RCVBUF` / `SNDBUF` when raised ([hft](hft.md#settings)) |

@@ -44,7 +44,11 @@ TEST_IMAGE=ergon-nri-pin-test:e2e
 GOMOD_VOL=ergon-nri-gomod
 TOOLS_VOL=ergon-nri-tools
 KIND_VERSION=v0.33.0
+HELM_IMAGE=alpine/helm:3.17.3
 NS=ergon-e2e
+# vm.nr_hugepages before step 22 changed it (a setting of the Docker host's
+# kernel, so it is put back on every exit).
+HUGE_ORIG=""
 
 say() { printf '%s\n' "$*"; }
 
@@ -275,8 +279,10 @@ cleanup() {
     local rc=$?
     set +e
     say ""
-    say "########## step 21: cleanup ##########"
+    say "########## cleanup ##########"
     say "deleting everything this run created (script exit rc=$rc)..."
+
+    restore_hugepages
 
     if docker volume inspect "$TOOLS_VOL" >/dev/null 2>&1; then
         kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
@@ -1427,11 +1433,12 @@ plugin_with_config() {
 # refused by the plugin and the refusal text on the pod names the failed rows.
 # On SMT each row must fail when its input is wrong and pass when it is right,
 # so a gate that cannot fail is caught: sharedCpus is split, then whole cores;
-# full-pcpus-only is removed from the kubelet config, then put back. Without
+# full-pcpus-only is removed from the kubelet config, then put back. Last, the
+# kubelet itself runs without it (split_core_refused). Without
 # SMT both rows are skipped and a refusal never names them. The kubelet file is
 # edited in place (cat >, same inode: the plugin pod's file mount follows the
 # inode, `sed -i` would leave it on the old one) and the plugin reads it on
-# every hot create, so the kubelet is not restarted. The wrapper restores the
+# every hot create, so those checks need no kubelet restart. The wrapper restores the
 # kubelet file and the ConfigMap on every exit path of the body.
 KUBELET_CFG=/var/lib/kubelet/config.yaml
 KUBELET_CFG_ORIG=/root/kubelet-config.e2e-orig
@@ -1456,12 +1463,39 @@ explain_text() {
         --host-sys /host/sys --host-proc /host/proc 2>&1 || true
 }
 
+kubelet_healthy() { node_exec curl -sf -m 2 http://127.0.0.1:10248/healthz; }
+
+# split_core_refused: a kubelet running without full-pcpus-only gives a one-CPU
+# pod one thread of a core. The plugin must refuse it and name the core, and the
+# core it names must be the one the hardware reports for that CPU.
+split_core_refused() {
+    local msg cpu core
+    must node_exec sh -c "cat /root/kubelet-config.e2e-new >$KUBELET_CFG" || return 1
+    restart_kubelet
+    must wait_for 60 "kubelet healthy" kubelet_healthy || return 1
+    msg=$(pod_refusal split-core) || true
+    say "  one exclusive CPU, kubelet without full-pcpus-only: $msg"
+    check "SMT, one thread of a core: the pod is refused" has_text "$msg" "is not its own: CPU"
+    cpu=$(sed -n 's/.*is not its own: CPU \([0-9]*\) is exclusive.*/\1/p' <<<"$msg")
+    core=$(sed -n 's/.*core \([0-9,-]*\) is not its own.*/\1/p' <<<"$msg")
+    say "  refused core: ${core:-none}, exclusive CPU: ${cpu:-none}, sysfs siblings: $(daemon_siblings "${cpu:-0}")"
+    check "SMT, one thread of a core: the refusal names that CPU's core as sysfs has it" \
+        test "$(cpus_of <<<"$core")" = "$(daemon_siblings "${cpu:-none}" | cpus_of)" -a -n "$core"
+    check "SMT, one thread of a core: counted as core-layout" \
+        has_text "$(plugin_metrics)" 'reason="core-layout"'
+    drop_pods split-core
+}
+
 # step21_restore: put the kubelet file and the ConfigMap back, whatever the body did.
 step21_restore() {
     local rc=0
-    drop_pods hot-enforce
+    drop_pods hot-enforce split-core
     node_exec rm -rf /tmp/fakeproc >/dev/null 2>&1 || true
-    node_exec sh -c "test ! -f $KUBELET_CFG_ORIG || cat $KUBELET_CFG_ORIG >$KUBELET_CFG" || rc=1
+    if node_exec test -f "$KUBELET_CFG_ORIG"; then
+        node_exec sh -c "cat $KUBELET_CFG_ORIG >$KUBELET_CFG" || rc=1
+        restart_kubelet
+        wait_for 60 "kubelet healthy" kubelet_healthy || rc=1
+    fi
     plugin_with_config configmap-e2e.yaml || rc=1
     return $rc
 }
@@ -1563,6 +1597,165 @@ step21_body() {
     msg=$(explain_text)
     check "SMT, full-pcpus-only restored: explain says PASS smt-full-pcpus-only" has_text "$msg" "PASS smt-full-pcpus-only"
     drop_pods hot-enforce
+    split_core_refused || return 1
+    return $step_failed
+}
+
+# ---------------------------------------------------------------- step 22
+
+restore_hugepages() {
+    [[ -n "$HUGE_ORIG" ]] || return 0
+    node_exec sh -c "echo $HUGE_ORIG >/proc/sys/vm/nr_hugepages" || return 1
+    HUGE_ORIG=""
+}
+
+# pod_refusal <pod>: apply its manifest, wait for CreateContainerError and print
+# the message; empty when the pod was not refused.
+pod_refusal() {
+    docker cp "$MANIFESTS/$1.yaml" "$NODE:/root/$1.yaml" >/dev/null || return 1
+    kube apply -f "/root/$1.yaml" >/dev/null || return 1
+    wait_container_reason "$1" "$NS" CreateContainerError 60 >&2 || true
+    kube get pod "$1" -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' 2>/dev/null
+}
+
+# last_outside <cpulist>: the highest CPU the Docker daemon has that is not in
+# it. The highest, so the kubelet (which takes the lowest free CPUs first) does
+# not hand it to the pod as exclusive and trip an earlier rule.
+last_outside() {
+    local c n set
+    set=$(printf '%s\n' "$1" | cpus_of)
+    n=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 0)
+    for ((c = n - 1; c >= 0; c--)); do
+        grep -qx "$c" <<<"$set" || { echo "$c"; return 0; }
+    done
+    return 1
+}
+
+helm_template() { # helm_template <args...>: render this tree's chart
+    docker run --rm -v "$ROOT/charts/ergon-shared-cpus":/chart:ro "$HELM_IMAGE" template rel /chart "$@"
+}
+
+admission_says() { # admission_says <text>: the pod's server dry-run is rejected with it
+    local out
+    out=$(kube apply --dry-run=server -f /root/limit-priority.yaml 2>&1) && return 1
+    [[ $out == *"$1"* ]]
+}
+
+# step22_limits: one check for each thing image 0.1.6 did not do.
+step22_limits() {
+    step_failed=0
+    local msg outside body cfg n out mounts
+    kube delete pod --all -n "$NS" --wait=true --timeout=120s >/dev/null 2>&1 || true
+    must plugin_with_config configmap-e2e.yaml || return 1
+
+    say "== 1. ptp: off is enforced =="
+    msg=$(pod_refusal limit-ptp) || true
+    say "  $msg"
+    check "ptp.ergon.io is refused on a ptp: off node" has_text "$msg" "this node has ptp: off"
+
+    say "== 2. sharedCpus outside reservedSystemCPUs, pod without the hot label =="
+    outside=$(last_outside "$RESERVED") || { say "  FAIL: no CPU outside $RESERVED"; return 1; }
+    cfg="$GEN/manifests/configmap-outside.yaml"
+    body=$(<"$MANIFESTS/configmap-e2e.yaml")
+    printf '%s\n' "${body//sharedCpus: \"0,1\"/sharedCpus: \"0,$outside\"}" >"$cfg"
+    must plugin_with_config configmap-outside.yaml || return 1
+    msg=$(pod_refusal limit-reserved) || true
+    say "  $msg"
+    check "a non-hot pod is refused while sharedCpus 0,$outside leaves reservedSystemCPUs $RESERVED" \
+        has_text "$msg" "reserved-set"
+    drop_pods limit-reserved
+    must plugin_with_config configmap-e2e.yaml || return 1
+
+    say "== 3. --reserved-cpus is read on a node without SMT =="
+    # A fake sysfs with one thread per core and a fake proc whose kubelet has
+    # the flag, over the real kubelet file.
+    n=$(docker info --format '{{.NCPU}}')
+    must node_exec sh -c "mkdir -p /tmp/limit3/proc/4242 /tmp/limit3/sys/devices/system/cpu && cd /tmp/limit3/sys/devices/system/cpu && echo 0-$((n - 1)) >online && : >isolated && : >nohz_full && for c in \$(seq 0 $((n - 1))); do mkdir -p cpu\$c/topology && echo \$c >cpu\$c/topology/thread_siblings_list; done && echo kubelet >/tmp/limit3/proc/4242/comm" || return 1
+    for body in "" "--reserved-cpus=$outside"; do
+        must node_exec sh -c "printf '/usr/bin/kubelet\\0$body\\0' >/tmp/limit3/proc/4242/cmdline" || return 1
+        out=$(node_exec /opt/ergon/bin/ergon-cpus explain --shared 0,1 --kubelet-config /var/lib/kubelet/config.yaml \
+            --host-sys /tmp/limit3/sys --host-proc /tmp/limit3/proc 2>&1 || true)
+        printf '%s\n' "$out" | grep reserved-set | sed 's/^/  | /' || true
+        if [[ -z $body ]]; then
+            check "without the flag the file's set passes reserved-set" has_text "$out" "PASS reserved-set"
+        else
+            check "the flag $body overrides the file: FAIL reserved-set" has_text "$out" "FAIL reserved-set"
+        fi
+    done
+
+    say "== 4. the hugepages grant on containerd =="
+    HUGE_ORIG=$(node_exec cat /proc/sys/vm/nr_hugepages | tr -d '\r')
+    must node_exec sh -c 'echo 32 >/proc/sys/vm/nr_hugepages' || return 1
+    restart_kubelet
+    must wait_for 120 "node advertises hugepages-2Mi" bash -c \
+        "test \"\$(docker exec $NODE kubectl --kubeconfig /etc/kubernetes/admin.conf get node $NODE -o jsonpath='{.status.allocatable.hugepages-2Mi}')\" = 64Mi" || return 1
+    must docker cp "$MANIFESTS/limit-hugepages.yaml" "$NODE:/root/limit-hugepages.yaml" || return 1
+    must kube apply -f /root/limit-hugepages.yaml || return 1
+    if must wait_phase limit-hugepages "$NS" Running 90; then
+        mounts=$(kube exec limit-hugepages -n "$NS" -- grep ' /dev/hugepages ' /proc/mounts || true)
+        say "  | $mounts"
+        check "/dev/hugepages is a 2M hugetlbfs" has_text "$mounts" "hugetlbfs"
+        check "it is sized to the container's limit (32Mi)" has_text "$mounts" "size=33554432"
+    else
+        kube describe pod limit-hugepages -n "$NS" | tail -8 | sed 's/^/  | /'
+    fi
+    drop_pods limit-hugepages
+    must restore_hugepages || return 1
+
+    say "== 5. io_uring is refused where there is no policy to widen =="
+    body=$(<"$MANIFESTS/configmap-e2e.yaml")
+    printf '%s\n    seccomp:\n      ioUring: "allow"\n' "$body" >"$GEN/manifests/configmap-iouring.yaml"
+    must plugin_with_config configmap-iouring.yaml || return 1
+    msg=$(pod_refusal limit-iouring) || true
+    say "  $msg"
+    check "an Unconfined pod asking for io-uring is refused" has_text "$msg" "widens the container's seccomp policy"
+    drop_pods limit-iouring
+    must plugin_with_config configmap-e2e.yaml || return 1
+
+    say "== 6. a node check slower than the NRI request timeout is cut off =="
+    # The kubelet file is served from a directory, then replaced by a FIFO with
+    # no writer, so the next read of it never returns.
+    must node_exec sh -c 'mkdir -p /root/slow && cp /var/lib/kubelet/config.yaml /root/slow/config.yaml' || return 1
+    must kube -n ergon-system patch ds ergon-shared-cpus --type=json -p '[
+      {"op":"replace","path":"/spec/template/spec/containers/0/args/3","value":"/host/kubelet-config/config.yaml"}]' || return 1
+    must kube -n ergon-system patch ds ergon-shared-cpus --type=strategic -p \
+        '{"spec":{"template":{"spec":{"volumes":[{"name":"host-kubelet-config","hostPath":{"path":"/root/slow","type":"Directory"}}]}}}}' || return 1
+    must kube rollout status ds/ergon-shared-cpus -n ergon-system --timeout=120s || return 1
+    must wait_for 120 "plugin pod Ready" plugin_ready || return 1
+    must node_exec sh -c 'mkfifo /root/slow/fifo && mv -f /root/slow/fifo /root/slow/config.yaml' || return 1
+    must docker cp "$MANIFESTS/hot-enforce.yaml" "$NODE:/root/hot-enforce.yaml" || return 1
+    msg=$(pod_refusal hot-enforce) || true
+    say "  $msg"
+    check "the hot create is refused when the check does not finish" has_text "$msg" "did not finish"
+    out=$(plugin_metrics | grep '^ergon_shared_cpus_nri_connected ' || true)
+    say "  | $out"
+    check "containerd kept the plugin" has_text "$out" "ergon_shared_cpus_nri_connected 1"
+    drop_pods hot-enforce
+    must kube delete ds ergon-shared-cpus -n ergon-system --wait=true || return 1
+    must kube apply -f /root/daemonset.yaml || return 1
+    must wait_for 120 "plugin pod Ready" plugin_ready || return 1
+
+    say "== 7. the chart's admission.create installs the current policy =="
+    helm_template --set admission.create=true --show-only templates/admission.yaml >"$GEN/admission.yaml" || { say "  FAIL: helm template"; return 1; }
+    must docker cp "$GEN/admission.yaml" "$NODE:/root/admission.yaml" || return 1
+    must docker cp "$MANIFESTS/limit-priority.yaml" "$NODE:/root/limit-priority.yaml" || return 1
+    must kube apply -f /root/admission.yaml || return 1
+    must docker cp "$MANIFESTS/limit-priorityclass.yaml" "$NODE:/root/limit-priorityclass.yaml" || return 1
+    must kube apply -f /root/limit-priorityclass.yaml || return 1
+    must wait_for 60 "the policy rejects a low priorityClassName" admission_says "value is above 100" || true
+    check "a hot pod with a priorityClass of value 50 is rejected" admission_says "value is above 100"
+    # Not vacuous: the same pod with the chart's ergon-hot class passes.
+    must node_exec sh -c 'sed s/ergon-e2e-low/ergon-hot/ /root/limit-priority.yaml >/root/limit-priority-hot.yaml' || return 1
+    check "the same pod with ergon-hot is accepted" kube apply --dry-run=server -f /root/limit-priority-hot.yaml
+    must kube delete -f /root/admission.yaml || return 1
+
+    say "== 8. the chart honours extraHostPaths[].readOnly: false =="
+    out=$(helm_template --show-only templates/daemonset.yaml --set 'extraHostPaths[0].name=limit' \
+        --set 'extraHostPaths[0].path=/opt/limit' --set 'extraHostPaths[0].mountPath=/host/limit' \
+        --set 'extraHostPaths[0].readOnly=false') || { say "  FAIL: helm template"; return 1; }
+    mounts=$(printf '%s\n' "$out" | grep -A3 -- '- name: limit$' || true)
+    printf '%s\n' "$mounts" | sed 's/^/  | /'
+    check "the mount is rendered readOnly: false" has_text "$mounts" "readOnly: false"
     return $step_failed
 }
 
@@ -1605,6 +1798,7 @@ run_step 18 "plugin outages: detect, NotReady, recover (timed)" step18_outage_cy
 run_step 19 "burst: two device plugins, refusals, restarts, IDs, memory" step19_burst
 run_step 20 "events: off, enforce, warn, token follows the setting" step20_events
 run_step 21 "SMT node contract: whole cores and full-pcpus-only (SKIP without SMT)" step21_smt_contract
+run_step 22 "what image 0.1.6 did not do" step22_limits
 
 say ""
 say "================ summary ================"

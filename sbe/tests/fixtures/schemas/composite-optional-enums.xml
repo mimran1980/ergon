@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="composite_optional_enums" id="52" version="0" byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <type name="OptionalCode" primitiveType="uint16" presence="optional" nullValue="65534"/>
+        <composite name="Status">
+            <enum name="Direct" encodingType="uint8" presence="optional">
+                <validValue name="Open">1</validValue>
+            </enum>
+            <enum name="Inherited" encodingType="OptionalCode">
+                <validValue name="Ready">2</validValue>
+            </enum>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <enum name="Side" encodingType="uint8" presence="optional" nullValue="200">
+            <validValue name="Buy">1</validValue>
+        </enum>
+        <enum name="Route" encodingType="OptionalCode">
+            <validValue name="Lit">2</validValue>
+        </enum>
+    </types>
+    <sbe:message name="Quote" id="1">
+        <field name="status" id="1" type="Status" presence="optional"/>
+    </sbe:message>
+    <!-- A field with no presence takes its enum's own, never the encodingType typedef's. -->
+    <sbe:message name="Order" id="2">
+        <field name="side" id="1" type="Side"/>
+        <field name="requiredSide" id="2" type="Side" presence="required"/>
+        <field name="route" id="3" type="Route"/>
+        <field name="optionalSide" id="7" type="Side" presence="optional"/>
+        <group name="legs" id="4" dimensionType="groupSizeEncoding">
+            <field name="side" id="5" type="Side"/>
+            <field name="requiredSide" id="6" type="Side" presence="required"/>
+        </group>
+    </sbe:message>
+</sbe:messageSchema>

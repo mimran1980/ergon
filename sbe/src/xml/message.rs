@@ -373,9 +373,14 @@ pub(crate) fn parse_message_child(
             let presence = if let Some(p) = explicit_presence {
                 parse_presence(node, p)?
             } else {
-                // Inherit presence from the referenced type, if it has one.
+                // The referenced `<type>`'s presence, or the `<enum>`'s own
+                // (sbe-tool `Message.getPresence`).
                 type_encoding
                     .map(|e| e.presence)
+                    .or_else(|| {
+                        let tokens = registry.registry.get(&type_name)?;
+                        Some(tokens.first()?.encoding.own_presence)
+                    })
                     .unwrap_or(Presence::Required)
             };
             if node.grammar_attr("nullValue").is_some() && presence != Presence::Optional {

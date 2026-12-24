@@ -301,7 +301,7 @@ fn the_terminal_draws_the_payload_tab() -> TestResult {
 
 #[test]
 fn replay_on_the_command_line_needs_control_and_a_range_that_makes_sense() -> TestResult {
-    let run = |args: &[&str]| common::ergo_aeron().args(args).output();
+    let run = |args: &[&str]| common::ergo_aeron_tools().args(args).output();
     let o = run(&["--aeron-dir", "/nonexistent", "replay", "0"])?;
     let err = String::from_utf8(o.stderr)?;
     assert_eq!(o.status.code(), Some(2), "{err}");

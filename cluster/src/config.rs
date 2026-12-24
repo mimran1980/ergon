@@ -3,14 +3,14 @@
 //! It mirrors Java `AeronCluster.Context`. Defaults: ingress stream 101,
 //! egress stream 102, 5 s message timeout.
 //!
-//! Channels are stored as **`CString`** so connect can hand rusteron a `&CStr`
+//! Channels are stored as **`CString`** so connect can hand Aeron a `&CStr`
 //! without converting through `String`.
 
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusteron_client::{Aeron, IdleStrategy};
+use ergo_aeron::{Aeron, IdleStrategy};
 
 use crate::protocol::DEFAULT_CLIENT_NAME;
 use crate::uri;
@@ -22,7 +22,7 @@ pub(crate) type ErrorHandler = Arc<dyn Fn(i32, &str) + Send + Sync>;
 /// Builds and connects an [`crate::AeronCluster`].
 ///
 /// Channel setters normalise the URI with `AeronUriStringBuilder` and store it
-/// as a `CString`, so connect passes `&CStr` to rusteron without allocating again.
+/// as a `CString`, so connect passes `&CStr` to Aeron without allocating again.
 ///
 /// # Example
 ///
@@ -236,6 +236,9 @@ impl SessionBuilder {
     /// Connect clones `aeron` and does not call `start`, `set_client_name`
     /// or `set_error_handler`. The `aeron_dir` passed to connect is ignored.
     /// The caller's clone keeps the client open after this session drops.
+    /// With no error handler, a driver loss closes the client and the process
+    /// carries on: call `aeron.check_open()` when a poll finds no work, or
+    /// `AeronContext::exit_on_error` to end the process instead.
     pub fn aeron(mut self, aeron: Aeron) -> Self {
         self.shared_aeron = Some(aeron);
         self

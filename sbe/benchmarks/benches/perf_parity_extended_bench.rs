@@ -68,7 +68,7 @@ fn bench_optional_enum_nullify(c: &mut Criterion) {
         .fixed(&OptionalEnumNullifyFixedFields {
             optional_enum: Some(EnumType::One),
             required_enum_from_optional_type: OptionalEncodingEnumType::Alpha,
-            optional_composite: OptionalComposite::new(42u16),
+            optional_composite: OptionalComposite::new(Some(42u16)),
         })
         .encoded_length_with_header();
     let encoded = &enc_buf[..enc_len];

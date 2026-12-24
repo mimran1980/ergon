@@ -19,12 +19,12 @@ Exit criteria: [Road to 1.0](https://mimran1980.github.io/ergon/project/road-to-
 
 | Package | Get it |
 |---|---|
-| Helm chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.6` |
-| Image (amd64, arm64) | `docker pull ghcr.io/mimran1980/ergon-shared-cpus:0.1.6` |
+| Helm chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7` |
+| Image (amd64, arm64) | `docker pull ghcr.io/mimran1980/ergon-shared-cpus:0.1.7` |
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.6 -n ergon-system --create-namespace \
+  --version 0.1.7 -n ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set hostContract.kubeletConfig.enabled=true \
   --set hostContract.sys.enabled=true \
@@ -56,10 +56,10 @@ AL2023; a helper's wake-up wait on the shared CPU is measured there.
 | [`cluster/`](cluster/) | `ergo-aeron-cluster` | Aeron Cluster client. Experimental, not a production substitute |
 | [`tune/`](tune/) | `ergon-tune` | Reads the host's low-latency settings and reports findings; changes nothing |
 | [`sbe/inspect/`](sbe/inspect/) | `ergo-sbe-inspect` | Decodes SBE bytes at run time with no compile step; the `sbe-inspect` pipe filter |
-| [`aeron-tools/`](aeron-tools/) | `ergo-aeron-tools` | `ergo-aeron`: an Aeron media driver's counters, streams, errors, loss and messages, and an Aeron Archive's recordings, in a terminal or a pipe |
+| [`aeron-tools/`](aeron-tools/) | `ergo-aeron-tools` | `ergo-aeron-tools`: an Aeron media driver's counters, streams, errors, loss and messages, and an Aeron Archive's recordings, in a terminal or a pipe |
 | [`k8s/nri-shared-cpus`](k8s/nri-shared-cpus/README.md) | Helm chart | Gives a pod its exclusive CPUs plus the node's shared CPUs |
 | [`k8s/nri-latency-pods`](k8s/nri-latency-pods/) | node and admission setup | Node tuning, an admission policy and pod annotations for latency pods (EKS AL2023) |
-| [`k8s/ergo-aeron`](k8s/ergo-aeron/) | image, DaemonSet, `kubectl` plugin | `ergo-aeron` on a Kubernetes node's media driver, read-only ([book](https://mimran1980.github.io/ergon/ergo-aeron/kubernetes.html)) |
+| [`k8s/ergo-aeron-tools`](k8s/ergo-aeron-tools/) | image, DaemonSet, `kubectl` plugin | `ergo-aeron-tools` on a Kubernetes node's media driver, read-only ([book](https://mimran1980.github.io/ergon/ergo-aeron-tools/kubernetes.html)) |
 
 Unpublished support: `sbe/benchmarks`, `sbe/inspect/oracle`,
 `cluster-test-harness` and the sample crates in
@@ -67,13 +67,15 @@ Unpublished support: `sbe/benchmarks`, `sbe/inspect/oracle`,
 [`cpus/`](cpus/) (`ergo-cpus`), which reads a shared-CPUs pod's CPU lists and
 pins threads by index.
 
-To watch `ergo-aeron` on live SBE traffic from a checkout:
+To watch `ergo-aeron-tools` on live SBE traffic from a checkout:
 [`just run-sample`](samples/README.md#watch-it-live-just-run-sample), or
 `just run-sample archive`.
 
 Start with `ergo-sbe`. Add another crate only for a need you have. Which one
 does what, and how to call it: the
 [book introduction](https://mimran1980.github.io/ergon/).
+
+Upgrading `ergo-sbe` from 0.1.46: [what changed and what to do](https://mimran1980.github.io/ergon/sbe/whats-new.html).
 
 ## Set up
 

@@ -138,7 +138,7 @@ fn answer_ok(
     cluster: &FakeCluster,
     member: usize,
     correlation: i64,
-) -> Result<rusteron_client::AeronExclusivePublication, Box<dyn Error>> {
+) -> Result<ergo_aeron::AeronExclusivePublication, Box<dyn Error>> {
     let egress = cluster.egress()?;
     let leader = i32::try_from(member)?;
     offer(
@@ -230,7 +230,7 @@ fn answer_ok_fragmented(
     cluster: &FakeCluster,
     member: usize,
     correlation: i64,
-) -> Result<rusteron_client::AeronExclusivePublication, Box<dyn Error>> {
+) -> Result<ergo_aeron::AeronExclusivePublication, Box<dyn Error>> {
     let egress = cluster.egress()?;
     let detail = "x".repeat(3 * egress.get_constants()?.max_payload_length());
     offer(
@@ -524,7 +524,7 @@ fn the_session_limit_rejects_a_second_client_at_once() -> Result<(), Box<dyn Err
 
 /// The publication-limit (type 1) and subscriber-position (type 4) counters
 /// on `aeron`'s driver: one per publication and subscription it holds.
-fn transport_counters(aeron: &rusteron_client::Aeron) -> usize {
+fn transport_counters(aeron: &ergo_aeron::Aeron) -> usize {
     let mut count = 0;
     aeron
         .counters_reader()
@@ -537,10 +537,7 @@ fn transport_counters(aeron: &rusteron_client::Aeron) -> usize {
 }
 
 /// Waits until `aeron`'s driver holds no publication or subscription.
-fn await_transport_released(
-    aeron: &rusteron_client::Aeron,
-    what: &str,
-) -> Result<(), Box<dyn Error>> {
+fn await_transport_released(aeron: &ergo_aeron::Aeron, what: &str) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while transport_counters(aeron) > 0 {
         if Instant::now() >= deadline {
@@ -1124,7 +1121,10 @@ fn controlled_poll_egress_delivers_lifecycle_and_extension_events() -> Result<()
     assert_eq!(listener.extensions, vec![(999, 2)]);
     assert_eq!(listener.leaders, vec![(2, 1, fake::ENDPOINTS.to_owned())]);
 
-    offer(&egress, &session_event(EventCode::CLOSED, 1, "closed", 12)?)?;
+    offer(
+        &egress,
+        &fake::session_event_for_term(2, EventCode::CLOSED, 1, "closed", 12)?,
+    )?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while client.state() != SessionState::Closed {
         client.controlled_poll_egress(&mut listener, 10)?;

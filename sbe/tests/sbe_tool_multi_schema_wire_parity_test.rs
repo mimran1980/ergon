@@ -114,6 +114,13 @@ fn all_reference_message_headers_follow_schema_byte_order() {
         ("group_null_init_be", "group-null-init-be-schema.xml", true),
         ("shared_var_data", "shared-var-data-schema.xml", false),
         ("char_value_ref", "char-value-ref-schema.xml", false),
+        ("custom_header", "rust-custom-header.xml", false),
+        (
+            "composite_optional_enums",
+            "composite-optional-enums.xml",
+            false,
+        ),
+        ("uint64_length", "uint64-length-schema.xml", false),
     ];
 
     // Independent cases: run in parallel, fail with the first failing case.
@@ -276,40 +283,58 @@ fn custom_message_header_layout_is_byte_identical_and_cross_decodable() {
     );
 }
 
-/// Upstream's `rust-custom-header.xml` (SBE 1.42): a header composite under its
-/// own name with an extra `uint32` member. The header bytes are the ones
-/// upstream's `custom_header_test.rs` asserts. The pinned sbe-tool 1.41.0
-/// generates Rust that does not compile for this schema, so there is no
-/// `sbe_tool_reference` package to dual-encode against yet.
+/// Upstream's `rust-custom-header.xml` uses a custom-named header with an extra
+/// `uint32` member. sbe-tool 1.42.1 generates codecs for this header.
 #[test]
 fn custom_named_header_matches_upstream_bytes() {
-    let (_, src) = common::generate(&schema("rust-custom-header.xml"), "custom_header");
-    common::compile_and_run(
+    dual_encode_run(
         "custom_named_header",
-        &src,
+        &schema("rust-custom-header.xml"),
+        "custom_header",
         r###"
+        use tool::{
+            Encoder, ReadBuf, WriteBuf,
+            custom_message_header_codec::{self, CustomMessageHeaderDecoder as ToolHeader},
+            test_message_codec::{TestMessageDecoder as ToolDec, TestMessageEncoder as ToolEnc},
+        };
         const HEADER: [u8; 12] = [8, 0, 7, 0, 42, 0, 3, 0, 123, 0, 0, 0];
         const OFFSET: usize = 5;
-        assert_eq!(TestMessageEncoder::HEADER_LENGTH, 12);
+        const LEN: usize = TestMessageEncoder::ENCODED_LENGTH;
+        assert_eq!(TestMessageEncoder::HEADER_LENGTH, HEADER.len());
+        assert_eq!(custom_message_header_codec::ENCODED_LENGTH, HEADER.len());
 
-        let mut buf = [0xABu8; 64];
+        let mut buf = [0xABu8; OFFSET + LEN];
         buf[OFFSET..OFFSET + 12].copy_from_slice(&CustomMessageHeader::new(8, 7, 42, 3, 123).0);
-        let mut enc = TestMessageEncoder::wrap(&mut buf, OFFSET);
-        enc.value(456);
+        TestMessageEncoder::wrap(&mut buf, OFFSET).value(456);
         assert_eq!(&buf[OFFSET..OFFSET + 12], &HEADER);
         assert_eq!(&buf[OFFSET + 12..OFFSET + 20], &456u64.to_le_bytes());
 
-        let header = CustomMessageHeader(buf[OFFSET..OFFSET + 12].try_into().unwrap());
+        let mut tool_buf = [0xABu8; OFFSET + LEN];
+        let mut tool_header = ToolEnc::default()
+            .wrap(WriteBuf::new(&mut tool_buf), OFFSET + custom_message_header_codec::ENCODED_LENGTH)
+            .header(OFFSET);
+        tool_header.extra(123);
+        let mut tool_enc = tool_header.parent()?;
+        tool_enc.value(456);
+        let end = tool_enc.get_limit();
+        assert_frames_eq("custom named header", &buf[OFFSET..], &tool_buf[OFFSET..end]);
+        assert_eq!(buf[..OFFSET], [0xAB; OFFSET]);
+        assert_eq!(tool_buf[..OFFSET], [0xAB; OFFSET]);
+
+        let header = CustomMessageHeader(tool_buf[OFFSET..OFFSET + 12].try_into()?);
         assert_eq!(header.block_length(), 8);
         assert_eq!(header.template_id(), 7);
         assert_eq!(header.schema_id(), 42);
         assert_eq!(header.version(), 3);
         assert_eq!(header.extra(), 123);
-        let dec = TestMessageDecoder::try_from(&buf[OFFSET..OFFSET + 20]).unwrap();
+        let dec = TestMessageDecoder::try_from(&tool_buf[OFFSET..end])?;
         assert_eq!(dec.value(), 456);
+        let tool_header = ToolHeader::default().wrap(ReadBuf::new(&buf), OFFSET);
+        assert_eq!(tool_header.extra(), 123);
+        assert_eq!(ToolDec::default().header(tool_header, OFFSET).value(), 456);
 
         // The default header write leaves the extra member zero, not dirty.
-        let mut buf = [0xABu8; 64];
+        let mut buf = [0xABu8; LEN];
         let _ = TestMessageEncoder::wrap_and_apply_header(&mut buf, 0);
         assert_eq!(&buf[..12], &[8, 0, 7, 0, 42, 0, 3, 0, 0, 0, 0, 0]);
         "###,
@@ -2328,7 +2353,7 @@ fn issue972_optional_composite() {
         {
             let mut ebuf = [0u8; 64];
             let e = Issue972Encoder::wrap_and_apply_header(&mut ebuf, 0)
-                .fixed(&Issue972FixedFields { old_field: 9, new_field: Some(NewComposite::new(1, 2)) });
+                .fixed(&Issue972FixedFields { old_field: 9, new_field: Some(NewComposite::new(Some(1), Some(2))) });
             let el = Issue972Encoder::ENCODED_LENGTH;
             let mut tbuf = [0u8; 64];
             let mut t = ToolEnc::default()
@@ -2440,7 +2465,7 @@ fn optional_enum_nullify_values() {
                 .fixed(&OptionalEnumNullifyFixedFields {
                     optional_enum: None,
                     required_enum_from_optional_type: OptionalEncodingEnumType::NullVal,
-                    optional_composite: OptionalComposite::new(0),
+                    optional_composite: OptionalComposite::new(None),
                 });
             // optional composite: leave zero / tool nullify
             let el = OptionalEnumNullifyEncoder::ENCODED_LENGTH;
@@ -2460,6 +2485,127 @@ fn optional_enum_nullify_values() {
             assert_frames_eq("opt_enum null", &ebuf[..el], &tbuf[..tl]);
         }
         println!("PASS: optional_enum_nullify_values");
+        "###,
+    );
+}
+
+#[test]
+fn composite_optional_enums_have_the_same_null_image() {
+    dual_encode_run(
+        "composite_optional_enum_nulls",
+        &schema("composite-optional-enums.xml"),
+        "composite_optional_enums",
+        r###"
+        use tool::{
+            Encoder, WriteBuf, message_header_codec,
+            quote_codec::QuoteEncoder as ToolEnc,
+        };
+
+        const LEN: usize = QuoteEncoder::ENCODED_LENGTH;
+        let mut ergo = [0xABu8; LEN];
+        QuoteEncoder::wrap_and_apply_header(&mut ergo, 0).apply_nulls();
+
+        let mut tool = [0xABu8; LEN];
+        let mut enc = ToolEnc::default()
+            .wrap(WriteBuf::new(&mut tool), message_header_codec::ENCODED_LENGTH)
+            .header(0)
+            .parent()?;
+        enc.nullify_optional_fields();
+        let len = enc.get_limit();
+
+        assert_frames_eq("optional enums in a composite", &ergo, &tool[..len]);
+        assert_eq!(&ergo[QuoteEncoder::HEADER_LENGTH..], &[0xff, 0xfe, 0xff]);
+        "###,
+    );
+}
+
+/// A field with no `presence` takes the `<enum>`'s own, so nullifying the
+/// optional fields writes the enum's null there. `presence="required"` on the
+/// field wins, and an `encodingType` typedef's presence does not count.
+#[test]
+fn field_presence_from_its_enum_has_the_same_null_image() {
+    dual_encode_run(
+        "field_presence_from_enum_nulls",
+        &schema("composite-optional-enums.xml"),
+        "composite_optional_enums",
+        r###"
+        use tool::{
+            Encoder, WriteBuf, message_header_codec,
+            order_codec::OrderEncoder as ToolEnc,
+        };
+
+        const LEN: usize = OrderEncoder::HEADER_LENGTH + OrderEncoder::BLOCK_LENGTH;
+        let mut ergo = [0xABu8; LEN];
+        OrderEncoder::wrap_and_apply_header(&mut ergo, 0).apply_nulls();
+
+        let mut tool = [0xABu8; LEN];
+        let mut enc = ToolEnc::default()
+            .wrap(WriteBuf::new(&mut tool), message_header_codec::ENCODED_LENGTH)
+            .header(0)
+            .parent()?;
+        enc.nullify_optional_fields();
+        assert_eq!(enc.get_limit(), LEN);
+
+        assert_eq!(ergo, tool, "side, requiredSide, route, optionalSide");
+        assert_eq!(&ergo[OrderEncoder::HEADER_LENGTH..], &[200, 0xAB, 0xAB, 0xAB, 200]);
+        "###,
+    );
+}
+
+/// The same field is an `Option` in `fixed(..)` and is nulled by `add` in a
+/// group entry; whole frames match sbe-tool's, which reads the nulls back.
+#[test]
+fn field_presence_from_its_enum_encodes_the_same_frame() {
+    dual_encode_run(
+        "field_presence_from_enum_frame",
+        &schema("composite-optional-enums.xml"),
+        "composite_optional_enums",
+        r###"
+        use tool::{
+            Encoder, ReadBuf, WriteBuf, message_header_codec,
+            order_codec::{
+                OrderDecoder as ToolDec, OrderEncoder as ToolEnc, encoder::LegsEncoder,
+            },
+            route::Route as ToolRoute, side::Side as ToolSide,
+        };
+
+        for side in [None, Some(Side::Buy)] {
+            let mut ergo = [0xABu8; 64];
+            let len = OrderEncoder::wrap_and_apply_header(&mut ergo, 0)
+                .fixed(&OrderFixedFields {
+                    side,
+                    required_side: Side::Buy,
+                    route: Route::Lit,
+                    optional_side: None,
+                })
+                .legs(1, |g| g.add(|e| { e.required_side(Side::Buy); Ok(()) }))?
+                .encoded_length_with_header();
+
+            let mut tool = [0u8; 64];
+            let mut enc = ToolEnc::default()
+                .wrap(WriteBuf::new(&mut tool), message_header_codec::ENCODED_LENGTH)
+                .header(0)
+                .parent()?;
+            enc.nullify_optional_fields();
+            enc.side_opt(side.map(|_| ToolSide::Buy));
+            enc.required_side(ToolSide::Buy);
+            enc.route(ToolRoute::Lit);
+            let mut legs = enc.legs_encoder(1, LegsEncoder::default());
+            legs.advance()?;
+            legs.nullify_optional_fields();
+            legs.required_side(ToolSide::Buy);
+            let enc = legs.parent()?;
+            let tool_len = enc.get_limit();
+            assert_frames_eq("own enum presence", &ergo[..len], &tool[..tool_len]);
+
+            let header = ToolDec::default()
+                .wrap(ReadBuf::new(&ergo[..len]), message_header_codec::ENCODED_LENGTH, 5, 0);
+            let expected = if side.is_some() { ToolSide::Buy } else { ToolSide::NullVal };
+            assert_eq!(header.side(), expected);
+            let mut legs = header.legs_decoder();
+            legs.advance()?;
+            assert_eq!((legs.side(), legs.required_side()), (ToolSide::NullVal, ToolSide::Buy));
+        }
         "###,
     );
 }
@@ -2642,8 +2788,8 @@ fn new_order_single_payload() {
                 order_qty: QtyEncoding::new(100),
                 // unset pre-`fixed()`; keep the zero wire image so the parity
                 // bytes are unchanged (zero mantissa, not the null image).
-                price: OptionalDecimalEncoding::new(0),
-                stop_px: OptionalDecimalEncoding::new(0),
+                price: OptionalDecimalEncoding::new(Some(0)),
+                stop_px: OptionalDecimalEncoding::new(Some(0)),
                 transact_time: 0,
             });
         let el = NewOrderSingleEncoder::ENCODED_LENGTH;
@@ -3910,6 +4056,91 @@ fn uint64_var_data_length_is_byte_identical_and_cross_decodable() {
     );
 }
 
+#[test]
+fn uint64_group_count_and_var_data_length_are_byte_identical() {
+    dual_encode_run(
+        "uint64_lengths",
+        &schema("uint64-length-schema.xml"),
+        "uint64_length",
+        r###"
+        use tool::{
+            Decoder, Encoder, ReadBuf, WriteBuf,
+            message_header_codec::{self, MessageHeaderDecoder as ToolHeader},
+            uint_64_lengths_codec::{
+                Uint64LengthsDecoder as ToolDec, Uint64LengthsEncoder as ToolEnc,
+                encoder::EntriesEncoder as ToolEntries,
+            },
+        };
+
+        let values = [0x1234_5678, 0x9876_5432];
+        let text = "wide lengths";
+        const COUNT_AT: usize = 14;
+        const TEXT_LENGTH_AT: usize = 30;
+        let len = Uint64LengthsEncoder::try_compute_length_with_header(2, text.len())?;
+        assert_eq!(len, TEXT_LENGTH_AT + size_of::<u64>() + text.len());
+        let mut ergo = vec![0xABu8; len];
+        let ergo_len = Uint64LengthsEncoder::wrap_and_apply_header(&mut ergo, 0)
+            .fixed(&Uint64LengthsFixedFields { id: 7 })
+            .entries(2, |entries| {
+                for value in values {
+                    entries.add(|entry| {
+                        entry.value(value);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?
+            .text(text.as_bytes())?
+            .encoded_length_with_header();
+
+        let mut tool = vec![0xABu8; len];
+        let mut enc = ToolEnc::default()
+            .wrap(WriteBuf::new(&mut tool), message_header_codec::ENCODED_LENGTH)
+            .header(0)
+            .parent()?;
+        enc.id(7);
+        let mut entries = enc.entries_encoder(2, ToolEntries::default());
+        for value in values {
+            entries.advance()?;
+            entries.value(value);
+        }
+        let mut enc = entries.parent()?;
+        enc.text(text);
+        assert_eq!(enc.get_limit(), len);
+        assert_eq!(ergo_len, len);
+        assert_frames_eq("uint64 group and var-data lengths", &ergo, &tool);
+        assert_eq!(&ergo[COUNT_AT..COUNT_AT + 8], &2u64.to_le_bytes());
+        assert_eq!(&ergo[TEXT_LENGTH_AT..TEXT_LENGTH_AT + 8], &(text.len() as u64).to_le_bytes());
+
+        let dec = Uint64LengthsDecoder::try_from(tool.as_slice())?;
+        assert_eq!(dec.id(), 7);
+        let mut entries = dec.entries()?;
+        for value in values {
+            assert_eq!(entries.next().ok_or("missing entry")?.value(), value);
+        }
+        assert!(entries.next().is_none());
+        assert_eq!(dec.text_as_str()?, text);
+
+        let header = ToolHeader::default().wrap(ReadBuf::new(&ergo), 0);
+        let dec = ToolDec::default().header(header, 0);
+        assert_eq!(dec.id(), 7);
+        let mut entries = dec.entries_decoder();
+        for (index, value) in values.into_iter().enumerate() {
+            assert_eq!(entries.advance()?, Some(index));
+            assert_eq!(entries.value(), value);
+        }
+        assert_eq!(entries.advance()?, None);
+        let mut dec = entries.parent()?;
+        let coords = dec.text_decoder();
+        assert_eq!(dec.text_slice(coords), text.as_bytes());
+
+        // A count whose low 32 bits still say "2" must be rejected.
+        tool[COUNT_AT..COUNT_AT + 8].copy_from_slice(&((1u64 << 32) + 2).to_le_bytes());
+        assert!(Uint64LengthsDecoder::verify(&tool).is_err());
+        "###,
+    );
+}
+
 // ── extension sinceVersion stress ─────────────────────────────────────────
 
 #[test]
@@ -4260,9 +4491,95 @@ fn all_vendored_reference_crates_have_manifests() {
         "small_header",
         "shared_var_data",
         "char_value_ref",
+        "custom_header",
+        "composite_optional_enums",
+        "uint64_length",
     ];
     for k in keys {
         let p = Paths::sbe_tool_reference(k).join("Cargo.toml");
         assert!(p.is_file(), "missing vendored sbe-tool crate: {p:?}");
     }
+}
+
+/// An sbe-tool frame whose optional `added4` boolean is null decodes into the
+/// DTO as `None`, and the DTO encodes the same frame again.
+#[test]
+fn dto_reads_sbe_tool_null_boolean_as_none() {
+    let (_, ergo) = common::generate_domain_with(&schema("dto-test-schema.xml"), "ergo", |c| {
+        c.with_domain_objects(ergo_sbe::DomainVarData::Bytes)
+    });
+    common::dual_encode_run_modules(
+        "dto_null_boolean",
+        &[("ergo", &ergo)],
+        "dto_test",
+        r###"
+        use tool::{
+            Encoder, WriteBuf, message_header_codec,
+            boolean_type::BooleanType as ToolBool, boost_type::BoostType as ToolBoost,
+            extended_car_codec::encoder::{
+                ExtendedCarEncoder as ToolEnc, FuelFiguresEncoder, PerformanceFiguresEncoder,
+            },
+            model::Model as ToolModel,
+        };
+
+        let mut tbuf = [0u8; 256];
+        let mut t = ToolEnc::default()
+            .wrap(WriteBuf::new(&mut tbuf), message_header_codec::ENCODED_LENGTH)
+            .header(0)
+            .parent()?;
+        t.nullify_optional_fields();
+        t.available(ToolBool::T).code(ToolModel::A);
+        let mut engine = t.engine_encoder();
+        engine.booster_enabled(ToolBool::F);
+        let mut booster = engine.booster_encoder();
+        booster.boost_type(ToolBoost::TURBO);
+        engine = booster.parent()?;
+        t = engine.parent()?;
+        t = t.fuel_figures_encoder(0, FuelFiguresEncoder::default()).parent()?;
+        t = t.performance_figures_encoder(0, PerformanceFiguresEncoder::default()).parent()?;
+        t.manufacturer("").model("").activation_code(b"").added_5("").var_char_data(b"");
+        let len = t.get_limit();
+        let tool = &tbuf[..len];
+
+        let car = ExtendedCarDomain::try_from_slice_with_header(tool, 0)?;
+        assert_eq!(car.added4, None);
+        let mut ebuf = [0u8; 256];
+        let n = car.encode(&mut ebuf)?;
+        assert_frames_eq("null added4", &ebuf[..n], tool);
+        "###,
+    );
+}
+
+/// A set has no null: `apply_nulls` leaves an optional set (`added7`) with no
+/// flag on, as sbe-tool's `nullify_optional_fields` does in a zeroed buffer.
+#[test]
+fn optional_set_has_the_same_null_image() {
+    dual_encode_run(
+        "optional_set_null",
+        &schema("dto-test-schema.xml"),
+        "dto_test",
+        r###"
+        use tool::{
+            Encoder, WriteBuf, message_header_codec,
+            extended_car_codec::encoder::ExtendedCarEncoder as ToolEnc,
+        };
+
+        const LEN: usize = ExtendedCarEncoder::HEADER_LENGTH + ExtendedCarEncoder::BLOCK_LENGTH;
+        let mut tool = [0u8; LEN];
+        let mut t = ToolEnc::default()
+            .wrap(WriteBuf::new(&mut tool), message_header_codec::ENCODED_LENGTH)
+            .header(0)
+            .parent()?;
+        t.nullify_optional_fields();
+
+        let mut ergo = [0u8; LEN];
+        ExtendedCarEncoder::wrap_and_apply_header(&mut ergo, 0).apply_nulls();
+        assert_eq!(ergo, tool, "added1, added4, added6, added7");
+
+        // sbe-tool leaves a set alone in a reused buffer; ergon clears it.
+        let mut dirty = [0xABu8; LEN];
+        ExtendedCarEncoder::wrap_and_apply_header(&mut dirty, 0).apply_nulls();
+        assert_eq!(dirty[LEN - 1], 0, "added7");
+        "###,
+    );
 }

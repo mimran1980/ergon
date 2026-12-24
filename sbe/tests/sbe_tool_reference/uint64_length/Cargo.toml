@@ -1,0 +1,12 @@
+[package]
+name = "parity_uint64_length"
+version = "0.1.0"
+authors = ["sbetool"]
+description = "Group count and var data length encoded as uint64"
+edition = "2021"
+
+[lib]
+name = "parity_uint64_length"
+path = "src/lib.rs"
+
+[workspace]

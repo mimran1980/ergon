@@ -7,14 +7,12 @@ use std::error::Error;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ergo_aeron::{Aeron, AeronContext, AeronExclusivePublication, AeronSubscription, cformat};
 use ergo_aeron_cluster::cluster_codec_types::{
     AnyMessage, EventCode, NewLeaderEventEncoder, NewLeaderEventFixedFields, SessionEventEncoder,
     SessionEventFixedFields, SessionMessageHeaderDecoder,
 };
 use ergo_aeron_cluster::{AeronCluster, AsyncClusterConnect, SessionBuilder};
-use rusteron_client::{
-    Aeron, AeronContext, AeronExclusivePublication, AeronSubscription, Handlers, cformat,
-};
 
 use crate::common::{OwnDriver, launch_own_driver};
 
@@ -51,7 +49,7 @@ pub fn offer(
     message: &[u8],
 ) -> Result<(), Box<dyn Error>> {
     wait_until(
-        || publication.offer_raw(message, Handlers::NONE) > 0,
+        || publication.offer(message).is_ok(),
         "a fake member's offer",
     )
 }
@@ -66,13 +64,24 @@ pub fn session_event(
     detail: &str,
     correlation_id: i64,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    session_event_for_term(1, code, leader_member_id, detail, correlation_id)
+}
+
+/// Encodes a session event from the given leadership term.
+pub fn session_event_for_term(
+    leadership_term_id: i64,
+    code: EventCode,
+    leader_member_id: i32,
+    detail: &str,
+    correlation_id: i64,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut buf =
         vec![0u8; SessionEventEncoder::compute_encoded_length_with_message_header(detail.len())];
     let len = SessionEventEncoder::wrap_and_apply_header(&mut buf, 0)
         .fixed(&SessionEventFixedFields {
             cluster_session_id: CLUSTER_SESSION_ID,
             correlation_id,
-            leadership_term_id: 1,
+            leadership_term_id,
             leader_member_id,
             code,
             version: Some(1),
@@ -160,8 +169,6 @@ impl FakeCluster {
             members.push(aeron.add_subscription(
                 &cformat!("{channel}"),
                 101,
-                Handlers::NONE,
-                Handlers::NONE,
                 Duration::from_secs(5),
             )?);
         }
@@ -187,7 +194,7 @@ impl FakeCluster {
     /// heard since the last call.
     pub fn connect_requests(&self, member: usize) -> Result<Vec<i64>, Box<dyn Error>> {
         let mut correlations = Vec::new();
-        self.members[member].poll_fn(
+        self.members[member].poll_fragments(
             |data, _| {
                 if let Ok(AnyMessage::SessionConnectRequest(decoder)) = AnyMessage::decode(data, 0)
                 {
@@ -209,7 +216,7 @@ impl FakeCluster {
         let mut requests = Vec::new();
         let started = Instant::now();
         while started.elapsed() < within {
-            self.members[member].poll_fn(
+            self.members[member].poll_fragments(
                 |data, _| {
                     if let Ok(AnyMessage::SessionCloseRequest(decoder)) =
                         AnyMessage::decode(data, 0)
@@ -259,7 +266,7 @@ impl FakeCluster {
         let mut received = None;
         wait_until(
             || {
-                let _ = self.members[member].poll_fn(
+                let _ = self.members[member].poll_fragments(
                     |data, _| {
                         if let Ok(header) = SessionMessageHeaderDecoder::decode(data, 0)
                             && data.get(AeronCluster::SESSION_HEADER_LENGTH..) == Some(payload)

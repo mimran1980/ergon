@@ -140,7 +140,7 @@ fn a_named_client_is_shown_by_its_name() {
         60,
         11,
         9_988,
-        "client-heartbeat: id=4711 name=md gateway version=1.54.3 commit=abc",
+        "client-heartbeat: id=4711 name=md gateway version=1.54.4 commit=abc",
     ));
     detail(&mut s, 60, heartbeat_key(4711), 4711, -1);
     assert_eq!(

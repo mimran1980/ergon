@@ -14,9 +14,10 @@ use crate::archive::replay::{ReplayFrom, Wanted};
 use crate::archive::{Control, MAX_LIST, Online, detail, find_lag};
 use crate::archive::{LAG_COLUMNS, lag_line, lags};
 use crate::archive_dir::{
-    Catalog, DISK_COLUMNS, Descriptor, FRAME_COLUMNS, Frames, Mark, RECORDING_COLUMNS,
-    SEGMENT_COLUMNS, State, VerifyOptions, disk_line, disk_read, disk_rows, frame_row, mark_fields,
-    recording_cells, segment_row, segments, verify,
+    Catalog, DISK_COLUMNS, Descriptor, DiskScan, FRAME_COLUMNS, Frames, Limits, Mark,
+    RECORDING_COLUMNS, SEGMENT_COLUMNS, State, Verified, VerifyOptions, disk_line, disk_rows,
+    disk_scan, frame_row, mark_fields, recording_cells, segment_row, segments_with,
+    try_verify_each,
 };
 use crate::cli::{ArchiveDirAction, Args, Command, Format, report};
 #[cfg(feature = "archive")]
@@ -28,7 +29,7 @@ use crate::snapshot::{now_ms, read};
 use crate::style::{Look, fixed_row, render_table};
 use crate::tables::{Tab, Table, clean};
 #[cfg(feature = "archive")]
-use crate::tap::TapError;
+use crate::tap::{Feed, TapError};
 
 /// How long a control session may take to connect.
 #[cfg(feature = "archive")]
@@ -85,8 +86,12 @@ fn descriptor_out<W: Write>(
 
 /// `archive-dir`: the directory `--archive-dir` names, read as files.
 ///
-/// Exit status 0; 1 when `verify` finds an entry Java would mark INVALID;
-/// 2 when the directory or a file cannot be read.
+/// Exit status 0 for successful output or a closed pipe, 1 when `verify`
+/// finds an entry Java would mark INVALID, and 2 when input cannot be read.
+///
+/// # Errors
+///
+/// Write errors other than a closed pipe.
 pub fn archive_dir<W: Write>(
     args: &Args,
     action: Option<&ArchiveDirAction>,
@@ -100,16 +105,19 @@ pub fn archive_dir<W: Write>(
     let Some(f) = format(args, terminal, "archive-dir") else {
         return Ok(2);
     };
-    let status = match run(dir, action, out, (f, &args.look())) {
-        Ok(status) => status,
-        Err(Fail::Io(e)) => return Err(e),
+    let result = run(dir, action, out, (f, &args.look())).and_then(|status| {
+        out.flush()?;
+        Ok(status)
+    });
+    match result {
+        Err(Fail::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+        Err(Fail::Io(e)) => Err(e),
         Err(Fail::Read(why)) => {
             report(why);
-            2
+            Ok(2)
         }
-    };
-    out.flush()?;
-    Ok(status)
+        Ok(status) => Ok(status),
+    }
 }
 
 /// A failed `archive-dir`: the output went away, or a file could not be read.
@@ -175,9 +183,43 @@ fn describe<W: Write>(
         }
     }
     match only {
-        Some(Some(id)) if !found => Err(Fail::Read(format!("no recording {id} in the catalogue"))),
+        Some(Some(id)) if !found => Err(crate::archive_dir::DirError::NoRecording(id).into()),
         _ => Ok(0),
     }
+}
+
+/// `verify`: each finding is printed as it is made, so a catalogue that
+/// cannot be finished still shows what was checked before the error.
+fn verify_command<W: Write>(
+    dir: &Path,
+    out: &mut W,
+    json: bool,
+    options: VerifyOptions,
+) -> Result<i32, Fail> {
+    let catalog = Catalog::open(dir)?;
+    let mut status = 0;
+    try_verify_each(
+        dir,
+        &catalog,
+        options,
+        Limits::for_command(),
+        |event| -> Result<(), Fail> {
+            match event {
+                Verified::Note(n) => report(n),
+                Verified::Finding(finding) => {
+                    status = status.max(i32::from(finding.error));
+                    if json {
+                        writeln!(out, "{}", json!(finding))?;
+                    } else {
+                        writeln!(out, "{}", clean(&finding.message))?;
+                    }
+                    out.flush()?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(status)
 }
 
 fn run<W: Write>(
@@ -198,15 +240,7 @@ fn run<W: Write>(
         Some(ArchiveDirAction::Capacity) => {
             one(out, json, "capacity", Catalog::open(dir)?.capacity)
         }
-        Some(ArchiveDirAction::Pid) => {
-            let pid = Mark::open(dir)?.pid;
-            if json {
-                writeln!(out, "{}", json!({ "pid": pid }))?;
-            } else {
-                writeln!(out, "{pid}")?;
-            }
-            Ok(0)
-        }
+        Some(ArchiveDirAction::Pid) => one(out, json, "pid", Mark::open(dir)?.pid),
         Some(ArchiveDirAction::Errors) => {
             let (errors, notes) = Mark::open(dir)?.errors()?;
             for n in notes {
@@ -221,12 +255,16 @@ fn run<W: Write>(
                     errors,
                     ..crate::snapshot::Snapshot::default()
                 };
-                let src = crate::tables::Source {
-                    now: &s,
-                    previous: None,
-                    mark: None,
-                };
-                let shown = crate::tables::table(Tab::Errors, src);
+                let (shown, cut) = crate::tables::bounded_table(
+                    Tab::Errors,
+                    &s,
+                    None,
+                    None,
+                    &crate::tables::Wanted::default(),
+                );
+                if cut {
+                    report(crate::budget::cut("table output"));
+                }
                 out.write_all(render_table(&shown, Some(Tab::Errors), look).as_bytes())?;
             }
             Ok(0)
@@ -235,34 +273,20 @@ fn run<W: Write>(
             dump_all(dir, out, (f, look), *limit, dump.unwrap_or(DEFAULT_DUMP))
         }
         Some(ArchiveDirAction::Verify { id, all_segments }) => {
-            let catalog = Catalog::open(dir)?;
-            let (findings, notes) = verify(
-                dir,
-                &catalog,
-                VerifyOptions {
-                    all_segments: *all_segments,
-                    recording_id: *id,
-                },
-            )?;
-            for n in notes {
-                report(n);
-            }
-            let mut status = 0;
-            for finding in &findings {
-                if finding.error {
-                    status = 1;
-                }
-                if json {
-                    writeln!(out, "{}", json!(finding))?;
-                } else {
-                    writeln!(out, "{}", clean(&finding.message))?;
-                }
-            }
-            Ok(status)
+            let options = VerifyOptions {
+                all_segments: *all_segments,
+                recording_id: *id,
+            };
+            verify_command(dir, out, json, options)
         }
         Some(ArchiveDirAction::Segments) => {
-            let (segs, notes) = segments(dir)?;
-            for n in notes {
+            let (segs, notes) = segments_with(dir, Limits::for_command())?;
+            // A listing that outgrew its memory is not the whole: exit 2.
+            let cut: Vec<&String> = notes
+                .iter()
+                .filter(|n| n.starts_with(crate::budget::PARTIAL))
+                .collect();
+            for n in &notes {
                 report(n);
             }
             if !json {
@@ -275,7 +299,10 @@ fn run<W: Write>(
                     writeln!(out, "{}", segment_row(s))?;
                 }
             }
-            Ok(0)
+            if json && !cut.is_empty() {
+                writeln!(out, "{}", json!({ "partial": true, "notes": cut }))?;
+            }
+            Ok(if cut.is_empty() { 0 } else { 2 })
         }
         Some(ArchiveDirAction::Disk { between }) => disk(dir, out, (json, look), *between),
     }
@@ -288,24 +315,39 @@ fn disk<W: Write>(
     (json, look): (bool, &Look),
     between: u64,
 ) -> Result<i32, Fail> {
-    let catalog = Catalog::open(dir)?;
-    let (before, _) = disk_read(dir, &catalog, now_ms())?;
+    let limits = Limits::for_command();
+    let before = disk_scan(dir, &Catalog::open(dir)?, now_ms(), limits)?;
     crate::embedded::nap(Duration::from_millis(between));
-    let (now, notes) = disk_read(dir, &catalog, now_ms())?;
-    for n in notes {
+    let now = disk_scan(dir, &Catalog::open(dir)?, now_ms(), limits)?;
+    disk_output(out, (json, look), &before, &now)
+}
+
+fn disk_output<W: Write>(
+    out: &mut W,
+    (json, look): (bool, &Look),
+    before: &DiskScan,
+    now: &DiskScan,
+) -> Result<i32, Fail> {
+    let partial: Vec<_> = before.partial.iter().chain(&now.partial).collect();
+    for n in partial.iter().copied().chain(&now.notes) {
         report(n);
     }
     if !json {
         writeln!(out, "{}", fixed_header(*look, None, &DISK_COLUMNS))?;
     }
-    for r in disk_rows(&now, Some(&before)) {
+    let compare = partial.is_empty().then_some(&before.disk);
+    for r in disk_rows(&now.disk, compare) {
         if json {
             writeln!(out, "{}", json!(r))?;
         } else {
             writeln!(out, "{}", disk_line(&r))?;
         }
     }
-    Ok(0)
+    // The figures of a scan that did not reach everything are not the whole.
+    if json && !partial.is_empty() {
+        writeln!(out, "{}", json!({ "partial": true, "notes": partial }))?;
+    }
+    Ok(if partial.is_empty() { 0 } else { 2 })
 }
 
 fn one<W: Write, V: std::fmt::Display + serde::Serialize>(
@@ -435,25 +477,36 @@ fn recording_lag<W: Write>(
         }
     }
     out.flush()?;
-    Ok(0)
+    let partial = s
+        .notes
+        .iter()
+        .any(|n| n.starts_with(crate::budget::PARTIAL));
+    for note in s.notes {
+        report(note);
+    }
+    Ok(if partial { 2 } else { 0 })
 }
 
 /// Say, before connecting, that the command attaches a client: to the live
 /// driver (`via` is `dir`), or to the tool's own, which the live one never
 /// sees.
 #[cfg(feature = "archive")]
-fn say_client(dir: &Path, via: &Path) {
-    if via == dir {
-        report(format_args!(
-            "CLIENT: attaching a client to the live driver and archive in {}",
-            via.display()
-        ));
+fn say_client(dir: &Path, via: &Path, replay: Option<(i64, Wanted)>) {
+    let target = if via == dir {
+        format!("the live driver and archive in {}", via.display())
     } else {
-        report(format_args!(
-            "CLIENT: attaching a client to the tool's own driver in {}, not to the live driver",
+        format!(
+            "the tool's own driver in {}, not to the live driver",
             via.display()
-        ));
-    }
+        )
+    };
+    let replay = replay.map_or_else(String::new, |(id, wanted)| format!(
+        ". Replay recording {id} from {:?}, length {:?}, follow {}. The archive reads the recording and publishes to this tool's subscription on stream {}.",
+        wanted.from, wanted.length, wanted.follow, crate::archive::replay::REPLAY_STREAM
+    ));
+    report(format_args!(
+        "CLIENT: attaching a client to {target}{replay}"
+    ));
 }
 
 /// `replay ID`: print the messages as they arrive, until the replay ends or an
@@ -500,37 +553,33 @@ fn replay<W: Write>(
     let Some(control) = control(args) else {
         return Ok(2);
     };
-    say_client(dir, via);
-    let started = Online::connect(via, &control, CONNECT_TIMEOUT)
-        .and_then(|session| session.replay(id, wanted));
-    let mut replay = match started {
-        Ok(r) => r,
-        Err(e) => {
-            report(e);
-            return Ok(2);
-        }
-    };
+    say_client(dir, via, Some((id, wanted)));
+    let replay = Feed::replay(via, control, id, wanted);
     let mut header = true;
     let mut broken = 0;
     let mut oversize = 0;
-    while !crate::embedded::interrupted() {
-        let batch = match replay.poll(1 << 20) {
-            Ok(b) => b,
-            Err(TapError::Replayed(_)) => break,
-            Err(e) => {
-                report(e);
-                return Ok(2);
-            }
-        };
-        broken += batch.broken.saturating_sub(batch.oversize);
-        oversize += batch.oversize;
-        if batch.messages.is_empty() {
+    'replay: while !crate::embedded::interrupted() {
+        let updates = replay.drain();
+        if updates.is_empty() {
             std::thread::sleep(Duration::from_millis(1));
-            continue;
         }
-        let what = (named, interpreter.as_deref());
-        print_batch(what, batch.messages, format, &mut header, out)?;
-        out.flush()?;
+        for update in updates {
+            let batch = match update {
+                Ok(b) => b,
+                Err(TapError::Replayed(_)) => break 'replay,
+                Err(e) => {
+                    report(e);
+                    return Ok(2);
+                }
+            };
+            broken += batch.broken.saturating_sub(batch.oversize);
+            oversize += batch.oversize;
+            if !batch.messages.is_empty() {
+                let what = (named, interpreter.as_deref());
+                print_batch(what, batch.messages, (format, false), &mut header, out)?;
+                out.flush()?;
+            }
+        }
     }
     if oversize > 0 {
         report(crate::cli::over_budget(oversize));
@@ -614,7 +663,7 @@ fn control_commands<W: Write>(
     let Some(control) = control(args) else {
         return Ok(2);
     };
-    say_client(dir, via);
+    say_client(dir, via, None);
     let session = match Online::connect(via, &control, CONNECT_TIMEOUT) {
         Ok(s) => s,
         Err(e) => {
@@ -645,6 +694,7 @@ fn control_commands<W: Write>(
                     return Ok(2);
                 }
             };
+            drop(session);
             let shown = usize::try_from((*count).clamp(0, MAX_LIST)).unwrap_or(0);
             if !json {
                 let tab = Some(Tab::Recordings);
@@ -686,6 +736,7 @@ fn control_commands<W: Write>(
                     return Ok(2);
                 }
             };
+            drop(session);
             let lag = lag_of(*id);
             if json {
                 writeln!(
@@ -702,4 +753,34 @@ fn control_commands<W: Write>(
     }
     out.flush()?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn disk_reports_partial_data_when_only_the_first_sample_is_cut() -> TestResult {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/archive/fixture");
+        let catalog = Catalog::open(&dir)?;
+        let before = disk_scan(&dir, &catalog, 0, Limits::one_shot(0))?;
+        let now = disk_scan(&dir, &catalog, 1000, Limits::ONE_SHOT)?;
+        let complete: [String; 0] = [];
+        assert_ne!(before.partial, complete);
+        assert_eq!(now.partial, complete);
+
+        let mut out = Vec::new();
+        let args = <Args as clap::Parser>::parse_from(["ergo-aeron-tools"]);
+        let status = disk_output(&mut out, (true, &args.look()), &before, &now)
+            .map_err(|_| "writing disk output to memory failed")?;
+        let out = String::from_utf8(out)?;
+        let marker: serde_json::Value =
+            serde_json::from_str(out.lines().last().ok_or("no disk output")?)?;
+        assert_eq!(marker["partial"], true, "{out}");
+        assert_eq!(marker["notes"], json!(before.partial));
+        assert_eq!(status, 2);
+        Ok(())
+    }
 }

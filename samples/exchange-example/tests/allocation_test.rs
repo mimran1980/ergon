@@ -175,21 +175,21 @@ fn decode_app_message_zero_alloc() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Zero allocations around the warmed real claim path (`try_claim_owned`,
+/// Zero allocations around the warmed real claim path (`try_claim`,
 /// direct encode, commit), not just `Vec` encoding.
 #[test]
 fn publish_claim_commit_zero_alloc() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_aeron::cformat;
     use exchange_example::config::CHANNEL;
     use exchange_example::market::{Level, NormalizedEventRef, WireDec};
     use exchange_example::publication::{AeronPublication, ClaimPublisher, PublishOutcome};
-    use rusteron_client::cformat;
     use std::time::Duration;
 
     let _guard = ALLOC_TEST_LOCK.lock().unwrap();
-    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().expect("driver");
-    let ctx = rusteron_client::AeronContext::new().expect("ctx");
+    let driver = ergo_aeron::testing::EmbeddedDriver::launch().expect("driver");
+    let ctx = ergo_aeron::AeronContext::new().expect("ctx");
     ctx.set_dir(&cformat!("{}", driver.dir())).expect("dir");
-    let aeron = rusteron_client::Aeron::new(&ctx).expect("aeron");
+    let aeron = ergo_aeron::Aeron::new(&ctx).expect("aeron");
     aeron.start().expect("start");
     let ch = CHANNEL;
     let pub_typed = aeron
@@ -205,16 +205,12 @@ fn publish_claim_commit_zero_alloc() -> Result<(), Box<dyn std::error::Error>> {
     // Subscribers must exist for claims to connect; they are never polled,
     // and the term buffer comfortably holds this test's traffic.
     let _sub_typed = aeron
-        .async_add_subscription::<rusteron_client::AeronAvailableImageLogger, rusteron_client::AeronUnavailableImageLogger>(
-            ch, 1001, None, None,
-        )
+        .async_add_subscription(ch, 1001)
         .expect("sub")
         .poll_blocking(Duration::from_secs(5))
         .expect("connect");
     let _sub_dyn = aeron
-        .async_add_subscription::<rusteron_client::AeronAvailableImageLogger, rusteron_client::AeronUnavailableImageLogger>(
-            ch, 1002, None, None,
-        )
+        .async_add_subscription(ch, 1002)
         .expect("sub")
         .poll_blocking(Duration::from_secs(5))
         .expect("connect");

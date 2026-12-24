@@ -17,7 +17,7 @@
 //! Central's release jars, downloaded by `scripts/fetch-aeron-jars.sh` and
 //! checked against the sha256 in `.upstream-pins`; `ERGON_AERON_VERSION` at
 //! build time picks another pinned release. `scripts/check-aeron-version.sh`
-//! fails unless rusteron bundles the pinned release and every cached jar
+//! fails unless ergo-aeron bundles the pinned release and every cached jar
 //! matches its pin.
 //!
 //! # Spawn failure modes

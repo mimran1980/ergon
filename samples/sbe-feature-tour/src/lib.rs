@@ -21,6 +21,14 @@
 //! | [`demo_conversion_only`] | **`with_conversion` only**: generic `price_as` / `price_from` (no domain type on field) |
 //! | [`demo_domain_type_manual_impl`] | **`with_manual_domain_type(..)`**: concrete `manual_price(...)?`, app-supplied impl |
 //! | [`demo_bulk_add`] | `bulk_add` on the fixed-stride nested `acceleration` group |
+//! | [`demo_group_from`] | `acceleration_from`: the same group from an exact-size iterator |
+//! | [`demo_message_holder`] | `NoteMessage`: `len()` and `encode` over a var-data source |
+//! | [`demo_group_holder`] | `DepthMessage` over a group iterator, checked and unchecked |
+//! | [`demo_group_from_closure`] | `fuel_figures_from(iter, f)`: entries that carry var-data |
+//! | [`demo_lazy_var_data`] | `sbe_rt::Lazy`: var-data written straight into the frame |
+//! | [`demo_partial_read`] | Header, then two fixed fields, with no tail walked |
+//! | [`demo_decode_unchecked`] | Prove a frame once, then `unsafe decode_unchecked` |
+//! | [`demo_unknown_enum`] | `try_from_raw` tells an undeclared value from the null |
 //! | [`run_all`] | Runs every demo; used by `main` and tests |
 
 #![allow(
@@ -50,7 +58,7 @@ pub mod feature_tour;
 pub use feature_tour::*;
 // ANCHOR_END: include_build_dep_only
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal as Rd;
 
 // ─── 1. Fixed-only message ─────────────────────────────────────────────────
@@ -74,8 +82,8 @@ pub fn demo_fixed_heartbeat() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 
     let dec = HeartbeatDecoder::try_decode(&buf[..written], 0)?;
     assert_eq!(dec.sequence(), 7);
-    let decoded_ts: DateTime<Utc> = dec.timestamp()?;
-    assert_eq!(decoded_ts.timestamp_nanos_opt(), Some(nanos));
+    let decoded_ts: Timestamp = dec.timestamp()?;
+    assert_eq!(decoded_ts.as_nanosecond(), i128::from(nanos));
     Ok(buf[..written].to_vec())
 }
 // ANCHOR_END: demo_fixed_heartbeat
@@ -257,6 +265,130 @@ pub fn demo_bulk_add() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(buf[..len].to_vec())
 }
 // ANCHOR_END: demo_bulk_add
+
+/// The same frame as [`demo_bulk_add`], with `acceleration_from` writing the
+/// group from an exact-size iterator.
+// ANCHOR: demo_group_from
+pub fn demo_group_from() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut extras = OptionalExtras::default();
+    extras.cruise_control(true);
+    let rows = [
+        CarPerformanceFiguresAccelerationEntry {
+            mph: 30,
+            seconds: 4.0,
+        },
+        CarPerformanceFiguresAccelerationEntry {
+            mph: 60,
+            seconds: 7.5,
+        },
+    ];
+    let mut storage = [0u8; 256];
+    let len = CarEncoder::try_wrap_and_apply_header(&mut storage, 0)?
+        .fixed(&CarFixedFields {
+            serial_number: 1234,
+            model_year: 2013,
+            available: true.into(),
+            code: Model::A,
+            some_numbers: [10, 20, 30, 40],
+            vehicle_code: *b"ABCDEF",
+            extras,
+            engine: Engine::new(
+                2000,
+                4,
+                *b"123",
+                0i8,
+                false.into(),
+                Booster::new(BoostType::TURBO, 210),
+            ),
+        })
+        .fuel_figures(0, |_| Ok(()))?
+        .performance_figures(1, |g| {
+            g.add(|mut e| {
+                e.octane_rating(95);
+                // The count is the iterator's `len()`. One that yields more is
+                // `GroupFull`, one that yields fewer is `GroupCountMismatch`.
+                e.acceleration_from(rows)
+            })?;
+            Ok(())
+        })?
+        .manufacturer_as_str("Honda")?
+        .model_as_str("Civic")?
+        .activation_code_as_str("abc")?
+        .encoded_length_with_header();
+    Ok(storage[..len].to_vec())
+}
+// ANCHOR_END: demo_group_from
+
+/// `NoteMessage`: the fixed fields and the var-data source as one value.
+/// `len()` is the whole frame, and `encode` writes exactly that many bytes.
+// ANCHOR: demo_message_holder
+pub fn demo_message_holder() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let note = NoteMessage {
+        fixed: NoteFixedFields { note_id: 99 },
+        body: "hello holder",
+    };
+    let mut wire = vec![0u8; note.len()];
+    let written = note.encode(&mut wire)?;
+    assert_eq!(written, wire.len());
+    Ok(wire)
+}
+// ANCHOR_END: demo_message_holder
+
+/// `DepthMessage` over an iterator that maps the application's own levels, then
+/// the same frame on the unchecked tier. Returns both frames.
+// ANCHOR: demo_group_holder
+pub fn demo_group_holder() -> Result<[Vec<u8>; 2], Box<dyn std::error::Error>> {
+    let book = [(100_i64, 5_i64), (101, 7), (102, 9)];
+    let message = DepthMessage {
+        fixed: DepthFixedFields { sequence: 42 },
+        levels: book
+            .iter()
+            .map(|&(price, qty)| DepthLevelsEntry { price, qty }),
+    };
+
+    let mut checked = vec![0u8; message.len()];
+    message.clone().encode(&mut checked)?;
+
+    let mut unchecked = vec![0u8; message.len()];
+    // SAFETY: the buffer holds `len()` bytes, and a mapped slice yields exactly `len()` items.
+    unsafe { message.encode_unchecked(&mut unchecked) }?;
+    Ok([checked, unchecked])
+}
+// ANCHOR_END: demo_group_holder
+
+/// `<group>_from` for entries that carry var-data: the closure writes one entry
+/// from one item.
+// ANCHOR: demo_group_from_closure
+pub fn demo_group_from_closure<'a>(
+    car: CarEncoder<'a, sbe_rt::HeaderPresent, sbe_rt::FieldsFixed>,
+    figures: &[(u16, f32, &str)],
+) -> Result<CarAfterFuelFigures<'a>, sbe_rt::EncodeError> {
+    car.fuel_figures_from(figures, |mut entry, &(speed, mpg, usage)| {
+        entry.speed(speed).mpg(mpg);
+        entry.usage_description_as_str(usage)
+    })
+}
+// ANCHOR_END: demo_group_from_closure
+
+/// `sbe_rt::Lazy`: var-data produced straight into the frame, with no scratch
+/// `String`. The length comes first, the closure then fills exactly that many bytes.
+// ANCHOR: demo_lazy_var_data
+pub fn demo_lazy_var_data(base: &str, quote: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let note = NoteMessage {
+        fixed: NoteFixedFields { note_id: 7 },
+        body: sbe_rt::Lazy::new(base.len() + 1 + quote.len(), |dst: &mut [u8]| {
+            let (left, right) = dst.split_at_mut(base.len());
+            left.copy_from_slice(base.as_bytes());
+            right[0] = b'-';
+            right[1..].copy_from_slice(quote.as_bytes());
+            Ok(())
+        }),
+    };
+    let mut wire = vec![0u8; note.len()];
+    note.encode(&mut wire)?;
+    Ok(wire)
+}
+// ANCHOR_END: demo_lazy_var_data
 
 // ─── 3. Decoder consuming stages ───────────────────────────────────────────
 
@@ -481,6 +613,7 @@ pub fn demo_any_message() -> Result<(), Box<dyn std::error::Error>> {
             }
             AnyMessage::Car(_) => return Err("unexpected Car in this demo stream".into()),
             AnyMessage::Quote(_) => return Err("unexpected Quote in this demo stream".into()),
+            AnyMessage::Depth(_) => return Err("unexpected Depth in this demo stream".into()),
             AnyMessage::Unknown { .. } => {
                 return Err("unexpected Unknown template".into());
             }
@@ -496,13 +629,12 @@ pub fn demo_any_message() -> Result<(), Box<dyn std::error::Error>> {
 /// Trust-boundary constructors reject short / wrong-schema buffers.
 // ANCHOR: demo_try_vs_trusted
 pub fn demo_try_vs_trusted(valid_car: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    // `decode` validates template_id, schema_id, version, and the
+    // `try_decode` validates template_id, schema_id, version, and the
     // version-aware fixed body extent at message start (offset 0).
     let _dec = CarDecoder::try_decode(valid_car, 0)?;
 
-    // `verify` walks the complete dynamic tail (groups + var-data), not a
-    // header-only peek. Use it when you need full structural acceptance
-    // without materialising a long-lived decoder stage chain.
+    // `verify` walks the complete dynamic tail (groups + var-data). It does
+    // not compare the template or schema id: `try_decode` does that.
     CarDecoder::verify(valid_car)?;
 
     // Truncated buffers fail checked entry points with Result errors.
@@ -517,8 +649,8 @@ pub fn demo_try_vs_trusted(valid_car: &[u8]) -> Result<(), Box<dyn std::error::E
         );
     }
 
-    // `wrap` still returns Result and validates the body extent given acting
-    // block_length + version (message start, not sbe-tool body offset).
+    // `try_wrap` takes the acting block length and version from the caller and
+    // validates the body extent (message start, not sbe-tool body offset).
     let mut hdr_bytes = [0u8; 8];
     hdr_bytes.copy_from_slice(&valid_car[..8]);
     let hdr = MessageHeader(hdr_bytes);
@@ -527,6 +659,54 @@ pub fn demo_try_vs_trusted(valid_car: &[u8]) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 // ANCHOR_END: demo_try_vs_trusted
+
+/// Read only what you need: route on the header, then two fixed fields. The
+/// groups and var-data after them are not walked.
+// ANCHOR: demo_partial_read
+pub fn demo_partial_read(frame: &[u8]) -> Result<Option<(u64, u16)>, Box<dyn std::error::Error>> {
+    let header = MessageHeaderDecoder::try_wrap(frame, 0)?;
+    if (header.schema_id(), header.template_id())
+        != (CarDecoder::SCHEMA_ID, CarDecoder::TEMPLATE_ID)
+    {
+        return Ok(None);
+    }
+    let car = CarDecoder::try_decode(frame, 0)?;
+    Ok(Some((car.serial_number(), car.model_year())))
+}
+// ANCHOR_END: demo_partial_read
+
+/// `decode_unchecked` checks nothing, so prove the frame where it enters the process.
+// ANCHOR: demo_decode_unchecked
+pub fn demo_decode_unchecked(frame: &[u8]) -> Result<u64, Box<dyn std::error::Error>> {
+    // Once, at the edge: ids, header and fixed block, then every group and var-data.
+    let _checked = CarDecoder::try_decode(frame, 0)?;
+    CarDecoder::verify(frame)?;
+
+    // Later, in the hot loop, on the same bytes:
+    // SAFETY: the two checks above proved a complete Car frame at offset 0.
+    let car = unsafe { CarDecoder::decode_unchecked(frame, 0) };
+    Ok(car.serial_number())
+}
+// ANCHOR_END: demo_decode_unchecked
+
+/// An undeclared discriminant: `from_raw` folds it into `NullVal`, `try_from_raw` refuses it.
+// ANCHOR: demo_unknown_enum
+pub fn demo_unknown_enum() {
+    let from_a_newer_schema = b'Z';
+    assert_eq!(Model::from_raw(from_a_newer_schema), Model::NullVal);
+    assert_eq!(
+        Model::try_from_raw(from_a_newer_schema),
+        Err(sbe_rt::UnknownEnum {
+            discriminant: i128::from(b'Z')
+        })
+    );
+    // The schema's own null value is not an error.
+    assert_eq!(
+        Model::try_from_raw(Model::NullVal.raw()),
+        Ok(Model::NullVal)
+    );
+}
+// ANCHOR_END: demo_unknown_enum
 
 // ─── 7. Display / Debug ────────────────────────────────────────────────────
 
@@ -815,6 +995,19 @@ pub fn run_all() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("10) bulk_add on fixed-stride acceleration rows");
     let _bulk = demo_bulk_add()?;
+    println!("   ok\n");
+
+    println!("11) group_from and the message holder");
+    let _from = demo_group_from()?;
+    let _holder = demo_message_holder()?;
+    let _group_holder = demo_group_holder()?;
+    let _lazy = demo_lazy_var_data("BTC", "USD")?;
+    println!("   ok\n");
+
+    println!("12) partial read, decode_unchecked and unknown enum values");
+    let _fields = demo_partial_read(&car)?;
+    let _serial = demo_decode_unchecked(&car)?;
+    demo_unknown_enum();
     println!("   ok\n");
 
     println!("All feature-tour demos passed.");

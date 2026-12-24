@@ -1,4 +1,4 @@
-//! Embedded archive media driver, ported from rusteron-archive/testing.rs.
+//! Embedded archive media driver: a Java `ArchivingMediaDriver` for tests.
 
 use std::path::PathBuf;
 use std::process::Child;
@@ -22,7 +22,7 @@ impl EmbeddedArchiveDriver {
     /// [`ClusterError::ConnectFailed`] when the `aeron-all` jar is missing,
     /// the `java` fails its check, or the driver will not spawn.
     pub fn start(base_port: u16) -> Result<Self, ClusterError> {
-        let aeron_dir = std::env::temp_dir().join(format!("rusteron-archive-test-{base_port}"));
+        let aeron_dir = std::env::temp_dir().join(format!("aeron-archive-test-{base_port}"));
         let _ = std::fs::create_dir_all(&aeron_dir);
         let aeron_all = jar::try_find_jar("aeron-all-")?;
 

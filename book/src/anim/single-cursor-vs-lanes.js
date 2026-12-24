@@ -23,7 +23,7 @@
 //   sbe/src/codegen/tail_stages.rs:700       staged finish() returns the following stage
 //   sbe/tests/conformance_test.rs:415        into_entries()?, for e in &mut ents, ents.finish()?
 //   sbe/src/codegen/runtime.rs:29            memoized cache is Cell: Send, not Sync
-//   book/src/sbe/benchmarks.md:18            the book records no benchmark result
+//   book/src/project/performance.md          measured ratios live there; these frames show counts only
 // Every offset and value below is computed from the schema and fixture; the
 // wrong reads (0 from padding, 65552 from the header) are what those bytes hold
 // in the zeroed buffer the parity test encodes into. Costs are counts read off
@@ -273,8 +273,8 @@ Anim.register('single-cursor-vs-lanes', (stage, api) => {
       ms: 8000, lane: 'Same bytes, different jobs', call: 'sbe-tool: one cursor · ergo-sbe: base, staged, memoized',
       a: { read: 'one &mut cursor: order is a convention' },
       b: { read: 'any order + Sync, or one typed pass' },
-      cost: 'counts come from the source; the book records no benchmark result',
-      caption: 'Wins: one wrap offset for decode and claim, extents checked once, reads in any order from a shared &Decoder. Loses: a later dynamic tail is recomputed on every call (37 entries walked against memoized\'s 14 in the decoder-lanes fixture). For time, run just bench: the highest ergon / sbe-tool ratio must stay within its ceiling (1.00 for most pairs).',
+      cost: 'counts come from the source, not timings; ratios: Performance at a glance',
+      caption: 'Wins: one wrap offset for decode and claim, extents checked once, reads in any order from a shared &Decoder. Loses: a later dynamic tail is recomputed on every call (13 levels walked against memoized\'s 5 in the decoder-lanes fixture). For time, run just bench: the highest ergon / sbe-tool ratio must stay within its ceiling (1.00 for most pairs).',
     },
   ];
 

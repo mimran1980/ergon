@@ -65,22 +65,23 @@ fn the_top_line_starts_with_the_mark_and_production_is_red() -> TestResult {
     let (text, terminal) = render(&monitor(safe_for(PROD, "box-1")), 80, 14)?;
     let first = text.lines().next().unwrap_or_default();
     assert!(
-        first.starts_with("ergo-aeron  [PROD SAFE: eu-1] (? why)  [READ ONLY]"),
+        first.starts_with("ergo-aeron-tools  [PROD SAFE: eu-1] (? why)  [READ ONLY]"),
         "{first}"
     );
     let buffer = terminal.backend().buffer();
+    let mark_start = 18;
     // The first cell of the mark and its last: red behind, not just coloured.
-    assert_eq!(buffer[(12, 0)].bg, Color::Red);
-    assert_eq!(buffer[(12 + 15, 0)].bg, Color::Red);
+    assert_eq!(buffer[(mark_start, 0)].bg, Color::Red);
+    assert_eq!(buffer[(mark_start + 16, 0)].bg, Color::Red);
     assert_ne!(buffer[(0, 0)].bg, Color::Red);
 
     let (text, terminal) = render(&monitor(safe_for(FORCED, "box-1")), 80, 14)?;
     let first = text.lines().next().unwrap_or_default();
     assert!(
-        first.starts_with("ergo-aeron  [SAFE] (? why)  [READ ONLY]"),
+        first.starts_with("ergo-aeron-tools  [SAFE] (? why)  [READ ONLY]"),
         "{first}"
     );
-    assert_ne!(terminal.backend().buffer()[(12, 0)].bg, Color::Red);
+    assert_ne!(terminal.backend().buffer()[(mark_start, 0)].bg, Color::Red);
 
     // A name that matched shows what matched.
     let named = safe::detect(
@@ -95,7 +96,7 @@ fn the_top_line_starts_with_the_mark_and_production_is_red() -> TestResult {
     );
     // Off by default: nothing changes for a run that is not in safe mode.
     let (text, _) = render(&monitor(None), 80, 14)?;
-    assert!(text.starts_with("ergo-aeron  [READ ONLY]"), "{text}");
+    assert!(text.starts_with("ergo-aeron-tools  [READ ONLY]"), "{text}");
     let _ = NAMED;
     Ok(())
 }

@@ -1499,6 +1499,374 @@ fn nested_entry_enum_none_writes_null() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// A DTO from a v0 frame cannot supply the required fields in the v1 block.
+#[test]
+fn dto_rejects_absent_versioned_required_fields() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    const XML: &str = r#"<messageSchema package="versioned" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="Extra"><type name="flags" primitiveType="uint32"/></composite>
+    <set name="Flags" encodingType="uint8">
+      <choice name="Active">0</choice>
+    </set>
+    <enum name="BooleanType" encodingType="uint8">
+      <validValue name="F">0</validValue>
+      <validValue name="T">1</validValue>
+    </enum>
+  </types>
+  <message name="Versioned" id="1">
+    <field name="seq" id="1" type="uint32"/>
+    <field name="late" id="2" type="uint32" sinceVersion="1"/>
+    <field name="extra" id="3" type="Extra" sinceVersion="1"/>
+    <field name="flags" id="4" type="Flags" sinceVersion="1"/>
+    <field name="domainFlags" id="5" type="Flags" sinceVersion="1"/>
+    <field name="enabled" id="6" type="BooleanType" sinceVersion="1"/>
+  </message>
+</messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    let generated = Generator::new(
+        GenerationConfig::new("dto_missing_required")
+            .with_domain_objects(DomainVarData::Bytes)
+            .with_domain_type(
+                ConversionSelector::field_path("Versioned.domainFlags"),
+                "u8",
+            ),
+    )
+    .generate(&schema)?;
+    let module = generated
+        .modules()
+        .next()
+        .ok_or("missing generated module")?;
+    compile_and_run(
+        "dto_missing_required",
+        &module.source,
+        r#"
+        impl TryFromSbe<Flags> for u8 {
+            type Error = std::convert::Infallible;
+            fn try_from_sbe(wire: Flags) -> Result<Self, Self::Error> {
+                Ok(wire.0)
+            }
+        }
+        impl TryToSbe<Flags> for u8 {
+            type Error = std::convert::Infallible;
+            fn try_to_sbe(&self) -> Result<Flags, Self::Error> {
+                Ok(Flags(*self))
+            }
+        }
+
+        let old = [4, 0, 1, 0, 1, 0, 0, 0, 42, 0, 0, 0];
+        let mut dto = VersionedDomain::try_from_slice_with_header(&old, 0)?;
+        assert_eq!(dto.seq, 42);
+        assert_eq!(dto.late, None);
+        assert_eq!(dto.extra, None);
+        assert_eq!(dto.flags, None);
+        assert_eq!(dto.domain_flags, None);
+        assert_eq!(dto.enabled, None);
+
+        let mut buf = [0xA5; VersionedEncoder::compute_length_with_header()];
+        let missing_scalar = dto.encode(&mut buf).expect_err("v1 requires late");
+        assert!(matches!(
+            missing_scalar,
+            sbe_rt::EncodeError::MissingRequiredField { at } if at.field() == "late"
+        ));
+        dto.late = Some(123);
+        let missing_composite = dto.encode(&mut buf).expect_err("v1 requires extra");
+        assert!(matches!(
+            missing_composite,
+            sbe_rt::EncodeError::MissingRequiredField { at } if at.field() == "extra"
+        ));
+        dto.extra = Some(Extra::new(456));
+        let results = [
+            (None, Some(1), Some(true)),
+            (Some(Flags(1)), None, Some(true)),
+            (Some(Flags(1)), Some(1), None),
+        ].map(|(flags, domain_flags, enabled)| {
+            dto.flags = flags;
+            dto.domain_flags = domain_flags;
+            dto.enabled = enabled;
+            buf.fill(0xA5);
+            dto.encode(&mut buf).map_err(|err| match err {
+                sbe_rt::EncodeError::MissingRequiredField { at } => at.field(),
+                _ => "unexpected encoding error",
+            })
+        });
+        assert_eq!(results, [Err("flags"), Err("domainFlags"), Err("enabled")]);
+
+        dto.flags = Some(Flags(1));
+        dto.domain_flags = Some(1);
+        dto.enabled = Some(true);
+        assert_eq!(dto.encode(&mut buf)?, buf.len());
+        assert_eq!(buf, [15, 0, 1, 0, 1, 0, 1, 0, 42, 0, 0, 0, 123, 0, 0, 0, 200, 1, 0, 0, 1, 1, 1]);
+        "#,
+    );
+    Ok(())
+}
+
+/// A boolean enum known only by its value pair is `Option<bool>` on the DTO
+/// under `with_bool_domain_type`, as `BooleanType` is, and refuses `None` the
+/// same way: `bool` cannot read back a `NullVal`.
+#[test]
+fn dto_rejects_absent_versioned_required_bool_mapped_enum() -> Result<(), Box<dyn std::error::Error>>
+{
+    use ergo_sbe::{ConversionSelector, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    const XML: &str = r#"<messageSchema package="boolmap" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <enum name="BooleanFlag" encodingType="uint8">
+      <validValue name="False">0</validValue>
+      <validValue name="True">1</validValue>
+    </enum>
+  </types>
+  <message name="M" id="1">
+    <field name="seq" id="1" type="uint8"/>
+    <field name="possRetrans" id="2" type="BooleanFlag" sinceVersion="1"/>
+    <group name="rows" id="3" dimensionType="groupSizeEncoding">
+      <field name="live" id="4" type="BooleanFlag" sinceVersion="1"/>
+    </group>
+  </message>
+</messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    let config = GenerationConfig::new("boolmap")
+        .with_domain_objects(DomainVarData::Bytes)
+        .with_bool_domain_type(true);
+    let nullable = config
+        .clone()
+        .with_null_as_option(ConversionSelector::named_type("BooleanFlag"));
+    for (name, config, body) in [
+        (
+            "dto_bool_mapped_required",
+            config,
+            r#"
+        // A version-0 frame, relayed at version 1.
+        let old = [1, 0, 1, 0, 1, 0, 0, 0, 42, 0, 0, 0, 0];
+        let mut dto = MDomain::try_from_slice_with_header(&old, 0)?;
+        assert_eq!((dto.seq, dto.poss_retrans), (42, None));
+        let mut buf = [0xA5u8; 32];
+        let missing = |dto: &MDomain, buf: &mut [u8]| match dto.encode(buf) {
+            Err(sbe_rt::EncodeError::MissingRequiredField { at }) => at.to_string(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(missing(&dto, &mut buf), "possRetrans");
+        dto.poss_retrans = Some(true);
+        dto.rows = vec![MRowsEntryDomain { live: Some(true) }, MRowsEntryDomain { live: None }];
+        assert_eq!(missing(&dto, &mut buf), "rows[1].live");
+        dto.rows[1].live = Some(false);
+        let len = dto.encode(&mut buf)?;
+        assert_eq!(&buf[8..len], &[42, 1, 1, 0, 2, 0, 1, 0]);
+        assert_eq!(MDomain::try_from_slice_with_header(&buf[..len], 0)?, dto);
+        "#,
+        ),
+        (
+            "dto_bool_mapped_nullable",
+            nullable,
+            r#"
+        // `with_null_as_option` asks for the null, and it reads back as `None`.
+        let dto = MDomain { seq: 1, poss_retrans: None, rows: vec![MRowsEntryDomain { live: None }] };
+        let mut buf = [0xA5u8; 32];
+        let len = dto.encode(&mut buf)?;
+        assert_eq!(&buf[8..len], &[1, 255, 1, 0, 1, 0, 255]);
+        assert_eq!(MDomain::try_from_slice_with_header(&buf[..len], 0)?, dto);
+        "#,
+        ),
+    ] {
+        let generated = Generator::new(config).generate(&schema)?;
+        let module = generated.modules().next().ok_or("no module")?;
+        compile_and_run(name, &module.source, body);
+    }
+    Ok(())
+}
+
+/// The null of an optional versioned enum mapped to `bool` by its value pair
+/// reads back as `None`, as `BooleanType`'s does. An undeclared value is an error.
+#[test]
+fn optional_bool_mapped_enum_null_reads_as_none() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{GenerationConfig, Generator, Schema, SchemaSource, parse};
+    const XML: &str = r#"<messageSchema package="boolopt" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <enum name="BooleanFlag" encodingType="uint16">
+      <validValue name="False">0</validValue>
+      <validValue name="True">1</validValue>
+    </enum>
+  </types>
+  <message name="M" id="1">
+    <field name="seq" id="1" type="uint8"/>
+    <field name="postOnly" id="2" type="BooleanFlag" presence="optional" sinceVersion="1"/>
+    <group name="rows" id="3" dimensionType="groupSizeEncoding">
+      <field name="live" id="4" type="BooleanFlag" presence="optional" sinceVersion="1"/>
+    </group>
+  </message>
+</messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    let generated = Generator::new(
+        GenerationConfig::new("boolopt")
+            .with_domain_objects(DomainVarData::Bytes)
+            .with_bool_domain_type(true),
+    )
+    .generate(&schema)?;
+    let module = generated.modules().next().ok_or("no module")?;
+    compile_and_run(
+        "dto_bool_mapped_optional",
+        &module.source,
+        r#"
+        let mut buf = [0xA5u8; 32];
+        for value in [None, Some(false), Some(true)] {
+            let dto = MDomain {
+                seq: 1,
+                post_only: value,
+                rows: vec![MRowsEntryDomain { live: value }],
+            };
+            let len = dto.encode(&mut buf)?;
+            assert_eq!(MDomain::try_from_slice_with_header(&buf[..len], 0)?, dto);
+        }
+        let null = [3, 0, 1, 0, 1, 0, 1, 0, 1, 255, 255, 2, 0, 1, 0, 255, 255];
+        let dec = MDecoder::try_decode(&null, 0)?;
+        assert_eq!(dec.post_only()?, None);
+        assert_eq!(dec.rows()?.next().ok_or("no row")?.live()?, None);
+        // 7 is undeclared: an error, never `None`.
+        for at in [9, 15] {
+            let mut bad = null;
+            bad[at..at + 2].copy_from_slice(&[7, 0]);
+            assert!(MDomain::try_from_slice_with_header(&bad, 0).is_err(), "byte {at}");
+        }
+        "#,
+    );
+    Ok(())
+}
+
+/// A hand-written `bool` conversion decides what the null means, so neither
+/// null rule of the generated one applies: `Strict` refuses it on decode, and
+/// `Lax` reads it as `false`, so a required `None` may be written as the null.
+#[test]
+fn hand_written_bool_conversion_decides_the_null() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    const XML: &str = r#"<messageSchema package="boolhand" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <enum name="Strict" encodingType="uint8">
+      <validValue name="False">0</validValue>
+      <validValue name="True">1</validValue>
+    </enum>
+    <enum name="ByPath" encodingType="uint8">
+      <validValue name="False">0</validValue>
+      <validValue name="True">1</validValue>
+    </enum>
+    <enum name="Lax" encodingType="uint8">
+      <validValue name="False">0</validValue>
+      <validValue name="True">1</validValue>
+    </enum>
+  </types>
+  <message name="M" id="1">
+    <field name="seq" id="1" type="uint8"/>
+    <field name="strict" id="2" type="Strict" presence="optional" sinceVersion="1"/>
+    <field name="byPath" id="3" type="ByPath" presence="optional" sinceVersion="1"/>
+    <field name="lax" id="4" type="Lax" sinceVersion="1"/>
+    <group name="rows" id="5" dimensionType="groupSizeEncoding">
+      <field name="strict" id="6" type="Strict" presence="optional" sinceVersion="1"/>
+      <field name="lax" id="7" type="Lax" sinceVersion="1"/>
+    </group>
+  </message>
+</messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    let generated = Generator::new(
+        GenerationConfig::new("boolhand")
+            .with_domain_objects(DomainVarData::Bytes)
+            .with_manual_domain_type(ConversionSelector::named_type("Strict"), "bool")
+            .with_manual_domain_type(ConversionSelector::named_type("Lax"), "bool")
+            // No built-in impl exists for a field path, so this one is ours too.
+            .with_domain_type(ConversionSelector::field_path("M.byPath"), "bool"),
+    )
+    .generate(&schema)?;
+    let module = generated.modules().next().ok_or("no module")?;
+    compile_and_run(
+        "dto_bool_hand_written",
+        &module.source,
+        r#"
+        macro_rules! convert {
+            ($wire:ty, $null:expr) => {
+                impl TryFromSbe<$wire> for bool {
+                    type Error = &'static str;
+                    fn try_from_sbe(wire: $wire) -> Result<Self, Self::Error> {
+                        match wire {
+                            <$wire>::False => Ok(false),
+                            <$wire>::True => Ok(true),
+                            <$wire>::NullVal => $null,
+                        }
+                    }
+                }
+                impl TryToSbe<$wire> for bool {
+                    type Error = &'static str;
+                    fn try_to_sbe(&self) -> Result<$wire, Self::Error> {
+                        Ok(if *self { <$wire>::True } else { <$wire>::False })
+                    }
+                }
+            };
+        }
+        convert!(Strict, Err("say yes or no"));
+        convert!(ByPath, Err("say yes or no"));
+        convert!(Lax, Ok(false));
+
+        // Absent at version 0: `None`, whatever the conversion says of the null.
+        let old = [1, 0, 1, 0, 1, 0, 0, 0, 42, 0, 0, 0, 0];
+        let mut dto = MDomain::try_from_slice_with_header(&old, 0)?;
+        assert_eq!((dto.strict, dto.by_path, dto.lax), (None, None, None));
+
+        // `Strict` and `ByPath` refuse the null a version-1 frame carries.
+        let good = [4, 0, 1, 0, 1, 0, 1, 0, 42, 1, 1, 1, 2, 0, 1, 0, 1, 1];
+        MDomain::try_from_slice_with_header(&good, 0)?;
+        for at in [9, 10, 16] {
+            let mut null = good;
+            null[at] = 255;
+            assert!(MDomain::try_from_slice_with_header(&null, 0).is_err(), "byte {at}");
+        }
+
+        // `Lax` reads the null, so relaying a missing required value still works.
+        dto.strict = Some(true);
+        dto.by_path = Some(true);
+        dto.rows = vec![MRowsEntryDomain { strict: Some(true), lax: None }];
+        let mut buf = [0xA5u8; 32];
+        let len = dto.encode(&mut buf)?;
+        assert_eq!(&buf[8..len], &[42, 1, 1, 255, 2, 0, 1, 0, 1, 255]);
+        let read = MDomain::try_from_slice_with_header(&buf[..len], 0)?;
+        assert_eq!((read.lax, read.rows[0].lax), (Some(false), Some(false)));
+        "#,
+    );
+    Ok(())
+}
+
 /// A versioned required enum is `Option` on the DTO because an old wire may
 /// omit it. Encoding `None` into a current-version reused buffer must still
 /// write `NullVal`.
@@ -1545,6 +1913,228 @@ fn versioned_required_enum_none_writes_null_on_reused_buffer()
             Some(Status::NullVal),
             "versioned required None must write NullVal; without null_as_option the getter keeps the variant"
         );
+        "#,
+    );
+    Ok(())
+}
+
+/// A versioned optional field is skipped when the DTO holds `None`, so its null
+/// image must already be there: a reused buffer still holds the last message.
+#[test]
+fn versioned_optional_none_writes_null_on_reused_buffer() -> Result<(), Box<dyn std::error::Error>>
+{
+    use ergo_sbe::{DomainVarData, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    const XML: &str = r#"<messageSchema package="optv" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <composite name="Extra"><type name="qty" primitiveType="uint32"/></composite>
+    <set name="Flags" encodingType="uint8"><choice name="Active">0</choice></set>
+    <enum name="BooleanType" encodingType="uint8" presence="optional">
+      <validValue name="F">0</validValue>
+      <validValue name="T">1</validValue>
+    </enum>
+  </types>
+  <message name="M" id="1">
+    <field name="postOnly" id="1" type="BooleanType" sinceVersion="1"/>
+    <field name="flags" id="2" type="Flags" presence="optional" sinceVersion="1"/>
+    <field name="extra" id="3" type="Extra" presence="optional" sinceVersion="1"/>
+    <group name="legs" id="4" dimensionType="groupSizeEncoding">
+      <field name="postOnly" id="5" type="BooleanType" sinceVersion="1"/>
+    </group>
+  </message>
+</messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    let src =
+        Generator::new(GenerationConfig::new("optv").with_domain_objects(DomainVarData::Bytes))
+            .generate(&schema)?
+            .modules()
+            .next()
+            .ok_or("no module")?
+            .source
+            .clone();
+    compile_and_run(
+        "dto_none_versioned_optional",
+        &src,
+        r#"
+        let mut buf = [0u8; 8 + 6 + 4 + 1];
+        let set = MDomain {
+            post_only: Some(true),
+            flags: Some(Flags(1)),
+            extra: Some(Extra::new(7)),
+            legs: vec![MLegsEntryDomain { post_only: Some(true) }],
+        };
+        assert_eq!(set.encode(&mut buf)?, buf.len());
+        assert_eq!(&buf[8..], &[1, 1, 7, 0, 0, 0, 1, 0, 1, 0, 1]);
+        let unset = MDomain {
+            post_only: None,
+            flags: None,
+            extra: None,
+            legs: vec![MLegsEntryDomain { post_only: None }],
+        };
+        unset.encode(&mut buf)?;
+        assert_eq!(&buf[8..], &[255, 0, 0, 0, 0, 0, 1, 0, 1, 0, 255]);
+        "#,
+    );
+    Ok(())
+}
+
+/// A boolean wider than one byte is written whole, in the schema's byte order,
+/// over whatever the buffer held: by the setters, `raw_fixed()` and a DTO.
+#[test]
+fn wide_boolean_setter_writes_every_byte() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{DomainVarData, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    const XML: &str = r#"<messageSchema package="wide" id="1" version="1" byteOrder="ORDER">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <composite name="varDataEncoding">
+      <type name="length" primitiveType="uint16"/>
+      <type name="varData" primitiveType="uint8" length="0"/>
+    </composite>
+    <enum name="BooleanType" encodingType="uint16">
+      <validValue name="F">0</validValue>
+      <validValue name="T">1</validValue>
+    </enum>
+  </types>
+  <message name="M" id="1">
+    <field name="a" id="1" type="BooleanType" presence="optional" sinceVersion="1"/>
+    <field name="b" id="2" type="BooleanType"/>
+    <group name="flat" id="3" dimensionType="groupSizeEncoding">
+      <field name="c" id="4" type="BooleanType"/>
+    </group>
+    <group name="ragged" id="5" dimensionType="groupSizeEncoding">
+      <field name="d" id="6" type="BooleanType"/>
+      <data name="e" id="7" type="varDataEncoding"/>
+    </group>
+  </message>
+</messageSchema>"#;
+    for (name, order) in [
+        ("wide_bool_le", "littleEndian"),
+        ("wide_bool_be", "bigEndian"),
+    ] {
+        let xml = XML.replace("ORDER", order);
+        let schema = Schema::from_ir(parse(SchemaSource::xml(&xml))?);
+        let src =
+            Generator::new(GenerationConfig::new("wide").with_domain_objects(DomainVarData::Bytes))
+                .generate(&schema)?
+                .modules()
+                .next()
+                .ok_or("no module")?
+                .source
+                .clone();
+        compile_and_run(
+            name,
+            &src,
+            r#"
+        for v in [true, false] {
+            let sent = MDomain {
+                a: Some(v),
+                b: v,
+                flat: vec![MFlatEntryDomain { c: v }],
+                ragged: vec![MRaggedEntryDomain { d: v, e: vec![9] }],
+            };
+            let mut buf = [0xABu8; 64];
+            let n = sent.encode(&mut buf)?;
+            assert_eq!(MDomain::try_from_slice_with_header(&buf[..n], 0)?, sent);
+
+            let mut buf = [0xABu8; 64];
+            let mut m = MEncoder::try_wrap_and_apply_header(&mut buf, 0)?;
+            m.a_bool(v).b_bool(v);
+            let mut buf2 = [0xABu8; 64];
+            let mut m = MEncoder::try_wrap_and_apply_header(&mut buf2, 0)?;
+            m.raw_fixed().a_bool(v).b_bool(v);
+            assert_eq!(buf, buf2);
+            let word = BooleanType::from(v).raw();
+            let (le, be) = (word.to_le_bytes(), word.to_be_bytes());
+            assert!(buf[8..12] == [le, le].concat() || buf[8..12] == [be, be].concat(), "{buf:?}");
+        }
+        "#,
+        );
+    }
+    Ok(())
+}
+
+/// The null a DTO writes for a `None` optional boolean with `sinceVersion`
+/// decodes back to `None`, in the message and in a group entry. An undeclared
+/// byte, or the null of a required boolean, is still `InvalidBoolean`, with
+/// that byte.
+#[test]
+fn versioned_boolean_none_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{DomainVarData, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    const XML: &str = r#"<messageSchema package="boolv" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <enum name="BooleanType" encodingType="uint8" presence="optional">
+      <validValue name="F">0</validValue>
+      <validValue name="T">1</validValue>
+    </enum>
+  </types>
+  <message name="M" id="1">
+    <field name="a" id="1" type="BooleanType" sinceVersion="1"/>
+    <field name="b" id="2" type="BooleanType" presence="required" sinceVersion="1"/>
+    <group name="legs" id="3" dimensionType="groupSizeEncoding">
+      <field name="c" id="4" type="BooleanType" sinceVersion="1"/>
+    </group>
+  </message>
+</messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    let src =
+        Generator::new(GenerationConfig::new("boolv").with_domain_objects(DomainVarData::Bytes))
+            .generate(&schema)?
+            .modules()
+            .next()
+            .ok_or("no module")?
+            .source
+            .clone();
+    compile_and_run(
+        "dto_bool_none_versioned",
+        &src,
+        r#"
+        let mut buf = [0u8; 8 + 2 + 4 + 1];
+        for v in [None, Some(true), Some(false)] {
+            let sent = MDomain { a: v, b: Some(true), legs: vec![MLegsEntryDomain { c: v }] };
+            assert_eq!(sent.encode(&mut buf)?, buf.len());
+            assert_eq!(MDomain::try_from_slice_with_header(&buf, 0)?, sent);
+        }
+        for (at, name, byte) in [(8, "a", 7), (9, "b", 7), (9, "b", 255), (14, "c", 7)] {
+            let mut bad = buf;
+            bad[at] = byte;
+            let err = MDomain::try_from_slice_with_header(&bad, 0).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    sbe_rt::DecodeError::InvalidBoolean { field, discriminant }
+                        if field == name && discriminant == u64::from(byte)
+                ),
+                "{name}: {err:?}"
+            );
+        }
         "#,
     );
     Ok(())
@@ -1885,16 +2475,19 @@ fn dto_decodes_older_frame_without_versioned_tails() -> Result<(), Box<dyn std::
             DomainVarData::Strings,
             "fn txt(s: &str) -> String { s.to_owned() }",
         ),
+        #[cfg(feature = "compact_str")]
         (
             "dto_old_tails_compact",
             DomainVarData::CompactStrings,
             "fn txt(s: &str) -> ergo_sbe::compact_str::CompactString { s.into() }",
         ),
+        #[cfg(feature = "smol_str")]
         (
             "dto_old_tails_smol",
             DomainVarData::SmolStrings,
             "fn txt(s: &str) -> ergo_sbe::smol_str::SmolStr { s.into() }",
         ),
+        #[cfg(feature = "bytes")]
         (
             "dto_old_tails_bytes_crate",
             DomainVarData::BytesCrate,
@@ -1907,5 +2500,41 @@ fn dto_decodes_older_frame_without_versioned_tails() -> Result<(), Box<dyn std::
             });
         compile_and_run(name, &src, &format!("{txt}\n{body}"));
     }
+    Ok(())
+}
+
+/// A frame cut short anywhere is an error from the checked constructor, not a panic.
+#[test]
+fn dto_from_a_truncated_frame_returns_an_error() -> Result<(), Box<dyn std::error::Error>> {
+    let (_schema, src) = generate(&l3_schema(), "dto_truncated");
+    compile_and_run(
+        "dto_truncated",
+        &src,
+        r#"
+        let dto = L3BookDomain {
+            timestamp: 1,
+            sequence: 2,
+            bids: vec![L3BookBidsEntryDomain {
+                price: 3,
+                qty: 4,
+                orders: vec![L3BookBidsEntryOrdersEntryDomain { order_qty: 5, order_id: b"id".to_vec() }],
+            }],
+            asks: vec![],
+        };
+        let mut buf = [0u8; 256];
+        let len = dto.encode(&mut buf)?;
+        for offset in [0, 3] {
+            let mut frame = vec![0u8; offset];
+            frame.extend_from_slice(&buf[..len]);
+            assert_eq!(L3BookDomain::try_from_slice_with_header(&frame, offset)?, dto);
+            for cut in 0..frame.len() {
+                assert!(
+                    L3BookDomain::try_from_slice_with_header(&frame[..cut], offset).is_err(),
+                    "offset {offset}, cut at {cut}",
+                );
+            }
+        }
+        "#,
+    );
     Ok(())
 }

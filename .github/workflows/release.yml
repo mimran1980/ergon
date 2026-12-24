@@ -14,7 +14,7 @@ on:
           - patch
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RUST_BACKTRACE: 1
@@ -24,31 +24,35 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Pushes the release commit and tags, and creates the GitHub release.
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.0"
           components: rustfmt, clippy, llvm-tools
 
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-llvm-cov@0.9.4
 
       # Java 25 runs the release-check's Aeron Archive and Cluster (the newest
-      # LTS in Aeron 1.54.3's CI matrix) and runs the Gradle builds of
-      # rusteron-archive (9.9.2) and SBE (9.8.1), which run on 17 to 27.
-      - uses: actions/setup-java@v6
+      # LTS in Aeron 1.54.4's CI matrix) and runs SBE's Gradle build (9.8.1),
+      # which runs on 17 to 27.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "25"
 
-      - uses: extractions/setup-just@v4
-
-      - name: Install native build dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.60.0"
 
       - name: Mandatory pre-release verification
         run: just release-check
@@ -65,12 +69,12 @@ jobs:
           bash scripts/package-bench-artifacts.sh release-assets
 
       - name: Install cargo-release
-        run: cargo install cargo-release --locked
+        run: cargo install cargo-release --version 1.1.7 --locked
 
       - name: Configure git
         run: |
           git config user.name "Mo Imran"
-          git config user.email "mohammed.imran@gsr.io"
+          git config user.email "mimran1980@gmail.com"
 
       - name: Publish ergo-sbe
         env:
@@ -126,7 +130,7 @@ jobs:
           cargo publish -p ergo-aeron-tools
 
       - name: Push to GitHub
-        uses: ad-m/github-push-action@v1.3.0
+        uses: ad-m/github-push-action@881a6320fdb16eb5318c5054f31c218aec2b324c # v1.3.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           branch: main
@@ -143,7 +147,7 @@ jobs:
 
       - name: Create GitHub release
         id: create_release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: v${{ steps.version.outputs.version }}

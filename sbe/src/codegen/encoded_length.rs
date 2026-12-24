@@ -11,6 +11,35 @@ use crate::structured_ir::{
 };
 use proc_macro2::TokenStream;
 
+/// A length helper refuses what the encoder refuses: `count` over the declared
+/// `numInGroup` `maxValue` returns `GroupCountOverflow`, or with `state`
+/// records it in that accumulator. Empty when the schema declares no such maximum.
+fn count_over_max(
+    elements: &SchemaElements,
+    dim_type: &str,
+    count: &TokenStream,
+    state: Option<TokenStream>,
+) -> TokenStream {
+    let Some((over, error)) =
+        super::group_encoder::declared_count_overflow(elements, dim_type, count)
+    else {
+        return TokenStream::new();
+    };
+    match state {
+        None => quote::quote! {
+            if #over {
+                sbe_rt::cold();
+                return Err(#error);
+            }
+        },
+        Some(state) => quote::quote! {
+            if #over {
+                #state.fail(#error);
+            }
+        },
+    }
+}
+
 /// How the encoded length of a message should be computed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LengthStrategy {
@@ -41,6 +70,23 @@ pub(super) fn strategy(message: &MessageStructure) -> LengthStrategy {
     } else {
         LengthStrategy::Direct
     }
+}
+
+/// The doc of `MAX_ENCODED_LENGTH`, naming the exact sizing helper this message has.
+pub(super) fn max_encoded_length_doc(message: &MessageStructure) -> TokenStream {
+    let exact = match strategy(message) {
+        LengthStrategy::Staged => "compute_length()",
+        LengthStrategy::Fixed | LengthStrategy::Direct => "try_compute_length_with_header(..)",
+    };
+    super::runtime::doc_lines_tokens(&format!(
+        " The header, the fixed block, one entry block with its dimension header for \
+         each top-level group, and each message var-data field at the `maxValue` of its \
+         length member (its type's maximum when the schema declares none). Groups and var-data \
+         inside an entry are not counted. An upper bound only when the message has no groups. \
+         Otherwise size exactly with `{}Encoder::{exact}`; a \
+         stack `[0u8; Self::MAX_ENCODED_LENGTH]` is then too small.",
+        crate::codegen::to_pascal_case(&message.name),
+    ))
 }
 
 pub(super) fn generate(
@@ -199,16 +245,23 @@ fn generate_staged(
         let (_, dim_size, _, _) = get_dimension_info(elements, &g.dimension_type);
         let (_, _, num_prim) = get_dim_num_layout(elements, &g.dimension_type);
         let count_ty: syn::Type = syn::parse_str(rust_type(num_prim)).unwrap();
+        let count_max =
+            super::group_encoder::count_max_tokens(elements, &g.dimension_type, &count_ty);
+        let count_ident = quote::quote! { count };
+        let g_refuse = count_over_max(elements, &g.dimension_type, &count_ident, None);
+        let g_fail = count_over_max(
+            elements,
+            &g.dimension_type,
+            &count_ident,
+            Some(quote::quote! { state }),
+        );
         let ds = syn::LitInt::new(&dim_size.to_string(), span);
         let g_bl = syn::LitInt::new(&g.block_length.to_string(), span);
 
         let has_dynamic_entry = g.has_dynamic_entries();
         let next_name = stage_after(tail_idx);
 
-        let mut entry_tail_methods = TokenStream::new();
-
         if has_dynamic_entry {
-            // Generate nested-group methods and varData methods on a pending uniform stage.
             let pending_ident = syn::Ident::new(
                 &format!(
                     "{msg_name}{}UniformEncodedLength",
@@ -216,202 +269,17 @@ fn generate_staged(
                 ),
                 span,
             );
-
-            standalone.extend(quote::quote! {
-                #[doc(hidden)]
-                #[must_use = "complete the nested shape or call finish_empty()"]
-                pub struct #pending_ident {
-                    state: EncodedLengthAccumulator,
-                    parent_multiplier: usize,
-                    declared_count: u32,
-                }
-            });
-
-            for ng in &g.groups {
-                let ng_snake = syn::Ident::new(&crate::codegen::to_snake_case(&ng.name), span);
-                let (_, ng_dim, _, _) = get_dimension_info(elements, &ng.dimension_type);
-                let (_, _, ng_num_prim) = get_dim_num_layout(elements, &ng.dimension_type);
-                let ng_count_ty: syn::Type = syn::parse_str(rust_type(ng_num_prim)).unwrap();
-                let ng_ds = syn::LitInt::new(&ng_dim.to_string(), span);
-                let ng_bl = syn::LitInt::new(&ng.block_length.to_string(), span);
-
-                let is_flat_nested = ng.has_fixed_stride();
-                if is_flat_nested {
-                    // Flat nested group: adds dim + count * block, restores multiplier.
-                    entry_tail_methods.extend(quote::quote! {
-                        #[inline]
-                        pub const fn #ng_snake(
-                            mut self, count: #ng_count_ty,
-                        ) -> Result<#next_name, sbe_rt::EncodeError> {
-                            let count = match sbe_rt::count_to_usize(count as u64) {
-                                Ok(c) => c,
-                                Err(e) => return Err(e),
-                            };
-                            let pm = self.state.enter_group(count, #ng_ds as usize, #ng_bl as usize);
-                            self.state.leave_group(pm);
-                            match self.state.check() {
-                                Ok(()) => Ok(#next_name { state: self.state }),
-                                Err(e) => Err(e),
-                            }
-                        }
-                    });
-                } else {
-                    // Nested group with entry varData: enter group, return nested pending stage.
-                    let nested_pending = syn::Ident::new(
-                        &format!(
-                            "{msg_name}{}{}UniformEncodedLength",
-                            crate::codegen::to_pascal_case(&g.name),
-                            crate::codegen::to_pascal_case(&ng.name)
-                        ),
-                        span,
-                    );
-
-                    standalone.extend(quote::quote! {
-                        #[doc(hidden)]
-                        #[must_use = "complete the nested shape or call finish_empty()"]
-                        pub struct #nested_pending {
-                            state: EncodedLengthAccumulator,
-                            parent_multiplier: usize,
-                            outer_multiplier: usize,
-                        }
-                    });
-
-                    entry_tail_methods.extend(quote::quote! {
-                        #[inline]
-                        pub const fn #ng_snake(
-                            mut self, count: #ng_count_ty,
-                        ) -> #nested_pending {
-                            let count = match sbe_rt::count_to_usize(count as u64) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    self.state.fail(e);
-                                    0
-                                }
-                            };
-                            let pm = self.state.enter_group(
-                                count, #ng_ds as usize, #ng_bl as usize,
-                            );
-                            #nested_pending {
-                                state: self.state,
-                                parent_multiplier: pm,
-                                outer_multiplier: self.parent_multiplier,
-                            }
-                        }
-                    });
-
-                    // VarData on the nested pending stage (fallible).
-                    for nvd in &ng.var_data {
-                        let nvd_snake =
-                            syn::Ident::new(&crate::codegen::to_snake_case(&nvd.name), span);
-                        let (_, nvd_prefix, _, _) = get_vardata_info(elements, &nvd.type_name);
-                        let nvd_ps = syn::LitInt::new(&nvd_prefix.to_string(), span);
-                        let nvd_field = &nvd.name;
-                        let mut max_chk = TokenStream::new();
-                        if let Some(max) = nvd.max_length {
-                            let max_lit = syn::LitInt::new(&max.to_string(), span);
-                            max_chk.extend(quote::quote! {
-                                if byte_len > #max_lit {
-                                    self.state.fail(sbe_rt::EncodeError::VarDataTooLong {
-                                        field: #nvd_field, max_length: #max_lit, actual: byte_len,
-                                    });
-                                    sbe_rt::cold();
-                                    return Err(sbe_rt::EncodeError::VarDataTooLong {
-                                        field: #nvd_field, max_length: #max_lit, actual: byte_len,
-                                    });
-                                }
-                            });
-                        }
-                        // Nested var-data completes the nested group and returns to the outer stage.
-                        let back_to = next_name.clone();
-                        standalone.extend(quote::quote! {
-                            impl #nested_pending {
-                                #[inline]
-                                pub const fn #nvd_snake(
-                                    mut self, byte_len: usize,
-                                ) -> Result<#back_to, sbe_rt::EncodeError> {
-                                    #max_chk
-                                    let m = self.state.multiplier();
-                                    self.state.add_scaled(#nvd_ps as usize, m);
-                                    self.state.add_scaled(byte_len, m);
-                                    self.state.leave_group(self.parent_multiplier);
-                                    self.state.leave_group(self.outer_multiplier);
-                                    match self.state.check() {
-                                        Ok(()) => Ok(#back_to { state: self.state }),
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-
-            // Entry varData on the pending stage
-            for vd in &g.var_data {
-                let vd_snake = syn::Ident::new(&crate::codegen::to_snake_case(&vd.name), span);
-                let (_, prefix_size, _, _) = get_vardata_info(elements, &vd.type_name);
-                let ps_lit = syn::LitInt::new(&prefix_size.to_string(), span);
-                let field_name = &vd.name;
-                let mut max_chk = TokenStream::new();
-                if let Some(max) = vd.max_length {
-                    let max_lit = syn::LitInt::new(&max.to_string(), span);
-                    max_chk.extend(quote::quote! {
-                        if byte_len > #max_lit {
-                            self.state.fail(sbe_rt::EncodeError::VarDataTooLong {
-                                field: #field_name, max_length: #max_lit, actual: byte_len,
-                            });
-                            sbe_rt::cold();
-                            return Err(sbe_rt::EncodeError::VarDataTooLong {
-                                field: #field_name, max_length: #max_lit, actual: byte_len,
-                            });
-                        }
-                    });
-                }
-
-                entry_tail_methods.extend(quote::quote! {
-                    #[inline]
-                    pub const fn #vd_snake(
-                        mut self, byte_len: usize,
-                    ) -> Result<#next_name, sbe_rt::EncodeError> {
-                        #max_chk
-                        let m = self.state.multiplier();
-                        self.state.add_scaled(#ps_lit as usize, m);
-                        self.state.add_scaled(byte_len, m);
-                        self.state.leave_group(self.parent_multiplier);
-                        match self.state.check() {
-                            Ok(()) => Ok(#next_name { state: self.state }),
-                            Err(e) => Err(e),
-                        }
-                    }
-                });
-            }
-
-            standalone.extend(quote::quote! {
-                impl #pending_ident {
-                    #entry_tail_methods
-
-                    /// Complete this group when the entry count is zero.
-                    /// Returns an error if the declared count is non-zero.
-                    #[inline]
-                    pub const fn finish_empty(self)
-                        -> Result<#next_name, sbe_rt::EncodeError>
-                    {
-                        if self.declared_count != 0 {
-                            sbe_rt::cold();
-                            return Err(sbe_rt::EncodeError::GroupCountMismatch {
-                                declared: self.declared_count,
-                                actual: 0,
-                            });
-                        }
-                        let mut state = self.state;
-                        state.leave_group(self.parent_multiplier);
-                        match state.check() {
-                            Ok(()) => Ok(#next_name { state }),
-                            Err(e) => Err(e),
-                        }
-                    }
-                }
-            });
+            generate_uniform_stages(
+                &format!("{msg_name}{}", crate::codegen::to_pascal_case(&g.name)),
+                g,
+                1,
+                &UniformStage {
+                    ident: next_name.clone(),
+                    depth: 0,
+                },
+                elements,
+                &mut standalone,
+            );
 
             // A zero-count pending stage has no shorthand to the next tail: a
             // forwarder taking the next tail's `count`/`byte_len` here could
@@ -437,11 +305,11 @@ fn generate_staged(
                 "**Unknown-size** group — the entry count is discovered from the \
                  data (e.g. draining an iterator), not known up front.\n\n\
                  Like the ragged path but without a declared `count`: call \
-                 `builder.add()` (or `builder.entries(n)`) once per entry; the \
-                 builder counts completed entries and rejects overflow of the \
+                 `builder.add()` once per entry (or `builder.uniform(n)` for `n` \
+                 identical ones); the builder counts entries and rejects overflow of the \
                  wire count type (`{}`). Each `add()` contributes the entry's \
-                 fixed block, plus any `group()`/`var_data()` recorded for that \
-                 entry.",
+                 fixed block, plus whatever the methods named after its nested \
+                 groups and var-data fields record.",
                 rust_type(num_prim)
             );
             let unknown_size_doc_tokens =
@@ -459,6 +327,7 @@ fn generate_staged(
                         self, count: #count_ty,
                     ) -> #pending_ident {
                         let mut state = self.state;
+                        #g_fail
                         let count_usize = match sbe_rt::count_to_usize(count as u64) {
                             Ok(c) => c,
                             Err(e) => {
@@ -478,7 +347,7 @@ fn generate_staged(
                         );
                         #pending_ident {
                             state,
-                            parent_multiplier: pm,
+                            parents: [pm],
                             declared_count,
                         }
                     }
@@ -487,13 +356,12 @@ fn generate_staged(
                     /// shapes: e.g. each bid has a different number of orders, or
                     /// each entry carries var-data of a different length. The total
                     /// entry count is known up-front (`count`); the closure describes
-                    /// each entry's *variable* contribution (nested groups via
-                    /// `builder.group(dim, block, count)` and var-data via
-                    /// `builder.var_data(prefix, len)`), calling `builder.add()` once
-                    /// per entry. The builder verifies `add()` was called exactly
+                    /// each entry's *variable* contribution, calling `builder.add()`
+                    /// once per entry. The builder verifies `add()` was called exactly
                     /// `count` times. Each entry's fixed block is pre-counted, so
                     /// `add()` only registers the entry — describe its variable tail
-                    /// with `group()`/`var_data()`.
+                    /// with the methods named after its nested groups (a closure) and
+                    /// var-data fields (a length).
                     #[inline]
                     pub fn #g_ragged<F>(
                         mut self, count: #count_ty, f: F,
@@ -501,6 +369,7 @@ fn generate_staged(
                     where
                         F: FnOnce(&mut #wrapper_ident<'_>) -> Result<(), sbe_rt::EncodeError>,
                     {
+                        #g_refuse
                         let count_usize = sbe_rt::count_to_usize(count as u64)?;
                         let declared = sbe_rt::group_diag_count(count as u64)?;
                         let pm = self.state.enter_group(
@@ -534,16 +403,16 @@ fn generate_staged(
                     where
                         F: FnOnce(&mut #wrapper_ident<'_>) -> Result<(), sbe_rt::EncodeError>,
                     {
-                        let max_count = sbe_rt::count_to_usize(#count_ty::MAX as u64)?;
                         let pm = self.state.multiplier();
                         self.state.add_scaled(#ds as usize, pm);
                         let mut builder = RaggedEntryBuilder::new(self.state, pm, #g_bl as usize);
                         let mut wrapper = #wrapper_ident { b: &mut builder };
                         f(&mut wrapper)?;
-                        if builder.written > max_count {
+                        // In u64: a limit past a 32-bit usize is not an overflow.
+                        if builder.written as u64 > #count_max as u64 {
                             sbe_rt::cold();
                             return Err(sbe_rt::EncodeError::GroupCountOverflow {
-                                maximum: sbe_rt::group_diag_count(#count_ty::MAX as u64)?,
+                                maximum: sbe_rt::group_diag_count(#count_max as u64)?,
                                 actual: sbe_rt::group_diag_count(builder.written as u64)?,
                             });
                         }
@@ -563,6 +432,7 @@ fn generate_staged(
                     pub const fn #g_snake(
                         self, count: #count_ty,
                     ) -> Result<#next_name, sbe_rt::EncodeError> {
+                        #g_refuse
                         let count = match sbe_rt::count_to_usize(count as u64) {
                             Ok(c) => c,
                             Err(e) => return Err(e),
@@ -661,6 +531,236 @@ fn generate_staged(
     }
 }
 
+/// A stage of the uniform sizing chain. `depth` counts the groups around it: a
+/// message stage is 0, and an entry stage keeps the multiplier outside each
+/// group in `parents`.
+#[derive(Clone)]
+struct UniformStage {
+    ident: syn::Ident,
+    depth: usize,
+}
+
+impl UniformStage {
+    /// The end of a method on a stage at depth `from`: leave the groups that
+    /// close, then return this stage.
+    fn advance(&self, from: usize) -> TokenStream {
+        let ident = &self.ident;
+        let leave = (self.depth < from).then(|| {
+            let outside = syn::Index::from(self.depth);
+            quote::quote! { self.state.leave_group(self.parents[#outside]); }
+        });
+        let parents = (self.depth > 0).then(|| {
+            let kept = (0..self.depth).map(syn::Index::from);
+            quote::quote! { parents: [#(self.parents[#kept]),*], }
+        });
+        quote::quote! {
+            #leave
+            match self.state.check() {
+                Ok(()) => Ok(#ident { state: self.state, #parents }),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// Emit the uniform sizing stages of `group`'s entries, `depth` groups deep: one
+/// per nested group and var-data field, in wire order, so `after` is reached
+/// only when every one of them has been sized.
+fn generate_uniform_stages(
+    prefix: &str,
+    group: &crate::structured_ir::MessageGroup,
+    depth: usize,
+    after: &UniformStage,
+    elements: &SchemaElements,
+    ts: &mut TokenStream,
+) {
+    let span = proc_macro2::Span::call_site();
+    let depth_lit = syn::Index::from(depth);
+    let first = syn::Ident::new(&format!("{prefix}UniformEncodedLength"), span);
+    let tails: Vec<String> = group
+        .groups
+        .iter()
+        .map(|ng| crate::codegen::to_pascal_case(&ng.name))
+        .chain(
+            group
+                .var_data
+                .iter()
+                .map(|vd| crate::codegen::to_pascal_case(&vd.name)),
+        )
+        .collect();
+    let stages: Vec<UniformStage> = tails
+        .iter()
+        .enumerate()
+        .map(|(idx, tail)| {
+            if idx + 1 == tails.len() {
+                after.clone()
+            } else {
+                UniformStage {
+                    ident: syn::Ident::new(
+                        &format!("{prefix}UniformEncodedLengthAfter{tail}"),
+                        span,
+                    ),
+                    depth,
+                }
+            }
+        })
+        .collect();
+
+    let finish = after.advance(depth);
+    let after_ident = &after.ident;
+    ts.extend(quote::quote! {
+        #[doc(hidden)]
+        #[must_use = "complete the nested shape or call finish_empty()"]
+        pub struct #first {
+            state: EncodedLengthAccumulator,
+            parents: [usize; #depth_lit],
+            declared_count: u32,
+        }
+
+        impl #first {
+            /// Complete this group when the entry count is zero.
+            /// Returns an error if the declared count is non-zero.
+            #[inline]
+            pub const fn finish_empty(mut self)
+                -> Result<#after_ident, sbe_rt::EncodeError>
+            {
+                if self.declared_count != 0 {
+                    sbe_rt::cold();
+                    return Err(sbe_rt::EncodeError::GroupCountMismatch {
+                        declared: self.declared_count,
+                        actual: 0,
+                    });
+                }
+                #finish
+            }
+        }
+    });
+    for stage in stages.iter().take(tails.len() - 1) {
+        let ident = &stage.ident;
+        ts.extend(quote::quote! {
+            #[doc(hidden)]
+            #[must_use = "length builder must be completed"]
+            pub struct #ident {
+                state: EncodedLengthAccumulator,
+                parents: [usize; #depth_lit],
+            }
+        });
+    }
+
+    let mut owner = &first;
+    let (group_stages, data_stages) = stages.split_at(group.groups.len());
+    for (ng, next) in group.groups.iter().zip(group_stages) {
+        let name = syn::Ident::new(&crate::codegen::to_snake_case(&ng.name), span);
+        let (_, dim_size, _, _) = get_dimension_info(elements, &ng.dimension_type);
+        let (_, _, num_prim) = get_dim_num_layout(elements, &ng.dimension_type);
+        let count_ty: syn::Type = syn::parse_str(rust_type(num_prim)).unwrap();
+        let ds = syn::LitInt::new(&dim_size.to_string(), span);
+        let bl = syn::LitInt::new(&ng.block_length.to_string(), span);
+        let count = quote::quote! { count };
+        if ng.has_fixed_stride() {
+            let refuse = count_over_max(elements, &ng.dimension_type, &count, None);
+            let next_ident = &next.ident;
+            let advance = next.advance(depth);
+            ts.extend(quote::quote! {
+                impl #owner {
+                    #[inline]
+                    pub const fn #name(
+                        mut self, count: #count_ty,
+                    ) -> Result<#next_ident, sbe_rt::EncodeError> {
+                        #refuse
+                        let count = match sbe_rt::count_to_usize(count as u64) {
+                            Ok(c) => c,
+                            Err(e) => return Err(e),
+                        };
+                        let pm = self.state.enter_group(count, #ds as usize, #bl as usize);
+                        self.state.leave_group(pm);
+                        #advance
+                    }
+                }
+            });
+        } else {
+            let fail = count_over_max(
+                elements,
+                &ng.dimension_type,
+                &count,
+                Some(quote::quote! { self.state }),
+            );
+            let nested_prefix = format!("{prefix}{}", crate::codegen::to_pascal_case(&ng.name));
+            let nested = syn::Ident::new(&format!("{nested_prefix}UniformEncodedLength"), span);
+            let outer = (0..depth).map(syn::Index::from);
+            ts.extend(quote::quote! {
+                impl #owner {
+                    #[inline]
+                    pub const fn #name(
+                        mut self, count: #count_ty,
+                    ) -> #nested {
+                        #fail
+                        let count_usize = match sbe_rt::count_to_usize(count as u64) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                self.state.fail(e);
+                                0
+                            }
+                        };
+                        let declared_count = match sbe_rt::group_diag_count(count as u64) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                self.state.fail(e);
+                                0
+                            }
+                        };
+                        let pm = self.state.enter_group(
+                            count_usize, #ds as usize, #bl as usize,
+                        );
+                        #nested {
+                            state: self.state,
+                            parents: [#(self.parents[#outer],)* pm],
+                            declared_count,
+                        }
+                    }
+                }
+            });
+            generate_uniform_stages(&nested_prefix, ng, depth + 1, next, elements, ts);
+        }
+        owner = &next.ident;
+    }
+
+    for (vd, next) in group.var_data.iter().zip(data_stages) {
+        let name = syn::Ident::new(&crate::codegen::to_snake_case(&vd.name), span);
+        let (_, prefix_size, _, _) = get_vardata_info(elements, &vd.type_name);
+        let ps_lit = syn::LitInt::new(&prefix_size.to_string(), span);
+        let field_name = &vd.name;
+        let max_check = vd.max_length.map(|max| {
+            let max_lit = syn::LitInt::new(&max.to_string(), span);
+            quote::quote! {
+                if byte_len > #max_lit {
+                    sbe_rt::cold();
+                    return Err(sbe_rt::EncodeError::VarDataTooLong {
+                        field: #field_name, max_length: #max_lit, actual: byte_len,
+                    });
+                }
+            }
+        });
+        let next_ident = &next.ident;
+        let advance = next.advance(depth);
+        ts.extend(quote::quote! {
+            impl #owner {
+                #[inline]
+                pub const fn #name(
+                    mut self, byte_len: usize,
+                ) -> Result<#next_ident, sbe_rt::EncodeError> {
+                    #max_check
+                    let m = self.state.multiplier();
+                    self.state.add_scaled(#ps_lit as usize, m);
+                    self.state.add_scaled(byte_len, m);
+                    #advance
+                }
+            }
+        });
+        owner = &next.ident;
+    }
+}
+
 fn generate_direct(
     msg: &MessageStructure,
     block_length: usize,
@@ -739,7 +839,14 @@ fn generate_direct(
         checked_param_decls.push(quote::quote! { #param_ident: #count_ty });
         checked_param_names.push(param_ident.clone());
 
+        let refuse = count_over_max(
+            elements,
+            &g.dimension_type,
+            &quote::quote! { #param_ident },
+            None,
+        );
         checked_body.push(quote::quote! {
+            #refuse
             let count = match sbe_rt::count_to_usize(#param_ident as u64) {
                 Ok(c) => c,
                 Err(e) => return Err(e),
@@ -1033,8 +1140,14 @@ pub(super) fn generate_support() -> TokenStream {
                 self.state.add_scaled(dim, pm);
                 let state = core::mem::replace(&mut self.state, EncodedLengthAccumulator::new(0));
                 let mut sub = RaggedEntryBuilder::new(state, pm, entry_block);
-                f(&mut sub)?;
+                let result = f(&mut sub);
+                // Take the state back on failure too, and keep it failed: a caller
+                // that swallows the error cannot then get a length missing its bytes.
                 self.state = sub.state;
+                if let Err(error) = result {
+                    self.state.fail(error);
+                    return Err(error);
+                }
                 self.state.check()?;
                 Ok(())
             }
@@ -1110,6 +1223,29 @@ fn generate_ragged_wrappers(
 
         let sub_name = format!("{}{}{}RaggedBuilder", msg_name, sub_chain, ng_pascal);
         let sub_ident = syn::Ident::new(&sub_name, span);
+        let refuse = count_over_max(
+            elements,
+            &ng.dimension_type,
+            &quote::quote! { inner.written },
+            None,
+        );
+        // The nested encoder refuses more entries than a declared maximum; so does this.
+        let enter = if refuse.is_empty() {
+            quote::quote! {
+                |inner| {
+                    let mut sub = #sub_ident { b: inner };
+                    f(&mut sub)
+                }
+            }
+        } else {
+            quote::quote! {
+                |inner| {
+                    f(&mut #sub_ident { b: &mut *inner })?;
+                    #refuse
+                    Ok(())
+                }
+            }
+        };
 
         methods.push(quote::quote! {
             /// Enter a nested ragged group. The closure receives a sub-builder
@@ -1119,10 +1255,7 @@ fn generate_ragged_wrappers(
             where
                 F: FnOnce(&mut #sub_ident<'_>) -> Result<(), sbe_rt::EncodeError>,
             {
-                self.b.group_ragged(#ng_dim_lit, #ng_bl_lit, |inner| {
-                    let mut sub = #sub_ident { b: inner };
-                    f(&mut sub)
-                })?;
+                self.b.group_ragged(#ng_dim_lit, #ng_bl_lit, #enter)?;
                 Ok(self)
             }
         });

@@ -41,6 +41,47 @@ fn consumer_cannot_name_the_entry_decoder_proof_constructor()
     Ok(())
 }
 
+/// A consuming stage's completion cursor is what the group walk advances by
+/// and what it hands back as the parent's next stage: code outside the
+/// generated module must not be able to forge or move it.
+#[test]
+fn consumer_cannot_move_a_decoder_stage_cursor() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, src) = generate(&Paths::example_schema(), "gp_stage_cursor");
+    compile_fails_with_diagnostics(
+        "gp_stage_cursor",
+        &src,
+        r#"
+        // ILLEGAL: the stage's fields are private to the generated module.
+        fn forge(stage: &mut FuelFiguresEntryDecoderComplete<'_>) {
+            stage.tail_start = usize::MAX;
+            stage.offset = usize::MAX;
+        }
+        "#,
+        &[
+            "field `tail_start` of struct `gp_stage_cursor::FuelFiguresEntryDecoderComplete` is private",
+            "field `offset` of struct `gp_stage_cursor::FuelFiguresEntryDecoderComplete` is private",
+        ],
+    );
+    Ok(())
+}
+
+/// Generated code is included only as a module of its own (`sbe_mod!`): a
+/// bare include into a module that also holds hand-written code would let that
+/// code reach the decoders' private fields. `include_sbe!` did exactly that.
+#[test]
+fn include_sbe_is_gone() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, src) = generate(&Paths::example_schema(), "gp_include");
+    compile_fails_with_diagnostics(
+        "gp_include",
+        &src,
+        r#"
+        mod inline { ergo_sbe::include_sbe!("gp_include"); }
+        "#,
+        &["cannot find `include_sbe` in `ergo_sbe`"],
+    );
+    Ok(())
+}
+
 #[test]
 fn consumer_cannot_name_the_entry_encoder_proof_constructor()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -576,6 +617,65 @@ fn standalone_group_rejects_invalid_offsets_before_creating_an_entry()
             assert_eq!(dynamic.written(), 0);
         }
         assert_eq!(buf, [0x5au8; 64]);
+        "#,
+    );
+    Ok(())
+}
+
+/// An entry `skip` with a zero-length block fits exactly at the end of the
+/// buffer and nowhere past it: it never returns a cursor past the end.
+#[test]
+fn zero_length_entry_skip_rejects_a_cursor_past_the_end() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_, src) = generate(&Paths::example_schema(), "gp_skip_past_end");
+    compile_and_run(
+        "gp_skip_past_end",
+        &src,
+        r#"
+        let buf = [0u8; 8];
+        assert_eq!(PerformanceFiguresAccelerationEntryDecoder::skip(&buf, 8, 0, 0)?, 8);
+        for offset in [9, 100, usize::MAX] {
+            let fixed = PerformanceFiguresAccelerationEntryDecoder::skip(&buf, offset, 0, 0);
+            assert!(
+                matches!(fixed, Err(sbe_rt::DecodeError::BufferTooShort { .. })),
+                "fixed entry skip at {offset}: {fixed:?}"
+            );
+            let dynamic = FuelFiguresEntryDecoder::skip(&buf, offset, 0, 0);
+            assert!(
+                matches!(dynamic, Err(sbe_rt::DecodeError::BufferTooShort { .. })),
+                "dynamic entry skip at {offset}: {dynamic:?}"
+            );
+        }
+        "#,
+    );
+    Ok(())
+}
+
+/// The dynamic-entry `skip` with every tail absent at the acting version.
+///
+/// In the example schema `usageDescription` is since 0, so its prefix check
+/// already rejects a cursor past the end. Here every `fuelFigures` tail is
+/// since 1: at version 0 the walk reads nothing, and only the cursor test
+/// stands between a past-end offset and `Ok(offset)`.
+#[test]
+fn dynamic_entry_skip_with_absent_tails_rejects_a_cursor_past_the_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema =
+        Paths::sbe_dir().join("tests/fixtures/schemas/code-generation-schema-with-version.xml");
+    let (_, src) = generate(&schema, "gp_skip_absent_tails");
+    compile_and_run(
+        "gp_skip_absent_tails",
+        &src,
+        r#"
+        let buf = [0u8; 8];
+        assert_eq!(FuelFiguresEntryDecoder::skip(&buf, 8, 0, 0)?, 8);
+        for offset in [9, 100, usize::MAX] {
+            let dynamic = FuelFiguresEntryDecoder::skip(&buf, offset, 0, 0);
+            assert!(
+                matches!(dynamic, Err(sbe_rt::DecodeError::BufferTooShort { .. })),
+                "dynamic entry skip at {offset}: {dynamic:?}"
+            );
+        }
         "#,
     );
     Ok(())

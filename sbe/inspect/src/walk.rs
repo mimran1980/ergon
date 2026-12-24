@@ -4,6 +4,7 @@
 //! is above the acting version is absent, extra root bytes are skipped.
 
 use std::borrow::Cow;
+use std::{cell::Cell, rc::Rc};
 
 use ergo_sbe::{ByteOrder, PrimitiveType};
 
@@ -69,14 +70,81 @@ struct Walk<'s> {
     evidence: Vec<Evidence>,
     tally: Tally,
     truncated: Option<Truncation>,
+    allocation_room: Option<Rc<Cell<usize>>>,
 }
 
 impl Walk<'_> {
+    fn charge(&mut self, at: usize, bytes: usize) -> bool {
+        let Some(room) = &self.allocation_room else {
+            return true;
+        };
+        if let Some(left) = room.get().checked_sub(bytes) {
+            room.set(left);
+            true
+        } else {
+            self.truncated.get_or_insert(Truncation {
+                offset: at,
+                cause: Stop::Limit(Limit::Work),
+            });
+            false
+        }
+    }
+
+    fn charge_field(&mut self, f: &FieldPlan, at: usize, path: &str) -> bool {
+        if self.allocation_room.is_none() {
+            return true;
+        }
+        let optional_len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let schema = optional_len(&f.description)
+            + optional_len(&f.semantic_type)
+            + optional_len(&f.type_name);
+        let extra = match &f.kind {
+            FieldKind::Constant { value, .. } => value.len().saturating_mul(4),
+            FieldKind::Enum { values, .. } => {
+                values.iter().map(|(s, _)| s.len()).max().unwrap_or(0)
+            }
+            FieldKind::Set { choices, .. } => choices
+                .iter()
+                .map(|(s, _)| s.len() + size_of::<String>())
+                .sum(),
+            FieldKind::Primitive {
+                length: Some(n),
+                prim,
+                ..
+            } if *prim != PrimitiveType::Char => n.saturating_mul(size_of::<Value<'_>>()),
+            _ => 0,
+        };
+        self.charge(
+            at,
+            (3 * size_of::<Field<'_>>() + 2 * (path.len() + f.name.len()) + schema)
+                .saturating_add(extra),
+        )
+    }
+
     fn against(&mut self, at: &str, kind: EvidenceKind) {
         self.evidence.push(Evidence {
             at: at.to_string(),
             kind,
         });
+    }
+
+    fn check_root_block_length(&mut self, acting: u64, schema: u64) {
+        if self.version == u64::from(self.schema.schema.version) && acting != schema {
+            self.against(
+                "",
+                EvidenceKind::BlockLengthDiffers {
+                    wire: acting,
+                    schema,
+                },
+            );
+        } else if acting > schema {
+            self.against(
+                "",
+                EvidenceKind::NewerBytesSkipped {
+                    count: acting - schema,
+                },
+            );
+        }
     }
 
     fn uint(&self, bytes: &[u8], at: usize, prim: PrimitiveType) -> Option<u64> {
@@ -222,6 +290,7 @@ impl Detector<'_> {
             evidence: Vec::new(),
             tally: Tally::default(),
             truncated: None,
+            allocation_room: self.allocation_room.clone(),
         };
         let (header, class, body_at, acting_block) = match start {
             Start::Header(h, class) => {
@@ -235,6 +304,10 @@ impl Detector<'_> {
                 u64::try_from(plan.block_length).unwrap_or(u64::MAX),
             ),
         };
+        if !walk.charge(body_at, 512 + plan.name.len() + schema.schema.package.len()) {
+            self.hit(Limit::Work);
+            return None;
+        }
         let mut message = Message {
             schema: schema.schema.clone(),
             name: plan.name.clone(),
@@ -263,27 +336,10 @@ impl Detector<'_> {
             {
                 None => walk.cut(body_at, HardRule::BlockFits),
                 Some((block_len, end)) => {
-                    if walk.version == schema_version && acting_block != schema_block {
-                        walk.against(
-                            "",
-                            EvidenceKind::BlockLengthDiffers {
-                                wire: acting_block,
-                                schema: schema_block,
-                            },
-                        );
-                    } else if acting_block > schema_block {
-                        // A newer writer's extra fields, or (from an older
-                        // writer) bytes no version explains: skipped, and said.
-                        walk.against(
-                            "",
-                            EvidenceKind::NewerBytesSkipped {
-                                count: acting_block - schema_block,
-                            },
-                        );
-                    }
+                    walk.check_root_block_length(acting_block, schema_block);
                     let block = bytes.get(body_at..end).unwrap_or(&[]);
                     let (fields, hidden) =
-                        walk.block_fields(&plan.body.fields, block, block_len, "");
+                        walk.block_fields(&plan.body.fields, block, block_len, "", body_at);
                     message.fields = fields;
                     // Header members past the standard four: read, never shown.
                     let unkept = if header.is_some() {
@@ -308,6 +364,9 @@ impl Detector<'_> {
         if let Some(t) = walk.truncated {
             // What was read before the broken rule.
             message.consumed = t.offset;
+            if t.cause == Stop::Limit(Limit::Work) {
+                self.hit(Limit::Work);
+            }
         }
         message.truncated = walk.truncated;
         message.evidence = walk.finish(
@@ -328,7 +387,9 @@ impl Detector<'_> {
         out: &mut Vec<Field<'b>>,
     ) {
         for group in &block.groups {
-            if walk.truncated.is_some() {
+            if walk.truncated.is_some()
+                || !walk.charge(*cursor, 512 + 2 * group.name.len() + path.len())
+            {
                 return;
             }
             let value = self.group(walk, bytes, cursor, group, path);
@@ -339,7 +400,9 @@ impl Detector<'_> {
             });
         }
         for data in &block.data {
-            if walk.truncated.is_some() {
+            if walk.truncated.is_some()
+                || !walk.charge(*cursor, 512 + 2 * data.name.len() + path.len())
+            {
                 return;
             }
             let value = self.data(walk, bytes, cursor, data, path);
@@ -421,6 +484,9 @@ impl Detector<'_> {
         let mut hidden = u64::try_from(group.dim_unkept).unwrap_or(u64::MAX);
         while index < count {
             let start = *cursor;
+            if !walk.charge(start, 96 + path.len() + group.name.len()) {
+                break;
+            }
             // Entries are work too: one budget unit per ENTRIES_PER_UNIT,
             // counted across every group of the call, so many small groups
             // pay as one large one does.
@@ -441,7 +507,7 @@ impl Detector<'_> {
             let end = start + entry_len;
             let entry_path = format!("{path}{}[{index}].", group.name);
             let (mut fields, entry_hidden) =
-                walk.block_fields(&group.body.fields, block, entry_len, &entry_path);
+                walk.block_fields(&group.body.fields, block, entry_len, &entry_path, start);
             hidden = hidden.saturating_add(entry_hidden);
             *cursor = end;
             self.tail(walk, bytes, cursor, &group.body, &entry_path, &mut fields);
@@ -494,6 +560,12 @@ impl Detector<'_> {
             walk.against(&at_path, EvidenceKind::OutOfRange);
         }
         let raw = bytes.get(start..end).unwrap_or(&[]);
+        if !walk.charge(
+            at,
+            4 * raw.len() + data.encoding.as_ref().map_or(0, String::len),
+        ) {
+            return Value::Cut;
+        }
         let mut value = Data {
             bytes: Cow::Borrowed(raw),
             encoding: data.encoding.clone(),
@@ -561,11 +633,15 @@ impl Walk<'_> {
         block: &'b [u8],
         block_len: usize,
         path: &str,
+        at: usize,
     ) -> (Vec<Field<'b>>, u64) {
         let mut hidden = 0usize;
         let shown = fields
             .iter()
-            .map(|f| {
+            .map_while(|f| {
+                if self.truncated.is_some() || !self.charge_field(f, at, path) {
+                    return None;
+                }
                 let end = f.offset.saturating_add(f.kind.size());
                 let newer = u64::from(f.since_version) > self.version;
                 let value = match f.kind {
@@ -581,11 +657,11 @@ impl Walk<'_> {
                         &f.name,
                     ),
                 };
-                Field {
+                Some(Field {
                     name: f.name.clone(),
                     value,
                     schema: f.schema(),
-                }
+                })
             })
             .collect();
         (shown, u64::try_from(hidden).unwrap_or(u64::MAX))
@@ -673,18 +749,21 @@ impl Walk<'_> {
                 Value::Composite(
                     members
                         .iter()
-                        .map(|m| {
+                        .map_while(|m| {
+                            if self.truncated.is_some() || !self.charge_field(m, 0, &inner) {
+                                return None;
+                            }
                             let span = m
                                 .offset
                                 .checked_add(m.kind.size())
                                 .and_then(|end| bytes.get(m.offset..end));
-                            Field {
+                            Some(Field {
                                 name: m.name.clone(),
                                 value: span.map_or(Value::Absent, |b| {
                                     self.value(&m.kind, b, &inner, &m.name)
                                 }),
                                 schema: m.schema(),
-                            }
+                            })
                         })
                         .collect(),
                 )

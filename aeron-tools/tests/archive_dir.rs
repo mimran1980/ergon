@@ -1,4 +1,4 @@
-//! The Archive dir tab's offline reader and `ergo-aeron archive-dir`.
+//! The Archive dir tab's offline reader and `ergo-aeron-tools archive-dir`.
 //!
 //! * T16: on the Java-made fixture archive (`tests/archive/fixture/`, made by
 //!   the java lane), the tool reads what `ArchiveTool` printed for it
@@ -49,7 +49,7 @@ fn fixture_copy(name: &str) -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    Ok(common::ergo_aeron()
+    Ok(common::ergo_aeron_tools()
         .arg("--archive-dir")
         .arg(dir)
         .arg("archive-dir")
@@ -666,6 +666,118 @@ fn one_recording(name: &str, stop: i64, seg: &[u8]) -> Result<PathBuf, Box<dyn E
 }
 
 #[test]
+fn archive_dump_frames_release_the_segment_between_rows() -> TestResult {
+    use ergo_aeron_tools::archive_dir::Frames;
+
+    let dir = one_recording(
+        "purged-between-frames",
+        64,
+        &segment_with_frames(&[(0, 32), (32, 32)]),
+    )?;
+    let d = Catalog::open(&dir)?.find(0)?;
+    let mut frames = Frames::new(&dir, &d, 0)?;
+    assert_eq!(frames.next().ok_or("first frame missing")??.position, 0);
+    std::fs::remove_file(dir.join("0-0.rec"))?;
+    assert!(frames.next().is_some_and(|frame| frame.is_err()));
+    Ok(())
+}
+
+#[test]
+fn archive_errors_charge_decoded_text_and_report_table_cut() -> TestResult {
+    let dir = fixture_copy("error-budget")?;
+    let path = dir.join("archive-mark.dat");
+    let mut mark = std::fs::read(&path)?;
+    mark.truncate(8192);
+    let mut push = |text: &[u8]| -> TestResult {
+        mark.extend(i32::try_from(24 + text.len())?.to_le_bytes());
+        mark.extend(1_i32.to_le_bytes());
+        mark.extend([0; 16]);
+        mark.extend(text);
+        mark.resize(mark.len().next_multiple_of(8), 0);
+        Ok(())
+    };
+    for _ in 0..10_000 {
+        push(b"small archive error")?;
+    }
+    for _ in 0..20 {
+        push(&vec![0xff; 1 << 20])?;
+    }
+    let len = i32::try_from(mark.len() - 8192)?;
+    mark[56..60].copy_from_slice(&len.to_le_bytes());
+    std::fs::write(&path, mark)?;
+
+    let (entries, notes) = Mark::open(&dir)?.errors()?;
+    assert!(entries.len() >= 10_000);
+    assert!(entries.iter().map(|e| e.message.len()).sum::<usize>() < 16 << 20);
+    assert!(
+        notes.iter().any(|n| n.contains("partial data")),
+        "{notes:?}"
+    );
+    let out = run(&dir, &["errors", "--format", "table"])?;
+    assert!(out.status.success());
+    let stderr = std::str::from_utf8(&out.stderr)?;
+    assert!(stderr.contains("table output"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn archive_tab_partial_status_comes_from_scan_results() -> TestResult {
+    use ergo_aeron_tools::{Monitor, Tab};
+
+    let root = fixture_copy("tab-status")?;
+    let dir = root.join("partial data");
+    std::fs::create_dir(&dir)?;
+    for name in ["archive.catalog", "archive-mark.dat"] {
+        std::fs::copy(root.join(name), dir.join(name))?;
+    }
+    let mut monitor = Monitor::new(common::BUILT).with_archive_tabs(&[Tab::ArchiveDir]);
+    assert!(monitor.select_named("archive-dir"));
+    // The refresh a complete scan sends carries no partial note, through the
+    // same path as the one that follows.
+    monitor.take_archive_with_notes(first_update(&dir)?);
+    assert_eq!(monitor.screen().partial, Vec::<String>::new());
+
+    // Count every directory entry toward the scan, including non-segments.
+    for n in 0..20_000 {
+        std::fs::File::create(dir.join(format!("unrelated-{n}")))?;
+    }
+    let (_, status, _) = dir_tab(&dir, None, 2);
+    assert!(status.contains("partial data: archive segment"), "{status}");
+    // The one-shot `verify` has no such cap: it reads every entry.
+    let o = run(&dir, &["verify"])?;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    monitor.take_archive_with_notes(first_update(&dir)?);
+    assert!(
+        monitor
+            .screen()
+            .partial
+            .iter()
+            .any(|note| note.contains("archive segment scan"))
+    );
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The first refresh the Archive dir tab's reader sends for `dir`, with its
+/// partial-data notes.
+fn first_update(dir: &Path) -> Result<ergo_aeron_tools::archive::TabUpdate, Box<dyn Error>> {
+    let feed = ergo_aeron_tools::archive::ArchiveFeed::start(
+        dir,
+        None,
+        Some(dir),
+        Duration::from_millis(50),
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(update) = feed.take_update() {
+            return Ok(update);
+        }
+        assert!(Instant::now() < until, "archive refresh did not arrive");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn verify_notes_a_straddling_last_fragment_it_does_not_call_it_invalid() -> TestResult {
     // Java's verify asks whether to truncate a last fragment that straddles a
     // page boundary with an empty page after it; whatever the answer it marks
@@ -784,6 +896,33 @@ fn the_archive_dir_tab_says_why_a_figure_is_missing() -> TestResult {
 }
 
 #[test]
+fn archive_refresh_bounds_catalogue_text_and_directory_entries() -> TestResult {
+    let entries: Vec<_> = (0..16)
+        .map(|i| entry(i, &"c".repeat(256 * 1024), None, None))
+        .collect();
+    let dir = hostile("catalogue-budget", &catalogue(&entries))?;
+    let (table, status, disk) = dir_tab(&dir, None, 1);
+    std::fs::remove_dir_all(&dir)?;
+    assert!((1..entries.len()).contains(&table.rows.len()), "{status}");
+    assert!(status.contains("partial catalogue"), "{status}");
+    assert!(status.contains("partial disk totals"), "{status}");
+    assert!(disk.is_some());
+
+    let dir = fixture_copy("segment-budget")?;
+    for i in 0..8193 {
+        std::fs::File::create_new(dir.join(format!("skipped-{i}.rec")))?;
+    }
+    let (_, status, disk) = dir_tab(&dir, disk.as_ref(), 1001);
+    std::fs::remove_dir_all(&dir)?;
+    assert!(status.contains("directory entry limit"), "{status}");
+    assert!(status.contains("partial disk totals"), "{status}");
+    assert!(!status.contains("growth"), "{status}");
+    assert!(status.len() < 1024, "{status}");
+    assert!(disk.is_some());
+    Ok(())
+}
+
+#[test]
 fn verify_says_which_segment_files_it_skipped() -> TestResult {
     let dir = fixture_copy("verify-skipped")?;
     std::os::unix::fs::symlink(dir.join("0-0.rec"), dir.join("0-65536.rec"))?;
@@ -855,6 +994,7 @@ fn disk_use_has_the_volume_each_stream_each_recording_and_time_until_full() -> T
             recorded: None,
             on_disk,
         }],
+        ..DiskRead::default()
     };
     let rows = disk_rows(&read(2000, 6000), Some(&read(1000, 2000)));
     assert_eq!(rows[0].growth_per_s, Some(4000.0));
@@ -874,6 +1014,343 @@ fn disk_use_has_the_volume_each_stream_each_recording_and_time_until_full() -> T
     assert_eq!(
         [bytes(512), bytes(1536), bytes(3 << 30)],
         ["512 B", "1.5 KiB", "3.0 GiB"]
+    );
+    Ok(())
+}
+
+/// A catalogue of `n` recordings of long channels: about 570 bytes of the
+/// tab's scan budget each, so 20,000 of them are more than a refresh reads.
+fn long_archive(name: &str, n: i64) -> Result<PathBuf, Box<dyn Error>> {
+    let entries: Vec<Vec<u8>> = (0..n)
+        .map(|id| {
+            let channel = format!(
+                "aeron:udp?endpoint=host-{id}.example.internal:40123|alias=recording-{id}|term-length=16m"
+            );
+            entry(id, &channel, None, None)
+        })
+        .collect();
+    hostile(name, &catalogue(&entries))
+}
+
+/// `n` empty segment files of recording `id`.
+fn add_segments(dir: &Path, id: i64, n: i64) -> TestResult {
+    for k in 0..n {
+        std::fs::File::create(dir.join(format!("{id}-{}.rec", k * 65536)))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_segment_the_scan_did_not_reach_is_never_called_an_orphan() -> TestResult {
+    // The tab's catalogue scan stops part-way: a segment of a recording past
+    // the cut belongs to a valid recording, and "no entry" would invite an
+    // operator to delete it.
+    let dir = long_archive("cut-orphan", 20_000)?;
+    add_segments(&dir, 19_999, 1)?;
+    let (_, status, disk) = dir_tab(&dir, None, 1);
+    assert!(status.contains("not checked: scan limit"), "{status}");
+    let disk = disk.ok_or("no disk read")?;
+    assert!(
+        disk.recordings.iter().all(|u| u.recording_id != -1),
+        "{:?}",
+        disk.recordings.last()
+    );
+    let rows = disk_rows(&disk, None);
+    assert!(rows.iter().all(|r| r.what != "segments of no entry"));
+    let unchecked: Vec<_> = rows
+        .iter()
+        .filter(|r| r.what == "segments not checked: scan limit")
+        .collect();
+    assert_eq!(unchecked.len(), 1, "{rows:?}");
+    assert_eq!(unchecked[0].segments, 1);
+
+    // A scan that reached every entry still names a segment of no entry.
+    let dir = fixture_copy("orphan-complete")?;
+    add_segments(&dir, 99, 1)?;
+    let (_, status, disk) = dir_tab(&dir, None, 1);
+    assert!(!status.contains("not checked"), "{status}");
+    let rows = disk_rows(&disk.ok_or("no disk read")?, None);
+    assert!(
+        rows.iter()
+            .any(|r| r.what == "segments of no entry" && r.segments == 1),
+        "{rows:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_one_shot_commands_read_a_directory_of_any_size() -> TestResult {
+    // The caps on directory entries and catalogue bytes bound the passive
+    // tab's refresh. A command that runs once has no refresh to bound.
+    let dir = fixture_copy("one-shot-big")?;
+    let had = std::fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".rec"))
+        .count();
+    add_segments(&dir, 7, 9_000)?;
+    let o = run(&dir, &["verify"])?;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("partial data"));
+    let o = run(&dir, &["segments", "--format", "json"])?;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(json_lines(&o)?.len(), had + 9_000);
+    let o = run(&dir, &["disk", "--between", "0", "--format", "json"])?;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("partial data"));
+    let rows = json_lines(&o)?;
+    let no_entry = rows
+        .iter()
+        .find(|r| r["what"] == "segments of no entry")
+        .ok_or("no orphan row")?;
+    assert_eq!(no_entry["segments"], 9_000);
+
+    // Twenty thousand recordings, more than the tab reads of a catalogue.
+    let dir = long_archive("one-shot-catalogue", 20_000)?;
+    let o = run(&dir, &["disk", "--between", "0", "--format", "json"])?;
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("partial data"));
+    assert_eq!(json_lines(&o)?[0]["recordings"], 20_000);
+    Ok(())
+}
+
+#[test]
+fn a_one_shot_scan_past_its_memory_says_what_it_did_not_list() -> TestResult {
+    use ergo_aeron_tools::archive_dir::{
+        Limits, VerifyOptions, disk_read_with, segments_with, verify_with,
+    };
+
+    let dir = fixture_copy("one-shot-small")?;
+    add_segments(&dir, 8, 200)?;
+    // About two hundred bytes of room: a few segments, not the 200.
+    let small = Limits::one_shot(1024);
+    let (found, notes) = segments_with(&dir, small)?;
+    assert!(!found.is_empty() && found.len() < 200, "{}", found.len());
+    assert!(
+        notes.iter().any(|n| n.starts_with("partial data")),
+        "{notes:?}"
+    );
+    let catalog = Catalog::open(&dir)?;
+    let verified = verify_with(&dir, &catalog, VerifyOptions::default(), small);
+    assert!(
+        verified.is_err_and(|e| e.to_string().contains("partial data")),
+        "a partial listing must not be verified as whole"
+    );
+    // A catalogue entry costs the disk read a record; with room for one, the
+    // others are not checked, and their segments are not "of no entry".
+    let (read, notes) = disk_read_with(&dir, &catalog, 1, Limits::one_shot(200))?;
+    assert!(
+        notes.iter().any(|n| n.starts_with("partial data")),
+        "{notes:?}"
+    );
+    let rows = disk_rows(&read, None);
+    assert!(
+        rows.iter().all(|r| r.what != "segments of no entry"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.what.contains("not checked")),
+        "{rows:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_command_past_its_memory_says_partial_data_on_stdout_and_stderr_and_exits_2() -> TestResult {
+    let dir = fixture_copy("one-shot-cli-small")?;
+    add_segments(&dir, 8, 200)?;
+    // Room for a few segments, or for one recording's disk use.
+    let small = |args: &[&str], kept: &str| -> Result<Output, Box<dyn Error>> {
+        Ok(common::ergo_aeron_tools()
+            .env("ERGO_AERON_TEST_ONE_SHOT_KEPT", kept)
+            .arg("--archive-dir")
+            .arg(&dir)
+            .arg("archive-dir")
+            .args(args)
+            .output()?)
+    };
+    let last = |o: &Output| -> Result<serde_json::Value, Box<dyn Error>> {
+        json_lines(o)?.pop().ok_or_else(|| "no output".into())
+    };
+    let o = small(&["segments", "--format", "json"], "1024")?;
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("partial data"));
+    assert_eq!(
+        last(&o)?["partial"],
+        true,
+        "a consumer of stdout must see it"
+    );
+    refused(&small(&["verify"], "1024")?, "partial data");
+    let o = small(&["disk", "--between", "0", "--format", "json"], "200")?;
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("partial data"));
+    assert_eq!(last(&o)?["partial"], true);
+    assert!(
+        json_lines(&o)?
+            .iter()
+            .all(|r| r["what"] != "segments of no entry")
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_prints_each_recording_as_it_checks_it() -> TestResult {
+    // Two good entries, then one that cannot be read: what was checked before
+    // it is shown, then the reason, with exit 2.
+    let dir = hostile(
+        "verify-stream",
+        &catalogue(&[
+            entry(0, "aeron:ipc", None, None),
+            entry(1, "aeron:ipc", None, None),
+            entry(2, "aeron:ipc", Some(5), None),
+        ]),
+    )?;
+    let o = run(&dir, &["verify"])?;
+    assert_eq!(o.status.code(), Some(2));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("recordingId=0") && out.contains("recordingId=1"),
+        "{out}"
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("descriptor length 5"));
+    Ok(())
+}
+
+#[test]
+fn a_large_catalogue_cannot_overfill_the_verify_collector() -> TestResult {
+    use ergo_aeron_tools::archive_dir::{Limits, VerifyOptions, verify_with};
+
+    let dir = long_archive("verify-collect-limit", 20_000)?;
+    let catalog = Catalog::open(&dir)?;
+    let options = VerifyOptions::default();
+    let room = Limits::one_shot(4096);
+    let mut count = 0;
+    ergo_aeron_tools::archive_dir::verify_each(&dir, &catalog, options, room, |_| count += 1)?;
+    assert_eq!(count, 20_000);
+    let result = verify_with(&dir, &catalog, options, room);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("retained verify findings")),
+        "expected the collector to refuse a partial result, got {:?}",
+        result.map(|(findings, _)| findings.len())
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_exits_quietly_when_its_pipe_closes() -> TestResult {
+    let dir = manifest("tests/archive/fixture");
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let output = common::ergo_aeron_tools()
+        .arg("--no-history")
+        .arg("--archive-dir")
+        .arg(dir)
+        .args(["archive-dir", "verify"])
+        .stdout(writer)
+        .output()?;
+    let stderr = std::str::from_utf8(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn verify_all_segments_stops_at_a_failed_output() -> TestResult {
+    use clap::Parser;
+    use ergo_aeron_tools::archive_dir::verify_segment_opens;
+    use ergo_aeron_tools::cli::{ArchiveDirAction, Args, Command, run};
+    use std::io::{self, Write};
+
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = fixture_copy("verify-closed-output")?;
+    let args = Args::try_parse_from([
+        "ergo-aeron-tools",
+        "--no-history",
+        "--archive-dir",
+        dir.to_str().ok_or("non-UTF-8 fixture path")?,
+        "archive-dir",
+        "verify",
+        "--all-segments",
+    ])?;
+    let command = args.command.as_ref().ok_or("missing verify command")?;
+
+    let first = Command::ArchiveDir {
+        action: Some(ArchiveDirAction::Verify {
+            id: Some(0),
+            all_segments: true,
+        }),
+    };
+    let before = verify_segment_opens();
+    assert_eq!(run(&args, &first, &mut io::sink(), false)?, 0);
+    let first_opens = verify_segment_opens() - before;
+    assert!(first_opens > 0, "the probe must see recording 0's segment");
+
+    let before = verify_segment_opens();
+    assert_eq!(run(&args, command, &mut io::sink(), false)?, 0);
+    assert!(
+        verify_segment_opens() - before > first_opens,
+        "the probe must see the later segments when output succeeds"
+    );
+
+    let before = verify_segment_opens();
+    assert_eq!(run(&args, command, &mut Closed, false)?, 0);
+    assert_eq!(
+        verify_segment_opens() - before,
+        first_opens,
+        "opened a later segment after output failed"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_broken_catalogue_entry_makes_the_tab_say_partial_data() -> TestResult {
+    use ergo_aeron_tools::{Monitor, Tab};
+
+    // Two good entries, then one whose length no descriptor has: the rows
+    // admitted so far stay, and the screen says the table is a prefix.
+    let dir = hostile(
+        "broken-entry",
+        &catalogue(&[
+            entry(0, "aeron:ipc", None, None),
+            entry(1, "aeron:ipc", None, None),
+            entry(2, "aeron:ipc", Some(5), None),
+        ]),
+    )?;
+    std::fs::copy(
+        manifest("tests/archive/fixture/archive-mark.dat"),
+        dir.join("archive-mark.dat"),
+    )?;
+    let (table, status, _) = dir_tab(&dir, None, 1);
+    assert_eq!(table.rows.len(), 2);
+    assert!(status.contains("partial data: catalogue"), "{status}");
+    assert!(!status.contains("disk: cannot read"), "{status}");
+    let mut monitor = Monitor::new(common::BUILT).with_archive_tabs(&[Tab::ArchiveDir]);
+    assert!(monitor.select_named("archive-dir"));
+    monitor.take_archive_with_notes(first_update(&dir)?);
+    assert!(
+        monitor
+            .screen()
+            .partial
+            .iter()
+            .any(|note| note.contains("catalogue")),
+        "{:?}",
+        monitor.screen().partial
+    );
+    // The one-shot reads still refuse such a catalogue, with its reason.
+    refused(
+        &run(&dir, &["disk", "--between", "0"])?,
+        "descriptor length 5",
     );
     Ok(())
 }

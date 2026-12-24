@@ -85,6 +85,8 @@ pub(crate) use memoized_decoder::generate_memoized_decoder;
 pub(crate) mod message_decoder;
 pub(crate) use message_decoder::generate_message_decoder;
 pub(crate) mod message_encoder;
+pub(crate) mod message_holder;
+mod names;
 pub(crate) use message_encoder::generate_message_encoder;
 
 const INVALID_MODULE_NAME: &str =
@@ -190,15 +192,15 @@ pub enum GenerateError {
         /// The hook's reason.
         reason: String,
     },
-    /// Two consts the generator or a hook emits on one type share a name, so
-    /// the module would not compile: a field named `template` gives
-    /// `TEMPLATE_ID`, which every message already has. Repeats under
-    /// different `cfg`s or on different concrete instantiations of a generic
-    /// type are allowed; a type alias or a defaulted parameter written out in
-    /// one impl only is left to rustc. Rename the schema item or the hook's
-    /// item.
+    /// A clash among generated names, including duplicates in one namespace
+    /// or an enum, or a local item hiding a shared schema type.
+    ///
+    /// In inherent impls on local structs or enums named by `Type` or
+    /// `self::Type`, the check covers duplicate associated consts and
+    /// clashes involving hook methods on generated types. `rustc` handles
+    /// other clashes involving names a hook defines or imports.
     NameClash {
-        /// The repeated name, `{Type}::{NAME}`.
+        /// The name: `{Type}::{NAME}` for an associated item, else the item's.
         name: String,
         /// What the two items are.
         reason: String,
@@ -270,7 +272,7 @@ impl core::fmt::Display for GenerateError {
             }
             Self::Hook { item, reason } => write!(f, "hook failed on {item}: {reason}"),
             Self::NameClash { name, reason } => {
-                write!(f, "generated name '{name}' is defined twice: {reason}")
+                write!(f, "generated name '{name}' clashes: {reason}")
             }
         }
     }
@@ -601,6 +603,82 @@ impl Generator {
         })
     }
 
+    /// The wire types of the built-in jiff impls of one trait scope (a module,
+    /// or the shared module), once that scope is sound. It holds one impl per
+    /// (Rust type, wire type), so a pair is built in or yours, never both: yours
+    /// would clash with the built-in, and left out, the built-in would serve
+    /// your field, ignoring its `timeUnit`.
+    fn trait_scope(
+        &self,
+        elements: &[&SchemaElements],
+        domain_types: &[(crate::ConversionSelector, String)],
+    ) -> Result<Vec<PrimitiveType>, GenerateError> {
+        let manual = &self.config.manual_impl_selectors;
+        let fields = selector_fields(elements);
+        let wires = builtin_timestamp_wires(&fields, domain_types, manual);
+        let bools = generated_bool_enums(domain_types, manual);
+        let decimals: Vec<&str> = generated_decimal_composites(domain_types, manual).collect();
+        // The field's (Rust type, wire type), if a built-in impl here covers it.
+        // Enums and composites keep the schema's spelling: the advice names them.
+        let built_in = |f: &MessageField| {
+            let ty = find_domain_type(f, domain_types)?;
+            let wire = match (ty, &f.field_type) {
+                ("jiff::Timestamp", FieldType::Primitive(wire, None)) if wires.contains(wire) => {
+                    rust_type(*wire)
+                }
+                ("bool", FieldType::Enum { name, .. }) if bools.contains(name) => name.as_str(),
+                ("rust_decimal::Decimal", FieldType::Composite { name, .. })
+                    if decimals.contains(&name.as_str()) =>
+                {
+                    name.as_str()
+                }
+                _ => return None,
+            };
+            Some((ty, wire.to_string()))
+        };
+        let is_yours = |f: &MessageField| {
+            find_domain_selector(f, domain_types).is_some_and(|sel| manual.contains(sel))
+        };
+        for field in fields.iter().filter(|f| is_yours(f)) {
+            let (Some((ty, wire)), Some(sel)) =
+                (built_in(field), find_domain_selector(field, domain_types))
+            else {
+                continue;
+            };
+            let user = fields
+                .iter()
+                .find(|f| !is_yours(f) && built_in(f).is_some_and(|p| p == (ty, wire.clone())));
+            // A timestamp's built-in goes with the mapping that asked for it; a
+            // `bool` or `Decimal` one goes with the schema type, however mapped.
+            let theirs = user.and_then(|f| find_domain_selector(f, domain_types));
+            let way_out = match (&field.field_type, theirs) {
+                (FieldType::Primitive(..), Some(theirs)) => {
+                    format!("use `with_manual_domain_type` for `{theirs:?}` too")
+                }
+                _ => format!(
+                    "make `with_manual_domain_type(named_type(\"{wire}\"), \"{ty}\")` the only \
+                     `{ty}` mapping of its fields"
+                ),
+            };
+            let used_by = match user {
+                Some(f) => format!("`{}`", f.path),
+                None if ty == "bool" => "`with_bool_domain_type`".into(),
+                // A mapping by name brings its impl into every module with the type.
+                None => format!("`named_type(\"{wire}\")`"),
+            };
+            return Err(GenerateError::InvalidConversion {
+                selector: format!("{sel:?}"),
+                reason: format!(
+                    "field `{}` has your own `{ty}` impl, but the built-in one is generated for \
+                     {used_by}, and a module holds one impl per type and wire type, here \
+                     `{wire}`: map `{}` to a type of your own, or {way_out}",
+                    field.path, field.path
+                ),
+            });
+        }
+        Ok(wires)
+    }
+
     #[allow(missing_docs)]
     fn effective_domain_types(
         &self,
@@ -640,7 +718,16 @@ impl Generator {
             self.validate_source_traits(schema)?;
             self.validate_validate_names(schema)?;
             let mut modules = GeneratedModuleSet::default();
-            let src = self.gen_schema(schema, &HashSet::new(), false, true, &effective)?;
+            let timestamp_wires =
+                self.trait_scope(&[&partition_tokens(&schema.ir.tokens)], &effective)?;
+            let src = self.gen_schema(
+                schema,
+                &HashSet::new(),
+                false,
+                true,
+                &timestamp_wires,
+                &effective,
+            )?;
             modules.push(GeneratedModule {
                 path: format!("{}.rs", self.config.module_name),
                 source: src,
@@ -837,6 +924,9 @@ impl Generator {
         // Validate conversions against the union of all schemas' types, not
         // each schema individually. A NamedType selector may only exist in
         // one schema's type declarations (valid), and the union covers all.
+        // A shared module's conversion traits serve every schema, so its trait
+        // scope is the union too.
+        let shared_wires;
         {
             let mut union_elements: Vec<(&Schema, crate::structured_ir::SchemaElements)> =
                 Vec::with_capacity(schemas.len());
@@ -847,6 +937,12 @@ impl Generator {
                 union_elements.iter().map(|(_, e)| e).collect();
             validate_type_mappings(&self.config, &elements)?;
             self.validate_conversions_union(&union_elements)?;
+            shared_wires = self
+                .config
+                .shared_module
+                .as_ref()
+                .map(|_| self.trait_scope(&elements, domain_types))
+                .transpose()?;
         }
 
         for (i, (schema, module_name)) in schemas.iter().enumerate() {
@@ -883,7 +979,18 @@ impl Generator {
             } else {
                 &empty_set
             };
-            let src = self.gen_schema(schema, skip_set, is_importing, emit_sbe_rt, domain_types)?;
+            let timestamp_wires = match &shared_wires {
+                Some(wires) => wires.clone(),
+                None => self.trait_scope(&[&partition_tokens(&schema.ir.tokens)], domain_types)?,
+            };
+            let src = self.gen_schema(
+                schema,
+                skip_set,
+                is_importing,
+                emit_sbe_rt,
+                &timestamp_wires,
+                domain_types,
+            )?;
             modules.push(GeneratedModule {
                 path: format!("{}.rs", module_name),
                 source: src,
@@ -998,19 +1105,13 @@ impl Generator {
         // - nested composite/enum/set: the `BeginField` carries only offsets;
         //   `semanticType`/`nullValue`/`description`/`deprecated` live on the
         //   inner `BeginComposite`/`BeginEnum`/`BeginSet` token.
-        let member_field_token = |member_name: &str| {
-            tokens
-                .iter()
-                .find(|t| t.signal == crate::ir::Signal::BeginField && t.name == member_name)
-        };
-        let inner_type_token = |field_name: &str| {
-            // Find the BeginField for this member, then peek at the adjacent
-            // non-field token that carries the actual type's encoding metadata.
-            let mut it = tokens.iter().skip_while(|t| {
-                !(t.signal == crate::ir::Signal::BeginField && t.name == field_name)
-            });
-            let _ = it.next(); // skip the BeginField itself
-            it.find(|t| {
+        // By the member's own position: a nested type's member can share its name.
+        let member_field_token =
+            |m: &crate::structured_ir::CompositeMember| tokens.get(m.token_index);
+        let inner_type_token = |m: &crate::structured_ir::CompositeMember| {
+            // Peek past the member's BeginField at the adjacent non-field token
+            // that carries the actual type's encoding metadata.
+            tokens.get(m.token_index + 1..)?.iter().find(|t| {
                 matches!(
                     t.signal,
                     crate::ir::Signal::Encoding
@@ -1023,8 +1124,8 @@ impl Generator {
         let fields: Vec<_> = crate::structured_ir::parse_composite_members(tokens)
             .into_iter()
             .map(|m| {
-                let field_tok = member_field_token(&m.name);
-                let inner_tok = inner_type_token(&m.name);
+                let field_tok = member_field_token(&m);
+                let inner_tok = inner_type_token(&m);
                 // For primitives the field wrapper carries metadata; for
                 // containers the inner token does.
                 let enc = match &m.member_type {
@@ -1053,7 +1154,12 @@ impl Generator {
                         (rt, ps)
                     }
                     MemberType::Composite { name, .. } => (to_pascal_case(name), "required"),
-                    MemberType::Enum { name, .. } => (to_pascal_case(name), "required"),
+                    MemberType::Enum { name, .. } => (
+                        to_pascal_case(name),
+                        conversion_helpers::presence_str(
+                            enc.map_or(crate::ir::Presence::Required, |e| e.presence),
+                        ),
+                    ),
                     MemberType::Set { name, .. } => (to_pascal_case(name), "required"),
                 };
                 crate::FieldInfo {
@@ -1136,6 +1242,7 @@ impl Generator {
         shared: &HashSet<String>,
         is_importing: bool,
         emit_sbe_rt: bool,
+        timestamp_wires: &[PrimitiveType],
         domain_types: &[(crate::ConversionSelector, String)],
     ) -> Result<String, GenerateError> {
         let ir = &schema.ir;
@@ -1201,6 +1308,7 @@ impl Generator {
         let gen_ctx = crate::codegen::runtime::GenerationContext {
             sealed_path: syn::parse_str(&sealed_path)
                 .expect("sealing module path must be a valid Rust path"),
+            generated_bools: generated_bool_enums(domain_types, &self.config.manual_impl_selectors),
         };
 
         // A generated `sbe_rt` is one runtime, whole: `EntryInfo`, `Ordered` and
@@ -1306,12 +1414,10 @@ impl Generator {
                 let members: Vec<_> =
                     crate::structured_ir::parse_composite_members(composite_tokens)
                         .into_iter()
+                        // By position: a nested type's member can share the name.
                         .filter_map(|m| {
                             composite_tokens
-                                .iter()
-                                .find(|t| {
-                                    t.signal == crate::ir::Signal::BeginField && t.name == m.name
-                                })
+                                .get(m.token_index)
                                 .map(|t| (t.name.as_str(), &t.extensions))
                         })
                         .collect();
@@ -1369,6 +1475,7 @@ impl Generator {
 
         let mut schema_markers = occupied_type_names(&elements);
         let mut message_markers: Vec<(String, String)> = Vec::new();
+        let mut holders = Vec::with_capacity(messages.len());
         for msg in &messages {
             let multi = messages.len() > 1;
             let (decoder_ts, marker) = generate_message_decoder(
@@ -1410,6 +1517,8 @@ impl Generator {
                     &conv_sels,
                     domain_types,
                     &manual_impl_snippets,
+                    &self.config.manual_impl_selectors,
+                    &gen_ctx.generated_bools,
                     multi,
                     &self.config.null_as_option,
                     self.config.all_enums_as_option,
@@ -1442,7 +1551,7 @@ impl Generator {
             message_markers.push((to_pascal_case(&msg.name), marker));
             let encode_version = self.config.encode_version.unwrap_or(ir.version);
             let encoder_msg = msg.for_encode(encode_version);
-            let encoder_ts = generate_message_encoder(
+            let (encoder_ts, holder) = generate_message_encoder(
                 &encoder_msg,
                 &elements,
                 ir.byte_order,
@@ -1457,6 +1566,7 @@ impl Generator {
                 &gen_ctx,
             );
             src.push_str(&encoder_ts.to_string());
+            holders.push(holder);
             // Hooks for the message encoder
             if self.config.has_hooks() {
                 let ctx = Self::build_message_ctx(&encoder_msg, schema, multi, None);
@@ -1489,9 +1599,8 @@ impl Generator {
             }
         }
 
-        // 6b. Emit TryFromSbe/TryToSbe impls for configured domain-type conversions.
         // Only the module that owns `sbe_rt` emits these. The built-in impls
-        // target well-known types (`bool`, `rust_decimal`, `chrono`), and a
+        // target well-known types (`bool`, `rust_decimal`, `jiff`), and a
         // shared-module consumer re-emitting `impl TryFromSbe<BooleanType> for
         // bool` against the imported `BooleanType` collides with the owner's
         // identical impl ("conflicting implementation"). Every non-shared
@@ -1499,12 +1608,17 @@ impl Generator {
         if self.config.has_conversions() && emit_sbe_rt {
             let impl_blocks = generate_conversion_impl_blocks(
                 &elements,
-                &self.config.conversions,
+                timestamp_wires,
                 domain_types,
                 &self.config.manual_impl_selectors,
             );
             src.push_str(&impl_blocks);
         }
+        src.push_str(&jiff_alias_guards(
+            &selector_fields(&[&elements]),
+            timestamp_wires,
+            domain_types,
+        ));
 
         // 6c. Emit EncodedLengthAccumulator if any message needs staged builder
         {
@@ -1624,25 +1738,81 @@ impl Generator {
             src.push_str(&any_msg_ts.to_string());
             src.push('\n');
             if self.config.validate {
-                let any_validate_ts =
-                    validate::any_message_validate_tokens(&messages, &elements, &ir.header_type);
+                let any_validate_ts = validate::any_message_validate_tokens(&messages);
                 src.push_str(&any_validate_ts.to_string());
                 src.push('\n');
             }
         }
 
-        let mut file = match syn::parse_str::<syn::File>(&src) {
-            Ok(f) => f,
-            Err(e) => {
-                return Err(GenerateError::InvalidGeneratedSource {
-                    module: self.config.module_name.clone(),
-                    error: e.to_string(),
-                });
-            }
+        let invalid_source = |e: syn::Error| GenerateError::InvalidGeneratedSource {
+            module: self.config.module_name.clone(),
+            error: e.to_string(),
         };
-        extension_consts::check_duplicate_consts(&file.items)?;
+        let mut file = syn::parse_str::<syn::File>(&src).map_err(invalid_source)?;
+        let batches = HookBatch::parse(&file.items).map_err(invalid_source)?;
+        let hook_items = || batches.iter().flat_map(|batch| &batch.items);
+        // Holders last: their names step past every type the module already
+        // declares, every schema type, and every type a shared module's glob
+        // import brings in (a local holder would silently shadow it). A hook
+        // import never moves a holder.
+        let mut module_types = names::type_names(&file.items);
+        module_types.extend(names::type_names(
+            hook_items().filter(|item| !matches!(item, syn::Item::Use(_))),
+        ));
+        module_types.extend(shared.iter().cloned());
+        let own_types = occupied_type_names(&elements);
+        module_types.extend(own_types.iter().cloned());
+        // Each message's `<Message>Message` is held for it, and moved names go out
+        // in schema order, so a holder that need not move keeps its name.
+        let natural: HashSet<String> = holders
+            .iter()
+            .map(|spec| format!("{}Message", spec.name))
+            .collect();
+        for spec in &holders {
+            let own = format!("{}Message", spec.name);
+            let name = free_name(&own, "Message", |n| {
+                module_types.contains(n) || (n != own && natural.contains(n))
+            });
+            let tokens = message_holder::generate(spec, &elements, &name);
+            let holder = syn::parse2::<syn::File>(tokens).map_err(invalid_source)?;
+            file.items.extend(holder.items);
+            module_types.insert(name);
+        }
+        let imported: HashSet<String> = own_types.intersection(shared).cloned().collect();
+        names::check(&file.items, &imported)?;
+        extension_consts::check_duplicate_assoc_items(&file.items, hook_items())?;
+        HookBatch::expand(batches, &mut file.items);
         annotate_missing_public_docs(&mut file);
         Ok(prettyplease::unparse(&file))
+    }
+}
+
+/// Hook output and its original position in the generated module.
+struct HookBatch {
+    index: usize,
+    items: Vec<syn::Item>,
+}
+
+impl HookBatch {
+    fn parse(items: &[syn::Item]) -> syn::Result<Vec<Self>> {
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                crate::config::Hooks::batch(item).map(|batch| {
+                    batch.map(|file| Self {
+                        index,
+                        items: file.items,
+                    })
+                })
+            })
+            .collect()
+    }
+
+    fn expand(batches: Vec<Self>, items: &mut Vec<syn::Item>) {
+        for batch in batches.into_iter().rev() {
+            items.splice(batch.index..=batch.index, batch.items);
+        }
     }
 }
 
@@ -1866,6 +2036,23 @@ fn annotate_item(item: &mut syn::Item) {
     }
 }
 
+/// The wire types the built-in jiff conversion serves among `fields`, `uint64`
+/// first: one impl pair each.
+fn builtin_timestamp_wires(
+    fields: &[MessageField],
+    domain_types: &[(crate::ConversionSelector, String)],
+    manual_selectors: &[crate::ConversionSelector],
+) -> Vec<PrimitiveType> {
+    [PrimitiveType::UInt64, PrimitiveType::Int64]
+        .into_iter()
+        .filter(|wire| {
+            fields
+                .iter()
+                .any(|f| builtin_timestamp_wire(f, domain_types, manual_selectors) == Some(*wire))
+        })
+        .collect()
+}
+
 /// Every message and group field in `elements`, groups flattened, in schema
 /// order. Selectors resolve against exactly these fields.
 fn selector_fields(elements: &[&SchemaElements]) -> Vec<MessageField> {
@@ -2060,6 +2247,31 @@ fn validate_selectors(
                 reason: "domain type path must not be empty".into(),
             });
         }
+        // Without this the generated code fails to compile on a missing impl.
+        // 0.1.46 wrote one, over `u64`, once a `UTCTimestamp` mapping asked:
+        // refuse only a mapping that used it. Any other impl was your own.
+        if rust_type.trim_start_matches("::").replace("<::", "<") == "chrono::DateTime<chrono::Utc>"
+            && !config.manual_impl_selectors.contains(sel)
+            && config.domain_types.iter().any(|(s, _)| {
+                matches!(s, crate::ConversionSelector::SemanticType(t) if t == "UTCTimestamp")
+                    && !config.manual_impl_selectors.contains(s)
+            })
+            && fields.iter().any(|f| {
+                matches!(
+                    f.field_type,
+                    FieldType::Primitive(PrimitiveType::UInt64, None)
+                ) && find_domain_selector(f, &config.domain_types) == Some(sel)
+            })
+        {
+            return Err(GenerateError::InvalidConversion {
+                selector: format!("{sel:?}"),
+                reason: format!(
+                    "`{rust_type}` has no built-in conversion: map to `jiff::Timestamp`, or keep \
+                     chrono with `with_manual_domain_type` and your own `TryFromSbe` / `TryToSbe` \
+                     impls, which receive the field's raw value in its `timeUnit`"
+                ),
+            });
+        }
         // Parse the path now, so a typo is a configuration error rather than
         // a panic deep in codegen.
         syn::parse_str::<syn::Type>(rust_type).map_err(|e| GenerateError::InvalidConversion {
@@ -2090,6 +2302,60 @@ fn validate_selectors(
             return Err(GenerateError::InvalidConversion {
                 selector: format!("{sel:?}"),
                 reason: "every field it matches takes a higher-precedence selector".into(),
+            });
+        }
+    }
+    // The built-in jiff conversion reads a `UTCTimestamp`. Any other 64-bit
+    // integer mapped to it would get accessors whose impl nobody writes.
+    for field in &fields {
+        if field.semantic_type.as_deref() != Some("UTCTimestamp")
+            && builtin_timestamp_wire(field, &config.domain_types, &config.manual_impl_selectors)
+                .is_some()
+            && let Some(sel) = find_domain_selector(field, &config.domain_types)
+        {
+            return Err(GenerateError::InvalidConversion {
+                selector: format!("{sel:?}"),
+                reason: format!(
+                    "field `{}` has no `semanticType=\"UTCTimestamp\"`, so `jiff::Timestamp` has \
+                     no built-in conversion for it: add the semanticType in the schema, or map \
+                     it to a type of your own and write that type's `TryFromSbe` / `TryToSbe`",
+                    field.path
+                ),
+            });
+        }
+    }
+    // 0.1.46 rescaled a coarse `UTCTimestamp` to nanoseconds for every chrono
+    // mapping but a manual one, your own impl included. It would arrive raw now,
+    // so refuse it instead of changing the value without a word.
+    for field in &fields {
+        if let Some(unit @ ("second" | "millisecond" | "microsecond")) = field.time_unit.as_deref()
+            && field.semantic_type.as_deref() == Some("UTCTimestamp")
+            && matches!(
+                field.field_type,
+                FieldType::Primitive(PrimitiveType::UInt64 | PrimitiveType::Int64, None)
+            )
+            && let Some(sel) = find_domain_selector(field, &config.domain_types)
+            && let Some(rust_type) = find_domain_type(field, &config.domain_types)
+            && rust_type.starts_with("chrono::DateTime")
+            && !config.manual_impl_selectors.contains(sel)
+        {
+            let history = match field.field_type {
+                FieldType::Primitive(PrimitiveType::Int64, None) => {
+                    "0.1.46 could not compile it, and your impl would get the raw value"
+                }
+                _ => {
+                    "0.1.46 rescaled it to nanoseconds for your impl, and it would now get the \
+                     raw value"
+                }
+            };
+            return Err(GenerateError::InvalidConversion {
+                selector: format!("{sel:?}"),
+                reason: format!(
+                    "`{rust_type}` on field `{}`, whose `timeUnit` is `{unit}`: {history}. Use \
+                     `with_manual_domain_type`: its impls get the raw value in the field's \
+                     `timeUnit`",
+                    field.path
+                ),
             });
         }
     }
@@ -2474,22 +2740,22 @@ mod tests {
 
         let domain_types = vec![(
             crate::ConversionSelector::semantic_type("UTCTimestamp"),
-            "chrono::DateTime<chrono::Utc>".into(),
+            "jiff::Timestamp".into(),
         )];
         let dt = super::find_domain_type(&field, &domain_types);
         assert_eq!(
             dt,
-            Some("chrono::DateTime<chrono::Utc>"),
+            Some("jiff::Timestamp"),
             "should find domain type for UTCTimestamp"
         );
         Ok(())
     }
 
     #[test]
-    fn chrono_converter_generates_accessor() -> Result<(), Box<dyn std::error::Error>> {
+    fn jiff_converter_generates_accessor() -> Result<(), Box<dyn std::error::Error>> {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
-            package="test.chrono" id="1" version="0" byteOrder="littleEndian">
+            package="test.jiff" id="1" version="0" byteOrder="littleEndian">
           <types>
             <composite name="messageHeader">
               <type name="blockLength" primitiveType="uint16"/>
@@ -2504,23 +2770,23 @@ mod tests {
         </sbe:messageSchema>"#;
         let ir = crate::parse(crate::SchemaSource::xml(xml))?;
         let schema = crate::Schema::from_ir(ir);
-        let config = crate::GenerationConfig::new("test_chrono").with_domain_type(
+        let config = crate::GenerationConfig::new("test_jiff").with_domain_type(
             crate::ConversionSelector::semantic_type("UTCTimestamp"),
-            "chrono::DateTime<chrono::Utc>",
+            "jiff::Timestamp",
         );
         let generator = crate::Generator::new(config);
         let modules = generator.generate(&schema)?;
         let src = modules.modules().next().unwrap().source.clone();
         assert!(
-            src.contains("fn ts(") && src.contains("chrono::DateTime"),
-            "should generate fallible concrete DateTime accessor for UTCTimestamp field"
+            src.contains("fn ts(") && src.contains("jiff::Timestamp"),
+            "should generate fallible concrete Timestamp accessor for UTCTimestamp field"
         );
         assert!(
             src.contains("fn ts_wire"),
             "should rename raw u64 getter to _wire"
         );
         assert!(
-            src.contains("impl TryFromSbe<u64> for chrono::DateTime<chrono::Utc>"),
+            src.contains("impl TryFromSbe<u64> for jiff::Timestamp"),
             "should generate TryFromSbe impl"
         );
         Ok(())

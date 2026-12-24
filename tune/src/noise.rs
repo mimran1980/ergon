@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 
-use crate::cpu::spare;
+use crate::cpu::{isolated_cpus, spare};
 use crate::cpuset::CpuSet;
 use crate::finding::{Finding, HotSet, Severity};
 use crate::host::{Host, ReadError, first_line};
@@ -36,22 +36,38 @@ const T13_EVIDENCE: &str = "Linux Documentation/core-api/workqueue.rst (unbound 
      /sys/devices/virtual/workqueue/cpumask) and admin-guide/kernel-per-CPU-kthreads.rst; not \
      measured here";
 
-/// T13: the unbound workqueue cpumask
-/// (`/sys/devices/virtual/workqueue/cpumask`) leaves out every
-/// busy-spinning CPU of `cpus` ([`Role::spins`](crate::Role::spins)).
+/// T13: the unbound workqueue cpumask leaves out spinning and isolated CPUs.
+///
+/// Reads `/sys/devices/virtual/workqueue/cpumask`. All the node's isolated
+/// CPUs count, even when the caller uses a subset. A caller with only
+/// non-spinning roles has no loop to protect.
 #[must_use]
 pub fn t13_workqueue_cpumask(host: &Host, cpus: &HotSet) -> Finding {
     let (id, sev) = ("T13", Severity::Warn);
     let spinning = cpus.spinning();
-    if spinning.is_empty() {
-        return Finding::ok(
+    let isolated = match isolated_cpus(host) {
+        Ok(set) => set,
+        Err(e) => {
+            return Finding::unknown(
+                id,
+                sev,
+                T13_EVIDENCE,
+                "cannot check the unbound workqueue mask against isolated CPUs".to_owned(),
+                e,
+            );
+        }
+    };
+    let protected = spinning.union(&isolated);
+    if protected.is_empty() {
+        return Finding::unknown(
             id,
             sev,
             T13_EVIDENCE,
-            "no busy-spinning CPU to check".to_owned(),
+            "cannot check the unbound workqueue mask".to_owned(),
+            "no isolated or busy-spinning CPUs to check",
         );
     }
-    let all = cpus.describe_all(&spinning);
+    let all = cpus.describe_all(&protected);
     let mask = match host
         .read(WQ_MASK)
         .and_then(|t| CpuSet::parse_mask(&t).map_err(|e| ReadError::cpus(WQ_MASK, e)))
@@ -67,7 +83,15 @@ pub fn t13_workqueue_cpumask(host: &Host, cpus: &HotSet) -> Finding {
             );
         }
     };
-    let on = spinning.intersection(&mask);
+    if spinning.is_empty() && cpus.iter().next().is_some() {
+        return Finding::ok(
+            id,
+            sev,
+            T13_EVIDENCE,
+            "no busy-spinning CPU to check".to_owned(),
+        );
+    }
+    let on = protected.intersection(&mask);
     if on.is_empty() {
         return Finding::ok(
             id,
@@ -79,18 +103,22 @@ pub fn t13_workqueue_cpumask(host: &Host, cpus: &HotSet) -> Finding {
             ),
         );
     }
-    let hk =
-        spare(host, &spinning).map_or_else(|| "<housekeeping mask>".to_owned(), |s| s.to_mask());
+    // Preserve the administrator's exclusions. Never suggest an empty mask.
+    let remaining = mask.difference(&protected);
+    let fix = match spare(host, &protected) {
+        Some(hk) if !remaining.intersection(&hk).is_empty() => {
+            format!("`echo {} > {WQ_MASK}`", remaining.to_mask())
+        }
+        _ => format!("set {WQ_MASK} to a nonempty mask of online housekeeping CPUs"),
+    };
     Finding::found(
         id,
         sev,
         T13_EVIDENCE,
         format!(
             "{} {} in the unbound workqueue cpumask ({WQ_MASK} is {}): the kernel's unbound work \
-             items (writeback, reclaim and driver work, kworker/u threads) may run there, and the \
-             busy-spinning thread stands still while they do (not measured here). `nohz_full` \
-             keeps those CPUs out of it at boot, so this fires on a boot without it, or after \
-             something wrote the file. Fix (node): `echo {hk} > {WQ_MASK}`",
+             items (writeback, reclaim and driver work, kworker/u threads) may run there and \
+             pause a busy-spinning thread. Fix (node): {fix}",
             cpus.describe_all(&on),
             if on.len() == 1 { "is" } else { "are" },
             mask.to_mask(),
@@ -704,11 +732,12 @@ pub fn t18_steal(host: &Host, cpus: &HotSet) -> Finding {
     let (id, sev) = ("T18", Severity::Info);
     let spinning = cpus.spinning();
     if spinning.is_empty() {
-        return Finding::ok(
+        return Finding::unknown(
             id,
             sev,
             T18_EVIDENCE,
-            "no busy-spinning CPU to check".to_owned(),
+            "cannot check steal time".to_owned(),
+            "no busy-spinning CPU to check",
         );
     }
     let all = cpus.describe_all(&spinning);
@@ -746,7 +775,7 @@ pub fn t18_steal(host: &Host, cpus: &HotSet) -> Finding {
     }
     let not_listed = || {
         format!(
-            "{} not in {PROC_STAT} (offline)",
+            "{} not in {PROC_STAT} (offline or hidden)",
             cpus.describe_all(&missing)
         )
     };
@@ -765,8 +794,8 @@ pub fn t18_steal(host: &Host, cpus: &HotSet) -> Finding {
             sev,
             T18_EVIDENCE,
             format!(
-                "no time stolen from {all} since boot (also 0 when the hypervisor does not \
-                 report steal)"
+                "zero steal ticks reported for {all} since boot. The hypervisor may omit \
+                 steal accounting, and short host-side stalls can go uncounted (T36)"
             ),
         );
     }
@@ -780,10 +809,9 @@ pub fn t18_steal(host: &Host, cpus: &HotSet) -> Finding {
         sev,
         T18_EVIDENCE,
         format!(
-            "{}{missing}: the hypervisor ran another guest or its own work while the vCPU had \
-             work to run, and a busy-spinning thread there stood still (not measured here). The \
-             count is since boot: read `cpu_steal` twice to see it now. Fix (outside the guest): \
-             an instance whose vCPUs are not shared (not a burstable type), or bare metal",
+            "{}{missing}. This is host-side steal time in {PROC_STAT} while the vCPU was \
+             runnable. Read `cpu_steal` twice for a current delta. Fix (outside the guest): \
+             guest tuning cannot recover stolen time. Request dedicated CPUs or move hosts",
             stolen.join("; ")
         ),
     )
@@ -821,22 +849,22 @@ fn irqbalance_pids(host: &Host) -> Result<Vec<u32>, String> {
             running.push(pid);
         }
     }
-    if !running.is_empty() {
-        Ok(running)
-    } else if !kernel {
-        Err(
-            "only this PID namespace's tasks are visible (no kernel thread in /proc): the \
-             node's processes cannot be seen"
-                .to_owned(),
-        )
-    } else if unreadable > 0 {
-        Err(format!(
-            "{} could not be read (hidepid, or permission)",
-            count(unreadable, "process", "processes")
-        ))
-    } else {
-        Ok(running)
+    if running.is_empty() {
+        if !kernel {
+            return Err(
+                "only this PID namespace's tasks are visible (no kernel thread in /proc): the \
+                 node's processes cannot be seen"
+                    .to_owned(),
+            );
+        }
+        if unreadable > 0 {
+            return Err(format!(
+                "{} could not be read (hidepid, or permission)",
+                count(unreadable, "process", "processes")
+            ));
+        }
     }
+    Ok(running)
 }
 
 /// T30: `irqbalance` is not running.

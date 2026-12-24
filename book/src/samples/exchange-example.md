@@ -2,7 +2,7 @@
 
 Multi-schema exchange-shaped sample. It uses `with_conversion` only for Decimal,
 with no `with_domain_type`. `publish = false`. The Aeron calls it makes
-(connect, offer, poll, close) one by one: [rusteron-client](https://docs.rs/rusteron-client).
+(connect, offer, poll, close) one by one: [ergo-aeron](https://docs.rs/ergo-aeron).
 
 ## Conversion style
 
@@ -39,7 +39,7 @@ get a concrete `price() -> rust_decimal::Decimal`; that requires
 
 ```sh
 cargo test --manifest-path samples/exchange-example/Cargo.toml
-just run-sample           # its messages, live, in ergo-aeron
+just run-sample           # its messages, live, in ergo-aeron-tools
 just run-sample archive   # the same, recorded by a Java Aeron Archive
 just run-sample write     # write mode: the sample's driver can be terminated
 ```

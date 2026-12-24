@@ -8,11 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use ergo_aeron_tools::archive_dir::Mark;
-use rusteron_archive::{
-    Aeron, AeronArchive, AeronArchiveAsyncConnect, AeronArchiveContext, AeronContext,
-    SOURCE_LOCATION_LOCAL,
+use ergo_aeron::{
+    Aeron, AeronArchive, AeronArchiveContext, AeronContext, AutoStop, SourceLocation,
 };
+use ergo_aeron_tools::archive_dir::Mark;
 
 /// The Aeron jar: `AERON_ALL_JAR`, else the pinned release's `aeron-all`
 /// jar (`just fetch-aeron-jars`). Missing is a failure.
@@ -217,7 +216,8 @@ impl Recorder {
         ctx.set_aeron(&aeron)?;
         ctx.set_control_request_channel(c"aeron:ipc")?;
         ctx.set_control_response_channel(c"aeron:ipc")?;
-        let archive = AeronArchiveAsyncConnect::new_with_aeron(&ctx, &aeron)?
+        let archive = ctx
+            .async_connect()?
             .poll_blocking(Duration::from_secs(10))?;
         Ok(Self {
             archive,
@@ -235,11 +235,14 @@ impl Recorder {
         stream: i32,
         messages: &[Vec<u8>],
         stop: bool,
-    ) -> Result<(i64, rusteron_archive::AeronPublication), Box<dyn Error>> {
+    ) -> Result<(i64, ergo_aeron::AeronPublication), Box<dyn Error>> {
         let channel = c"aeron:ipc";
-        let subscription =
-            self.archive
-                .start_recording(channel, stream, SOURCE_LOCATION_LOCAL, false)?;
+        let subscription = self.archive.start_recording(
+            channel,
+            stream,
+            SourceLocation::Local,
+            AutoStop::Disabled,
+        )?;
         let publication = self
             .aeron
             .async_add_publication(channel, stream)?
@@ -255,9 +258,8 @@ impl Recorder {
         }
         let id = loop {
             let mut found = None;
-            let mut n = 0;
             self.archive
-                .list_recordings_for_uri_fn(&mut n, 0, 1000, channel, stream, |d| {
+                .list_recordings_for_uri_fn(0, 1000, channel, stream, |d| {
                     if d.session_id() == publication.session_id() {
                         found = Some(d.recording_id());
                     }
@@ -270,7 +272,7 @@ impl Recorder {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        while self.archive.get_recording_position(id)? < publication.position() {
+        while self.archive.get_recording_position(id)? < Some(publication.position()) {
             if Instant::now() > deadline {
                 return Err("the recording did not catch up".into());
             }
@@ -278,7 +280,7 @@ impl Recorder {
         }
         if stop {
             self.archive.stop_recording_subscription(subscription)?;
-            while self.archive.get_stop_position(id)? == -1 {
+            while self.archive.get_stop_position(id)?.is_none() {
                 if Instant::now() > deadline {
                     return Err("the recording did not stop".into());
                 }

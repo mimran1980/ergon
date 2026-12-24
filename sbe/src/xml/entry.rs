@@ -1,6 +1,6 @@
 //! The parse front door: [`parse`] and its input, [`SchemaSource`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use roxmltree::{Document, Node};
@@ -39,6 +39,11 @@ pub struct SchemaSource<'a> {
 enum Input<'a> {
     File(PathBuf),
     Xml(&'a str),
+    LocalXml {
+        xml: &'a str,
+        root: &'a Path,
+        includes: &'a HashMap<PathBuf, (PathBuf, String)>,
+    },
 }
 
 impl<'a> SchemaSource<'a> {
@@ -52,6 +57,23 @@ impl<'a> SchemaSource<'a> {
     #[must_use]
     pub const fn xml(xml: &'a str) -> Self {
         Self::from_input(Input::Xml(xml))
+    }
+
+    /// Parse a local schema and its preloaded includes without opening files.
+    /// Each map key is the include path as joined to its referring document's
+    /// directory. Each value carries the resolved path and XML. Resolved
+    /// paths identify shared files and supply the base for further includes.
+    #[must_use]
+    pub const fn local_xml(
+        root: &'a Path,
+        xml: &'a str,
+        includes: &'a HashMap<PathBuf, (PathBuf, String)>,
+    ) -> Self {
+        Self::from_input(Input::LocalXml {
+            xml,
+            root,
+            includes,
+        })
     }
 
     const fn from_input(input: Input<'a>) -> Self {
@@ -163,6 +185,27 @@ pub fn parse<'a>(source: impl Into<SchemaSource<'a>>) -> Result<Ir, ParseError> 
             )?
         }
         Input::File(path) => parse_path(path, registry, source.xsd)?,
+        Input::LocalXml {
+            xml,
+            root,
+            includes,
+        } => {
+            let name = root.display().to_string();
+            if source.xsd {
+                xsd_check(&name, xml)?;
+            }
+            let mut dependencies = vec![root.to_path_buf()];
+            let mut ir = parse_with_context(
+                xml,
+                root.parent(),
+                &mut IncludeWalk::preloaded(root, includes),
+                registry,
+                &WarnState::new(name),
+                &mut dependencies,
+            )?;
+            ir.sources = dependencies;
+            ir
+        }
     };
     if let Some(shared) = source.shared {
         merge_shared(&mut ir, shared);
@@ -259,7 +302,7 @@ fn stabilize_dependencies(root: &Path, dependencies: Vec<PathBuf>) -> Vec<PathBu
 pub(crate) fn parse_with_context(
     xml: &str,
     base_dir: Option<&Path>,
-    walk: &mut IncludeWalk,
+    walk: &mut IncludeWalk<'_>,
     initial_registry: TypeRegistry,
     warn_state: &WarnState,
     dependencies: &mut Vec<PathBuf>,

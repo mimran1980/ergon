@@ -1,4 +1,4 @@
-//! A media driver to point `ergo-aeron` at: an embedded C driver in the
+//! A media driver to point `ergo-aeron-tools` at: an embedded C driver in the
 //! directory given (default `target/fixture-aeron`), with one IPC stream
 //! (stream 1001) whose only subscriber never polls, so its publisher is held
 //! at the limit; a live IPC stream (stream 1002) carrying a car-schema
@@ -8,17 +8,17 @@
 //!
 //! ```sh
 //! cargo run -p ergo-aeron-tools --example fixture_driver -- target/fixture-aeron
-//! cargo run -p ergo-aeron-tools --bin ergo-aeron -- streams --aeron-dir target/fixture-aeron --format table
-//! cargo run -p ergo-aeron-tools --bin ergo-aeron -- messages --aeron-dir target/fixture-aeron \
+//! cargo run -p ergo-aeron-tools --bin ergo-aeron-tools -- streams --aeron-dir target/fixture-aeron --format table
+//! cargo run -p ergo-aeron-tools --bin ergo-aeron-tools -- messages --aeron-dir target/fixture-aeron \
 //!     --stream 1002 --schema sbe/tests/fixtures/schemas/car.xml --format compact --follow
 //! ```
 
 use std::ffi::CString;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use rusteron_client::{Aeron, AeronContext, Handlers};
-use rusteron_media_driver::{AeronDriver, AeronDriverContext};
+use ergo_aeron::{Aeron, AeronContext, AeronDriver, AeronDriverContext};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args()
@@ -31,20 +31,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     driver.set_dir_delete_on_shutdown(true)?;
     driver.set_term_buffer_sparse_file(true)?;
     driver.set_ipc_term_buffer_length(64 * 1024)?;
-    let (stop, handle) = AeronDriver::launch_embedded(driver, true);
+    let driver = AeronDriver::launch_embedded(driver)?;
+    let stop = driver.stop_flag();
+    let on_signal = Arc::clone(&stop);
+    ctrlc::set_handler(move || on_signal.store(true, Ordering::Release))?;
 
     let ctx = AeronContext::new()?;
     ctx.set_dir(&cdir)?;
+    // A client that loses its driver ends the program.
+    ctx.exit_on_error()?;
     let aeron = Aeron::new(&ctx)?;
     aeron.start()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let _subscriber = aeron.add_subscription(
-        uri,
-        1001,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let _subscriber = aeron.add_subscription(uri, 1001, Duration::from_secs(5))?;
     let publication = aeron.add_publication(uri, 1001, Duration::from_secs(5))?;
     // The driver logs why it cannot resolve this endpoint (the Errors tab).
     let refused = aeron.add_publication(
@@ -53,13 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Duration::from_secs(5),
     );
     let live_uri = c"aeron:ipc?term-length=65536";
-    let reader = aeron.add_subscription(
-        live_uri,
-        1002,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let reader = aeron.add_subscription(live_uri, 1002, Duration::from_secs(5))?;
     let live = aeron.add_publication(live_uri, 1002, Duration::from_secs(5))?;
     // A car message (header, then the uint32 serialNumber at byte 8).
     let mut car = include_bytes!("../../sbe/inspect/tests/book/car.bin").to_vec();
@@ -71,21 +64,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut serial: u32 = 0;
     while !stop.load(Ordering::Acquire) {
         // Keeps offering; once the window is full every offer is refused.
-        let _ = publication.offer_raw(&msg, Handlers::NONE);
+        let _ = publication.offer(&msg);
         car[8..12].copy_from_slice(&serial.to_le_bytes());
-        if live.offer_raw(&car, Handlers::NONE) > 0 {
+        if live.offer(&car).is_ok() {
             serial += 1;
         }
-        reader.poll_fn(|_, _| {}, 100)?;
+        reader.poll_fragments(|_, _| {}, 100)?;
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(live);
     drop(reader);
     drop(publication);
     drop(aeron);
-    handle
-        .join()
-        .map_err(|_| "the driver thread panicked")?
-        .map_err(|e| e.to_string())?;
+    driver.stop_and_join()?;
     Ok(())
 }

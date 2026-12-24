@@ -42,6 +42,9 @@ ergo_sbe::sbe_mod!(pub versioned_l3_v0 = "versioned_l3_v0_bench");
 ergo_sbe::sbe_mod!(pub versioned_l3_v1 = "versioned_l3_v1_bench");
 ergo_sbe::sbe_mod!(pub versioned_l3_v2 = "versioned_l3_v2_bench");
 ergo_sbe::sbe_mod!(pub versioned_l3 = "versioned_l3_bench");
+ergo_sbe::sbe_mod!(pub l2_depth = "l2_depth_bench");
+ergo_sbe::sbe_mod!(pub trades = "trades_bench");
+ergo_sbe::sbe_mod!(pub book_ticker = "book_ticker_bench");
 // Shared dense/sparse/empty L3 book plus one encoder per acting version.
 pub mod versioned_l3_fixture;
 // NewOrder with source traits (fixed() against encode_from), and the same
@@ -50,11 +53,12 @@ ergo_sbe::sbe_mod!(pub new_order = "new_order_bench");
 ergo_sbe::sbe_mod!(pub new_order_mapped = "new_order_mapped_bench");
 // The shared NewOrder frame and the arms timed against it.
 pub mod new_order_fixture;
+/// Shared fixture and read operations for the partial-decode parity arms.
+pub mod partial_read;
 // L2 orderbook with Decimal (rust_decimal conversion) for converter benchmarks.
 ergo_sbe::sbe_mod!(pub l2book = "l2book_bench");
 // Null/optional field benchmark schema.
 ergo_sbe::sbe_mod!(pub null_option = "null_option_bench");
-// Converter benchmark schema (Decimal, compact_str, chrono, bytes).
 ergo_sbe::sbe_mod!(pub converters = "converters_bench");
 // Extended parity schemas (ergo side — codegen from test fixtures).
 ergo_sbe::sbe_mod!(pub parity_optional_enum_nullify = "parity_optional_enum_nullify_bench");

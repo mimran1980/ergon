@@ -167,6 +167,38 @@ fn t28_warns_when_the_driver_would_refuse_to_start() -> R {
     Ok(())
 }
 
+/// The live test names only the two socket-buffer variables: a size given for
+/// them must not leak into the window or the MTU, or every host would be told
+/// its driver refuses to start. Giving the window the same size does it.
+#[test]
+fn t28_a_size_for_the_buffers_alone_does_not_make_the_driver_refuse() -> R {
+    let f = limits("t28-buffers-only", "262144", "262144")?;
+    let v = t28_socket_buffers(
+        &f.host(),
+        env(&[
+            ("AERON_SOCKET_SO_RCVBUF", "1m"),
+            ("AERON_SOCKET_SO_SNDBUF", "1m"),
+        ]),
+    );
+    assert!(v.iter().all(Finding::is_warning), "{v:#?}");
+    for v in &v {
+        assert!(!v.message.contains("refuses to start"), "{v}");
+        has(v, &["cuts the buffer down"]);
+    }
+    let v = t28_socket_buffers(
+        &f.host(),
+        env(&[
+            ("AERON_SOCKET_SO_RCVBUF", "1m"),
+            ("AERON_RCV_INITIAL_WINDOW_LENGTH", "1m"),
+        ]),
+    );
+    has(
+        &v[0],
+        &["refuses to start", "AERON_RCV_INITIAL_WINDOW_LENGTH"],
+    );
+    Ok(())
+}
+
 #[test]
 fn t28_a_granted_buffer_as_large_as_the_need_starts() -> R {
     let f = limits("t28-starts", "212992", "212992")?;
@@ -434,6 +466,92 @@ fn t31_does_not_apply_to_another_driver() -> R {
     let v = t31_ena_allowance(&f.host(), "enP30832s1", |_| Err("asked".to_owned()));
     assert!(!v.is_finding() && !v.is_unknown(), "{v}");
     has(&v, &["mana"]);
+    Ok(())
+}
+
+/// `bond0` over two ENA devices (`ens5`, `ens6`).
+fn ena_bond(name: &str) -> Made {
+    let f = Fixture::empty(name)?;
+    f.pci("0000:00:05.0", "ena", -1, &[])?
+        .pci("0000:00:06.0", "ena", -1, &[])?
+        .netdev("ens5", 2, Some(("pci", "0000:00:05.0")))?
+        .netdev("ens6", 3, Some(("pci", "0000:00:06.0")))?
+        .link("/sys/class/net/bond0/lower_ens5", "../ens5")?
+        .link("/sys/class/net/bond0/lower_ens6", "../ens6")?;
+    Ok(f)
+}
+
+/// A bond of two ENA devices where one `ethtool` call fails: the other
+/// device's positive count is still shown, and the failing device is
+/// reported as skipped, not dropped with it.
+#[test]
+fn one_failing_ethtool_call_keeps_the_other_devices_count() -> R {
+    let f = ena_bond("t31-count-and-fail")?;
+    let v = t31_ena_allowance(&f.host(), "bond0", |name| match name {
+        "ens5" => Ok("rx_allowance_exceeded: 4935\n".to_owned()),
+        _ => Err("ethtool: not found".to_owned()),
+    });
+    assert!(v.is_finding(), "{v}");
+    assert!(v.message.contains("4935"), "{v}");
+    assert!(v.message.contains("ens6"), "{v}");
+    Ok(())
+}
+
+/// No device showed a positive count and one could not be read: the
+/// answer is unknown (a default run prints it), with the zero counts and
+/// the failure, not an ok line that hides the skipped device.
+#[test]
+fn a_zero_count_and_a_failing_device_is_unknown() -> R {
+    let f = ena_bond("t31-zero-and-fail")?;
+    let v = t31_ena_allowance(&f.host(), "bond0", |name| match name {
+        "ens5" => Ok("rx_allowance_exceeded: 0\n".to_owned()),
+        _ => Err("ethtool: not found".to_owned()),
+    });
+    assert!(v.is_unknown(), "{v}");
+    let text = v.to_string();
+    assert!(text.contains("ens5"), "{text}");
+    assert!(text.contains("rx_allowance_exceeded"), "{text}");
+    assert!(text.contains("ens6: ethtool: not found"), "{text}");
+    Ok(())
+}
+
+/// Statistics that cannot be parsed on one device count as that device
+/// failing: a zero on the other is not enough for an ok.
+#[test]
+fn a_zero_count_and_malformed_statistics_is_unknown() -> R {
+    let f = ena_bond("t31-zero-and-malformed")?;
+    let v = t31_ena_allowance(&f.host(), "bond0", |name| match name {
+        "ens5" => Ok("rx_allowance_exceeded: 0\n".to_owned()),
+        _ => Ok("rx_allowance_exceeded: many\n".to_owned()),
+    });
+    assert!(v.is_unknown(), "{v}");
+    let text = v.to_string();
+    assert!(
+        text.contains("ens6: rx_allowance_exceeded is not a number"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn every_failing_ethtool_call_is_unknown() -> R {
+    let f = ena_bond("t31-all-fail")?;
+    let v = t31_ena_allowance(&f.host(), "bond0", |_| Err("ethtool: not found".to_owned()));
+    assert!(v.is_unknown(), "{v}");
+    let text = v.to_string();
+    assert!(text.contains("ens5: ethtool: not found"), "{text}");
+    assert!(text.contains("ens6: ethtool: not found"), "{text}");
+    Ok(())
+}
+
+/// Every device read, none over its allowance: ok.
+#[test]
+fn every_device_read_and_clean_is_ok() -> R {
+    let f = ena_bond("t31-all-clean")?;
+    let v = t31_ena_allowance(&f.host(), "bond0", |_| {
+        Ok("rx_allowance_exceeded: 0\n".to_owned())
+    });
+    assert!(!v.is_finding() && !v.is_unknown(), "{v}");
     Ok(())
 }
 

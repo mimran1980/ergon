@@ -15,9 +15,191 @@ use common::TestResult;
 use common::driver::Fixture;
 use ergo_aeron_tools::cli::{Args, subcommands};
 use ergo_aeron_tools::{Source, TABS, Tab, json, read, table};
-use rusteron_client::Handlers;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+fn streams_after_hiding(
+    snapshot: &ergo_aeron_tools::Snapshot,
+    flags: &[&str],
+) -> Result<Vec<(i64, String)>, Box<dyn std::error::Error>> {
+    let args = Args::try_parse_from(
+        [
+            "ergo-aeron-tools",
+            "streams",
+            "--format",
+            "json",
+            "--archive-streams",
+            "hide",
+        ]
+        .into_iter()
+        .chain(flags.iter().copied()),
+    )?;
+    let command = args.command.as_ref().ok_or("no subcommand")?;
+    let mut out = Vec::new();
+    assert_eq!(
+        ergo_aeron_tools::cli::run_with(&args, command, &mut out, false, || Ok(snapshot.clone()))?,
+        0
+    );
+    String::from_utf8(out)?
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line)?;
+            let id = row["stream_id"].as_i64().ok_or("missing stream id")?;
+            let channel = row["channel"].as_str().ok_or("missing channel")?;
+            Ok((id, channel.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn hide_keeps_application_publications_on_default_control_stream_id() -> TestResult {
+    use common::position;
+
+    let udp = "aeron:udp?endpoint=127.0.0.1:40124";
+    let mut s = common::healthy(10_000);
+    s.counters.extend([
+        position(100, 12, 14, (1, 10), "aeron:ipc", 64),
+        position(101, 1, 14, (1, 10), "aeron:ipc", 65_536),
+        position(102, 4, 15, (1, 10), "aeron:ipc", 64),
+        position(103, 12, 16, (1, 10), udp, 64),
+        position(104, 1, 16, (1, 10), udp, 65_536),
+    ]);
+    assert_eq!(
+        streams_after_hiding(&s, &[])?,
+        [(10, udp.into()), (10, "aeron:ipc".into())]
+    );
+    Ok(())
+}
+
+fn configured_archive_sample(ipc: &str, remote: &str, other: &str) -> ergo_aeron_tools::Snapshot {
+    use common::position;
+    use ergo_aeron_tools::Counter;
+    use ergo_aeron_tools::snapshot::CounterDetail;
+
+    let mut s = common::healthy(10_000);
+    s.counters.extend([
+        // Explicit pairs replace the default IPC request pair.
+        position(95, 12, 10, (1, 10), ipc, 64),
+        position(96, 1, 10, (1, 10), ipc, 65_536),
+        position(97, 4, 11, (1, 10), ipc, 64),
+        // The remote publisher's identity is unavailable on this driver.
+        position(98, 5, 12, (1, 20), other, 64),
+        position(99, 5, 13, (1, 30), other, 64),
+        position(100, 12, 14, (1, 710), ipc, 64),
+        position(101, 1, 14, (1, 710), ipc, 65_536),
+        position(102, 4, 15, (1, 710), ipc, 64),
+        position(103, 5, 16, (1, 711), remote, 64),
+        position(104, 4, 17, (1, 711), remote, 64),
+        // The Archive subscribes to application data as well.
+        position(105, 5, 18, (1, 710), remote, 64),
+        position(106, 4, 19, (1, 710), remote, 64),
+        position(107, 5, 20, (1, 711), other, 64),
+        position(108, 4, 21, (1, 711), other, 64),
+        position(109, 12, 22, (1, 711), ipc, 64),
+        position(110, 1, 22, (1, 711), ipc, 65_536),
+        position(111, 4, 23, (1, 711), ipc, 64),
+        // An image at a configured endpoint and ID, with no Archive subscriber.
+        position(112, 5, 24, (2, 711), remote, 64),
+    ]);
+    for (id, registration_id, owner_id) in [
+        (95, 10, 8),
+        (96, 10, 8),
+        (97, 11, 7),
+        (100, 14, 8),
+        (101, 14, 8),
+        (102, 15, 7),
+        (104, 17, 7),
+        (106, 19, 7),
+        (108, 21, 7),
+        (111, 23, 7),
+    ] {
+        s.details.insert(
+            id,
+            CounterDetail {
+                key: Vec::new(),
+                registration_id,
+                owner_id,
+            },
+        );
+    }
+    for (id, client, name) in [
+        (200, 7_i64, "archive archiveId=42"),
+        (202, 8, "archive-client"),
+    ] {
+        s.counters.push(Counter {
+            id,
+            type_id: 11,
+            value: 9_900,
+            label: format!("client-heartbeat: id={client} name={name} version=1.54.4 commit=0"),
+            stream: None,
+        });
+        s.details.insert(
+            id,
+            CounterDetail {
+                key: client.to_le_bytes().to_vec(),
+                registration_id: client,
+                owner_id: -1,
+            },
+        );
+    }
+    s.counters.push(Counter {
+        id: 201,
+        type_id: 101,
+        value: 0,
+        label: "Archive Errors - archiveId=42 version=1.54.4 commit=0".into(),
+        stream: None,
+    });
+    s.details.insert(
+        201,
+        CounterDetail {
+            key: 42_i64.to_le_bytes().to_vec(),
+            registration_id: 30,
+            owner_id: 7,
+        },
+    );
+    s
+}
+
+#[test]
+fn hide_accepts_independently_configured_archive_control_pairs() -> TestResult {
+    let ipc = "aeron:ipc";
+    let remote = "aeron:udp?endpoint=127.0.0.1:40123|alias=control";
+    let other = "aeron:udp?endpoint=127.0.0.1:40124";
+    let mut s = configured_archive_sample(ipc, remote, other);
+    let pairs = [
+        "--archive-control",
+        "710@aeron:ipc",
+        "--archive-control",
+        "711@aeron:udp?endpoint=127.0.0.1:40123",
+    ];
+    let rows = streams_after_hiding(&s, &pairs)?;
+    assert_eq!(
+        rows,
+        [
+            (10, ipc.into()),
+            (20, other.into()),
+            (30, other.into()),
+            (710, remote.into()),
+            (711, other.into()),
+            (711, ipc.into()),
+            (711, remote.into()),
+        ]
+    );
+
+    // A spy owned by the Archive does not establish a control subscription.
+    // Leave the otherwise hidden image and all its identifying counters in place.
+    let spy = format!("aeron-spy:{remote}");
+    let archive_subscriber = s
+        .counters
+        .iter_mut()
+        .find(|c| c.id == 104)
+        .ok_or("missing Archive subscriber")?;
+    *archive_subscriber = common::position(104, 4, 17, (1, 711), &spy, 64);
+    let mut with_spy = rows;
+    with_spy.insert(4, (711, remote.into()));
+    assert_eq!(streams_after_hiding(&s, &pairs)?, with_spy);
+    Ok(())
+}
 
 fn car_schema() -> String {
     format!("{ROOT}/../sbe/tests/fixtures/schemas/car.xml")
@@ -27,10 +209,10 @@ fn car_schema() -> String {
 /// that never polls. Fields drop in order: publication and subscription,
 /// then the client, then the driver.
 struct CarStream {
-    _p: rusteron_client::AeronPublication,
-    _sub: rusteron_client::AeronSubscription,
-    aeron: rusteron_client::Aeron,
-    _ctx: rusteron_client::AeronContext,
+    _p: ergo_aeron::AeronPublication,
+    _sub: ergo_aeron::AeronSubscription,
+    aeron: ergo_aeron::Aeron,
+    _ctx: ergo_aeron::AeronContext,
     fx: Fixture,
 }
 
@@ -68,13 +250,7 @@ fn stream_with(
     let fx = Fixture::start(name)?;
     let (ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let sub = aeron.add_subscription(
-        uri,
-        stream,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let sub = aeron.add_subscription(uri, stream, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
     let until = Instant::now() + Duration::from_secs(5);
     let mut sent = 0;
@@ -200,7 +376,7 @@ fn messages_with_env(
         "compact",
     ];
     args.extend(more);
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env(ergo_aeron_tools::schema_env::ENV, env)
         .args(&args)
         .output()?;
@@ -297,6 +473,39 @@ fn a_schema_directory_is_never_taken_for_a_url() -> TestResult {
     let (out, err) = messages_with_env(&dir, std::ffi::OsStr::new(&typed), &[])?;
     assert!(out.contains("Car"), "{out} {err}");
     assert!(!err.contains("warning"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn messages_raw_flag_shows_hex_and_ascii_for_json_and_sbe() -> TestResult {
+    let json = stream_with("cli-json-raw", 3014, 1, br#"{"event":1}"#)?;
+    let sbe = car_stream("cli-sbe-raw", 3015, 1)?;
+    for (stream, raw_hex, ascii) in [
+        (&json, "7b 22 65 76", r#"|{"event":1}|"#),
+        (&sbe, "43 69 76 69 63", "Civic"),
+    ] {
+        let out = run(&[
+            "messages",
+            "--aeron-dir",
+            &stream.fx.dir.display().to_string(),
+            "--schema",
+            &car_schema(),
+            "--format",
+            "pretty",
+            "--raw",
+        ])?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout)?;
+        assert!(text.contains(raw_hex) && text.contains(ascii), "{text}");
+        assert!(
+            !text.contains("\"event\": 1") && !text.contains("model:"),
+            "{text}"
+        );
+    }
     Ok(())
 }
 
@@ -435,7 +644,7 @@ fn messages_reads_a_converters_file_named_by_the_flag_or_the_environment() -> Te
     );
 
     // The environment variable is the fallback for the flag.
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("ERGO_AERON_CONVERTERS", &file)
         .args(base)
         .output()?;
@@ -478,7 +687,7 @@ fn a_converters_file_that_cannot_be_read_is_an_error_naming_it() -> TestResult {
     assert_eq!(out.stdout, b"");
     let err = String::from_utf8(out.stderr)?;
     assert!(err.contains(missing.to_str().unwrap_or_default()), "{err}");
-    assert!(err.starts_with("ergo-aeron: "), "{err}");
+    assert!(err.starts_with("ergo-aeron-tools: "), "{err}");
 
     // A rule that is not valid: the file, the line and the field are named.
     let bad = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-bad-converters.toml");
@@ -501,7 +710,7 @@ fn a_converters_file_that_cannot_be_read_is_an_error_naming_it() -> TestResult {
 
     // The environment variable names it too: a file that is not there is an
     // error, not a shrug.
-    let out = common::ergo_aeron()
+    let out = common::ergo_aeron_tools()
         .env("ERGO_AERON_CONVERTERS", &missing)
         .args([
             "messages",
@@ -552,13 +761,7 @@ fn print_one_message(
     let fx = Fixture::start(name)?;
     let (_ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=33554432";
-    let _sub = aeron.add_subscription(
-        uri,
-        stream,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let _sub = aeron.add_subscription(uri, stream, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
     let big = vec![0x5a_u8; len];
     let until = Instant::now() + Duration::from_secs(5);
@@ -621,17 +824,11 @@ fn t18_a_follow_into_a_pipe_nobody_reads_never_holds_the_publisher() -> TestResu
     let fx = Fixture::start("cli-follow")?;
     let (_ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let consumer = aeron.add_subscription(
-        uri,
-        3004,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let consumer = aeron.add_subscription(uri, 3004, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, 3004, Duration::from_secs(5))?;
     fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
     let dir = fx.dir.display().to_string();
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .args([
             "messages",
             "--aeron-dir",
@@ -653,9 +850,9 @@ fn t18_a_follow_into_a_pipe_nobody_reads_never_holds_the_publisher() -> TestResu
         let until = Instant::now() + Duration::from_millis(500);
         while p.offer(&msg).is_err() {
             assert!(Instant::now() < until, "the publisher was held");
-            consumer.poll_fn(|_, _| {}, 100)?;
+            consumer.poll_fragments(|_, _| {}, 100)?;
         }
-        consumer.poll_fn(|_, _| {}, 100)?;
+        consumer.poll_fragments(|_, _| {}, 100)?;
     }
     assert!(child.try_wait()?.is_none(), "still following");
     child.kill()?;
@@ -674,10 +871,12 @@ const FRAMES_PER_TERM: u16 = 256;
 struct Stalled {
     child: std::process::Child,
     lines: BufReader<std::process::ChildStdout>,
-    p: rusteron_client::AeronPublication,
-    consumer: rusteron_client::AeronSubscription,
-    _aeron: rusteron_client::Aeron,
-    _ctx: rusteron_client::AeronContext,
+    /// Standard error, read from the start: only standard output is stalled.
+    said: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    p: ergo_aeron::AeronPublication,
+    consumer: ergo_aeron::AeronSubscription,
+    _aeron: ergo_aeron::Aeron,
+    _ctx: ergo_aeron::AeronContext,
     _fx: Fixture,
 }
 
@@ -686,8 +885,8 @@ const LAST: u16 = 32 * FRAMES_PER_TERM;
 
 /// Publish message `seq`, keeping the publisher's one subscriber drained.
 fn offer_seq(
-    p: &rusteron_client::AeronPublication,
-    consumer: &rusteron_client::AeronSubscription,
+    p: &ergo_aeron::AeronPublication,
+    consumer: &ergo_aeron::AeronSubscription,
     seq: u16,
 ) -> TestResult {
     let mut msg = [0_u8; 200];
@@ -695,9 +894,9 @@ fn offer_seq(
     let until = Instant::now() + Duration::from_millis(500);
     while p.offer(&msg).is_err() {
         assert!(Instant::now() < until, "the publisher was held");
-        consumer.poll_fn(|_, _| {}, 100)?;
+        consumer.poll_fragments(|_, _| {}, 100)?;
     }
-    consumer.poll_fn(|_, _| {}, 100)?;
+    consumer.poll_fragments(|_, _| {}, 100)?;
     Ok(())
 }
 
@@ -705,19 +904,13 @@ fn stalled_follow(name: &str, stream: i32) -> Result<Stalled, Box<dyn std::error
     let fx = Fixture::start(name)?;
     let (ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let consumer = aeron.add_subscription(
-        uri,
-        stream,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let consumer = aeron.add_subscription(uri, stream, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
     fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
     offer_seq(&p, &consumer, 0)?;
     let dir = fx.dir.display().to_string();
     let stream = stream.to_string();
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .args([
             "messages",
             "--aeron-dir",
@@ -732,6 +925,7 @@ fn stalled_follow(name: &str, stream: i32) -> Result<Stalled, Box<dyn std::error
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let said = common::drain(child.stderr.take().ok_or("no stderr")?);
     let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?);
     // Printed: it is following, its interrupt handler long installed.
     if lines.read_line(&mut String::new())? == 0 {
@@ -747,6 +941,7 @@ fn stalled_follow(name: &str, stream: i32) -> Result<Stalled, Box<dyn std::error
     Ok(Stalled {
         child,
         lines,
+        said,
         p,
         consumer,
         _aeron: aeron,
@@ -829,7 +1024,7 @@ fn an_interrupted_attached_follow_says_what_it_lost_and_exits_0() -> TestResult 
         assert!(lost > 0, "SIG{sig}: it never fell behind");
         signal(&f.child, sig)?;
         let status = exit_within_10s(&mut f.child)?;
-        let said = std::io::read_to_string(f.child.stderr.take().ok_or("no stderr")?)?;
+        let said = String::from_utf8(f.said.join().map_err(|_| "stderr thread")??)?;
         assert_eq!(status.code(), Some(0), "SIG{sig}: {status:?}: {said}");
         let skipped: u64 = said
             .lines()
@@ -860,63 +1055,6 @@ fn an_interrupt_ends_a_follow_stuck_on_a_pipe_nobody_reads() -> TestResult {
     Ok(())
 }
 
-/// A signal that lands while the follow is opening a driver's file (a log it
-/// reads again after every batch, or `cnc.dat`) makes that open fail with
-/// EINTR. That is not the end of the follow: the open is made again. The seam
-/// interrupts every other open of such a file.
-#[test]
-fn an_open_a_signal_interrupts_does_not_end_a_follow() -> TestResult {
-    for (n, ends) in (0..).zip([".logbuffer", "cnc.dat"]) {
-        let fx = Fixture::start(&format!("cli-eintr-{n}"))?;
-        let (_ctx, aeron) = fx.client()?;
-        let uri = c"aeron:ipc?term-length=65536";
-        let stream = 3020 + n;
-        let consumer = aeron.add_subscription(
-            uri,
-            stream,
-            Handlers::NONE,
-            Handlers::NONE,
-            Duration::from_secs(5),
-        )?;
-        let p = aeron.add_publication(uri, stream, Duration::from_secs(5))?;
-        fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
-        offer_seq(&p, &consumer, 0)?;
-        let dir = fx.dir.display().to_string();
-        let mut child = common::ergo_aeron()
-            .args([
-                "messages",
-                "--aeron-dir",
-                &dir,
-                "--stream",
-                &stream.to_string(),
-            ])
-            .args(["--follow", "--format", "compact"])
-            .env("ERGO_AERON_TEST_OPEN_INTR", ends)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?);
-        for seq in 0..6 {
-            if seq > 0 {
-                offer_seq(&p, &consumer, seq)?;
-            }
-            let mut line = String::new();
-            if lines.read_line(&mut line)? == 0 {
-                let status = child.wait()?;
-                let said = std::io::read_to_string(child.stderr.take().ok_or("no stderr")?)?;
-                return Err(format!("{ends}: message {seq}: {status:?}: {said}").into());
-            }
-            assert_eq!(sequence(&line)?, seq, "{ends}");
-        }
-        signal(&child, "INT")?;
-        let status = exit_within_10s(&mut child)?;
-        let said = std::io::read_to_string(child.stderr.take().ok_or("no stderr")?)?;
-        assert_eq!(status.code(), Some(0), "{ends}: {status:?}: {said}");
-    }
-    Ok(())
-}
-
 /// A real error on a driver's file is not made again or swallowed: the run
 /// ends with status 2 and says which file and why.
 #[cfg(unix)]
@@ -926,28 +1064,24 @@ fn a_log_the_follow_may_not_read_ends_it_with_status_2_and_says_why() -> TestRes
     let fx = Fixture::start("cli-eacces")?;
     let (_ctx, aeron) = fx.client()?;
     let uri = c"aeron:ipc?term-length=65536";
-    let consumer = aeron.add_subscription(
-        uri,
-        3030,
-        Handlers::NONE,
-        Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let consumer = aeron.add_subscription(uri, 3030, Duration::from_secs(5))?;
     let p = aeron.add_publication(uri, 3030, Duration::from_secs(5))?;
     fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
     offer_seq(&p, &consumer, 0)?;
     let dir = fx.dir.display().to_string();
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .args(["messages", "--aeron-dir", &dir, "--stream", "3030"])
         .args(["--follow", "--format", "compact"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let said = common::drain(child.stderr.take().ok_or("no stderr")?);
     let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?);
     if lines.read_line(&mut String::new())? == 0 {
         return Err("printed nothing".into());
     }
+    let rest = common::discard(lines);
     // The follow reads the log again after a batch: it may not now.
     let log = std::fs::read_dir(fx.dir.join("publications"))?
         .map(|e| e.map(|e| e.path()))
@@ -958,7 +1092,8 @@ fn a_log_the_follow_may_not_read_ends_it_with_status_2_and_says_why() -> TestRes
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000))?;
     offer_seq(&p, &consumer, 1)?;
     let status = exit_within_10s(&mut child)?;
-    let said = std::io::read_to_string(child.stderr.take().ok_or("no stderr")?)?;
+    rest.join().map_err(|_| "stdout thread")??;
+    let said = String::from_utf8(said.join().map_err(|_| "stderr thread")??)?;
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644))?;
     assert_eq!(status.code(), Some(2), "{status:?}: {said}");
     assert!(
@@ -969,7 +1104,7 @@ fn a_log_the_follow_may_not_read_ends_it_with_status_2_and_says_why() -> TestRes
 }
 
 fn run(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
-    common::ergo_aeron().args(args).output()
+    common::ergo_aeron_tools().args(args).output()
 }
 
 #[test]
@@ -983,7 +1118,7 @@ fn every_tab_has_a_subcommand_that_prints_that_tab() -> TestResult {
         );
         // `replay` names the recording it replays.
         let id: &[&str] = if t.tab == Tab::Payload { &["0"] } else { &[] };
-        let args = Args::try_parse_from([&["ergo-aeron", t.subcommand], id].concat())?;
+        let args = Args::try_parse_from([&["ergo-aeron-tools", t.subcommand], id].concat())?;
         let command = args.command.ok_or("no subcommand")?;
         assert_eq!(command.tab(), Some(t.tab));
     }
@@ -991,8 +1126,8 @@ fn every_tab_has_a_subcommand_that_prints_that_tab() -> TestResult {
     assert!(names.iter().any(|n| n == "snapshot"));
     // The log inspector and the driver action (phase 3c).
     assert!(names.iter().any(|n| n == "log"));
-    Args::try_parse_from(["ergo-aeron", "log", "--file", "x.logbuffer"])?;
-    Args::try_parse_from(["ergo-aeron", "driver", "terminate", "--write"])?;
+    Args::try_parse_from(["ergo-aeron-tools", "log", "--file", "x.logbuffer"])?;
+    Args::try_parse_from(["ergo-aeron-tools", "driver", "terminate", "--write"])?;
     Ok(())
 }
 
@@ -1063,6 +1198,31 @@ fn each_subcommand_prints_the_cores_table_and_json() -> TestResult {
 }
 
 #[test]
+fn health_warns_on_driver_errors_and_alarms_when_the_count_rises() -> TestResult {
+    let args = Args::try_parse_from(["tool", "health", "--between", "0", "--format", "json"])?;
+    let command = args.command.as_ref().ok_or("no subcommand")?;
+    for (before, verdict, code, reason) in [
+        (1, "WARN", 0, "Errors: 1"),
+        (0, "ALARM", 1, "Errors: rose by 1 to 1"),
+    ] {
+        let mut sample = common::healthy(10_000);
+        sample.counters[15].label = "Errors".into();
+        common::set(&mut sample, 15, before);
+        let mut out = Vec::new();
+        let status = ergo_aeron_tools::cli::run_with(&args, command, &mut out, false, || {
+            let read = sample.clone();
+            common::set(&mut sample, 15, 1);
+            Ok(read)
+        })?;
+        let health: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(health["verdict"], verdict, "{health}");
+        assert_eq!(health["reasons"][0], reason);
+        assert_eq!(status, code);
+    }
+    Ok(())
+}
+
+#[test]
 fn health_and_snapshot_on_a_live_driver() -> TestResult {
     let fx = Fixture::start("cli-health")?;
     let dir = fx.dir.display().to_string();
@@ -1109,12 +1269,13 @@ fn health_and_snapshot_on_a_live_driver() -> TestResult {
 fn a_reader_that_closes_the_pipe_ends_the_run_with_success() -> TestResult {
     let fx = Fixture::start("cli-pipe")?;
     let dir = fx.dir.display().to_string();
-    let mut child = common::ergo_aeron()
+    let mut child = common::ergo_aeron_tools()
         .args(["counters", "--aeron-dir", &dir, "--watch", "0.1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let said = common::drain(child.stderr.take().ok_or("no stderr")?);
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let mut first = String::new();
     BufReader::new(stdout).read_line(&mut first)?;
@@ -1131,7 +1292,8 @@ fn a_reader_that_closes_the_pipe_ends_the_run_with_success() -> TestResult {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert_eq!(status.code(), Some(0));
+    let said = String::from_utf8(said.join().map_err(|_| "stderr thread")??)?;
+    assert_eq!(status.code(), Some(0), "{said}");
     Ok(())
 }
 
@@ -1151,7 +1313,7 @@ fn the_bare_binary_refuses_a_pipe_and_writes_no_screen_codes() -> TestResult {
 #[test]
 fn the_tab_flag_takes_every_tab_name_and_nothing_else() {
     for t in TABS {
-        let args = Args::try_parse_from(["ergo-aeron", "--tab", t.subcommand]);
+        let args = Args::try_parse_from(["ergo-aeron-tools", "--tab", t.subcommand]);
         assert_eq!(
             args.ok().and_then(|a| a.tab).as_deref(),
             Some(t.subcommand),
@@ -1159,9 +1321,11 @@ fn the_tab_flag_takes_every_tab_name_and_nothing_else() {
             t.subcommand
         );
     }
-    assert!(Args::try_parse_from(["ergo-aeron", "--tab", "nowhere"]).is_err());
+    assert!(Args::try_parse_from(["ergo-aeron-tools", "--tab", "nowhere"]).is_err());
     // `--stream` opens on the Messages tab, so the two cannot both be given.
-    assert!(Args::try_parse_from(["ergo-aeron", "--tab", "streams", "--stream", "1"]).is_err());
+    assert!(
+        Args::try_parse_from(["ergo-aeron-tools", "--tab", "streams", "--stream", "1"]).is_err()
+    );
 }
 
 #[test]
@@ -1190,13 +1354,12 @@ fn terminal_output(
 ) -> Result<String, Box<dyn std::error::Error>> {
     use std::io::Read as _;
     let bin = std::env::var_os("ERGO_AERON_BIN")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ergo-aeron").into());
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ergo-aeron-tools").into());
     let mut line = vec![bin.to_string_lossy().into_owned(), "--no-history".into()];
     line.extend(["--aeron-dir".into(), dir.display().to_string()]);
     line.extend(args.iter().map(|a| (*a).to_owned()));
     // The pty starts with no size: give it one, then run the binary in it.
-    // macOS drops `DYLD_*` at `script` and `sh`, which the dynamic form of the
-    // binary needs to find libaeron: the shell sets them again.
+    // macOS drops `DYLD_*` at `script` and `sh`: the shell sets them again.
     line.splice(
         0..0,
         ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]
@@ -1277,7 +1440,7 @@ fn no_driver_is_exit_status_two_with_a_reason() -> TestResult {
         assert_eq!(out.stdout, b"");
         let err = String::from_utf8(out.stderr)?;
         assert!(
-            err.starts_with("ergo-aeron: cannot read the Aeron driver at "),
+            err.starts_with("ergo-aeron-tools: cannot read the Aeron driver at "),
             "{err}"
         );
         // Aeron's own error text spans lines; a diagnostic is one line.

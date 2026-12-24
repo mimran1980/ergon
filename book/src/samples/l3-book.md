@@ -18,7 +18,7 @@ This sample uses only `with_domain_type`.
 ```rust,ignore
 enc.price(rust_decimal::Decimal::new(100, 0))?;
 let p: rust_decimal::Decimal = dec.price()?;
-let ts: DateTime<Utc> = dec.exchange_timestamp()?;
+let ts: jiff::Timestamp = dec.exchange_timestamp()?;
 ```
 
 `with_domain_type` already enables conversion for that selector. Do not also
@@ -62,7 +62,7 @@ encoder carries a `symbol_as_str(&str)` setter alongside the raw
 takes `symbol: &str` and writes through `symbol_as_str`. The ASCII check
 runs before any byte is written rather than leaving it to the caller. Both
 setters write identical bytes for the same text; reach for the raw
-`symbol(&[u8])` setter only when the caller genuinely starts from bytes.
+`symbol(&[u8])` setter only when the caller starts from bytes.
 
 ```rust,ignore
 let len = book_encoded_length(bids, asks, symbol)?;   // exact, header-inclusive
@@ -83,8 +83,9 @@ flowchart LR
     AO --> S["symbol"]
 ```
 
-`symbol` is last. A random-access read of it walks every order on the way
-there, then can walk them again. A staged decode visits each tail once, in
+`symbol` is last. A random-access read of it walks every level on the way
+there (a level's orders have a fixed size and are skipped in one step), and
+the next read walks them again. A staged decode visits each tail once, in
 this order, and cannot name `symbol` any earlier.
 
 ## Decoding: random access or one staged chain
@@ -92,11 +93,11 @@ this order, and cannot name `symbol` any earlier.
 `L3Book` is the shape that makes the [decoder lanes](../sbe/feature-tour/decode-stages.md)
 worth distinguishing: two sibling groups, each entry carrying a nested
 `orders` group, then a trailing var-data `symbol`. Reaching `symbol` means
-walking past every order of every level.
+walking past every level.
 
 `tests/l3_tests.rs` encodes one ragged fixture and decodes it through the
 generated lanes, asserting they produce an identical snapshot. Note what the snapshot holds:
-the schema's domain types (`rust_decimal::Decimal`, `DateTime<Utc>`,
+the schema's domain types (`rust_decimal::Decimal`, `jiff::Timestamp`,
 `bool`) because that is what `with_domain_type` generates, and a borrowed
 `&'a str` for `symbol`, since copying it would defeat the flyweight.
 
@@ -135,7 +136,7 @@ out-of-order read above is not expressible here. One wire-order pass.
 
 Same getter names as random access. Read in the order shown (`symbol`, then
 back to the groups, then `symbol` again), the base lane re-walks every bid and
-ask order to return to `symbol`; this lane reuses the boundary it already
+ask level to return to `symbol`; this lane reuses the boundary it already
 found. Build it once and pass `&L3BookMemoizedDecoder` around: calling
 `.memoized()` in each function creates a separate empty cache.
 
@@ -146,7 +147,7 @@ found. Build it once and pass `&L3BookMemoizedDecoder` around: calling
 ```
 
 Compare it with the staged lane above: there `bids` takes a visit closure and
-`orders` is an iterator, because those two shapes genuinely differ. Here every
+`orders` is an iterator, because those two shapes differ. Here every
 message-level tail (fixed block, both groups, then the var-data) reads the
 same way, and each entry callback also receives an `EntryInfo` carrying
 `index`, the wire-declared `count`, and the acting `block_length`. Count and

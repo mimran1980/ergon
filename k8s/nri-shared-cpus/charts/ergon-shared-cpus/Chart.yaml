@@ -5,15 +5,11 @@ description: >-
   Give a Kubernetes pod its exclusive CPUs and the node's shared housekeeping
   CPUs. Containerd NRI plugin and kubelet device plugin in one daemon.
 type: application
-# OCI chart 0.1.6. EKS verified at 0.1.2; 0.1.3 to 0.1.5 left CPU placement
-# unchanged; 0.1.6 adds the shared-burst resource and was not re-run on EKS.
-# Latency is not measured.
-version: 0.1.6
-# Default image tag. Image 0.1.6 adds --events and the hotContract mode (the
-# chart renders --events by default, so chart and image move together); 0.1.5
-# named the NIC-pair environment variables ERGON_NIC_PAIR_ADDR_GATEWAY and
-# ERGON_NIC_PAIR_PORT_IP_EAL.
-appVersion: "0.1.6"
+# EKS was verified with 0.1.2 and not re-run since. Latency was measured once,
+# not for this version (BENCHMARKS.md).
+version: 0.1.7
+# Default image tag. Chart and image move together.
+appVersion: "0.1.7"
 home: https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus
 sources:
   - https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus
@@ -28,17 +24,19 @@ maintainers:
 annotations:
   artifacthub.io/license: Apache-2.0
   artifacthub.io/changes: |
-    - kind: changed
+    - kind: security
       description: >-
-        hostContract kubeletConfig, sys and proc are on by default, so a pod
-        labelled ergon.io/latency: hot is checked against the node instead
-        of refused with "kubelet configuration is not mounted". The kubelet
-        file defaults to /var/lib/kubelet/config.yaml; the plugin pod does
-        not start on a node without it.
-    - kind: added
+        ptp "off" is enforced, and the PHC grant is read-only. Recreate pods
+        that were given the NIC clock while it was off.
+    - kind: fixed
       description: >-
-        hostContract.kubeletConfigDir (off by default) mounts the kubelet's
-        --config-dir read-only and passes --kubelet-config-dir, so the
-        hot-pod check merges the drop-ins as the kubelet does (EKS AL2023:
-        /etc/kubernetes/kubelet/config.json.d). Needs image 0.1.2, the
-        default.
+        sharedCpus outside reservedSystemCPUs refuses every shared-CPU pod,
+        and the kubelet's --reserved-cpus is read without SMT too.
+    - kind: fixed
+      description: >-
+        The hugepages grant works on containerd. io_uring is refused where
+        there is no seccomp policy to widen. A slow node check is cut off.
+    - kind: fixed
+      description: >-
+        admission.create installs the current policy. A hot pod needs a
+        priority class above 100. extraHostPaths readOnly false is honoured.

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messageSchema package="bench.l2depth" id="720" version="0" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <enum name="EventSource" encodingType="uint8">
+      <validValue name="Exchange">0</validValue>
+      <validValue name="Replay">1</validValue>
+    </enum>
+    <enum name="IncrementType" encodingType="uint8">
+      <validValue name="Snapshot">0</validValue>
+      <validValue name="Delta">1</validValue>
+    </enum>
+    <enum name="Side" encodingType="uint8">
+      <validValue name="Bid">0</validValue>
+      <validValue name="Ask">1</validValue>
+    </enum>
+    <!-- Mantissa u64 + exponent i8 = 9 bytes -->
+    <composite name="Decimal64U">
+      <type name="mantissa" primitiveType="uint64"/>
+      <type name="exponent" primitiveType="int8"/>
+    </composite>
+    <!-- 9 + 9 + 2 + 1 = 21 bytes; noOfOrders null value is 0 -->
+    <composite name="L2PriceLevel">
+      <ref name="price" type="Decimal64U"/>
+      <ref name="qty" type="Decimal64U"/>
+      <type name="noOfOrders" primitiveType="uint16" presence="optional" nullValue="0"/>
+      <ref name="side" type="Side"/>
+    </composite>
+  </types>
+
+  <!-- Fixed block 18 bytes; the levels group has 21-byte entries (20 entries = 450 byte frame). -->
+  <message name="L2Depth" id="1" blockLength="18">
+    <field name="isn" id="1" type="uint64" offset="0"/>
+    <field name="esn" id="2" type="uint64" presence="optional" offset="8"/>
+    <field name="eventSource" id="3" type="EventSource" offset="16"/>
+    <field name="incrementType" id="4" type="IncrementType" offset="17"/>
+    <group name="levels" id="5" dimensionType="groupSizeEncoding">
+      <field name="level" id="6" type="L2PriceLevel"/>
+    </group>
+  </message>
+</messageSchema>

@@ -5,7 +5,7 @@
 //   sbe/src/codegen/tail_cache.rs:238   memoized ensure_tail_start: walk from the frontier, publish each end
 //   sbe/src/codegen/runtime.rs:28       TailBoundaryCache<N>: known_through + one end slot per tail
 //   sbe/src/codegen/runtime.rs:98       publish only at the frontier slot
-//   sbe/src/codegen/group_decoder.rs:1804  a level with a nested group is skipped by walking its orders
+//   sbe/src/codegen/tail_cache.rs:100   a level is skipped one at a time; its fixed-size orders in one count x length step
 //   samples/l3-book/schemas/l3-book.xml:30 L3Book: fixed block, bids, asks, symbol
 //   samples/l3-book/tests/l3_tests.rs:992  lane fixture: bids 2/1/3 orders, asks 1/2, "BTCUSDT"
 //   samples/l3-book/tests/l3_tests.rs:1126 memoized read order: symbol, bids, asks, symbol
@@ -14,7 +14,7 @@
 //   samples/l3-book/tests/l3_tests.rs:1076 staged: into_bids, into_asks, into_symbol_as_str
 // Sizes from the generated codec: header 8, fixed block 17, level 18, order 17,
 // group header 4, var-data length 4; book_encoded_length(fixture) = 307.
-// Counts shown are entries (levels + orders) the code walks, not timings.
+// Counts shown are levels the code steps over (orders are skipped in bulk), not timings.
 Anim.register('decoder-lanes', (stage, api) => {
   const ROW_H = 24;
   const BIDS = [[50800, [101, 102]], [50750, [103]], [50700, [104, 105, 106]]];
@@ -87,7 +87,7 @@ Anim.register('decoder-lanes', (stage, api) => {
     const yEnd = g.top + 4 * g.pitch;
     const H = yEnd + 70;
     stage.textContent = '';
-    svg = api.svg(g.W, H, 'L3Book wire layout and the entries each decoder lane walks');
+    svg = api.svg(g.W, H, 'L3Book wire layout and the levels each decoder lane walks');
     nodes = new Map();
     frames = {};
 
@@ -123,24 +123,24 @@ Anim.register('decoder-lanes', (stage, api) => {
 
     // Running totals.
     el('text', { x: 0, y: yC + 44, 'font-size': 10, class: 'ea-muted' }, svg,
-      'Entries walked only to find where a tail starts:');
+      'Levels walked only to find where a tail starts:');
     totals = [0, 1, 2].map((i) =>
       el('text', { x: i * (g.W / 3), y: yC + 61, 'font-size': 11, class: 'ea-mono' }, svg, ''));
   }
 
-  function walk(prefix, levels) {
+  // Boxes touched on one side: locating a later tail reads each level and its
+  // orders count; reading the message also reads every order.
+  function walk(prefix, levels, readOrders) {
     const keys = [`${prefix}dim`];
-    let entries = 0;
     levels.forEach(([, orders], i) => {
       keys.push(`${prefix}${i}`, `${prefix}${i}d`);
-      orders.forEach((_, j) => keys.push(`${prefix}${i}o${j}`));
-      entries += 1 + orders.length;
+      if (readOrders) orders.forEach((_, j) => keys.push(`${prefix}${i}o${j}`));
     });
-    return { keys, entries };
+    return keys;
   }
-  const WB = walk('b', BIDS); // 3 levels + 6 orders = 9 entries
-  const WA = walk('a', ASKS); // 2 levels + 3 orders = 5 entries
-  const BOTH = WB.keys.concat(WA.keys);
+  const WB = walk('b', BIDS, false); // 3 levels
+  const BOTH = WB.concat(walk('a', ASKS, false)); // and 2 levels
+  const READ = walk('b', BIDS, true).concat(walk('a', ASKS, true));
   build(false);
 
   function render(s) {
@@ -176,53 +176,53 @@ Anim.register('decoder-lanes', (stage, api) => {
   const states = [
     {
       ms: 6000, lane: 'L3Book lane fixture, 307 bytes', call: 'l3_tests.rs fixture()',
-      caption: 'The L3Book test fixture: header and fixed block, then bids (3 levels holding 2, 1 and 3 orders), asks (2 levels holding 1 and 2 orders) and the symbol. A level has no fixed size, so where asks or symbol start is only known by walking everything before them.',
+      caption: 'The L3Book test fixture: header and fixed block, then bids (3 levels holding 2, 1 and 3 orders), asks (2 levels holding 1 and 2 orders) and the symbol. A level has no fixed size, so where asks or symbol start is only known by walking the levels before them.',
     },
     {
-      ms: 5000, lane: RA, call: 'dec.symbol_as_str()', walk: BOTH, target: 'symbol', totals: { ra: 14 },
-      caption: 'Random access reads symbol first. tail_offset_2 calls tail_offset_1, which calls tail_offset_0 (the end of the fixed block, byte 25, no walk). It then walks 3 bid levels and their 6 orders to byte 197, then 2 ask levels and 3 orders to byte 296: 14 entries.',
+      ms: 5000, lane: RA, call: 'dec.symbol_as_str()', walk: BOTH, target: 'symbol', totals: { ra: 5 },
+      caption: 'Random access reads symbol first. tail_offset_2 calls tail_offset_1, which calls tail_offset_0 (the end of the fixed block, byte 25, no walk). It then walks 3 bid levels to byte 197 and 2 ask levels to byte 296: 5 levels. Orders have a fixed size, so each level skips its own in one count × length step.',
     },
     {
-      ms: 3500, lane: RA, call: 'dec.bids()', target: 'bids', totals: { ra: 14 },
+      ms: 3500, lane: RA, call: 'dec.bids()', target: 'bids', totals: { ra: 5 },
       caption: 'bids is tail 0: it starts where the fixed block ends, byte 25, so nothing is walked. The loop then reads each level; reading is not counted here.',
     },
     {
-      ms: 4500, lane: RA, call: 'dec.asks()', walk: WB.keys, target: 'asks', totals: { ra: 23 },
-      caption: 'asks is tail 1: tail_offset_1 walks all 3 bid levels and 6 orders again to reach byte 197, 9 more entries. The base decoder keeps no state, which is why it stays small and Sync.',
+      ms: 4500, lane: RA, call: 'dec.asks()', walk: WB, target: 'asks', totals: { ra: 8 },
+      caption: 'asks is tail 1: tail_offset_1 walks all 3 bid levels again to reach byte 197. The base decoder keeps no state, which is why it stays small and Sync.',
     },
     {
-      ms: 5000, lane: RA, call: 'dec.symbol_as_str()  // again', walk: BOTH, target: 'symbol', totals: { ra: 37 },
-      caption: 'Reading symbol again repeats the whole walk, 14 more entries. In this read order the base lane walks 37 entries to find tails it had already found.',
+      ms: 5000, lane: RA, call: 'dec.symbol_as_str()  // again', walk: BOTH, target: 'symbol', totals: { ra: 13 },
+      caption: 'Reading symbol again repeats the whole walk, 5 more levels. In this read order the base lane walks 13 levels, 8 of them to find tails it had already found.',
     },
     {
-      ms: 4000, lane: ME, call: 'let dec = dec.memoized();', cache: { ends: [] }, totals: { ra: 37, me: 0 },
+      ms: 4000, lane: ME, call: 'let dec = dec.memoized();', cache: { ends: [] }, totals: { ra: 13, me: 0 },
       caption: 'memoized() wraps the same decoder with a TailBoundaryCache: one end-offset slot per tail (three here) and a frontier, known_through. Building it is O(1) and allocates nothing.',
     },
     {
       ms: 5000, lane: ME, call: 'dec.symbol_as_str()', walk: BOTH, target: 'symbol',
-      cache: { ends: [197, 296] }, totals: { ra: 37, me: 14 },
-      caption: 'A miss: ensure_tail_start(2) walks forward from the frontier. Bids end at byte 197 (published to slot 0), asks end at byte 296 (slot 1). 14 entries, the same as the first random-access read. Slot 2 (where symbol ends) stays empty: only a call that needs the full length, such as encoded_length(), fills it.',
+      cache: { ends: [197, 296] }, totals: { ra: 13, me: 5 },
+      caption: 'A miss: ensure_tail_start(2) walks forward from the frontier. Bids end at byte 197 (published to slot 0), asks end at byte 296 (slot 1). 5 levels, the same as the first random-access read. Slot 2 (where symbol ends) stays empty: only a call that needs the full length, such as encoded_length(), fills it.',
     },
     {
-      ms: 3500, lane: ME, call: 'dec.bids()', target: 'bids', cache: { ends: [197, 296] }, totals: { ra: 37, me: 14 },
+      ms: 3500, lane: ME, call: 'dec.bids()', target: 'bids', cache: { ends: [197, 296] }, totals: { ra: 13, me: 5 },
       caption: 'bids is tail 0 and starts at the end of the fixed block, byte 25, without consulting the cache.',
     },
     {
-      ms: 3500, lane: ME, call: 'dec.asks()', target: 'asks', cache: { ends: [197, 296], hit: 0 }, totals: { ra: 37, me: 14 },
+      ms: 3500, lane: ME, call: 'dec.asks()', target: 'asks', cache: { ends: [197, 296], hit: 0 }, totals: { ra: 13, me: 5 },
       caption: 'asks starts where bids end: slot 0 holds 197, a cache hit. Nothing is walked.',
     },
     {
-      ms: 4500, lane: ME, call: 'dec.symbol_as_str()  // again', target: 'symbol', cache: { ends: [197, 296], hit: 1 }, totals: { ra: 37, me: 14 },
-      caption: 'symbol again: slot 1 holds 296, another hit. Each boundary was walked once, 14 entries in total. The cost is the Cell cache: the memoized decoder is Send but not Sync.',
+      ms: 4500, lane: ME, call: 'dec.symbol_as_str()  // again', target: 'symbol', cache: { ends: [197, 296], hit: 1 }, totals: { ra: 13, me: 5 },
+      caption: 'symbol again: slot 1 holds 296, another hit. Each boundary was walked once, 5 levels in total. The cost is the Cell cache: the memoized decoder is Send but not Sync.',
     },
     {
-      ms: 5500, lane: ST, call: 'into_bids(..)?.into_asks(..)?.into_symbol_as_str()?', walk: BOTH, target: 'symbol',
-      totals: { ra: 37, me: 14, st: 0 },
+      ms: 5500, lane: ST, call: 'into_bids(..)?.into_asks(..)?.into_symbol_as_str()?', walk: READ, target: 'symbol',
+      totals: { ra: 13, me: 5, st: 0 },
       caption: 'Staged decoding makes one pass in wire order. Each stage carries the cursor, so reading the entries is the walk and nothing is walked a second time. Reading symbol first does not compile: into_symbol_as_str exists only on the stage after asks.',
     },
     {
-      ms: 6500, lane: 'Same four reads, three lanes', call: 'symbol, bids, asks, symbol', totals: { ra: 37, me: 14, st: 0 },
-      caption: 'Random access walks 37 entries just to find tails, memoized walks 14, and staged walks none beyond its single read, but only in wire order. These are entry counts from the code, not timings: benchmark before choosing memoized.',
+      ms: 6500, lane: 'Same four reads, three lanes', call: 'symbol, bids, asks, symbol', totals: { ra: 13, me: 5, st: 0 },
+      caption: 'Random access walks 13 levels just to find tails, memoized walks 5, and staged walks none beyond its single read, but only in wire order. These are level counts from the code, not timings: benchmark before choosing memoized.',
     },
   ];
 

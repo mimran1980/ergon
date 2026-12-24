@@ -16,7 +16,7 @@
 //! by entry, so memory stays bounded by the longest entry rather than the
 //! catalogue. Nothing here opens a file for writing.
 //!
-//! Layouts are those of Aeron 1.54.3 (`Catalog.java`, `ArchiveMarkFile.java`,
+//! Layouts are those of Aeron 1.54.4 (`Catalog.java`, `ArchiveMarkFile.java`,
 //! `RecordingReader.java`, `aeron-archive-codecs.xml`,
 //! `aeron-archive-mark-codecs.xml`).
 
@@ -48,8 +48,100 @@ pub const NULL_POSITION: i64 = -1;
 pub const MAX_DESCRIPTOR: u64 = 1 << 20;
 /// The longest error log this reader walks (Aeron's default is 1 MiB).
 pub const MAX_ERROR_LOG: u64 = 64 << 20;
-/// The most segment files listed; past it the listing stops with a note.
-pub const MAX_SEGMENTS: usize = 1_000_000;
+/// The most directory entries the passive tab inspects in one segment scan.
+pub const MAX_SEGMENTS: usize = 8_192;
+/// The most catalogue bytes covered by a passive refresh.
+const MAX_CATALOGUE_SCAN_BYTES: u64 = 2 << 20;
+const MAX_SEGMENT_NOTES: usize = 32;
+const MAX_SEGMENT_NOTE_BYTES: usize = 4096;
+const MAX_REFRESH_SEGMENT_NOTE_BYTES: usize = 512;
+/// What a recording's disk use charges a scan's allowance: its map entry.
+const DISK_USE_COST: usize = 128;
+/// What a segment charges a listing's allowance: the record, its name's heap
+/// block and its place in the per-recording index `verify` builds.
+const SEGMENT_COST: usize = size_of::<Segment>() + 80;
+
+/// What one scan of an archive directory may do.
+///
+/// The Archive dir tab refreshes beside a live archive, so each of its scans
+/// is bounded in work (directory entries listed, catalogue bytes read) and in
+/// what it keeps ([`Limits::PASSIVE`]). A command that runs once has no
+/// refresh to bound: it reads every entry, however many, and only the memory
+/// it keeps is bounded ([`Limits::ONE_SHOT`]). A scan that reaches its bound
+/// says so and is partial; it never reports what it did not read as absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    entries: Option<usize>,
+    catalogue: Option<usize>,
+    kept: usize,
+}
+
+impl Limits {
+    /// One refresh of the Archive dir tab.
+    pub const PASSIVE: Self = Self {
+        entries: Some(MAX_SEGMENTS),
+        catalogue: Some(crate::budget::ARCHIVE_SCAN),
+        kept: crate::budget::ARCHIVE_SCAN,
+    };
+
+    /// A command that runs once: every entry, within the sample allowance of
+    /// memory (about a hundred thousand segments).
+    pub const ONE_SHOT: Self = Self::one_shot(crate::budget::SAMPLE);
+
+    /// What the `archive-dir` commands use: [`Limits::ONE_SHOT`], or with the
+    /// `test-seams` feature the room in bytes that `ERGO_AERON_TEST_ONE_SHOT_KEPT`
+    /// names, so that a test reaches the limit without a hundred thousand files.
+    #[must_use]
+    // Without `test-seams` the body is only a constant; with it, it reads the environment.
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn for_command() -> Self {
+        #[cfg(feature = "test-seams")]
+        if let Some(kept) = std::env::var("ERGO_AERON_TEST_ONE_SHOT_KEPT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return Self::one_shot(kept);
+        }
+        Self::ONE_SHOT
+    }
+
+    /// Every entry, keeping at most `kept` bytes.
+    #[must_use]
+    pub const fn one_shot(kept: usize) -> Self {
+        Self {
+            entries: None,
+            catalogue: None,
+            kept,
+        }
+    }
+
+    /// Whether the scan bounds its work (the passive tab does).
+    const fn passive(self) -> bool {
+        self.entries.is_some()
+    }
+}
+
+/// Why a segment listing ended before the directory did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The passive tab's cap on directory entries.
+    Entries(usize),
+    /// The memory the listing may keep.
+    Memory,
+}
+
+fn stop_note(stop: Stop) -> String {
+    match stop {
+        Stop::Entries(n) => format!(
+            "{}: archive segment scan reached the directory entry limit of {n}",
+            crate::budget::PARTIAL
+        ),
+        Stop::Memory => format!(
+            "{}: archive segment listing reached its memory allowance",
+            crate::budget::PARTIAL
+        ),
+    }
+}
 
 /// `CatalogHeader` and `RecordingDescriptorHeader` block lengths.
 const CATALOG_HEADER: u64 = 32;
@@ -103,6 +195,9 @@ pub enum DirError {
     /// No catalogue entry has this recording id.
     #[error("no recording {0} in the catalogue")]
     NoRecording(i64),
+    /// A bounded catalogue scan reached its read allowance.
+    #[error("partial data: archive catalogue reached the passive scan budget")]
+    ScanLimit,
 }
 
 fn bad(path: &str, reason: impl std::fmt::Display) -> DirError {
@@ -419,7 +514,22 @@ impl Catalog {
         Entries {
             catalog: self,
             offset: self.first,
+            scan_end: u64::MAX,
             done: false,
+            room: None,
+        }
+    }
+
+    /// The entries, reading no more catalogue than `limits` allows.
+    fn entries_within(&self, limits: Limits) -> Entries<'_> {
+        Entries {
+            room: limits.catalogue.map(crate::budget::Allowance::new),
+            scan_end: if limits.passive() {
+                self.first.saturating_add(MAX_CATALOGUE_SCAN_BYTES)
+            } else {
+                u64::MAX
+            },
+            ..self.entries()
         }
     }
 
@@ -454,10 +564,18 @@ impl Catalog {
         Ok(n)
     }
 
-    fn read_entry(&self, offset: u64) -> Result<Option<(Descriptor, u64)>, DirError> {
+    fn read_entry(
+        &self,
+        offset: u64,
+        scan_end: u64,
+        room: Option<&mut crate::budget::Allowance>,
+    ) -> Result<Option<(Descriptor, u64)>, DirError> {
         let p = &self.path;
         if offset.saturating_add(ENTRY_HEADER) > self.capacity {
             return Ok(None);
+        }
+        if offset.saturating_add(ENTRY_HEADER) > scan_end {
+            return Err(DirError::ScanLimit);
         }
         let mut len = [0_u8; 4];
         read_exact_at(&self.file, p, offset, &mut len)?;
@@ -484,7 +602,15 @@ impl Catalog {
                 ),
             ));
         }
-        let mut buf = vec![0_u8; usize::try_from(ENTRY_HEADER + body).unwrap_or(0)];
+        if end > scan_end {
+            return Err(DirError::ScanLimit);
+        }
+        let bytes = usize::try_from(ENTRY_HEADER + body).unwrap_or(0);
+        // Include the probe and room for the index entry and disk summary.
+        if room.is_some_and(|room| !room.take(bytes + 256)) {
+            return Err(DirError::ScanLimit);
+        }
+        let mut buf = vec![0_u8; bytes];
         read_exact_at(&self.file, p, offset, &mut buf)?;
         // Parsed from this one copy only: a live archive may rewrite the file.
         if i32_at(&buf, 0) != length {
@@ -551,7 +677,9 @@ impl Catalog {
 pub struct Entries<'a> {
     catalog: &'a Catalog,
     offset: u64,
+    scan_end: u64,
     done: bool,
+    room: Option<crate::budget::Allowance>,
 }
 
 impl Iterator for Entries<'_> {
@@ -561,7 +689,10 @@ impl Iterator for Entries<'_> {
         if self.done {
             return None;
         }
-        match self.catalog.read_entry(self.offset) {
+        match self
+            .catalog
+            .read_entry(self.offset, self.scan_end, self.room.as_mut())
+        {
             Ok(Some((d, next))) => {
                 self.offset = next;
                 Some(Ok(d))
@@ -730,6 +861,7 @@ impl Mark {
         }
         let mut entries = Vec::new();
         let mut notes = Vec::new();
+        let mut room = crate::budget::Allowance::new(crate::budget::REPORTS);
         let mut offset = 0;
         while offset + ERROR_HEADER <= size {
             let mut h = [0_u8; 24];
@@ -747,19 +879,23 @@ impl Mark {
                 ));
                 break;
             };
-            let text_len = (l - ERROR_HEADER).min(MAX_ERROR_TEXT);
-            if text_len < l - ERROR_HEADER {
+            let text_len = usize::try_from((l - ERROR_HEADER).min(MAX_ERROR_TEXT)).unwrap_or(0);
+            if !room.take(crate::cnc::report_cost::<ErrorEntry>(text_len)) {
+                notes.push(crate::budget::cut("archive error log"));
+                break;
+            }
+            if (text_len as u64) < l - ERROR_HEADER {
                 notes.push(format!(
                     "error log entry at {offset}: text cut at {MAX_ERROR_TEXT} bytes"
                 ));
             }
-            let mut text = vec![0_u8; usize::try_from(text_len).unwrap_or(0)];
+            let mut text = vec![0_u8; text_len];
             read_exact_at(&file, shown, start + offset + ERROR_HEADER, &mut text)?;
             entries.push(ErrorEntry {
                 count: i32_at(&h, 4),
                 last_ms: i64_at(&h, 8),
                 first_ms: i64_at(&h, 16),
-                message: String::from_utf8_lossy(&text).into_owned(),
+                message: crate::cnc::decode(text),
             });
             offset += align_up(l, ERROR_ALIGN);
         }
@@ -815,21 +951,97 @@ pub struct Segment {
 ///
 /// # Errors
 ///
-/// [`DirError::File`] when the directory cannot be listed.
+/// [`DirError::File`] when the directory cannot be listed. A listing that
+/// outgrows [`Limits::ONE_SHOT`]'s memory is cut, and a note beginning
+/// `partial data` says so.
 pub fn segments(dir: &Path) -> Result<(Vec<Segment>, Vec<String>), DirError> {
-    let shown = dir.display().to_string();
+    segments_with(dir, Limits::ONE_SHOT)
+}
+
+/// [`segments`] within `limits`.
+///
+/// # Errors
+///
+/// [`DirError::File`] when the directory cannot be listed.
+pub fn segments_with(dir: &Path, limits: Limits) -> Result<(Vec<Segment>, Vec<String>), DirError> {
+    let (found, mut notes, stop) = list_segments(dir, limits)?;
+    notes.extend(stop.map(stop_note));
+    Ok((found, notes))
+}
+
+/// The segments found, the notes on entries skipped, and why the listing
+/// stopped early, if it did.
+type Listing = (Vec<Segment>, Vec<String>, Option<Stop>);
+
+fn list_segments(dir: &Path, limits: Limits) -> Result<Listing, DirError> {
     let mut found = Vec::new();
+    let mut room = crate::budget::Allowance::new(limits.kept);
+    let (notes, stop) = walk_segments(
+        dir,
+        limits.entries,
+        std::fs::DirEntry::metadata,
+        |segment| {
+            let kept = room.take(SEGMENT_COST + segment.file.len());
+            if kept {
+                found.push(segment);
+            }
+            kept
+        },
+    )?;
+    found.sort_by_key(|s| (s.recording_id, s.base_position));
+    Ok((found, notes, stop))
+}
+
+/// Walk the directory's segment files, giving each to `visit` (which says
+/// whether to go on), at most `cap` directory entries when there is a cap.
+/// `stat` reads a file's own metadata, following no link; a file it says is
+/// gone (purged since the listing) is skipped, as it was never there.
+fn walk_segments(
+    dir: &Path,
+    cap: Option<usize>,
+    stat: impl Fn(&std::fs::DirEntry) -> std::io::Result<std::fs::Metadata>,
+    mut visit: impl FnMut(Segment) -> bool,
+) -> Result<(Vec<String>, Option<Stop>), DirError> {
+    let shown = dir.display().to_string();
     let mut notes = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|e| bad(&shown, e))? {
+    let mut skipped = 0;
+    // Leave room for the summary and its decimal count.
+    let warning_bytes = if cap.is_some() {
+        MAX_REFRESH_SEGMENT_NOTE_BYTES
+    } else {
+        MAX_SEGMENT_NOTE_BYTES
+    };
+    let mut note_room = crate::budget::Allowance::new(warning_bytes - 64);
+    let mut skip = |name: &str, reason: &str| {
+        skipped += 1;
+        if skipped <= MAX_SEGMENT_NOTES && notes.len() + 1 == skipped {
+            let note = format!("{}: {reason}, skipped", clean(name));
+            if note_room.take(note.len()) {
+                notes.push(note);
+            }
+        }
+    };
+    let mut stop = None;
+    for (i, entry) in std::fs::read_dir(dir)
+        .map_err(|e| bad(&shown, e))?
+        .enumerate()
+    {
+        if let Some(cap) = cap.filter(|&cap| i == cap) {
+            stop = Some(Stop::Entries(cap));
+            break;
+        }
         let entry = entry.map_err(|e| bad(&shown, e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(stem) = name.strip_suffix(SEGMENT_SUFFIX) else {
             continue;
         };
-        // `DirEntry::file_type` and `metadata` do not follow a symbolic link.
-        let kind = entry.file_type().map_err(|e| bad(&shown, e))?;
-        if !kind.is_file() {
-            notes.push(format!("{}: not a regular file, skipped", clean(&name)));
+        let meta = match stat(&entry) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(bad(&shown, e)),
+        };
+        if !meta.file_type().is_file() {
+            skip(&name, "not a regular file");
             continue;
         }
         let parsed = stem
@@ -837,29 +1049,28 @@ pub fn segments(dir: &Path) -> Result<(Vec<Segment>, Vec<String>), DirError> {
             .and_then(|(id, base)| Some((id.parse::<i64>().ok()?, base.parse::<i64>().ok()?)));
         let Some((recording_id, base_position)) = parsed.filter(|&(id, base)| id >= 0 && base >= 0)
         else {
-            notes.push(format!(
-                "{}: not a segment file name, skipped",
-                clean(&name)
-            ));
+            skip(&name, "not a segment file name");
             continue;
         };
-        if found.len() == MAX_SEGMENTS {
-            notes.push(format!(
-                "more than {MAX_SEGMENTS} segment files: the rest are not listed"
-            ));
-            break;
-        }
-        let meta = entry.metadata().map_err(|e| bad(&shown, e))?;
-        found.push(Segment {
+        let more = visit(Segment {
             recording_id,
             base_position,
             file: name,
             length: meta.len(),
             allocated: meta.blocks().saturating_mul(512),
         });
+        if !more {
+            stop = Some(Stop::Memory);
+            break;
+        }
     }
-    found.sort_by_key(|s| (s.recording_id, s.base_position));
-    Ok((found, notes))
+    if skipped > notes.len() {
+        notes.push(format!(
+            "{} more invalid segment names or files skipped",
+            skipped - notes.len()
+        ));
+    }
+    Ok((notes, stop))
 }
 
 /// One frame of a recording, read from its segment files.
@@ -938,7 +1149,7 @@ pub struct Frames<'a> {
     position: i64,
     limit: Option<i64>,
     segment_base: i64,
-    open: Option<(File, String, u64)>,
+    open: Option<(crate::tap::Held, String, u64)>,
     dump: usize,
     done: bool,
     /// Set when the walk met an empty frame: where.
@@ -1024,13 +1235,15 @@ impl<'a> Frames<'a> {
         (at < stop).then(|| format!("the data ends at {at}, before the stop position {stop}"))
     }
 
-    fn file(&mut self) -> Result<&(File, String, u64), String> {
+    fn file(&mut self) -> Result<&mut (crate::tap::Held, String, u64), String> {
         let name = segment_name(self.d.recording_id, self.segment_base);
         if self.open.as_ref().is_none_or(|(_, n, _)| *n != name) {
-            let (file, len) = open_read_only(&self.dir.join(&name)).map_err(|e| e.to_string())?;
+            let path = self.dir.join(&name);
+            let (file, len) = open_read_only(&path).map_err(|e| e.to_string())?;
+            let file = crate::tap::Held::new(&path, file).map_err(|e| bad(&name, e).to_string())?;
             self.open = Some((file, name, len));
         }
-        self.open.as_ref().ok_or_else(|| "segment not open".into())
+        self.open.as_mut().ok_or_else(|| "segment not open".into())
     }
 
     fn read(&mut self) -> Result<Option<RecordedFrame>, String> {
@@ -1048,6 +1261,7 @@ impl<'a> Frames<'a> {
         let dump = self.dump;
         let (file, name, len) = self.file()?;
         let name = name.clone();
+        let file = file.get().map_err(|e| bad(&name, e).to_string())?;
         if at + FRAME_HEADER > *len {
             return Err(format!(
                 "{name}: no frame header at offset {at} (the file is {len} bytes)"
@@ -1109,6 +1323,9 @@ impl Iterator for Frames<'_> {
             return None;
         }
         let r = self.read().transpose();
+        if let Some((file, _, _)) = &mut self.open {
+            file.close();
+        }
         if !matches!(r, Some(Ok(_))) {
             self.done = true;
         }
@@ -1143,36 +1360,128 @@ pub struct VerifyOptions {
 /// Where Java would change something it is said in the finding's message. The
 /// second part is the notes on segment files that were skipped ([`segments`]),
 /// which no finding names: a recording can look as if it held less data than
-/// it does.
+/// it does. Use [`verify_each`] to stream findings from a large catalogue.
 ///
 /// # Errors
 ///
 /// [`DirError`] when the segment listing or an entry cannot be read, or the
-/// recording asked for is not in the catalogue.
+/// recording asked for is not in the catalogue. Returns an error if the
+/// segment listing or the collected output reaches its memory allowance.
 pub fn verify(
     dir: &Path,
     catalog: &Catalog,
     options: VerifyOptions,
 ) -> Result<(Vec<Finding>, Vec<String>), DirError> {
-    let (segs, notes) = segments(dir)?;
+    verify_with(dir, catalog, options, Limits::ONE_SHOT)
+}
+
+/// [`verify`] within `limits`. The segment index and collected output each
+/// have a memory allowance, capped at the one-shot allowance. A successful
+/// result contains every finding and note.
+///
+/// # Errors
+///
+/// As [`verify`], with [`DirError::File`] if either memory allowance is
+/// exhausted or the segment listing is cut short by the entry limit.
+pub fn verify_with(
+    dir: &Path,
+    catalog: &Catalog,
+    options: VerifyOptions,
+    mut limits: Limits,
+) -> Result<(Vec<Finding>, Vec<String>), DirError> {
+    limits.kept = limits.kept.min(Limits::ONE_SHOT.kept);
+    let mut room = crate::budget::Allowance::new(limits.kept);
+    let (mut out, mut notes) = (Vec::new(), Vec::new());
+    try_verify_each(dir, catalog, options, limits, |event| {
+        // Charge the string allocation and spare vector capacity, including
+        // the minimum capacity of a nonempty vector.
+        let cost = match &event {
+            Verified::Note(note) => 4 * size_of::<String>() + note.capacity(),
+            Verified::Finding(finding) => 4 * size_of::<Finding>() + finding.message.capacity(),
+        };
+        if !room.take(cost) {
+            return Err(bad(
+                catalog.path(),
+                "partial data: retained verify findings and notes reached the memory allowance; use verify_each to stream them",
+            ));
+        }
+        match event {
+            Verified::Note(note) => notes.push(note),
+            Verified::Finding(finding) => out.push(finding),
+        }
+        Ok(())
+    })?;
+    Ok((out, notes))
+}
+
+/// What [`verify_each`] hands over as it goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verified {
+    /// A segment file that was skipped, or a name or file that is not one.
+    Note(String),
+    /// The checks of one recording.
+    Finding(Finding),
+}
+
+/// [`verify_with`], giving each note and finding to `emit` as it is made.
+///
+/// No finding is kept, so a catalogue of millions of recordings costs no more
+/// memory than one of a few. A catalogue entry that cannot be read ends the
+/// run with its error after the findings before it.
+///
+/// # Errors
+///
+/// As [`verify_with`], except no limit applies to the number of findings emitted.
+pub fn verify_each(
+    dir: &Path,
+    catalog: &Catalog,
+    options: VerifyOptions,
+    limits: Limits,
+    mut emit: impl FnMut(Verified),
+) -> Result<(), DirError> {
+    try_verify_each(dir, catalog, options, limits, |event| {
+        emit(event);
+        Ok(())
+    })
+}
+
+/// Stream verification results, stopping immediately when the sink fails.
+pub(crate) fn try_verify_each<E: From<DirError>>(
+    dir: &Path,
+    catalog: &Catalog,
+    options: VerifyOptions,
+    limits: Limits,
+    mut emit: impl FnMut(Verified) -> Result<(), E>,
+) -> Result<(), E> {
+    let (segs, notes, stop) = list_segments(dir, limits)?;
+    if let Some(stop) = stop {
+        return Err(bad(&dir.display().to_string(), stop_note(stop)).into());
+    }
+    for note in notes {
+        emit(Verified::Note(note))?;
+    }
     let mut by_id: BTreeMap<i64, Vec<&Segment>> = BTreeMap::new();
     for s in &segs {
         by_id.entry(s.recording_id).or_default().push(s);
     }
-    let mut out = Vec::new();
     let mut found = false;
-    for entry in catalog.entries() {
+    for entry in catalog.entries_within(limits) {
         let d = entry?;
         if options.recording_id.is_some_and(|id| id != d.recording_id) {
             continue;
         }
         found = true;
         let files = by_id.get(&d.recording_id).map_or(&[][..], Vec::as_slice);
-        out.push(verify_one(dir, &d, files, options.all_segments));
+        emit(Verified::Finding(verify_one(
+            dir,
+            &d,
+            files,
+            options.all_segments,
+        )))?;
     }
     match options.recording_id {
-        Some(id) if !found => Err(DirError::NoRecording(id)),
-        _ => Ok((out, notes)),
+        Some(id) if !found => Err(DirError::NoRecording(id).into()),
+        _ => Ok(()),
     }
 }
 
@@ -1229,7 +1538,7 @@ fn verify_one(dir: &Path, d: &Descriptor, files: &[&Segment], all: bool) -> Find
         }
     };
     if let Some(m) = max {
-        let check: Vec<&&Segment> = if all { files.iter().collect() } else { vec![m] };
+        let check = if all { files } else { std::slice::from_ref(m) };
         for s in check {
             if let Err((file, why)) = check_segment(dir, d, s, term, segment) {
                 return Finding {
@@ -1260,6 +1569,27 @@ fn verify_one(dir: &Path, d: &Descriptor, files: &[&Segment], all: bool) -> Find
     }
 }
 
+#[cfg(not(feature = "test-seams"))]
+use self::open_read_only as open_verify_segment;
+
+#[cfg(feature = "test-seams")]
+std::thread_local! {
+    static VERIFY_SEGMENT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of segment open attempts made by verification on this thread.
+#[cfg(feature = "test-seams")]
+#[must_use]
+pub fn verify_segment_opens() -> usize {
+    VERIFY_SEGMENT_OPENS.get()
+}
+
+#[cfg(feature = "test-seams")]
+fn open_verify_segment(path: &Path) -> Result<(File, u64), DirError> {
+    VERIFY_SEGMENT_OPENS.set(verify_segment_opens().saturating_add(1));
+    open_read_only(path)
+}
+
 /// Where the data of the last segment `m` ends (`Catalog.computeStopPosition`),
 /// or why it cannot be read, with a note when the last frame straddles a page
 /// with an empty page after the straddle. Java's verify then asks whether to
@@ -1280,7 +1610,7 @@ fn stop_in(
         0
     };
     let path = dir.join(&m.file);
-    let (file, len) = open_read_only(&path).map_err(|e| e.to_string())?;
+    let (file, len) = open_verify_segment(&path).map_err(|e| e.to_string())?;
     let limit = i64::try_from(len).unwrap_or(i64::MAX).min(segment);
     let mut last: Option<(i64, i64)> = None;
     while offset < limit {
@@ -1345,7 +1675,7 @@ fn check_segment(
 ) -> Result<(), (String, String)> {
     let path = dir.join(&s.file);
     let shown = path.display().to_string();
-    let (file, len) = open_read_only(&path).map_err(|e| (shown.clone(), e.to_string()))?;
+    let (file, len) = open_verify_segment(&path).map_err(|e| (shown.clone(), e.to_string()))?;
     let limit = u64::try_from(segment).unwrap_or(0).min(len);
     let start = d.start_position;
     let start_term_offset = start & (term - 1);
@@ -1409,7 +1739,7 @@ fn check_segment(
 ///
 /// [`DirError::File`] when the file system cannot be asked.
 pub fn free_space(dir: &Path) -> Result<(u64, u64), DirError> {
-    let s = crate::tap::retry_bounded(|| rustix::fs::statvfs(dir))
+    let s = rustix::fs::statvfs(dir)
         .map_err(|e| bad(&dir.display().to_string(), std::io::Error::from(e)))?;
     Ok((
         s.f_bavail.saturating_mul(s.f_frsize),
@@ -1481,7 +1811,7 @@ pub fn fixed_header(columns: &[(&str, usize, bool)]) -> String {
     fixed_line(columns, &names)
 }
 
-fn time_cell(ms: i64) -> String {
+pub(crate) fn time_cell(ms: i64) -> String {
     if ms == NULL_POSITION {
         "-".into()
     } else {
@@ -1489,7 +1819,7 @@ fn time_cell(ms: i64) -> String {
     }
 }
 
-fn position_cell(p: i64) -> String {
+pub(crate) fn position_cell(p: i64) -> String {
     if p == NULL_POSITION {
         "-".into()
     } else {
@@ -1640,14 +1970,27 @@ pub struct DiskRead {
     pub free_bytes: u64,
     /// The volume's size.
     pub total_bytes: u64,
-    /// Each recording's use, then segment files of no entry (id -1).
+    /// The catalogue scan stopped before reaching the end.
+    pub catalogue_partial: bool,
+    /// The directory scan stopped before reaching the end.
+    pub directory_partial: bool,
+    /// Disk use for the scanned recordings, then segment files with no
+    /// recording among them: id -1 when the catalogue was read whole (they
+    /// have no entry), id -2 when it was not (they were not checked).
     pub recordings: Vec<DiskUse>,
+}
+
+impl DiskRead {
+    const fn is_partial(&self) -> bool {
+        self.catalogue_partial || self.directory_partial
+    }
 }
 
 /// One recording's disk use.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DiskUse {
-    /// Recording id (-1 for segment files no catalogue entry names).
+    /// Recording id (-1 for segment files with no catalogue entry, -2 for
+    /// those of recordings the scan did not reach).
     pub recording_id: i64,
     /// Stream id (-1 when unknown).
     pub stream_id: i32,
@@ -1670,10 +2013,96 @@ pub fn disk_read(
     catalog: &Catalog,
     now_ms: i64,
 ) -> Result<(DiskRead, Vec<String>), DirError> {
-    let (segs, notes) = segments(dir)?;
+    disk_read_with(dir, catalog, now_ms, Limits::ONE_SHOT)
+}
+
+/// [`disk_read`] within `limits`. When the catalogue is not read to its end,
+/// the segments of recordings it did not reach are counted apart, as not
+/// checked: they are not "of no entry".
+///
+/// # Errors
+///
+/// As [`disk_read`].
+pub fn disk_read_with(
+    dir: &Path,
+    catalog: &Catalog,
+    now_ms: i64,
+    limits: Limits,
+) -> Result<(DiskRead, Vec<String>), DirError> {
+    let DiskScan {
+        disk,
+        mut notes,
+        partial,
+    } = disk_scan(dir, catalog, now_ms, limits)?;
+    notes.extend(partial);
+    Ok((disk, notes))
+}
+
+pub(crate) struct DiskScan {
+    pub(crate) disk: DiskRead,
+    pub(crate) notes: Vec<String>,
+    pub(crate) partial: Vec<String>,
+}
+
+pub(crate) fn disk_scan(
+    dir: &Path,
+    catalog: &Catalog,
+    now_ms: i64,
+    limits: Limits,
+) -> Result<DiskScan, DirError> {
+    scan_disk_and_catalogue(dir, catalog, now_ms, limits, |_| {})
+}
+
+/// The id [`DiskUse`] gives segment files whose recording the catalogue has
+/// no entry for.
+const NO_ENTRY: i64 = -1;
+/// The id [`DiskUse`] gives segment files of recordings the scan did not
+/// reach: they may well have entries.
+const NOT_CHECKED: i64 = -2;
+
+fn scan_disk_and_catalogue(
+    dir: &Path,
+    catalog: &Catalog,
+    now_ms: i64,
+    limits: Limits,
+    mut visit: impl FnMut(&Descriptor),
+) -> Result<DiskScan, DirError> {
     let mut by_id: BTreeMap<i64, DiskUse> = BTreeMap::new();
-    for entry in catalog.entries() {
-        let d = entry?;
+    let mut partial = Vec::new();
+    let mut room = crate::budget::Allowance::new(limits.kept);
+    // The catalogue was not read to its end.
+    let mut reached_end = true;
+    let mut entries = catalog.entries_within(limits);
+    let row_limit = if limits.passive() {
+        MAX_TAB_ROWS
+    } else {
+        usize::MAX
+    };
+    for entry in entries.by_ref().take(row_limit) {
+        let d = match entry {
+            Err(e @ DirError::ScanLimit) => {
+                partial.push(e.to_string());
+                reached_end = false;
+                break;
+            }
+            // The passive tab keeps the rows it has and says the table is a
+            // prefix; a command that runs once refuses the catalogue.
+            Err(e) if limits.passive() => {
+                partial.push(format!("{}: catalogue: {e}", crate::budget::PARTIAL));
+                reached_end = false;
+                break;
+            }
+            other => other?,
+        };
+        if !room.take(DISK_USE_COST) {
+            partial.push(format!(
+                "{}: archive catalogue scan reached its memory allowance",
+                crate::budget::PARTIAL
+            ));
+            reached_end = false;
+            break;
+        }
+        visit(&d);
         by_id.insert(
             d.recording_id,
             DiskUse {
@@ -1685,36 +2114,59 @@ pub fn disk_read(
             },
         );
     }
-    let mut orphans = DiskUse {
-        recording_id: -1,
+    if reached_end && !entries.done {
+        partial.push(format!(
+            "{}: archive entries reached the catalogue scan limit of {row_limit} rows",
+            crate::budget::PARTIAL
+        ));
+        reached_end = false;
+    }
+    // Segment files with no recording among those read: with the whole
+    // catalogue read they have none; without it, that is not known.
+    let mut unmatched = DiskUse {
+        recording_id: if reached_end { NO_ENTRY } else { NOT_CHECKED },
         stream_id: -1,
         ..DiskUse::default()
     };
-    for s in &segs {
-        let u = by_id.get_mut(&s.recording_id).unwrap_or(&mut orphans);
+    let (notes, stop) = walk_segments(dir, limits.entries, std::fs::DirEntry::metadata, |s| {
+        let u = by_id.get_mut(&s.recording_id).unwrap_or(&mut unmatched);
         u.segments += 1;
         u.on_disk = u.on_disk.saturating_add(s.allocated);
+        true
+    })?;
+    partial.extend(stop.map(stop_note));
+    if !reached_end && unmatched.segments > 0 {
+        partial.push(format!(
+            "{}: {} segment files not checked: scan limit",
+            crate::budget::PARTIAL,
+            unmatched.segments
+        ));
     }
+    let orphans = unmatched;
     let (free_bytes, total_bytes) = free_space(dir)?;
     let mut recordings: Vec<DiskUse> = by_id.into_values().collect();
     if orphans.segments > 0 {
         recordings.push(orphans);
     }
-    Ok((
-        DiskRead {
+    Ok(DiskScan {
+        disk: DiskRead {
             taken_ms: now_ms,
             free_bytes,
             total_bytes,
+            catalogue_partial: !reached_end,
+            directory_partial: stop.is_some(),
             recordings,
         },
         notes,
-    ))
+        partial,
+    })
 }
 
 /// One row of C5.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DiskRow {
-    /// `volume`, `stream N`, `recording N` or `segments of no entry`.
+    /// The volume (marked when partial), stream, recording or group of
+    /// segments without a matching entry in the scan.
     pub what: String,
     /// Recordings counted.
     pub recordings: u64,
@@ -1739,39 +2191,9 @@ pub struct DiskRow {
 /// recording.
 #[must_use]
 pub fn disk_rows(now: &DiskRead, before: Option<&DiskRead>) -> Vec<DiskRow> {
-    let total = |r: &DiskRead| {
-        r.recordings
-            .iter()
-            .map(|u| u.on_disk)
-            .fold(0_u64, u64::saturating_add)
-    };
-    #[allow(clippy::cast_precision_loss)] // a rate for display
-    let growth = before.and_then(|b| {
-        let dt = now.taken_ms.saturating_sub(b.taken_ms);
-        (dt > 0).then(|| (total(now) as f64 - total(b) as f64) * 1000.0 / dt as f64)
-    });
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss
-    )] // a time for display; positive by the filter
-    let until_full = growth
-        .filter(|g| *g > 0.0)
-        .map(|g| (now.free_bytes as f64 / g) as u64);
-    let entries = || now.recordings.iter().filter(|u| u.recording_id >= 0);
-    let mut rows = vec![DiskRow {
-        what: "volume".into(),
-        recordings: entries().count() as u64,
-        segments: now.recordings.iter().map(|u| u.segments).sum(),
-        recorded: None,
-        on_disk: total(now),
-        free: Some(now.free_bytes),
-        size: Some(now.total_bytes),
-        growth_per_s: growth,
-        seconds_until_full: until_full,
-    }];
+    let mut rows = vec![volume_row(now, before)];
     let mut streams: BTreeMap<i32, DiskRow> = BTreeMap::new();
-    for u in entries() {
+    for u in now.recordings.iter().filter(|u| u.recording_id >= 0) {
         let r = streams.entry(u.stream_id).or_insert_with(|| DiskRow {
             what: format!("stream {}", u.stream_id),
             recorded: Some(0),
@@ -1784,10 +2206,10 @@ pub fn disk_rows(now: &DiskRead, before: Option<&DiskRead>) -> Vec<DiskRow> {
     }
     rows.extend(streams.into_values());
     rows.extend(now.recordings.iter().map(|u| DiskRow {
-        what: if u.recording_id < 0 {
-            "segments of no entry".into()
-        } else {
-            format!("recording {}", u.recording_id)
+        what: match u.recording_id {
+            NO_ENTRY => "segments of no entry".into(),
+            NOT_CHECKED => "segments not checked: scan limit".into(),
+            id => format!("recording {id}"),
         },
         recordings: u64::from(u.recording_id >= 0),
         segments: u.segments,
@@ -1796,6 +2218,50 @@ pub fn disk_rows(now: &DiskRead, before: Option<&DiskRead>) -> Vec<DiskRow> {
         ..DiskRow::default()
     }));
     rows
+}
+
+fn volume_row(now: &DiskRead, before: Option<&DiskRead>) -> DiskRow {
+    let total = |r: &DiskRead| {
+        r.recordings
+            .iter()
+            .map(|u| u.on_disk)
+            .fold(0_u64, u64::saturating_add)
+    };
+    #[allow(clippy::cast_precision_loss)] // a rate for display
+    let growth = before
+        .filter(|b| !b.is_partial() && !now.is_partial())
+        .and_then(|b| {
+            let dt = now.taken_ms.saturating_sub(b.taken_ms);
+            (dt > 0).then(|| (total(now) as f64 - total(b) as f64) * 1000.0 / dt as f64)
+        });
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )] // a time for display; positive by the filter
+    let until_full = growth
+        .filter(|g| *g > 0.0)
+        .map(|g| (now.free_bytes as f64 / g) as u64);
+    DiskRow {
+        what: if now.is_partial() {
+            "volume (partial)"
+        } else {
+            "volume"
+        }
+        .into(),
+        recordings: now
+            .recordings
+            .iter()
+            .filter(|u| u.recording_id >= 0)
+            .count() as u64,
+        segments: now.recordings.iter().map(|u| u.segments).sum(),
+        recorded: None,
+        on_disk: total(now),
+        free: Some(now.free_bytes),
+        size: Some(now.total_bytes),
+        growth_per_s: growth,
+        seconds_until_full: until_full,
+    }
 }
 
 /// C5's columns.
@@ -1833,9 +2299,9 @@ pub fn disk_line(r: &DiskRow) -> String {
 
 /// The most entries the Archive dir tab holds; the status line says when
 /// there are more (`archive-dir` prints them all).
-pub const MAX_TAB_ROWS: usize = 100_000;
+pub const MAX_TAB_ROWS: usize = 4096;
 
-/// The Archive dir tab as read now: every entry with its bytes on disk.
+/// The Archive dir tab as read now: a bounded prefix with its bytes on disk.
 ///
 /// Also a status line (catalogue, archive pid, the volume's free space,
 /// growth since `before`, time until full), and the disk read to pass as
@@ -1846,6 +2312,37 @@ pub fn dir_tab(
     before: Option<&DiskRead>,
     now_ms: i64,
 ) -> (crate::tables::Table, String, Option<DiskRead>) {
+    let read = read_dir_tab(dir, before, now_ms);
+    (read.table, read.status, read.disk)
+}
+
+pub(crate) struct DirTabRead {
+    pub(crate) table: crate::tables::Table,
+    pub(crate) status: String,
+    pub(crate) disk: Option<DiskRead>,
+    pub(crate) disk_complete: bool,
+    pub(crate) partial: Vec<String>,
+}
+
+/// Write each row's last cell: the bytes on disk of the recording in its
+/// first cell, from `indexed` (sorted by recording id), or `-` when unknown.
+fn fill_on_disk(rows: &mut [Vec<String>], indexed: &[DiskUse]) {
+    for row in rows {
+        if let Some((cell, cols)) = row.split_last_mut() {
+            let found = cols[0].parse::<i64>().ok().and_then(|id| {
+                let i = indexed.binary_search_by_key(&id, |u| u.recording_id).ok()?;
+                indexed.get(i)
+            });
+            if let Some(found) = found {
+                let _ = write!(cell, "{}", found.on_disk);
+            } else {
+                cell.push('-');
+            }
+        }
+    }
+}
+
+pub(crate) fn read_dir_tab(dir: &Path, before: Option<&DiskRead>, now_ms: i64) -> DirTabRead {
     let mut columns: Vec<&'static str> = RECORDING_COLUMNS.iter().map(|c| c.0).collect();
     let mut numeric: Vec<bool> = RECORDING_COLUMNS.iter().map(|c| c.2).collect();
     columns.push("on disk");
@@ -1857,40 +2354,42 @@ pub fn dir_tab(
     };
     let catalog = match Catalog::open(dir) {
         Ok(c) => c,
-        Err(e) => return (table, e.to_string(), None),
-    };
-    let (disk, disk_error) = match disk_read(dir, &catalog, now_ms) {
-        Ok((d, _)) => (Some(d), None),
-        Err(e) => (None, Some(e.to_string())),
-    };
-    let on_disk_by_id: BTreeMap<i64, u64> = disk.as_ref().map_or_else(BTreeMap::new, |r| {
-        r.recordings
-            .iter()
-            .map(|u| (u.recording_id, u.on_disk))
-            .collect()
-    });
-    let mut more = false;
-    let mut failed = None;
-    for entry in catalog.entries() {
-        match entry {
-            Ok(d) if table.rows.len() < MAX_TAB_ROWS => {
-                let on_disk = on_disk_by_id
-                    .get(&d.recording_id)
-                    .map_or_else(|| "-".into(), u64::to_string);
-                let mut cells: Vec<String> = recording_cells(&d).iter().map(|c| clean(c)).collect();
-                cells.push(on_disk);
-                table.rows.push(cells);
-            }
-            Ok(_) => {
-                more = true;
-                break;
-            }
-            Err(e) => {
-                failed = Some(e.to_string());
-                break;
-            }
+        Err(e) => {
+            return DirTabRead {
+                table,
+                status: e.to_string(),
+                disk: None,
+                disk_complete: false,
+                partial: Vec::new(),
+            };
         }
-    }
+    };
+    let mut cut = false;
+    let mut room = crate::budget::Allowance::new(crate::budget::ARCHIVE);
+    let scan = scan_disk_and_catalogue(dir, &catalog, now_ms, Limits::PASSIVE, |d| {
+        if cut {
+            return;
+        }
+        let mut cells: Vec<String> = recording_cells(d).iter().map(|c| clean(c)).collect();
+        // Reserve the longest possible u64 before admitting the row.
+        cells.push(String::with_capacity(20));
+        cut = !room.take(crate::budget::row_bytes(&cells));
+        if !cut {
+            table.rows.push(cells);
+        }
+    });
+    let (disk, disk_notes, mut partial) = match scan {
+        Ok(scan) => (Some(scan.disk), scan.notes, scan.partial),
+        Err(e) => (None, vec![e.to_string()], Vec::new()),
+    };
+    let disk_complete = disk.as_ref().is_some_and(|d| !d.is_partial());
+    let indexed = disk
+        .as_ref()
+        .map_or(&[][..], |r| match r.recordings.split_last() {
+            Some((last, rest)) if matches!(last.recording_id, NO_ENTRY | NOT_CHECKED) => rest,
+            _ => &r.recordings,
+        });
+    fill_on_disk(&mut table.rows, indexed);
     let (pid, mark_error) = match Mark::open(dir) {
         Ok(m) => (m.pid.to_string(), None),
         Err(e) => ("-".into(), Some(e.to_string())),
@@ -1900,12 +2399,11 @@ pub fn dir_tab(
         dir.display(),
         table.rows.len()
     );
-    if more {
-        let _ = write!(status, " (the first {MAX_TAB_ROWS})");
+    if cut {
+        partial.push(crate::budget::cut("archive entries"));
     }
-    if let Some(d) = &disk
-        && let Some(v) = disk_rows(d, before).first()
-    {
+    if let Some(d) = &disk {
+        let v = volume_row(d, before);
         let _ = write!(
             status,
             "  free {} of {}",
@@ -1918,17 +2416,30 @@ pub fn dir_tab(
         if let Some(t) = v.seconds_until_full {
             let _ = write!(status, "  full in {}", duration(t));
         }
+        if d.is_partial() {
+            status.push_str("  partial disk totals");
+        }
+        if d.catalogue_partial {
+            status.push_str("  partial catalogue");
+        }
     }
     if let Some(e) = mark_error {
         let _ = write!(status, "  mark file: {e}");
     }
-    if let Some(e) = disk_error {
-        let _ = write!(status, "  disk: {e}");
+    for note in &disk_notes {
+        let _ = write!(status, "  disk: {note}");
     }
-    if let Some(e) = failed {
-        let _ = write!(status, "  {e}");
+    // Already worded as partial data: the table or the figures are a prefix.
+    for note in &partial {
+        let _ = write!(status, "  {note}");
     }
-    (table, clean(&status), disk)
+    DirTabRead {
+        table,
+        status: clean(&status),
+        disk,
+        disk_complete,
+        partial,
+    }
 }
 
 /// `n` bytes in the largest unit (powers of 1024) that leaves at least 1:
@@ -1962,5 +2473,48 @@ pub fn duration(secs: u64) -> String {
         format!("{m}m {s}s")
     } else {
         format!("{s}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_segment_purged_between_the_listing_and_its_stat_is_skipped() -> TestResult {
+        // The committed fixture: segment files of recordings 0, 1 and 2,
+        // read only (this crate's source must not write files).
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/archive/fixture");
+        let mut seen = Vec::new();
+        let (notes, stop) = walk_segments(
+            &dir,
+            None,
+            |e| {
+                if e.file_name() == "1-0.rec" {
+                    Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                } else {
+                    e.metadata()
+                }
+            },
+            |s| {
+                seen.push(s.file);
+                true
+            },
+        )?;
+        seen.sort();
+        assert_eq!(seen, ["0-0.rec", "2-0.rec"]);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(stop.is_none());
+        // Any other failure of the stat is still an error.
+        let denied = walk_segments(
+            &dir,
+            None,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            |_| true,
+        );
+        assert!(denied.is_err());
+        Ok(())
     }
 }

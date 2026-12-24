@@ -34,9 +34,9 @@ pub enum Access {
 /// One action of the table.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct ActionInfo {
-    /// Its command words (`ergo-aeron driver terminate`).
+    /// Its command words (`ergo-aeron-tools driver terminate`).
     pub command: &'static [&'static str],
-    /// The Aeron 1.54.3 tool it stands in for.
+    /// The Aeron 1.54.4 tool it stands in for.
     pub aeron_tool: &'static str,
     /// Its access level.
     pub access: Access,
@@ -222,7 +222,7 @@ pub fn request_digest(command: &[&str], fields: &[(&str, &str)]) -> u32 {
 pub enum Refusal {
     /// The tool is read-only: no `--write`.
     #[error(
-        "{action} writes: refused without --write (ergo-aeron is read-only unless given --write)"
+        "{action} writes: refused without --write (ergo-aeron-tools is read-only unless given --write)"
     )]
     ReadOnly {
         /// The action.
@@ -453,7 +453,7 @@ fn send_termination(approved: &Approved, stop: impl Fn() -> bool) -> Result<(), 
     if stop() {
         return Err(Refusal::Driver("cancelled before sending".into()));
     }
-    match rusteron_client::AeronContext::request_driver_termination(&path, &[]) {
+    match ergo_aeron::AeronContext::request_driver_termination(&path, &[]) {
         Ok(n) if n > 0 => Ok(()),
         Ok(_) => Err(Refusal::Driver("no CnC file to send the request to".into())),
         Err(e) => Err(Refusal::Driver(crate::line(&e.to_string()))),
@@ -558,7 +558,7 @@ pub fn terminate_plan(dir: &Path, previewed: &Pulse, now_ms: i64, log: Option<&P
         format!("grows: {}", action.grows),
         format!("confirm token: {token}"),
         format!(
-            "command line: ergo-aeron driver terminate --aeron-dir {}{log} --write --confirm {token}",
+            "command line: ergo-aeron-tools driver terminate --aeron-dir {}{log} --write --confirm {token}",
             word(&shown)
         ),
     ];
@@ -593,14 +593,10 @@ const fn running(p: &Pulse, age_ms: i64) -> bool {
 #[must_use]
 pub fn terminate(t: &Terminate<'_>, stop: impl Fn() -> bool, sent: impl FnOnce()) -> Report {
     // Before the intent line: a refused write leaves no trace of an attempt.
-    if let Err(why) = crate::safe::allow("driver terminate") {
-        return Report {
-            outcome: Outcome::Refused(Refusal::Driver(why)),
-            log: None,
-            log_failure: None,
-        };
-    }
-    let logged = match approve(t) {
+    let logged = match crate::safe::allow("driver terminate")
+        .map_err(Refusal::Driver)
+        .and_then(|()| approve(t))
+    {
         Ok(logged) => logged,
         Err(why) => {
             return Report {
@@ -670,7 +666,7 @@ fn wait_for_stop(t: &Terminate<'_>, stop: impl Fn() -> bool) -> Outcome {
         if stop() {
             // Never leave it looking as if nothing was sent.
             return Outcome::Unconfirmed(format!(
-                "interrupted while waiting: termination was requested of driver pid {pid} and is not confirmed; it may still stop, so check with `ergo-aeron driver` before starting another driver in the same directory"
+                "interrupted while waiting: termination was requested of driver pid {pid} and is not confirmed; it may still stop, so check with `ergo-aeron-tools driver` before starting another driver in the same directory"
             ));
         }
         crate::embedded::nap(Duration::from_millis(20));

@@ -2,7 +2,7 @@
 //!
 //! A stream's log file as it lies, read only: its metadata, the tail of each term partition,
 //! and every frame header from the start of each term up to the first that
-//! is not a whole frame, with the payload in hex or as text.
+//! is not a whole frame, with JSON, hex or ASCII payloads.
 //!
 //! Where it differs from Aeron's `LogInspector`, on purpose: a frame whose
 //! length runs past its term, or is below the header, ends that term's walk
@@ -225,8 +225,7 @@ pub struct Frame {
     /// The header.
     #[serde(flatten)]
     pub header: Header,
-    /// The payload, up to the dump limit, in hex or as text; `None` where
-    /// the walk stopped.
+    /// The formatted payload, up to the dump limit, or `None` where the walk stopped.
     pub payload: Option<String>,
     /// Why the walk of this term stopped here, or that the payload was cut at
     /// [`DUMP_MAX`]; `None` for a whole frame.
@@ -242,6 +241,10 @@ pub struct Log {
     meta: Metadata,
     /// Bytes read from the file so far.
     read_bytes: u64,
+    /// Where a walk of the terms stops (about: it is checked per frame).
+    scan_limit: u64,
+    /// A walk stopped at [`Self::scan_limit`].
+    scan_cut: bool,
 }
 
 fn file_error(path: &str, reason: &dyn std::fmt::Display) -> TapError {
@@ -308,6 +311,8 @@ impl Log {
             path: shown,
             meta,
             read_bytes: 0,
+            scan_limit: u64::MAX,
+            scan_cut: false,
         })
     }
 
@@ -337,6 +342,18 @@ impl Log {
     #[must_use]
     pub const fn bytes_read(&self) -> u64 {
         self.read_bytes
+    }
+
+    /// Stop the walks of [`Self::frames`] once `bytes` have been read in all:
+    /// a live log can be three 1 GiB terms. The last frame says where.
+    pub const fn limit_scan(&mut self, bytes: u64) {
+        self.scan_limit = bytes;
+    }
+
+    /// Whether a walk stopped at the limit of [`Self::limit_scan`].
+    #[must_use]
+    pub const fn scan_cut(&self) -> bool {
+        self.scan_cut
     }
 
     /// How many times the file has been opened since [`Self::open`] read its
@@ -487,6 +504,16 @@ impl Log {
     /// The frames of partition `index` (0 to 2), in order, read a chunk at
     /// a time: memory stays bounded however long the term.
     pub fn frames(&mut self, index: usize, options: Options) -> Frames<'_> {
+        self.frames_with_raw(index, options, false)
+    }
+
+    /// Walk the frames with the optional bounded hex and ASCII display.
+    pub(crate) fn frames_with_raw(
+        &mut self,
+        index: usize,
+        options: Options,
+        raw: bool,
+    ) -> Frames<'_> {
         let term = self.meta.term_length;
         // An index past the three partitions walks nothing (offset = term).
         let base = u64::try_from(i64::try_from(index.min(2)).unwrap_or(0) * term).unwrap_or(0);
@@ -497,6 +524,7 @@ impl Log {
             term,
             offset: if index < 3 { 0 } else { term },
             options,
+            raw,
             window: (0, Vec::new()),
         }
     }
@@ -529,38 +557,78 @@ pub struct Frames<'a> {
     term: i64,
     offset: i64,
     options: Options,
+    raw: bool,
     /// Term offset of the bytes read, and the bytes.
     window: (i64, Vec<u8>),
 }
 
 impl Frames<'_> {
     /// `len` bytes of the term from `at`, which the caller keeps inside it.
-    fn bytes(&mut self, at: i64, len: usize) -> Result<&[u8], TapError> {
-        let (from, ref held) = self.window;
-        let end = at.saturating_add(i64::try_from(len).unwrap_or(i64::MAX));
-        let inside = at >= from && end <= from + i64::try_from(held.len()).unwrap_or(0);
-        if !inside {
-            let want = len.max(CHUNK);
-            let room = usize::try_from(self.term - at).unwrap_or(0);
-            let mut buf = vec![0_u8; want.min(room)];
-            let file_at = self.base + u64::try_from(at).unwrap_or(0);
-            self.log.read(file_at, &mut buf)?;
-            self.window = (at, buf);
+    fn bytes(&mut self, at: i64, len: usize) -> Result<Option<&[u8]>, TapError> {
+        if len == 0 {
+            return Ok(Some(&[]));
         }
-        let skip = usize::try_from(at - self.window.0).unwrap_or(0);
-        Ok(self.window.1.get(skip..skip + len).unwrap_or(&[]))
+        let (from, buf) = &mut self.window;
+        let skip = usize::try_from(at - *from).unwrap_or(usize::MAX);
+        if let Some(available) = buf.len().checked_sub(skip)
+            && available >= len
+        {
+            return Ok(Some(&buf[skip..skip + len]));
+        }
+        let held = buf.len().saturating_sub(skip);
+        let remaining = self.log.scan_limit.saturating_sub(self.log.read_bytes);
+        let room = usize::try_from(self.term - at).unwrap_or(0);
+        let read = len
+            .max(CHUNK)
+            .min(room)
+            .saturating_sub(held)
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        if held + read < len {
+            return Ok(None);
+        }
+        if held > 0 {
+            buf.copy_within(skip.., 0);
+        }
+        buf.truncate(held);
+        buf.resize(held + read, 0);
+        let file_at = self.base + u64::try_from(at).unwrap_or(0) + held as u64;
+        self.log.read(file_at, &mut buf[held..])?;
+        *from = at;
+        Ok(Some(&buf[..len]))
+    }
+
+    fn scan_end(&mut self, at: i64) -> Frame {
+        self.offset = i64::MAX;
+        self.log.scan_cut = true;
+        Frame {
+            index: self.index,
+            offset: at,
+            header: Header::parse(&[]),
+            payload: None,
+            note: Some(format!(
+                "{} at term {} offset {at}",
+                crate::budget::cut("log scan"),
+                self.index
+            )),
+        }
     }
 
     fn next_frame(&mut self) -> Result<Option<Frame>, TapError> {
         while self.offset < self.term {
             let at = self.offset;
-            let header = Header::parse(self.bytes(at, HEADER)?);
+            let Some(bytes) = self.bytes(at, HEADER)? else {
+                return Ok(Some(self.scan_end(at)));
+            };
+            let complete = bytes
+                .get(5)
+                .is_some_and(|b| b & (BEGIN | END) == BEGIN | END);
+            let header = Header::parse(bytes);
             let length = i64::from(header.frame_length);
             let stop = |offset: &mut i64, note: &str| {
                 *offset = i64::MAX;
                 Some(note.to_owned())
             };
-            let note = if length == 0 && self.options.scan_over_zeroes {
+            let mut note = if length == 0 && self.options.scan_over_zeroes {
                 self.offset += ALIGN;
                 continue;
             } else if length == 0 {
@@ -587,10 +655,14 @@ impl Frames<'_> {
             } else {
                 None
             };
-            let mut note = note;
             let payload = if note.is_none() {
                 let held = usize::try_from(length - ALIGN).unwrap_or(0);
-                let shown = held.min(self.options.dump).min(DUMP_MAX);
+                let cap = if self.raw {
+                    crate::payload::RAW_BYTES
+                } else {
+                    DUMP_MAX
+                };
+                let shown = held.min(self.options.dump).min(cap);
                 // Cut by the bound, not by the limit the user gave.
                 if shown < held && shown == DUMP_MAX {
                     note = Some(format!(
@@ -598,7 +670,22 @@ impl Frames<'_> {
                     ));
                 }
                 let ascii = self.options.ascii;
-                let text = payload(ascii, self.bytes(at + ALIGN, shown)?);
+                let raw = self.raw;
+                let Some(bytes) = self.bytes(at + ALIGN, shown)? else {
+                    return Ok(Some(self.scan_end(at)));
+                };
+                let text = if raw {
+                    crate::payload::raw(bytes, held)
+                } else if !ascii
+                    && complete
+                    && header.frame_type == DATA
+                    && held == bytes.len()
+                    && let Some(json) = crate::payload::json(bytes)
+                {
+                    format!("{json:#}")
+                } else {
+                    payload(ascii, bytes)
+                };
                 self.offset = at + ((length + ALIGN - 1) & !(ALIGN - 1));
                 Some(text)
             } else {
@@ -631,7 +718,7 @@ impl Iterator for Frames<'_> {
 }
 
 /// The metadata as field and value pairs, safe to print: the table
-/// `ergo-aeron log` prints first, and the log part of the Streams detail.
+/// `ergo-aeron-tools log` prints first, and the log part of the Streams detail.
 #[must_use]
 pub fn fields(m: &Metadata) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = [
@@ -725,6 +812,13 @@ pub fn frames_header() -> String {
 #[must_use]
 pub fn frame_row(f: &Frame) -> String {
     let h = &f.header;
+    let text = match (f.payload.as_deref(), f.note.as_deref()) {
+        (Some(p), Some(n)) => format!("{p} ({n})"),
+        (p, n) => p.or(n).unwrap_or_default().to_owned(),
+    };
+    // Preserve line breaks from the pretty JSON and hex dumps. Indent
+    // continuation lines to the payload column.
+    let mut lines = text.split('\n');
     let cells = [
         f.index.to_string(),
         f.offset.to_string(),
@@ -737,12 +831,15 @@ pub fn frame_row(f: &Frame) -> String {
         h.stream_id.to_string(),
         h.term_id.to_string(),
         h.reserved_value.to_string(),
-        clean(&match (f.payload.as_deref(), f.note.as_deref()) {
-            (Some(p), Some(n)) => format!("{p} ({n})"),
-            (p, n) => p.or(n).unwrap_or_default().to_owned(),
-        }),
+        clean(lines.next().unwrap_or_default()),
     ];
-    table_line(cells.iter().map(String::as_str))
+    let mut row = table_line(cells.iter().map(String::as_str));
+    // Every column before the payload is ASCII.
+    let width = row.len() - cells.last().map_or(0, String::len);
+    for line in lines {
+        let _ = write!(row, "\n{:width$}{}", "", clean(line));
+    }
+    row
 }
 
 /// The Streams detail's log part.
@@ -771,7 +868,7 @@ pub fn stream_fields(
 /// The main fields of an open log, as [`stream_fields`] shows them.
 ///
 /// Only the main ones, so they fit a detail pane on a small terminal;
-/// `ergo-aeron log` prints all of them.
+/// `ergo-aeron-tools log` prints all of them.
 #[must_use]
 pub fn log_fields(log: &Log) -> Vec<(String, String)> {
     let m = log.metadata();

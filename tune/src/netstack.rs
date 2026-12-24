@@ -13,7 +13,7 @@ use crate::host::{Host, ReadError};
 use crate::net::{LOWER_DEPTH, check_interface, interface_device, lower_interfaces, no_device};
 
 const T28_EVIDENCE: &str = "Linux socket(7) (SO_RCVBUF and SO_SNDBUF are capped at rmem_max and \
-     wmem_max) and net/core/sock.c (the size set is doubled, with a minimum); Aeron 1.54.3 \
+     wmem_max) and net/core/sock.c (the size set is doubled, with a minimum); Aeron 1.54.4 \
      aeron_udp_channel_transport.c (a size above 0 is set on the socket) and aeron_driver.c (it \
      warns only when the size read back is below the one asked, and refuses to start when its \
      initial window is above the SO_RCVBUF read back or its MTU above SO_SNDBUF); not measured \
@@ -55,7 +55,7 @@ const BUFFERS: [Buffer; 2] = [
         sysctl: "wmem_max",
         uri: "so-sndbuf",
         need_var: "AERON_MTU_LENGTH",
-        need_default: 1408,
+        need_default: DEFAULT_MTU,
         need_range: (FRAME_ALIGNMENT, MAX_UDP_PAYLOAD),
         floor: 5120,
     },
@@ -352,8 +352,11 @@ fn drivers_below(
 /// ENA interfaces below it (a bond's or VLAN's).
 ///
 /// `ethtool_stats` returns the output of `ethtool -S` for the interface it
-/// is given; it is asked only for an interface whose driver is `ena`, and its
-/// error is the unknown's reason. The crate runs no program itself. Information, not a
+/// is given; it is asked only for an interface whose driver is `ena`. A
+/// device whose call fails, or whose statistics cannot be read, is skipped
+/// and reported: a positive count on another device is still shown. With no
+/// positive count the answer is unknown, never ok, whether one device or
+/// all were skipped. The crate runs no program itself. Information, not a
 /// warning: the counts are totals since the driver started them. From a pod
 /// without `hostNetwork` the ENA interface is not visible: unknown.
 #[must_use]
@@ -380,15 +383,21 @@ pub fn t31_ena_allowance(
             format!("{interface}: driver {first}, not ENA: T31 is for AWS's ENA"),
         );
     }
-    let (mut exceeded, mut clean) = (Vec::new(), Vec::new());
+    let (mut exceeded, mut clean, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for (name, _) in drivers.iter().filter(|(_, d)| d == "ena") {
         let stats = match ethtool_stats(name) {
             Ok(s) => s,
-            Err(e) => return Finding::unknown(id, sev, T31_EVIDENCE, cannot(), e),
+            Err(e) => {
+                skipped.push(format!("{name}: {e}"));
+                continue;
+            }
         };
         let counts = match allowances(&stats) {
             Ok(c) => c,
-            Err(e) => return Finding::unknown(id, sev, T31_EVIDENCE, cannot(), e),
+            Err(e) => {
+                skipped.push(format!("{name}: {e}"));
+                continue;
+            }
         };
         let over: Vec<String> = counts
             .iter()
@@ -402,6 +411,29 @@ pub fn t31_ena_allowance(
             exceeded.push(format!("{name}: {}", over.join(", ")));
         }
     }
+    // A device whose statistics could not be read is reported and skipped: a
+    // positive count on another device is still shown. With no positive
+    // count, the skipped device could hold one, so the answer is unknown
+    // (never ok), with the zero counts and the reasons.
+    let note = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!(" (skipped {}, unknown for that device)", skipped.join("; "))
+    };
+    if exceeded.is_empty() && !skipped.is_empty() {
+        let read = if clean.is_empty() {
+            String::new()
+        } else {
+            format!("read: {}; ", clean.join("; "))
+        };
+        return Finding::unknown(
+            id,
+            sev,
+            T31_EVIDENCE,
+            cannot(),
+            format!("{read}not read: {}", skipped.join("; ")),
+        );
+    }
     if exceeded.is_empty() {
         return Finding::ok(id, sev, T31_EVIDENCE, clean.join("; "));
     }
@@ -410,7 +442,7 @@ pub fn t31_ena_allowance(
         sev,
         T31_EVIDENCE,
         format!(
-            "{}: the instance went over an allowance and packets were queued or \
+            "{}{note}: the instance went over an allowance and packets were queued or \
              dropped (totals since the driver started counting). Fix: run this again under load; \
              where a count grows, send less or smaller bursts, spread the flows, or use an \
              instance size with a higher allowance",
@@ -420,7 +452,7 @@ pub fn t31_ena_allowance(
 }
 
 const T32_EVIDENCE: &str = "IPv4 and UDP headers take 28 bytes of an interface's MTU (RFC 791, \
-     RFC 768); Aeron 1.54.3 aeronmd.h (AERON_MTU_LENGTH, default 1408, is the UDP payload) and \
+     RFC 768); Aeron 1.54.4 aeronmd.h (AERON_MTU_LENGTH, default 1408, is the UDP payload) and \
      aeron_driver_context.c (it is held to 32..65504; 32, or no multiple of 32, is refused); AWS \
      EC2 documentation (Network MTU: 9001 within a VPC on ENA); not measured here";
 
@@ -429,6 +461,8 @@ const T32_EVIDENCE: &str = "IPv4 and UDP headers take 28 bytes of an interface's
 const FRAME_ALIGNMENT: u64 = 32;
 /// The largest UDP payload the driver takes.
 const MAX_UDP_PAYLOAD: u64 = 65_504;
+/// The driver's `AERON_MTU_LENGTH` when unset.
+const DEFAULT_MTU: u64 = 1408;
 
 /// IPv4's header and UDP's.
 const IPV4_UDP: u64 = 28;
@@ -465,7 +499,7 @@ pub fn t32_mtu(host: &Host, interface: &str, env: impl Fn(&str) -> Option<String
         Ok(n) => n,
         Err(e) => return unknown(&e),
     };
-    let aeron = set.map_or(1408, |n| n.clamp(FRAME_ALIGNMENT, MAX_UDP_PAYLOAD));
+    let aeron = set.map_or(DEFAULT_MTU, |n| n.clamp(FRAME_ALIGNMENT, MAX_UDP_PAYLOAD));
     let fits = mtu.saturating_sub(IPV4_UDP) / FRAME_ALIGNMENT * FRAME_ALIGNMENT;
     if aeron <= FRAME_ALIGNMENT || aeron % FRAME_ALIGNMENT != 0 {
         return Finding::found(

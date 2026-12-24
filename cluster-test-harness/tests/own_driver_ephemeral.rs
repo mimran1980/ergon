@@ -4,10 +4,10 @@
 //! ingress to cluster's 9002, responseChannel=9100 so the cluster
 //! sends `SessionEvent` back to the client's sub.
 
+use ergo_aeron::cformat;
 use ergo_aeron_cluster::cluster_codec_types::{
     SessionConnectRequestEncoder, SessionConnectRequestFixedFields,
 };
-use rusteron_client::cformat;
 use serial_test::serial;
 use std::time::Duration;
 
@@ -18,15 +18,15 @@ fn test_own_driver_udp_ephemeral_egress() -> Result<(), Box<dyn std::error::Erro
     let client_dir = std::env::temp_dir().join(format!("eph-{pid}", pid = std::process::id()));
     let _ = std::fs::create_dir_all(&client_dir);
     let dir_cstr = cformat!("{}", client_dir.display());
-    let dc = rusteron_media_driver::AeronDriverContext::new()?;
+    let dc = ergo_aeron::AeronDriverContext::new()?;
     dc.set_dir(&dir_cstr)?;
     dc.set_dir_delete_on_shutdown(true)?;
     dc.set_dir_delete_on_start(true)?;
-    let (_stop, _h) = rusteron_media_driver::AeronDriver::launch_embedded(dc, false);
+    let _driver = ergo_aeron::AeronDriver::launch_embedded(dc)?;
 
-    let ctx = rusteron_client::AeronContext::new()?;
+    let ctx = ergo_aeron::AeronContext::new()?;
     ctx.set_dir(&dir_cstr)?;
-    let a = rusteron_client::Aeron::new(&ctx)?;
+    let a = ergo_aeron::Aeron::new(&ctx)?;
     a.start()?;
 
     // Client egress on a SEPARATE high port (no conflict with cluster), ingress to cluster's port.
@@ -35,13 +35,7 @@ fn test_own_driver_udp_ephemeral_egress() -> Result<(), Box<dyn std::error::Erro
     let egress_uri = cformat!("aeron:udp?endpoint=localhost:{egress_port}");
     let ingress_uri = cformat!("{}", cluster.ingress_channel);
 
-    let egress = a.add_subscription(
-        &egress_uri,
-        102,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let egress = a.add_subscription(&egress_uri, 102, Duration::from_secs(5))?;
     let ingress = a.add_publication(&ingress_uri, 101, Duration::from_secs(5))?;
 
     // SessionConnectRequest with response_channel = client's egress URI
@@ -60,7 +54,7 @@ fn test_own_driver_udp_ephemeral_egress() -> Result<(), Box<dyn std::error::Erro
 
     let mut offered = false;
     for _ in 0..50 {
-        if ingress.offer_raw(buf_ref, rusteron_client::Handlers::NONE) > 0 {
+        if ingress.offer(buf_ref).is_ok() {
             offered = true;
             break;
         }
@@ -71,7 +65,7 @@ fn test_own_driver_udp_ephemeral_egress() -> Result<(), Box<dyn std::error::Erro
     let mut got_event = false;
     for _ in 0..50 {
         egress
-            .poll_fn(
+            .poll_fragments(
                 |data, _h| {
                     if data.len() >= 8 && u16::from_le_bytes([data[2], data[3]]) == 2 {
                         got_event = true;

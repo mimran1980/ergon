@@ -24,20 +24,21 @@
 //! answers. The file is read with [`from_file`], which says where a bad rule
 //! is.
 
+use std::io::Read as _;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
 use crate::interpret::{
     Converter, Interpreter, InterpreterBuilder, Selector,
-    builtin::{
-        bps, duration_ms, duration_ns, duration_us, enum_name, epoch_ms, epoch_ns, epoch_s,
-        epoch_us, flags, hex, ipv4, percent, plain, scaled,
-    },
+    builtin::{self, bps, enum_name, flags, hex, ipv4, percent, plain, scaled},
     rules::Unit,
 };
 
 /// The environment variable that names a converters file.
 pub const ENV: &str = "ERGO_AERON_CONVERTERS";
+
+/// Bounds parsing work and the text retained by file-based rules.
+const MAX_FILE_BYTES: usize = crate::budget::TABLE / 32;
 
 /// Why a converters file could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -64,7 +65,7 @@ pub enum Error {
     },
 }
 
-/// Read the converters in a file.
+/// Read converters from a regular file, up to 256 KiB.
 ///
 /// # Errors
 ///
@@ -72,10 +73,22 @@ pub enum Error {
 /// rule is not valid: the error says the file, the line and the field.
 pub fn from_file(path: &Path) -> Result<Interpreter, Error> {
     let name = path.display().to_string();
-    let text = std::fs::read_to_string(path).map_err(|e| Error::Io {
+    let io = |reason: String| Error::Io {
         path: name.clone(),
-        reason: e.to_string(),
-    })?;
+        reason,
+    };
+    let mut text = String::new();
+    crate::tap::open_regular(path)
+        .and_then(|file| {
+            file.take(MAX_FILE_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        })
+        .map_err(|e| io(e.to_string()))?;
+    if text.len() > MAX_FILE_BYTES {
+        return Err(io(format!(
+            "converters file exceeds {MAX_FILE_BYTES} bytes"
+        )));
+    }
     from_str(&name, &text)
 }
 
@@ -138,13 +151,6 @@ impl Raw {
             + usize::from(semantic_type.is_some())
             + usize::from(message.is_some() || field.is_some())
             + usize::from(suffix.is_some());
-        if selectors == 0 {
-            return Err(self.error(
-                path,
-                "rule",
-                "no selector: type, semantic_type, message and field, or suffix",
-            ));
-        }
         if selectors > 1 {
             return Err(self.error(path, "rule", "two selectors"));
         }
@@ -158,7 +164,11 @@ impl Raw {
             (_, _, Some(_), None, _) => Err(self.error(path, "field", "a message needs a field")),
             (_, _, None, Some(_), _) => Err(self.error(path, "message", "a field needs a message")),
             (_, _, _, _, Some(suffix)) => Ok(Selector::NameSuffix(suffix)),
-            _ => Err(self.error(path, "rule", "no selector")),
+            _ => Err(self.error(
+                path,
+                "rule",
+                "no selector: type, semantic_type, message and field, or suffix",
+            )),
         }
     }
 
@@ -168,7 +178,7 @@ impl Raw {
             return Err(self.error(path, "converter", "no converter"));
         };
         Ok(match name.as_str() {
-            "epoch" => epoch_of(self.unit(path, "ns")?),
+            "epoch" => builtin::epoch(self.unit(path, "ns")?),
             "scaled" => scaled(self.power(path, "exponent", -18..=18)?),
             "plain" => plain(self.power(path, "decimals", 0..=18)?.unsigned_abs()),
             "enum" => enum_name(),
@@ -176,7 +186,7 @@ impl Raw {
             "bps" => bps(),
             "percent" => percent(),
             "hex" => hex(),
-            "duration" => duration_of(self.unit(path, "ms")?),
+            "duration" => builtin::duration(self.unit(path, "ms")?),
             "ipv4" => ipv4(),
             _ => {
                 return Err(Error::Invalid {
@@ -216,10 +226,10 @@ impl Raw {
             })
     }
 
-    /// An integer the rule gives.
-    fn integer(&self, path: &str, key: &str) -> Result<i64, Error> {
+    /// An integer the rule gives, with the line it is on.
+    fn integer(&self, path: &str, key: &str) -> Result<(i64, usize), Error> {
         match self.keys.iter().find(|(name, _, _)| name == key) {
-            Some((_, RawValue::Integer(value), _)) => Ok(*value),
+            Some((_, RawValue::Integer(value), line)) => Ok((*value, *line)),
             Some((_, _, line)) => Err(Error::Invalid {
                 path: path.to_string(),
                 line: *line,
@@ -232,17 +242,13 @@ impl Raw {
 
     /// A power of ten the rule gives, refused (not clamped) outside `range`.
     fn power(&self, path: &str, key: &str, range: RangeInclusive<i32>) -> Result<i32, Error> {
-        let value = self.integer(path, key)?;
+        let (value, line) = self.integer(path, key)?;
         i32::try_from(value)
             .ok()
             .filter(|v| range.contains(v))
             .ok_or_else(|| Error::Invalid {
                 path: path.to_string(),
-                line: self
-                    .keys
-                    .iter()
-                    .find(|(name, _, _)| name == key)
-                    .map_or(self.line, |k| k.2),
+                line,
                 field: key.to_string(),
                 reason: format!("{value} is outside {} to {}", range.start(), range.end()),
             })
@@ -256,25 +262,6 @@ impl Raw {
             field: field.to_string(),
             reason: reason.into(),
         }
-    }
-}
-
-/// The timestamp converter for a unit.
-fn epoch_of(unit: Unit) -> Converter {
-    match unit {
-        Unit::Seconds => epoch_s(),
-        Unit::Millis => epoch_ms(),
-        Unit::Micros => epoch_us(),
-        Unit::Nanos => epoch_ns(),
-    }
-}
-
-/// The duration converter for a unit.
-fn duration_of(unit: Unit) -> Converter {
-    match unit {
-        Unit::Millis | Unit::Seconds => duration_ms(),
-        Unit::Micros => duration_us(),
-        Unit::Nanos => duration_ns(),
     }
 }
 

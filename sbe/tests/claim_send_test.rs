@@ -156,7 +156,7 @@ fn send_commits_exact_frames_and_aborts_everything_else() -> Result<(), Box<dyn 
         let fixed = OrderFixedFields {
             order_id: 7,
             side: Side::Buy,
-            leg: Leg::new(Price::new(12_345, -2), Side::Sell, 10, 4, 0.5, Flags(1), *b"XLON"),
+            leg: Leg::new(Price::new(12_345, -2), Side::Sell, 10, Some(4), Some(0.5), Flags(1), *b"XLON"),
             limit: Some(99),
         };
         let mut scratch = [0u8; 256];
@@ -514,7 +514,7 @@ fn send_requires_the_terminal_stage() -> Result<(), Box<dyn std::error::Error>> 
         let fixed = OrderFixedFields {
             order_id: 7,
             side: Side::Buy,
-            leg: Leg::new(Price::new(1, 0), Side::Sell, 1, 1, 0.5, Flags(0), *b"XLON"),
+            leg: Leg::new(Price::new(1, 0), Side::Sell, 1, Some(1), Some(0.5), Flags(0), *b"XLON"),
             limit: None,
         };
         let _ = OrderEncoder::send(app::TestClaim::new(64, &log), |enc| Ok(enc.fixed(&fixed)));

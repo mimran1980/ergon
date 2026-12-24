@@ -15,22 +15,16 @@ default = []
 # Multi-node Java kill-leader HA harness (needs built Aeron jars).
 test-harness = [
     "dep:ergo-aeron-cluster-test-harness",
-    "dep:rusteron-client",
-    "dep:rusteron-media-driver",
+    "dep:ergo-aeron",
     "dep:serial_test",
 ]
 
 [build-dependencies]
 ergo-sbe = { path = "../../sbe" }
 
-[dependencies.rusteron-media-driver]
-version = "0.3.6"
-features = ["static"]
-optional = true
-
-[dependencies.rusteron-client]
-version = "0.3.6"
-features = ["static"]
+[dependencies.ergo-aeron]
+version = "0.1.1"
+features = ["media-driver"]
 optional = true
 
 [dependencies.serial_test]

@@ -153,6 +153,8 @@ schemas=(
   "sbe-tool/src/test/resources/since-version-filter-schema.xml|since_version_filter"
   "sbe-tool/src/test/resources/group-with-constant-fields.xml|group_constant_fields"
   "sbe-tool/src/test/resources/optional_enum_nullify.xml|optional_enum_nullify"
+  "sbe-tool/src/test/resources/rust-custom-header.xml|custom_header"
+  "sbe-tool/src/test/resources/uint64-length-schema.xml|uint64_length"
   "sbe-tool/src/test/resources/fixed-sized-primitive-array-types.xml|fixed_array"
   "sbe-tool/src/test/resources/nested-composite-name.xml|nested_composite"
   "sbe-tool/src/test/resources/example-bigendian-test-schema.xml|bigendian"
@@ -171,6 +173,7 @@ schemas=(
   "$ROOT/sbe/tests/fixtures/schemas/group-null-init-be-schema.xml|group_null_init_be"
   "$ROOT/sbe/tests/fixtures/schemas/shared-var-data-schema.xml|shared_var_data"
   "$ROOT/sbe/tests/fixtures/schemas/char-value-ref-schema.xml|char_value_ref"
+  "$ROOT/sbe/tests/fixtures/schemas/composite-optional-enums.xml|composite_optional_enums"
 )
 
 cd "$SBE_UPSTREAM"

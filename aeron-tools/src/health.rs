@@ -4,17 +4,18 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::snapshot::{AERON_VERSION_LABEL, Counter, Snapshot};
+use crate::snapshot::{AERON_VERSION_LABEL, Counter, Delta, Snapshot};
+use crate::streams::{IPC_PREFIX, streams};
 use crate::tables::clean;
 
 /// Driver system counters (`aeron_system_counters.h` ids) that stay flat.
 ///
 /// Flow-control limits (back pressure), unblocked
-/// publications and commands, client timeouts, invalid packets, short
+/// publications and commands, client timeouts, invalid packets, driver errors, short
 /// sends, retransmit pool overflow, rejected images, error frames received,
 /// the three proxy fail counts, and the conductor, sender and receiver
 /// cycle-time threshold counts.
-pub const WATCHED_SYSTEM: [i32; 15] = [18, 19, 20, 24, 14, 16, 37, 42, 38, 2, 3, 4, 27, 29, 31];
+pub const WATCHED_SYSTEM: [i32; 16] = [18, 19, 20, 24, 14, 15, 16, 37, 42, 38, 2, 3, 4, 27, 29, 31];
 
 /// Archive counter types that stay flat: error count (101) and cycle-time
 /// threshold exceeded (104).
@@ -27,7 +28,7 @@ const GAUGE_SYSTEM: [i32; 3] = [26, 28, 30];
 const GAUGE_ARCHIVE_TYPES: [i32; 2] = [103, 105];
 
 /// The `CnC` layout version this tool was built against
-/// (`AERON_CNC_VERSION` in Aeron 1.54.3's `aeron_cnc_file_descriptor.h`:
+/// (`AERON_CNC_VERSION` in Aeron 1.54.4's `aeron_cnc_file_descriptor.h`:
 /// `aeron_semantic_version_compose(0, 2, 0)`).
 pub const BUILT_CNC_VERSION: i32 = 2 << 8;
 
@@ -42,8 +43,8 @@ pub enum Verdict {
     #[default]
     #[serde(rename = "OK")]
     Ok,
-    /// A watched counter is non-zero (since start or since the mark), or a
-    /// version differs: worth a look, not rising now.
+    /// A watched counter is non-zero since start or the mark, an IPC publisher
+    /// is back-pressured, a version differs or the read is partial.
     #[serde(rename = "WARN")]
     Warn,
     /// The driver's heartbeat is older than its liveness timeout, or a
@@ -96,12 +97,11 @@ impl Built {
     /// The versions of the Aeron this binary links.
     #[must_use]
     pub fn linked() -> Self {
-        let part = |r: Result<i32, rusteron_client::AeronCError>| i64::from(r.unwrap_or(0));
         Self {
             cnc_version: BUILT_CNC_VERSION,
-            aeron_version: (part(rusteron_client::Aeron::version_major()) << 16)
-                | (part(rusteron_client::Aeron::version_minor()) << 8)
-                | part(rusteron_client::Aeron::version_patch()),
+            aeron_version: (i64::from(ergo_aeron::Aeron::version_major()) << 16)
+                | (i64::from(ergo_aeron::Aeron::version_minor()) << 8)
+                | i64::from(ergo_aeron::Aeron::version_patch()),
             system_counters: BUILT_SYSTEM_COUNTERS,
         }
     }
@@ -162,23 +162,49 @@ pub fn judge(
     mark: Option<&HashMap<i32, i64, impl std::hash::BuildHasher>>,
     built: Built,
 ) -> Health {
-    let mut alarms = Vec::new();
-    let mut warns = Vec::new();
-    let liveness_ms = now.driver.client_liveness_timeout_ns / 1_000_000;
+    judge_delta(previous.map(Delta::from).as_ref(), now, mark, built)
+}
+
+/// Why a readable snapshot no longer represents a live driver.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DriverGone {
+    /// The driver cleared its heartbeat on shutdown.
+    #[error("driver closed (its heartbeat is cleared): driver gone")]
+    Closed,
+    /// The last heartbeat has expired.
+    #[error("driver heartbeat {age} ms old (liveness timeout {timeout} ms): driver gone")]
+    Stale { age: i64, timeout: i64 },
+}
+
+/// Check the heartbeat at the time of this read, including on a copied snapshot.
+pub(crate) const fn driver_liveness(now: &Snapshot) -> Result<(), DriverGone> {
+    let timeout = now.driver.client_liveness_timeout_ns / 1_000_000;
     let age = now.heartbeat_age_ms();
     if now.driver.heartbeat_ms < 0 {
-        alarms.push("driver closed (its heartbeat is cleared): driver gone".into());
-    } else if age > liveness_ms {
-        alarms.push(format!(
-            "driver heartbeat {age} ms old (liveness timeout {liveness_ms} ms): driver gone"
-        ));
+        Err(DriverGone::Closed)
+    } else if age > timeout {
+        Err(DriverGone::Stale { age, timeout })
+    } else {
+        Ok(())
     }
-    let before: HashMap<i32, i64> = previous
-        .map(|p| p.counters.iter().map(|c| (c.id, c.value)).collect())
-        .unwrap_or_default();
+}
+
+pub(crate) fn judge_delta(
+    previous: Option<&Delta>,
+    now: &Snapshot,
+    mark: Option<&HashMap<i32, i64, impl std::hash::BuildHasher>>,
+    built: Built,
+) -> Health {
+    let mut alarms = Vec::new();
+    let mut warns = Vec::new();
+    if let Err(reason) = driver_liveness(now) {
+        alarms.push(reason.to_string());
+    }
     let mut flagged = false;
     for c in now.counters.iter().filter(|c| watched(c)) {
-        let rose = before.get(&c.id).map_or(0, |&b| c.value.saturating_sub(b));
+        let rose = previous
+            .and_then(|p| p.values.get(&c.id))
+            .map_or(0, |&b| c.value.saturating_sub(b));
         let since = c
             .value
             .saturating_sub(mark.and_then(|m| m.get(&c.id)).copied().unwrap_or(0));
@@ -194,6 +220,18 @@ pub fn judge(
         // A zero gauge is an agent that never ran (shared threading modes).
         for g in now.counters.iter().filter(|c| gauge(c) && c.value != 0) {
             warns.push(format!("{}: {} ns", g.label, g.value));
+        }
+    }
+    // IPC back pressure does not increment the sender flow-control counter.
+    for stream in streams(now) {
+        if stream.channel.starts_with(IPC_PREFIX)
+            && stream.headroom_pct == Some(0.0)
+            && let Some(behind @ 1..) = stream.slowest_backlog
+        {
+            warns.push(format!(
+                "IPC stream {} session {}: publisher at its limit, slowest subscriber {behind} bytes behind",
+                stream.stream_id, stream.session_id
+            ));
         }
     }
     warns.extend(version_guard(now, built));

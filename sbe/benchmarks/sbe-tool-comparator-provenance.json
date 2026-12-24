@@ -11,6 +11,6 @@
       "schema_sha256": "0d7d10d85cc94b54a293513a40bd2b075729ee6db1441f5e092573f6929784ad"
     }
   },
-  "tool_version": "1.41.0",
-  "upstream_commit": "5f4d6e2152a007918d638d4736106e2978012200"
+  "tool_version": "1.42.1",
+  "upstream_commit": "d92e83ed63e097fa6706440479e62c615fdb243d"
 }

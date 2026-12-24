@@ -8,6 +8,9 @@ walks the complete dynamic tail before bulk access:
 ```
 *(This code comes from the `sbe-feature-tour` sample crate.)*
 
+The commands that check these tiers against the schema and against sbe-tool are in
+[Does it agree with sbe-tool?](../../debugging.md#does-it-agree-with-sbe-tool).
+
 ## Where the tiers are specified
 
 Checked `try_*`, trusted bare `wrap` / `decode`, and `unsafe *_unchecked`

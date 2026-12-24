@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messageSchema package="test.shortlengths" id="78" version="0" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <composite name="varStringEncoding">
+      <type name="length" primitiveType="uint16"/>
+      <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
+    </composite>
+  </types>
+  <!-- Strings with 16-bit lengths one after another, in a group entry and in the message. -->
+  <message name="Fills" id="1" blockLength="8">
+    <field name="seq" id="1" type="uint64" offset="0"/>
+    <group name="trades" id="2" dimensionType="groupSizeEncoding">
+      <field name="qty" id="3" type="uint32" offset="0"/>
+      <data name="tradeId" id="4" type="varStringEncoding"/>
+      <data name="buyer" id="5" type="varStringEncoding"/>
+      <data name="seller" id="6" type="varStringEncoding"/>
+    </group>
+    <data name="noteText" id="7" type="varStringEncoding"/>
+    <data name="memo" id="8" type="varStringEncoding"/>
+  </message>
+</messageSchema>

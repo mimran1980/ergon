@@ -158,7 +158,7 @@ fn survives(file: &Path, command: impl Fn() -> Command) -> Result<Vec<String>, s
 }
 
 fn tool(dir: &Path, args: &[&str]) -> Command {
-    let mut command = common::ergo_aeron();
+    let mut command = common::ergo_aeron_tools();
     command.arg("--aeron-dir").arg(dir).args(args);
     command
 }
@@ -262,7 +262,7 @@ fn a_term_log_that_changes_while_it_is_read_never_kills_the_tool() -> TestResult
     let path = log_file(&dir)?;
     for extra in [&["--format", "json"][..], &["--dump-all"]] {
         let bad = survives(&path, || {
-            let mut c = common::ergo_aeron();
+            let mut c = common::ergo_aeron_tools();
             c.arg("log").arg("--file").arg(&path).args(extra);
             c
         })?;
@@ -298,7 +298,7 @@ fn an_archive_directory_that_changes_while_it_is_read_never_kills_the_tool() -> 
         }
         for args in [&[][..], &["dump"], &["verify"]] {
             let bad = survives(&file, || {
-                let mut c = common::ergo_aeron();
+                let mut c = common::ergo_aeron_tools();
                 c.arg("--archive-dir")
                     .arg(&dir)
                     .arg("archive-dir")

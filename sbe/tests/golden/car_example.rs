@@ -356,6 +356,11 @@ pub mod sbe_rt {
             ///Generated field `at`.
             at: FieldPath,
         },
+        /// A DTO has no value for a field required by the encoded schema version.
+        MissingRequiredField {
+            /// Path to the absent field, including any enclosing group entries.
+            at: FieldPath,
+        },
         /// A domain conversion refused the value at `at` (`None` from
         /// a mapped setter's `?`).
         Conversion {
@@ -373,6 +378,11 @@ pub mod sbe_rt {
             match self {
                 Self::SomeNullValue { at } => {
                     Self::SomeNullValue {
+                        at: at.in_entry(index),
+                    }
+                }
+                Self::MissingRequiredField { at } => {
+                    Self::MissingRequiredField {
                         at: at.in_entry(index),
                     }
                 }
@@ -456,6 +466,9 @@ pub mod sbe_rt {
                 Self::Decode(e) => write!(f, "decode error: {e}"),
                 Self::SomeNullValue { at } => {
                     write!(f, "field {at}: Some(null value) reads back as None")
+                }
+                Self::MissingRequiredField { at } => {
+                    write!(f, "field {at} is required for the encoded version")
                 }
                 Self::Conversion { at: Some(at), error } => {
                     write!(f, "domain conversion failed for field {at}: {error}")
@@ -616,6 +629,87 @@ pub mod sbe_rt {
         }
     }
     impl core::error::Error for MappingError {}
+    /// A wire discriminant that is neither a declared enum value nor the
+    /// enum's null value: what `Enum::try_from_raw` refuses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct UnknownEnum {
+        /// The raw discriminant, widened so every encoding type fits.
+        pub discriminant: i128,
+    }
+    impl core::fmt::Display for UnknownEnum {
+        #[cold]
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "undeclared enum discriminant {}", self.discriminant)
+        }
+    }
+    impl core::error::Error for UnknownEnum {}
+    /// Bytes for a var-data field whose length is known before any byte is
+    /// written, so a caller can size a claim first. Implemented for `&[u8]`,
+    /// `&str`, [`Lazy`] and every generated message holder.
+    pub trait VarData {
+        /// The exact number of bytes [`Self::write`] fills.
+        fn len(&self) -> usize;
+        /// Whether [`Self::len`] is zero.
+        fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+        /// Fill `dst`, which is exactly `self.len()` bytes long: the
+        /// field's own region, so nothing outside it can be written.
+        ///
+        /// # Errors
+        ///
+        /// Whatever the source cannot produce, as an [`EncodeError`].
+        fn write(self, dst: &mut [u8]) -> Result<(), EncodeError>;
+    }
+    impl VarData for &[u8] {
+        #[inline]
+        fn len(&self) -> usize {
+            <[u8]>::len(self)
+        }
+        #[inline]
+        fn write(self, dst: &mut [u8]) -> Result<(), EncodeError> {
+            copy_payload(dst, self);
+            Ok(())
+        }
+    }
+    /// The text's bytes as they are. The generated `<field>_from` checks a
+    /// US-ASCII field's bytes after they are written, on the checked tier.
+    impl VarData for &str {
+        #[inline]
+        fn len(&self) -> usize {
+            str::len(self)
+        }
+        #[inline]
+        fn write(self, dst: &mut [u8]) -> Result<(), EncodeError> {
+            copy_payload(dst, self.as_bytes());
+            Ok(())
+        }
+    }
+    /// A var-data source made of a length and a writer that fills that many
+    /// bytes in place: a custom encoder, bytes produced straight into the
+    /// frame.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Lazy<F> {
+        len: usize,
+        f: F,
+    }
+    impl<F> Lazy<F> {
+        /// A source of exactly `len` bytes, written by `f`.
+        #[must_use]
+        pub const fn new(len: usize, f: F) -> Self {
+            Self { len, f }
+        }
+    }
+    impl<F: FnOnce(&mut [u8]) -> Result<(), EncodeError>> VarData for Lazy<F> {
+        #[inline]
+        fn len(&self) -> usize {
+            self.len
+        }
+        #[inline]
+        fn write(self, dst: &mut [u8]) -> Result<(), EncodeError> {
+            (self.f)(dst)
+        }
+    }
     /// A region reserved for one frame (an Aeron `try_claim`, a ring
     /// slot, an [`OfferClaim`]). [`send_frame`] encodes into it, then
     /// commits it or, on any error or panic, aborts it.
@@ -785,17 +879,48 @@ pub mod sbe_rt {
         out[..src.len()].copy_from_slice(src.as_bytes());
         Ok(out)
     }
+    /// `copy_from_slice` with no `memcpy` call for 4 to 64 bytes (names, ids):
+    /// four chunks, which overlap to cover any length from `N` to `4 * N`, so
+    /// the length costs one branch.
+    #[inline]
+    pub(crate) fn copy_payload(slot: &mut [u8], data: &[u8]) {
+        /// # Safety
+        /// `slot` and `data` have one length, from `N` to `4 * N`, as the match
+        /// arms below select. Then `inner <= last`, so the four offsets are in
+        /// `0..=last` and every chunk ends inside; `&mut` keeps the two apart.
+        #[inline]
+        unsafe fn chunks<const N: usize>(slot: &mut [u8], data: &[u8]) {
+            let last = data.len() - N;
+            let inner = data.len() / (2 * N) * N;
+            let (to, from) = (slot.as_mut_ptr(), data.as_ptr());
+            unsafe {
+                from.copy_to_nonoverlapping(to, N);
+                from.add(inner).copy_to_nonoverlapping(to.add(inner), N);
+                from.add(last - inner).copy_to_nonoverlapping(to.add(last - inner), N);
+                from.add(last).copy_to_nonoverlapping(to.add(last), N);
+            }
+        }
+        assert!(slot.len() == data.len());
+        match data.len() {
+            4..=15 => unsafe { chunks::<4>(slot, data) }
+            16..=64 => unsafe { chunks::<16>(slot, data) }
+            _ => slot.copy_from_slice(data),
+        }
+    }
     /// Fixed text with trailing NUL padding removed. `ascii` rejects
-    /// a byte above 127.
+    /// a byte above 127. ASCII bytes and any prefix of them are valid
+    /// UTF-8, so only other text is validated.
     #[inline]
     pub fn decode_fixed_text<'a>(
         field: &'static str,
         bytes: &'a [u8],
         ascii: bool,
     ) -> Result<&'a str, DecodeError> {
-        let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        let text = &bytes[..end];
-        if ascii && !text.is_ascii() {
+        let text = trim_nul_padding(bytes);
+        if bytes.is_ascii() {
+            return Ok(unsafe { core::str::from_utf8_unchecked(text) });
+        }
+        if ascii {
             cold();
             return Err(DecodeError::InvalidAscii { field });
         }
@@ -804,6 +929,20 @@ pub mod sbe_rt {
                 field,
                 error,
             })
+    }
+    /// `bytes` up to its last non-zero byte, found eight bytes at a time.
+    #[inline]
+    fn trim_nul_padding(bytes: &[u8]) -> &[u8] {
+        let mut text = bytes;
+        while let Some((rest, word)) = text.split_last_chunk::<8>() {
+            let padding = u64::from_le_bytes(*word).leading_zeros() as usize / 8;
+            if padding < 8 {
+                return &text[..text.len() - padding];
+            }
+            text = rest;
+        }
+        let end = text.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        &text[..end]
     }
     /// Meta attribute selector (Java `MetaAttribute` parity).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -955,15 +1094,19 @@ pub mod sbe_rt {
                 }
             })?;
         let data_start = offset + prefix_size;
-        let data_end = match data_start.checked_add(length) {
-            Some(end) => end,
-            None => {
-                cold();
-                return Err(DecodeError::BufferTooShort {
-                    field,
-                    needed: usize::MAX,
-                    available: buffer_length.saturating_sub(offset),
-                });
+        let data_end = if usize::BITS >= 64 && wire_length <= u32::MAX as u64 {
+            data_start + length
+        } else {
+            match data_start.checked_add(length) {
+                Some(end) => end,
+                None => {
+                    cold();
+                    return Err(DecodeError::BufferTooShort {
+                        field,
+                        needed: usize::MAX,
+                        available: buffer_length.saturating_sub(offset),
+                    });
+                }
             }
         };
         if data_end > buffer_length {
@@ -1256,6 +1399,98 @@ pub mod sbe_rt {
             Ok(count as usize)
         }
     }
+    /// End offset of `count` entries of `block` bytes starting at `offset`,
+    /// or the error for a buffer of `buf_len` bytes that cannot hold them.
+    ///
+    /// Every fixed-stride group encoder calls this once, before the first
+    /// entry, so entries are carved from a region already known to fit.
+    #[inline]
+    pub(crate) const fn group_extent(
+        buf_len: usize,
+        offset: usize,
+        count: usize,
+        block: usize,
+    ) -> Result<usize, EncodeError> {
+        let Some(needed) = count.checked_mul(block) else {
+            cold();
+            return Err(EncodeError::EncodedLengthOverflow);
+        };
+        let Some(end) = offset.checked_add(needed) else {
+            cold();
+            return Err(EncodeError::EncodedLengthOverflow);
+        };
+        if end > buf_len {
+            cold();
+            return Err(EncodeError::BufferTooShort {
+                field: "group entry",
+                needed,
+                available: buf_len.saturating_sub(offset),
+            });
+        }
+        Ok(end)
+    }
+    /// End of a var-data field of `len` bytes behind a `prefix`-byte length at
+    /// `offset`: `EncodedLengthOverflow` when that end does not fit in `usize`
+    /// (a source may state any length), `BufferTooShort` past `buf_len`.
+    #[inline]
+    pub(crate) const fn var_data_extent(
+        buf_len: usize,
+        offset: usize,
+        prefix: usize,
+        len: usize,
+        field: &'static str,
+    ) -> Result<usize, EncodeError> {
+        let Some(needed) = len.checked_add(prefix) else {
+            cold();
+            return Err(EncodeError::EncodedLengthOverflow);
+        };
+        let Some(end) = offset.checked_add(needed) else {
+            cold();
+            return Err(EncodeError::EncodedLengthOverflow);
+        };
+        if end > buf_len {
+            cold();
+            return Err(EncodeError::BufferTooShort {
+                field,
+                needed,
+                available: buf_len.saturating_sub(offset),
+            });
+        }
+        Ok(end)
+    }
+    /// [`group_extent`] for the unchecked tier: asserted in debug builds only.
+    #[inline]
+    pub(crate) fn group_extent_trusted(
+        buf_len: usize,
+        offset: usize,
+        count: usize,
+        block: usize,
+    ) -> usize {
+        debug_assert!(
+            group_extent(buf_len, offset, count, block).is_ok(),
+            "unchecked group: the buffer is shorter than the declared entries"
+        );
+        offset + count * block
+    }
+    /// The group count for an iterator of `len` items, or `GroupCountOverflow`
+    /// past `max`: the declared `numInGroup` `maxValue`, else the count type's maximum.
+    #[inline]
+    pub(crate) fn len_to_count<C: TryFrom<usize> + Into<u64> + Copy>(
+        len: usize,
+        max: C,
+    ) -> Result<C, EncodeError> {
+        let max = max.into();
+        match C::try_from(len) {
+            Ok(count) if count.into() <= max => Ok(count),
+            _ => {
+                cold();
+                Err(EncodeError::GroupCountOverflow {
+                    maximum: u32::try_from(max).unwrap_or(u32::MAX),
+                    actual: u32::try_from(len).unwrap_or(u32::MAX),
+                })
+            }
+        }
+    }
     /// `a * b` for encoded-length / verify arithmetic, never wrapping.
     #[inline]
     pub(crate) const fn checked_len_mul(
@@ -1388,7 +1623,8 @@ pub enum BooleanType {
     F = 0,
     ///True value representation.
     T = 1,
-    /// Unknown enum value — the wire discriminant did not match any known variant.
+    /// The schema's null value. [`Self::from_raw`] also maps an undeclared
+    /// discriminant here; use [`Self::try_from_raw`] to tell them apart.
     NullVal = 255,
 }
 impl BooleanType {
@@ -1398,13 +1634,37 @@ impl BooleanType {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-    /// Reconstruct from a wire discriminant (`NullVal` for unknown).
+    /// Reconstruct from a wire discriminant. `NullVal` for the null value
+    /// and for any undeclared one; [`Self::try_from_raw`] tells them apart.
     #[inline]
     pub const fn from_raw(val: u8) -> Self {
+        if matches!(val, 0..= 1) {
+            return unsafe { core::mem::transmute::<u8, Self>(val) };
+        }
         match val {
             0 => Self::F,
             1 => Self::T,
             _ => Self::NullVal,
+        }
+    }
+    /// Reconstruct from a wire discriminant, refusing an undeclared one.
+    /// Only the schema's own null value is `Ok(NullVal)`.
+    ///
+    /// # Errors
+    ///
+    /// [`sbe_rt::UnknownEnum`], carrying the raw discriminant, when `val` is
+    /// neither a declared value nor the null value.
+    #[inline]
+    pub const fn try_from_raw(val: u8) -> Result<Self, sbe_rt::UnknownEnum> {
+        match val {
+            0 => Ok(Self::F),
+            1 => Ok(Self::T),
+            255 => Ok(Self::NullVal),
+            _ => {
+                Err(sbe_rt::UnknownEnum {
+                    discriminant: val as i128,
+                })
+            }
         }
     }
     /// Map [`Self::NullVal`] → [`None`], any other variant → [`Some`].
@@ -1490,7 +1750,8 @@ pub enum Model {
     B = b'B',
     ///`C` = 67.
     C = b'C',
-    /// Unknown enum value — the wire discriminant did not match any known variant.
+    /// The schema's null value. [`Self::from_raw`] also maps an undeclared
+    /// discriminant here; use [`Self::try_from_raw`] to tell them apart.
     NullVal = 0,
 }
 impl Model {
@@ -1500,7 +1761,8 @@ impl Model {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-    /// Reconstruct from a wire discriminant (`NullVal` for unknown).
+    /// Reconstruct from a wire discriminant. `NullVal` for the null value
+    /// and for any undeclared one; [`Self::try_from_raw`] tells them apart.
     #[inline]
     pub const fn from_raw(val: u8) -> Self {
         match val {
@@ -1508,6 +1770,27 @@ impl Model {
             b'B' => Self::B,
             b'C' => Self::C,
             _ => Self::NullVal,
+        }
+    }
+    /// Reconstruct from a wire discriminant, refusing an undeclared one.
+    /// Only the schema's own null value is `Ok(NullVal)`.
+    ///
+    /// # Errors
+    ///
+    /// [`sbe_rt::UnknownEnum`], carrying the raw discriminant, when `val` is
+    /// neither a declared value nor the null value.
+    #[inline]
+    pub const fn try_from_raw(val: u8) -> Result<Self, sbe_rt::UnknownEnum> {
+        match val {
+            b'A' => Ok(Self::A),
+            b'B' => Ok(Self::B),
+            b'C' => Ok(Self::C),
+            0 => Ok(Self::NullVal),
+            _ => {
+                Err(sbe_rt::UnknownEnum {
+                    discriminant: val as i128,
+                })
+            }
         }
     }
     /// Map [`Self::NullVal`] → [`None`], any other variant → [`Some`].
@@ -1570,7 +1853,8 @@ pub enum BoostType {
     NITROUS = b'N',
     ///`KERS` = 75.
     KERS = b'K',
-    /// Unknown enum value — the wire discriminant did not match any known variant.
+    /// The schema's null value. [`Self::from_raw`] also maps an undeclared
+    /// discriminant here; use [`Self::try_from_raw`] to tell them apart.
     NullVal = 0,
 }
 impl BoostType {
@@ -1580,7 +1864,8 @@ impl BoostType {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-    /// Reconstruct from a wire discriminant (`NullVal` for unknown).
+    /// Reconstruct from a wire discriminant. `NullVal` for the null value
+    /// and for any undeclared one; [`Self::try_from_raw`] tells them apart.
     #[inline]
     pub const fn from_raw(val: u8) -> Self {
         match val {
@@ -1589,6 +1874,28 @@ impl BoostType {
             b'N' => Self::NITROUS,
             b'K' => Self::KERS,
             _ => Self::NullVal,
+        }
+    }
+    /// Reconstruct from a wire discriminant, refusing an undeclared one.
+    /// Only the schema's own null value is `Ok(NullVal)`.
+    ///
+    /// # Errors
+    ///
+    /// [`sbe_rt::UnknownEnum`], carrying the raw discriminant, when `val` is
+    /// neither a declared value nor the null value.
+    #[inline]
+    pub const fn try_from_raw(val: u8) -> Result<Self, sbe_rt::UnknownEnum> {
+        match val {
+            b'T' => Ok(Self::TURBO),
+            b'S' => Ok(Self::SUPERCHARGER),
+            b'N' => Ok(Self::NITROUS),
+            b'K' => Ok(Self::KERS),
+            0 => Ok(Self::NullVal),
+            _ => {
+                Err(sbe_rt::UnknownEnum {
+                    discriminant: val as i128,
+                })
+            }
         }
     }
     /// Map [`Self::NullVal`] → [`None`], any other variant → [`Some`].
@@ -1897,11 +2204,42 @@ impl MessageHeader {
 /// Flyweight decoder for the `messageHeader` composite.
 #[derive(Clone, Copy)]
 pub struct MessageHeaderDecoder<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: &'a [u8],
     /// Byte offset of the composite body within `self.buf`.
-    pub(crate) offset: usize,
+    offset: usize,
 }
 impl<'a> MessageHeaderDecoder<'a> {
+    /// Wrap the composite at `offset`, proving its whole encoded
+    /// length lies within `buf`.
+    ///
+    /// # Errors
+    /// [`sbe_rt::DecodeError::BufferTooShort`] when fewer than the
+    /// composite's encoded length of bytes remain at `offset`.
+    #[inline]
+    pub const fn try_wrap(
+        buf: &'a [u8],
+        offset: usize,
+    ) -> Result<Self, sbe_rt::DecodeError> {
+        if 8 > buf.len().saturating_sub(offset) {
+            sbe_rt::cold();
+            return Err(sbe_rt::DecodeError::BufferTooShort {
+                field: "messageHeader",
+                needed: 8,
+                available: buf.len().saturating_sub(offset),
+            });
+        }
+        Ok(Self { buf, offset })
+    }
+    /// Wrap the composite at `offset` with no check, for a parent
+    /// getter that has already proven the extent.
+    ///
+    /// # Safety
+    /// `offset` plus the composite's encoded length must not overflow
+    /// and must be at most `buf.len()`.
+    #[inline]
+    pub const unsafe fn wrap_unchecked(buf: &'a [u8], offset: usize) -> Self {
+        Self { buf, offset }
+    }
     ///Generated method `block_length`.
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -1975,11 +2313,42 @@ const _: () = assert!(core::mem::size_of:: < GroupSizeEncoding > () == 4);
 /// Flyweight decoder for the `groupSizeEncoding` composite.
 #[derive(Clone, Copy)]
 pub struct GroupSizeEncodingDecoder<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: &'a [u8],
     /// Byte offset of the composite body within `self.buf`.
-    pub(crate) offset: usize,
+    offset: usize,
 }
 impl<'a> GroupSizeEncodingDecoder<'a> {
+    /// Wrap the composite at `offset`, proving its whole encoded
+    /// length lies within `buf`.
+    ///
+    /// # Errors
+    /// [`sbe_rt::DecodeError::BufferTooShort`] when fewer than the
+    /// composite's encoded length of bytes remain at `offset`.
+    #[inline]
+    pub const fn try_wrap(
+        buf: &'a [u8],
+        offset: usize,
+    ) -> Result<Self, sbe_rt::DecodeError> {
+        if 4 > buf.len().saturating_sub(offset) {
+            sbe_rt::cold();
+            return Err(sbe_rt::DecodeError::BufferTooShort {
+                field: "groupSizeEncoding",
+                needed: 4,
+                available: buf.len().saturating_sub(offset),
+            });
+        }
+        Ok(Self { buf, offset })
+    }
+    /// Wrap the composite at `offset` with no check, for a parent
+    /// getter that has already proven the extent.
+    ///
+    /// # Safety
+    /// `offset` plus the composite's encoded length must not overflow
+    /// and must be at most `buf.len()`.
+    #[inline]
+    pub const unsafe fn wrap_unchecked(buf: &'a [u8], offset: usize) -> Self {
+        Self { buf, offset }
+    }
     ///Generated method `block_length`.
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -2035,11 +2404,42 @@ const _: () = assert!(core::mem::size_of:: < VarStringEncoding > () == 4);
 /// Flyweight decoder for the `varStringEncoding` composite.
 #[derive(Clone, Copy)]
 pub struct VarStringEncodingDecoder<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: &'a [u8],
     /// Byte offset of the composite body within `self.buf`.
-    pub(crate) offset: usize,
+    offset: usize,
 }
 impl<'a> VarStringEncodingDecoder<'a> {
+    /// Wrap the composite at `offset`, proving its whole encoded
+    /// length lies within `buf`.
+    ///
+    /// # Errors
+    /// [`sbe_rt::DecodeError::BufferTooShort`] when fewer than the
+    /// composite's encoded length of bytes remain at `offset`.
+    #[inline]
+    pub const fn try_wrap(
+        buf: &'a [u8],
+        offset: usize,
+    ) -> Result<Self, sbe_rt::DecodeError> {
+        if 4 > buf.len().saturating_sub(offset) {
+            sbe_rt::cold();
+            return Err(sbe_rt::DecodeError::BufferTooShort {
+                field: "varStringEncoding",
+                needed: 4,
+                available: buf.len().saturating_sub(offset),
+            });
+        }
+        Ok(Self { buf, offset })
+    }
+    /// Wrap the composite at `offset` with no check, for a parent
+    /// getter that has already proven the extent.
+    ///
+    /// # Safety
+    /// `offset` plus the composite's encoded length must not overflow
+    /// and must be at most `buf.len()`.
+    #[inline]
+    pub const unsafe fn wrap_unchecked(buf: &'a [u8], offset: usize) -> Self {
+        Self { buf, offset }
+    }
     ///Generated method `length`.
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -2093,11 +2493,42 @@ const _: () = assert!(core::mem::size_of:: < VarAsciiEncoding > () == 4);
 /// Flyweight decoder for the `varAsciiEncoding` composite.
 #[derive(Clone, Copy)]
 pub struct VarAsciiEncodingDecoder<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: &'a [u8],
     /// Byte offset of the composite body within `self.buf`.
-    pub(crate) offset: usize,
+    offset: usize,
 }
 impl<'a> VarAsciiEncodingDecoder<'a> {
+    /// Wrap the composite at `offset`, proving its whole encoded
+    /// length lies within `buf`.
+    ///
+    /// # Errors
+    /// [`sbe_rt::DecodeError::BufferTooShort`] when fewer than the
+    /// composite's encoded length of bytes remain at `offset`.
+    #[inline]
+    pub const fn try_wrap(
+        buf: &'a [u8],
+        offset: usize,
+    ) -> Result<Self, sbe_rt::DecodeError> {
+        if 4 > buf.len().saturating_sub(offset) {
+            sbe_rt::cold();
+            return Err(sbe_rt::DecodeError::BufferTooShort {
+                field: "varAsciiEncoding",
+                needed: 4,
+                available: buf.len().saturating_sub(offset),
+            });
+        }
+        Ok(Self { buf, offset })
+    }
+    /// Wrap the composite at `offset` with no check, for a parent
+    /// getter that has already proven the extent.
+    ///
+    /// # Safety
+    /// `offset` plus the composite's encoded length must not overflow
+    /// and must be at most `buf.len()`.
+    #[inline]
+    pub const unsafe fn wrap_unchecked(buf: &'a [u8], offset: usize) -> Self {
+        Self { buf, offset }
+    }
     ///Generated method `length`.
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -2151,11 +2582,42 @@ const _: () = assert!(core::mem::size_of:: < VarDataEncoding > () == 4);
 /// Flyweight decoder for the `varDataEncoding` composite.
 #[derive(Clone, Copy)]
 pub struct VarDataEncodingDecoder<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: &'a [u8],
     /// Byte offset of the composite body within `self.buf`.
-    pub(crate) offset: usize,
+    offset: usize,
 }
 impl<'a> VarDataEncodingDecoder<'a> {
+    /// Wrap the composite at `offset`, proving its whole encoded
+    /// length lies within `buf`.
+    ///
+    /// # Errors
+    /// [`sbe_rt::DecodeError::BufferTooShort`] when fewer than the
+    /// composite's encoded length of bytes remain at `offset`.
+    #[inline]
+    pub const fn try_wrap(
+        buf: &'a [u8],
+        offset: usize,
+    ) -> Result<Self, sbe_rt::DecodeError> {
+        if 4 > buf.len().saturating_sub(offset) {
+            sbe_rt::cold();
+            return Err(sbe_rt::DecodeError::BufferTooShort {
+                field: "varDataEncoding",
+                needed: 4,
+                available: buf.len().saturating_sub(offset),
+            });
+        }
+        Ok(Self { buf, offset })
+    }
+    /// Wrap the composite at `offset` with no check, for a parent
+    /// getter that has already proven the extent.
+    ///
+    /// # Safety
+    /// `offset` plus the composite's encoded length must not overflow
+    /// and must be at most `buf.len()`.
+    #[inline]
+    pub const unsafe fn wrap_unchecked(buf: &'a [u8], offset: usize) -> Self {
+        Self { buf, offset }
+    }
     ///Generated method `length`.
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -2217,11 +2679,42 @@ const _: () = assert!(core::mem::size_of:: < Booster > () == 2);
 /// Flyweight decoder for the `Booster` composite.
 #[derive(Clone, Copy)]
 pub struct BoosterDecoder<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: &'a [u8],
     /// Byte offset of the composite body within `self.buf`.
-    pub(crate) offset: usize,
+    offset: usize,
 }
 impl<'a> BoosterDecoder<'a> {
+    /// Wrap the composite at `offset`, proving its whole encoded
+    /// length lies within `buf`.
+    ///
+    /// # Errors
+    /// [`sbe_rt::DecodeError::BufferTooShort`] when fewer than the
+    /// composite's encoded length of bytes remain at `offset`.
+    #[inline]
+    pub const fn try_wrap(
+        buf: &'a [u8],
+        offset: usize,
+    ) -> Result<Self, sbe_rt::DecodeError> {
+        if 2 > buf.len().saturating_sub(offset) {
+            sbe_rt::cold();
+            return Err(sbe_rt::DecodeError::BufferTooShort {
+                field: "Booster",
+                needed: 2,
+                available: buf.len().saturating_sub(offset),
+            });
+        }
+        Ok(Self { buf, offset })
+    }
+    /// Wrap the composite at `offset` with no check, for a parent
+    /// getter that has already proven the extent.
+    ///
+    /// # Safety
+    /// `offset` plus the composite's encoded length must not overflow
+    /// and must be at most `buf.len()`.
+    #[inline]
+    pub const unsafe fn wrap_unchecked(buf: &'a [u8], offset: usize) -> Self {
+        Self { buf, offset }
+    }
     ///Generated method `boost_type`.
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -2354,11 +2847,42 @@ const _: () = assert!(core::mem::size_of:: < Engine > () == 10);
 /// Flyweight decoder for the `Engine` composite.
 #[derive(Clone, Copy)]
 pub struct EngineDecoder<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: &'a [u8],
     /// Byte offset of the composite body within `self.buf`.
-    pub(crate) offset: usize,
+    offset: usize,
 }
 impl<'a> EngineDecoder<'a> {
+    /// Wrap the composite at `offset`, proving its whole encoded
+    /// length lies within `buf`.
+    ///
+    /// # Errors
+    /// [`sbe_rt::DecodeError::BufferTooShort`] when fewer than the
+    /// composite's encoded length of bytes remain at `offset`.
+    #[inline]
+    pub const fn try_wrap(
+        buf: &'a [u8],
+        offset: usize,
+    ) -> Result<Self, sbe_rt::DecodeError> {
+        if 10 > buf.len().saturating_sub(offset) {
+            sbe_rt::cold();
+            return Err(sbe_rt::DecodeError::BufferTooShort {
+                field: "Engine",
+                needed: 10,
+                available: buf.len().saturating_sub(offset),
+            });
+        }
+        Ok(Self { buf, offset })
+    }
+    /// Wrap the composite at `offset` with no check, for a parent
+    /// getter that has already proven the extent.
+    ///
+    /// # Safety
+    /// `offset` plus the composite's encoded length must not overflow
+    /// and must be at most `buf.len()`.
+    #[inline]
+    pub const unsafe fn wrap_unchecked(buf: &'a [u8], offset: usize) -> Self {
+        Self { buf, offset }
+    }
     ///Generated method `capacity`.
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -2456,11 +2980,11 @@ impl CarSchema {
 ///Description of a basic Car
 #[must_use = "decoder must be read or advanced; dropping is fine only after use"]
 pub struct CarDecoder<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: &'a [u8],
     /// Byte offset of the message body within `self.buf`.
-    pub(crate) offset: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    offset: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 /// Buffer-placement and wire-frame metadata. Holds a reference to the
 /// parent decoder — zero-copy. Utility methods live here so no schema
@@ -2582,7 +3106,7 @@ impl<'a> CarDecoder<'a> {
     #[must_use = "this extent is the minimum readable body size; ignoring it skips a bounds check"]
     #[inline]
     pub const fn min_readable_fixed_extent(acting_version: u16) -> usize {
-        let mut m = 45;
+        let m = 45;
         m
     }
     /// Floor for the wire `blockLength` field at `acting_version`: the
@@ -2630,7 +3154,7 @@ impl<'a> CarDecoder<'a> {
                 available: buf.len().saturating_sub(message_offset),
             });
         };
-        let available_body = buf.len().saturating_sub(body_offset);
+        let (available_body, past_end) = buf.len().overflowing_sub(body_offset);
         let min_block = Self::min_block_length(acting_version);
         if acting_block_length < min_block {
             sbe_rt::cold();
@@ -2640,7 +3164,7 @@ impl<'a> CarDecoder<'a> {
                 available: acting_block_length,
             });
         }
-        if acting_block_length > available_body {
+        if past_end || acting_block_length > available_body {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "message body",
@@ -2674,14 +3198,14 @@ impl<'a> CarDecoder<'a> {
         let Some(body_offset) = message_offset.checked_add(Self::HEADER_LENGTH) else {
             panic!("buffer too short for message header");
         };
-        let available_body = buf.len().saturating_sub(body_offset);
+        let (available_body, past_end) = buf.len().overflowing_sub(body_offset);
         let min_fixed = Self::min_readable_fixed_extent(acting_version);
         let body_need = if acting_block_length > min_fixed {
             acting_block_length
         } else {
             min_fixed
         };
-        if body_need > available_body {
+        if past_end || body_need > available_body {
             panic!("buffer too short for message body");
         }
         unsafe {
@@ -2697,9 +3221,10 @@ impl<'a> CarDecoder<'a> {
     /// Only for proven-tight hot loops after an external extent proof.
     ///
     /// # Safety
-    /// `message_offset + HEADER_LENGTH + max(acting_block_length,
-    /// min_readable_fixed_extent(acting_version))` must not overflow
-    /// and must be ≤ `buf.len()`.
+    /// `message_offset + HEADER_LENGTH` must not overflow and must be at
+    /// most `buf.len()`, even when the body has zero extent. The remaining
+    /// bytes must cover both `acting_block_length` and
+    /// `min_readable_fixed_extent(acting_version)`.
     #[inline]
     pub const unsafe fn wrap_unchecked(
         buf: &'a [u8],
@@ -2734,29 +3259,34 @@ impl<'a> CarDecoder<'a> {
         }
         let header_bytes: [u8; 8] = read_bytes::<8>(buf, offset);
         let header = MessageHeader(header_bytes);
-        let template_id = sbe_rt::checked_header_u16(
-            "templateId",
-            header.template_id() as u64,
-        )?;
-        if template_id != Self::TEMPLATE_ID {
+        let expected = (header.template_id() as u64 == Self::TEMPLATE_ID as u64)
+            & (header.schema_id() as u64 == Self::SCHEMA_ID as u64);
+        if !expected {
             sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::WrongTemplate {
-                expected: Self::TEMPLATE_ID,
-                actual: template_id,
-                expected_name: "Car",
-            });
-        }
-        let schema_id = sbe_rt::checked_header_u16(
-            "schemaId",
-            header.schema_id() as u64,
-        )?;
-        if schema_id != Self::SCHEMA_ID {
-            sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::WrongSchema {
-                expected: Self::SCHEMA_ID,
-                actual: schema_id,
-                expected_name: "baseline",
-            });
+            let template_id = sbe_rt::checked_header_u16(
+                "templateId",
+                header.template_id() as u64,
+            )?;
+            if template_id != Self::TEMPLATE_ID {
+                sbe_rt::cold();
+                return Err(sbe_rt::DecodeError::WrongTemplate {
+                    expected: Self::TEMPLATE_ID,
+                    actual: template_id,
+                    expected_name: "Car",
+                });
+            }
+            let schema_id = sbe_rt::checked_header_u16(
+                "schemaId",
+                header.schema_id() as u64,
+            )?;
+            if schema_id != Self::SCHEMA_ID {
+                sbe_rt::cold();
+                return Err(sbe_rt::DecodeError::WrongSchema {
+                    expected: Self::SCHEMA_ID,
+                    actual: schema_id,
+                    expected_name: "baseline",
+                });
+            }
         }
         let acting_block_length = sbe_rt::checked_header_usize(
             "blockLength",
@@ -2783,29 +3313,34 @@ impl<'a> CarDecoder<'a> {
     pub fn decode(buf: &'a [u8], offset: usize) -> Result<Self, sbe_rt::DecodeError> {
         let header_bytes: [u8; 8] = read_bytes::<8>(buf, offset);
         let header = MessageHeader(header_bytes);
-        let template_id = sbe_rt::checked_header_u16(
-            "templateId",
-            header.template_id() as u64,
-        )?;
-        if template_id != Self::TEMPLATE_ID {
+        let expected = (header.template_id() as u64 == Self::TEMPLATE_ID as u64)
+            & (header.schema_id() as u64 == Self::SCHEMA_ID as u64);
+        if !expected {
             sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::WrongTemplate {
-                expected: Self::TEMPLATE_ID,
-                actual: template_id,
-                expected_name: "Car",
-            });
-        }
-        let schema_id = sbe_rt::checked_header_u16(
-            "schemaId",
-            header.schema_id() as u64,
-        )?;
-        if schema_id != Self::SCHEMA_ID {
-            sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::WrongSchema {
-                expected: Self::SCHEMA_ID,
-                actual: schema_id,
-                expected_name: "baseline",
-            });
+            let template_id = sbe_rt::checked_header_u16(
+                "templateId",
+                header.template_id() as u64,
+            )?;
+            if template_id != Self::TEMPLATE_ID {
+                sbe_rt::cold();
+                return Err(sbe_rt::DecodeError::WrongTemplate {
+                    expected: Self::TEMPLATE_ID,
+                    actual: template_id,
+                    expected_name: "Car",
+                });
+            }
+            let schema_id = sbe_rt::checked_header_u16(
+                "schemaId",
+                header.schema_id() as u64,
+            )?;
+            if schema_id != Self::SCHEMA_ID {
+                sbe_rt::cold();
+                return Err(sbe_rt::DecodeError::WrongSchema {
+                    expected: Self::SCHEMA_ID,
+                    actual: schema_id,
+                    expected_name: "baseline",
+                });
+            }
         }
         let acting_block_length = sbe_rt::checked_header_usize(
             "blockLength",
@@ -2817,57 +3352,45 @@ impl<'a> CarDecoder<'a> {
         )?;
         Ok(Self::wrap(buf, offset, acting_block_length, acting_version))
     }
-    /// Unchecked **extent**, checked **identity**.
-    ///
-    /// Header/body bytes are read without bounds checks (**UB** if the
-    /// caller has not proven the frame fits). Template/schema identity
-    /// still returns `Err` (same hybrid policy as [`Self::decode`]).
+    /// Decode with no check at all: no bounds check, no template or
+    /// schema test, no `Result`. Debug builds `debug_assert!` the
+    /// header; a release build reads the header fields with plain
+    /// casts. Route on the header before calling.
     ///
     /// # Safety
-    /// Header and version-readable fixed body for this template must
-    /// be fully in-bounds at `offset`.
+    /// The frame at `offset` must be a complete message of this
+    /// template and schema: header, fixed body and every group and
+    /// var-data in bounds, and the header's template and schema ids
+    /// equal to this decoder's. The header's `version` must fit in
+    /// `u16` and its `blockLength` in `usize` (the checks
+    /// [`Self::try_decode`] makes), and the bytes after the header
+    /// must cover what [`Self::wrap_unchecked`] requires for that
+    /// block length and version.
     #[inline]
-    pub unsafe fn decode_unchecked(
-        buf: &'a [u8],
-        offset: usize,
-    ) -> Result<Self, sbe_rt::DecodeError> {
+    pub unsafe fn decode_unchecked(buf: &'a [u8], offset: usize) -> Self {
         let header_bytes: [u8; 8] = unsafe { read_bytes_unchecked::<8>(buf, offset) };
         let header = MessageHeader(header_bytes);
-        let template_id = sbe_rt::checked_header_u16(
-            "templateId",
-            header.template_id() as u64,
-        )?;
-        if template_id != Self::TEMPLATE_ID {
-            sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::WrongTemplate {
-                expected: Self::TEMPLATE_ID,
-                actual: template_id,
-                expected_name: "Car",
-            });
+        debug_assert_eq!(
+            header.template_id() as u64, Self::TEMPLATE_ID as u64,
+            "decode_unchecked: wrong template id"
+        );
+        debug_assert_eq!(
+            header.schema_id() as u64, Self::SCHEMA_ID as u64,
+            "decode_unchecked: wrong schema id"
+        );
+        debug_assert!(
+            sbe_rt::checked_header_usize("blockLength", header.block_length() as u64)
+            .is_ok() && sbe_rt::checked_header_u16("version", header.version() as u64)
+            .is_ok(), "decode_unchecked: block length or version out of range"
+        );
+        unsafe {
+            Self::wrap_unchecked(
+                buf,
+                offset,
+                header.block_length() as usize,
+                header.version() as u16,
+            )
         }
-        let schema_id = sbe_rt::checked_header_u16(
-            "schemaId",
-            header.schema_id() as u64,
-        )?;
-        if schema_id != Self::SCHEMA_ID {
-            sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::WrongSchema {
-                expected: Self::SCHEMA_ID,
-                actual: schema_id,
-                expected_name: "baseline",
-            });
-        }
-        let acting_block_length = sbe_rt::checked_header_usize(
-            "blockLength",
-            header.block_length() as u64,
-        )?;
-        let acting_version = sbe_rt::checked_header_u16(
-            "version",
-            header.version() as u64,
-        )?;
-        Ok(unsafe {
-            Self::wrap_unchecked(buf, offset, acting_block_length, acting_version)
-        })
     }
     /// Schema version from the header or wrap args, which `sinceVersion` fields follow.
     #[must_use = "discarding this value is almost always a mistake"]
@@ -3209,10 +3732,7 @@ impl<'a> CarDecoder<'a> {
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
     pub const fn engine(&self) -> EngineDecoder<'_> {
-        EngineDecoder {
-            buf: self.buf,
-            offset: self.offset + 35,
-        }
+        unsafe { EngineDecoder::wrap_unchecked(self.buf, self.offset + 35) }
     }
     ///Generated method `engine_value`.
     #[must_use = "discarding this value is almost always a mistake"]
@@ -3316,7 +3836,7 @@ impl<'a> CarDecoder<'a> {
         &self,
         start: usize,
     ) -> Result<usize, sbe_rt::DecodeError> {
-        if start.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if start + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "manufacturer",
@@ -3338,7 +3858,7 @@ impl<'a> CarDecoder<'a> {
         &self,
         start: usize,
     ) -> Result<usize, sbe_rt::DecodeError> {
-        if start.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if start + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "model",
@@ -3360,7 +3880,7 @@ impl<'a> CarDecoder<'a> {
         &self,
         start: usize,
     ) -> Result<usize, sbe_rt::DecodeError> {
-        if start.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if start + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "activationCode",
@@ -3462,7 +3982,7 @@ impl<'a> CarDecoder<'a> {
     #[inline(always)]
     pub fn manufacturer(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
         let offset = self.tail_offset_2::<false>()?;
-        if 4 > self.buf.len().saturating_sub(offset) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: stringify!(manufacturer),
@@ -3513,7 +4033,7 @@ impl<'a> CarDecoder<'a> {
     #[inline(always)]
     pub fn model(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
         let offset = self.tail_offset_3::<false>()?;
-        if 4 > self.buf.len().saturating_sub(offset) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: stringify!(model),
@@ -3562,7 +4082,7 @@ impl<'a> CarDecoder<'a> {
     #[inline(always)]
     pub fn activation_code(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
         let offset = self.tail_offset_4::<false>()?;
-        if 4 > self.buf.len().saturating_sub(offset) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: stringify!(activation_code),
@@ -3585,7 +4105,7 @@ impl<'a> CarDecoder<'a> {
     #[inline]
     pub fn activation_code_as_str(&self) -> Result<&'a str, sbe_rt::DecodeError> {
         let bytes = self.activation_code()?;
-        if bytes.iter().any(|b| *b > 0x7F) {
+        if !bytes.is_ascii() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::InvalidAscii {
                 field: "activation_code",
@@ -3647,7 +4167,11 @@ impl<'a> CarDecoder<'a> {
         let start = self.byte_offset().saturating_sub(Self::HEADER_LENGTH);
         Ok(&self.buf[start..end])
     }
-    ///Generated method `verify`.
+    /// Verify the header extent, fixed block, and tails present in the acting version.
+    ///
+    /// # Errors
+    ///
+    /// Returns a verification error when the frame has invalid lengths or truncated fields.
     #[inline]
     pub fn verify(buf: &[u8]) -> Result<(), sbe_rt::VerifyError> {
         if buf.len() < 8 {
@@ -3687,7 +4211,7 @@ impl<'a> CarDecoder<'a> {
         }
         let mut offset = body_end;
         {
-            if offset + 4 > buf.len() {
+            if 4 > buf.len().saturating_sub(offset) {
                 sbe_rt::cold();
                 return Err(sbe_rt::VerifyError::GroupDimOutOfBounds {
                     field: "fuel_figures",
@@ -3702,31 +4226,19 @@ impl<'a> CarDecoder<'a> {
                 dim.block_length() as u64,
                 FuelFiguresDecoder::min_readable_fixed_extent(acting_version),
             )?;
-            let mut entry_offset = match offset.checked_add(4) {
-                Some(v) => v,
-                None => {
-                    sbe_rt::cold();
-                    return Err(sbe_rt::VerifyError::GroupDimOutOfBounds {
-                        field: "fuel_figures",
-                        offset,
-                    });
-                }
-            };
+            let mut entry_offset = offset + 4;
             for _ in 0..count {
-                match FuelFiguresEntryDecoder::skip(
+                entry_offset = FuelFiguresEntryDecoder::skip(
                     buf,
                     entry_offset,
                     group_block_length,
                     acting_version,
-                ) {
-                    Ok(next) => entry_offset = next,
-                    Err(e) => return Err(sbe_rt::VerifyError::DecodeError(e)),
-                }
+                )?;
             }
             offset = entry_offset;
         }
         {
-            if offset + 4 > buf.len() {
+            if 4 > buf.len().saturating_sub(offset) {
                 sbe_rt::cold();
                 return Err(sbe_rt::VerifyError::GroupDimOutOfBounds {
                     field: "performance_figures",
@@ -3741,26 +4253,14 @@ impl<'a> CarDecoder<'a> {
                 dim.block_length() as u64,
                 PerformanceFiguresDecoder::min_readable_fixed_extent(acting_version),
             )?;
-            let mut entry_offset = match offset.checked_add(4) {
-                Some(v) => v,
-                None => {
-                    sbe_rt::cold();
-                    return Err(sbe_rt::VerifyError::GroupDimOutOfBounds {
-                        field: "performance_figures",
-                        offset,
-                    });
-                }
-            };
+            let mut entry_offset = offset + 4;
             for _ in 0..count {
-                match PerformanceFiguresEntryDecoder::skip(
+                entry_offset = PerformanceFiguresEntryDecoder::skip(
                     buf,
                     entry_offset,
                     group_block_length,
                     acting_version,
-                ) {
-                    Ok(next) => entry_offset = next,
-                    Err(e) => return Err(sbe_rt::VerifyError::DecodeError(e)),
-                }
+                )?;
             }
             offset = entry_offset;
         }
@@ -4092,7 +4592,7 @@ impl<'a> FuelFiguresDecoder<'a, sbe_rt::Detached> {
     #[must_use = "this extent is the minimum readable body size; ignoring it skips a bounds check"]
     #[inline]
     pub const fn min_readable_fixed_extent(acting_version: u16) -> usize {
-        let mut m = 6;
+        let m = 6;
         m
     }
     /// Wrap a standalone group at its dimension header, with bounds
@@ -4216,7 +4716,7 @@ impl<'a, C: sbe_rt::GroupContext> FuelFiguresDecoder<'a, C> {
             });
         }
         for _ in 0..n {
-            let __available = self.buf.len().saturating_sub(self.offset);
+            let __available = self.buf.len() - self.offset;
             if self.acting_block_length > __available {
                 sbe_rt::cold();
                 return Err(sbe_rt::DecodeError::BufferTooShort {
@@ -4269,7 +4769,7 @@ impl<'a, C: sbe_rt::GroupContext> FuelFiguresDecoder<'a, C> {
             >(self.buf, offset, self.acting_block_length, self.acting_version)?;
         }
         let available = self.buf.len().saturating_sub(offset);
-        if self.acting_block_length > available {
+        if offset > self.buf.len() || self.acting_block_length > available {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "fuelFigures",
@@ -4296,12 +4796,20 @@ impl<'a, C: sbe_rt::GroupContext> Iterator for FuelFiguresDecoder<'a, C> {
         if self.count == 0 {
             return None;
         }
-        let available = self.buf.len().saturating_sub(self.offset);
-        if self.acting_block_length > available {
-            let error = sbe_rt::DecodeError::BufferTooShort {
-                field: "fuelFigures",
-                needed: self.acting_block_length,
-                available,
+        if self.offset + self.acting_block_length + 4 > self.buf.len() {
+            let available = self.buf.len() - self.offset;
+            let error = if self.acting_block_length > available {
+                sbe_rt::DecodeError::BufferTooShort {
+                    field: "fuelFigures",
+                    needed: self.acting_block_length,
+                    available,
+                }
+            } else {
+                sbe_rt::DecodeError::BufferTooShort {
+                    field: "usageDescription",
+                    needed: 4,
+                    available: available - self.acting_block_length,
+                }
             };
             self.poisoned = Some(error);
             self.count = 0;
@@ -4383,8 +4891,17 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
     /// Private entry wrap after the group iterator has proven extents.
     ///
     /// # Safety
-    /// Fixed block at `offset` and every dynamic tail extent this entry
-    /// will traverse must be fully in-bounds in `buf`.
+    /// `offset <= buf.len()` and `acting_block_length <= buf.len() - offset`.
+    /// Before any fixed-field getter runs, `acting_block_length` must also
+    /// cover the minimum readable fixed extent at `acting_version` (the
+    /// group's dimension check proves this for every entry it hands out;
+    /// `skip_with` uses the entry only for its tail walk). Fixed-field
+    /// getters then read unchecked only within the proven acting block,
+    /// any field past the minimum behind its version and block-length
+    /// guards. The tail walk starts at `offset + acting_block_length`
+    /// unchecked on the strength of this contract. The dynamic tails need
+    /// no proof here: they are read with checked bounds when traversed,
+    /// and only then cached.
     #[inline]
     const unsafe fn wrap(
         buf: &'a [u8],
@@ -4468,14 +4985,6 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
     pub const MPG_MAX: f32 = f32::from_bits(2139095039u32);
     #[inline]
     const fn tail_offset_0(&self) -> Result<usize, sbe_rt::DecodeError> {
-        if self.acting_block_length > self.buf.len().saturating_sub(self.offset) {
-            sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::BufferTooShort {
-                field: "group entry",
-                needed: self.acting_block_length,
-                available: self.buf.len().saturating_sub(self.offset),
-            });
-        }
         Ok(self.offset + self.acting_block_length)
     }
     #[inline]
@@ -4483,7 +4992,7 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
         &self,
         start: usize,
     ) -> Result<usize, sbe_rt::DecodeError> {
-        if start.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if start + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "usageDescription",
@@ -4491,7 +5000,16 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
                 available: self.buf.len().saturating_sub(start),
             });
         }
-        let bytes: [u8; 4] = unsafe { read_bytes_unchecked::<4>(self.buf, start) };
+        debug_assert!(
+            start == self.offset + self.acting_block_length,
+            "the first tail starts after the acting block"
+        );
+        let bytes: [u8; 4] = unsafe {
+            core::ptr::read_unaligned(
+                self.buf.as_ptr().add(self.acting_block_length).add(self.offset)
+                    as *const [u8; 4],
+            )
+        };
         let header = VarAsciiEncoding(bytes);
         let wire_length = header.length() as u64;
         let (_, data_end) = sbe_rt::checked_var_data_bounds::<
@@ -4530,24 +5048,18 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
             let data_offset = self.offset + self.acting_block_length + 4;
             sbe_rt::check_var_data_max::<
                 1073741824,
-            >(stringify!(usage_description), end.saturating_sub(data_offset) as u64)?;
+            >(stringify!(usage_description), (end - data_offset) as u64)?;
             return Ok(unsafe { self.buf.get_unchecked(data_offset..end) });
         }
         let offset = self.tail_offset_0()?;
         if let Some(end) = self.tail_end.get() {
-            let data_offset = offset
-                .checked_add(4)
-                .ok_or(sbe_rt::DecodeError::BufferTooShort {
-                    field: stringify!(usage_description),
-                    needed: usize::MAX,
-                    available: self.buf.len().saturating_sub(offset),
-                })?;
+            let data_offset = offset + 4;
             sbe_rt::check_var_data_max::<
                 1073741824,
-            >(stringify!(usage_description), end.saturating_sub(data_offset) as u64)?;
+            >(stringify!(usage_description), (end - data_offset) as u64)?;
             return Ok(unsafe { self.buf.get_unchecked(data_offset..end) });
         }
-        if 4 > self.buf.len().saturating_sub(offset) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: stringify!(usage_description),
@@ -4555,7 +5067,12 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
                 available: self.buf.len().saturating_sub(offset),
             });
         }
-        let bytes: [u8; 4] = unsafe { read_bytes_unchecked::<4>(self.buf, offset) };
+        let bytes: [u8; 4] = unsafe {
+            core::ptr::read_unaligned(
+                self.buf.as_ptr().add(self.acting_block_length).add(self.offset)
+                    as *const [u8; 4],
+            )
+        };
         let header = VarAsciiEncoding(bytes);
         let wire_length = header.length() as u64;
         let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<
@@ -4568,7 +5085,7 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
     #[inline]
     pub fn usage_description_as_str(&self) -> Result<&'a str, sbe_rt::DecodeError> {
         let bytes = self.usage_description()?;
-        if bytes.iter().any(|b| *b > 0x7F) {
+        if !bytes.is_ascii() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::InvalidAscii {
                 field: "usage_description",
@@ -4629,7 +5146,7 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
         block_len: usize,
         acting_version: u16,
     ) -> Result<usize, sbe_rt::DecodeError> {
-        if block_len > buf.len().saturating_sub(offset) {
+        if offset > buf.len() || block_len > buf.len() - offset {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "group entry",
@@ -4664,11 +5181,11 @@ impl<'a> core::fmt::Debug for FuelFiguresEntryDecoder<'a> {
 /// skips remaining wire tails.
 #[must_use = "decoder stage must be advanced with into_*/skip_* or tails are skipped"]
 pub struct FuelFiguresEntryDecoderComplete<'a> {
-    pub(crate) buf: &'a [u8],
-    pub(crate) offset: usize,
-    pub(crate) tail_start: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    buf: &'a [u8],
+    offset: usize,
+    tail_start: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 impl<'a> FuelFiguresEntryDecoderComplete<'a> {
     /// Schema version from the header or wrap args, which `sinceVersion` fields follow.
@@ -4690,7 +5207,7 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
         self,
     ) -> Result<(&'a [u8], FuelFiguresEntryDecoderComplete<'a>), sbe_rt::DecodeError> {
         let offset = self.offset + self.acting_block_length;
-        if offset.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "usageDescription",
@@ -4699,7 +5216,10 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
             });
         }
         let bytes: [u8; 4] = unsafe {
-            core::ptr::read_unaligned(self.buf.as_ptr().add(offset) as *const [u8; 4])
+            core::ptr::read_unaligned(
+                self.buf.as_ptr().add(self.acting_block_length).add(self.offset)
+                    as *const [u8; 4],
+            )
         };
         let len = u32::from_le_bytes(bytes) as u64;
         let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<
@@ -4722,7 +5242,7 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
     #[inline]
     pub fn usage_description_slice(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
         let offset = self.offset + self.acting_block_length;
-        if offset.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "usageDescription",
@@ -4731,7 +5251,10 @@ impl<'a> FuelFiguresEntryDecoder<'a> {
             });
         }
         let bytes: [u8; 4] = unsafe {
-            core::ptr::read_unaligned(self.buf.as_ptr().add(offset) as *const [u8; 4])
+            core::ptr::read_unaligned(
+                self.buf.as_ptr().add(self.acting_block_length).add(self.offset)
+                    as *const [u8; 4],
+            )
         };
         let len = u32::from_le_bytes(bytes) as u64;
         let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<
@@ -5046,7 +5569,7 @@ impl<'a> PerformanceFiguresDecoder<'a, sbe_rt::Detached> {
     #[must_use = "this extent is the minimum readable body size; ignoring it skips a bounds check"]
     #[inline]
     pub const fn min_readable_fixed_extent(acting_version: u16) -> usize {
-        let mut m = 1;
+        let m = 1;
         m
     }
     /// Wrap a standalone group at its dimension header, with bounds
@@ -5178,7 +5701,7 @@ impl<'a, C: sbe_rt::GroupContext> PerformanceFiguresDecoder<'a, C> {
             });
         }
         for _ in 0..n {
-            let __available = self.buf.len().saturating_sub(self.offset);
+            let __available = self.buf.len() - self.offset;
             if self.acting_block_length > __available {
                 sbe_rt::cold();
                 return Err(sbe_rt::DecodeError::BufferTooShort {
@@ -5237,7 +5760,7 @@ impl<'a, C: sbe_rt::GroupContext> PerformanceFiguresDecoder<'a, C> {
             >(self.buf, offset, self.acting_block_length, self.acting_version)?;
         }
         let available = self.buf.len().saturating_sub(offset);
-        if self.acting_block_length > available {
+        if offset > self.buf.len() || self.acting_block_length > available {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "performanceFigures",
@@ -5264,8 +5787,8 @@ impl<'a, C: sbe_rt::GroupContext> Iterator for PerformanceFiguresDecoder<'a, C> 
         if self.count == 0 {
             return None;
         }
-        let available = self.buf.len().saturating_sub(self.offset);
-        if self.acting_block_length > available {
+        if self.acting_block_length > self.buf.len() - self.offset {
+            let available = self.buf.len() - self.offset;
             let error = sbe_rt::DecodeError::BufferTooShort {
                 field: "performanceFigures",
                 needed: self.acting_block_length,
@@ -5351,8 +5874,17 @@ impl<'a> PerformanceFiguresEntryDecoder<'a> {
     /// Private entry wrap after the group iterator has proven extents.
     ///
     /// # Safety
-    /// Fixed block at `offset` and every dynamic tail extent this entry
-    /// will traverse must be fully in-bounds in `buf`.
+    /// `offset <= buf.len()` and `acting_block_length <= buf.len() - offset`.
+    /// Before any fixed-field getter runs, `acting_block_length` must also
+    /// cover the minimum readable fixed extent at `acting_version` (the
+    /// group's dimension check proves this for every entry it hands out;
+    /// `skip_with` uses the entry only for its tail walk). Fixed-field
+    /// getters then read unchecked only within the proven acting block,
+    /// any field past the minimum behind its version and block-length
+    /// guards. The tail walk starts at `offset + acting_block_length`
+    /// unchecked on the strength of this contract. The dynamic tails need
+    /// no proof here: they are read with checked bounds when traversed,
+    /// and only then cached.
     #[inline]
     const unsafe fn wrap(
         buf: &'a [u8],
@@ -5403,14 +5935,6 @@ impl<'a> PerformanceFiguresEntryDecoder<'a> {
     pub const OCTANE_RATING_MAX: u8 = 110_u8;
     #[inline]
     const fn tail_offset_0(&self) -> Result<usize, sbe_rt::DecodeError> {
-        if self.acting_block_length > self.buf.len().saturating_sub(self.offset) {
-            sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::BufferTooShort {
-                field: "group entry",
-                needed: self.acting_block_length,
-                available: self.buf.len().saturating_sub(self.offset),
-            });
-        }
         Ok(self.offset + self.acting_block_length)
     }
     #[inline]
@@ -5548,7 +6072,7 @@ impl<'a> PerformanceFiguresEntryDecoder<'a> {
         block_len: usize,
         acting_version: u16,
     ) -> Result<usize, sbe_rt::DecodeError> {
-        if block_len > buf.len().saturating_sub(offset) {
+        if offset > buf.len() || block_len > buf.len() - offset {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "group entry",
@@ -5724,7 +6248,7 @@ impl<'a> PerformanceFiguresAccelerationDecoder<'a, sbe_rt::Detached> {
     #[must_use = "this extent is the minimum readable body size; ignoring it skips a bounds check"]
     #[inline]
     pub const fn min_readable_fixed_extent(acting_version: u16) -> usize {
-        let mut m = 6;
+        let m = 6;
         m
     }
     /// Wrap a standalone group at its dimension header, with bounds
@@ -5854,45 +6378,33 @@ impl<'a, C: sbe_rt::GroupContext> PerformanceFiguresAccelerationDecoder<'a, C> {
         &mut self,
         dst: &mut Vec<PerformanceFiguresAccelerationEntry>,
     ) -> Result<usize, sbe_rt::DecodeError> {
-        let needed = self
-            .count
-            .checked_mul(self.acting_block_length)
-            .ok_or(sbe_rt::DecodeError::BufferTooShort {
-                field: "acceleration",
-                needed: usize::MAX,
-                available: 0,
-            })?;
-        if self.offset + needed > self.buf.len() {
+        let needed = self.count.saturating_mul(self.acting_block_length);
+        let region = self.buf.get(self.offset..).and_then(|rest| rest.get(..needed));
+        let Some(region) = region else {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "acceleration",
                 needed,
                 available: self.buf.len().saturating_sub(self.offset),
             });
-        }
+        };
         let cap = self.count;
         dst.clear();
-        dst.reserve(cap);
-        for _ in 0..cap {
-            let offset = self.offset;
-            self.offset += self.acting_block_length;
-            dst.push(PerformanceFiguresAccelerationEntry {
-                mph: u16::from_le_bytes(
-                    self.buf[offset + 0..offset + 0 + 2].try_into().unwrap(),
-                ),
-                seconds: f32::from_le_bytes(
-                    self.buf[offset + 2..offset + 2 + 4].try_into().unwrap(),
-                ),
-            });
+        let read = |block: &[u8]| PerformanceFiguresAccelerationEntry {
+            mph: u16::from_le_bytes(block[0..0 + 2].try_into().unwrap()),
+            seconds: f32::from_le_bytes(block[2..2 + 4].try_into().unwrap()),
+        };
+        if self.acting_block_length == 6 {
+            let (blocks, _) = region.as_chunks::<6>();
+            dst.extend(blocks.iter().map(|block| read(block)));
+        } else {
+            dst.extend(region.chunks_exact(self.acting_block_length.max(1)).map(read));
         }
+        self.offset += needed;
         self.count = 0;
         Ok(cap)
     }
-    /// Bulk-decode all remaining entries into a new `Vec`.
-    /// Convenience wrapper around [`Self::bulk_decode_into`].
-    /// One bounds check for the whole batch — faster than
-    /// iterating with [`Iterator::next`] when materialising
-    /// the entire group (DTO construction, snapshots).
+    /// [`Self::bulk_decode_into`] for a caller with no `Vec` to reuse.
     #[inline]
     pub fn bulk_decode(
         &mut self,
@@ -5917,29 +6429,11 @@ impl<'a, C: sbe_rt::GroupContext> PerformanceFiguresAccelerationDecoder<'a, C> {
                 available: self.total.saturating_mul(self.acting_block_length),
             });
         }
-        let byte_offset = idx
-            .checked_mul(self.acting_block_length)
-            .ok_or(sbe_rt::DecodeError::BufferTooShort {
-                field: "acceleration",
-                needed: usize::MAX,
-                available: self.buf.len().saturating_sub(self.start),
-            })?;
-        let offset = self
-            .start
-            .checked_add(byte_offset)
-            .ok_or(sbe_rt::DecodeError::BufferTooShort {
-                field: "acceleration",
-                needed: usize::MAX,
-                available: self.buf.len().saturating_sub(self.start),
-            })?;
-        if self.acting_block_length > self.buf.len().saturating_sub(offset) {
-            sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::BufferTooShort {
-                field: "acceleration",
-                needed: self.acting_block_length,
-                available: self.buf.len().saturating_sub(offset),
-            });
-        }
+        let offset = self.start + idx * self.acting_block_length;
+        debug_assert!(
+            self.acting_block_length <= self.buf.len() - offset,
+            "fixed-stride group extent was proven at wrap"
+        );
         Ok(unsafe {
             PerformanceFiguresAccelerationEntryDecoder::wrap(
                 self.buf,
@@ -6011,9 +6505,13 @@ impl<'a> PerformanceFiguresAccelerationEntryDecoder<'a> {
     /// has proven the acting fixed block is in-bounds at `offset`.
     ///
     /// # Safety
-    /// `offset + max(acting_block_length, ENTRY_BLOCK_LENGTH)` (and any
-    /// field offset used by accessors) must not overflow and must be
-    /// ≤ `buf.len()`. Fixed-field getters may then use unchecked reads.
+    /// `offset <= buf.len()` and `acting_block_length <= buf.len() - offset`,
+    /// and `acting_block_length` covers the minimum readable fixed extent
+    /// at `acting_version` (the group's dimension check proves this for
+    /// every entry it hands out). Fixed-field getters read unchecked only
+    /// within the proven acting block: required fields lie within the
+    /// minimum readable extent, and any other field is read only behind
+    /// its version and block-length guards.
     #[inline]
     const unsafe fn wrap(
         buf: &'a [u8],
@@ -6096,14 +6594,6 @@ impl<'a> PerformanceFiguresAccelerationEntryDecoder<'a> {
     pub const SECONDS_MAX: f32 = f32::from_bits(2139095039u32);
     #[inline]
     const fn tail_offset_0(&self) -> Result<usize, sbe_rt::DecodeError> {
-        if self.acting_block_length > self.buf.len().saturating_sub(self.offset) {
-            sbe_rt::cold();
-            return Err(sbe_rt::DecodeError::BufferTooShort {
-                field: "group entry",
-                needed: self.acting_block_length,
-                available: self.buf.len().saturating_sub(self.offset),
-            });
-        }
         Ok(self.offset + self.acting_block_length)
     }
     ///Generated method `encoded_length`.
@@ -6120,7 +6610,7 @@ impl<'a> PerformanceFiguresAccelerationEntryDecoder<'a> {
         block_len: usize,
         _acting_version: u16,
     ) -> Result<usize, sbe_rt::DecodeError> {
-        if block_len > buf.len().saturating_sub(offset) {
+        if offset > buf.len() || block_len > buf.len() - offset {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "group entry",
@@ -6148,11 +6638,11 @@ impl<'a> core::fmt::Debug for PerformanceFiguresAccelerationEntryDecoder<'a> {
 /// skips remaining wire tails.
 #[must_use = "decoder stage must be advanced with into_*/skip_* or tails are skipped"]
 pub struct PerformanceFiguresEntryDecoderComplete<'a> {
-    pub(crate) buf: &'a [u8],
-    pub(crate) offset: usize,
-    pub(crate) tail_start: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    buf: &'a [u8],
+    offset: usize,
+    tail_start: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 impl<'a> PerformanceFiguresEntryDecoderComplete<'a> {
     /// Schema version from the header or wrap args, which `sinceVersion` fields follow.
@@ -6407,51 +6897,51 @@ impl<'a> sbe_rt::Ordered<PerformanceFiguresEntryDecoderComplete<'a>> {
 /// skips remaining wire tails.
 #[must_use = "decoder stage must be advanced with into_*/skip_* or tails are skipped"]
 pub struct CarDecoderAfterFuelFigures<'a> {
-    pub(crate) buf: &'a [u8],
-    pub(crate) offset: usize,
-    pub(crate) tail_start: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    buf: &'a [u8],
+    offset: usize,
+    tail_start: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 /// Consuming decoder stage — drop without `into_*` / `skip_*`
 /// skips remaining wire tails.
 #[must_use = "decoder stage must be advanced with into_*/skip_* or tails are skipped"]
 pub struct CarDecoderAfterPerformanceFigures<'a> {
-    pub(crate) buf: &'a [u8],
-    pub(crate) offset: usize,
-    pub(crate) tail_start: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    buf: &'a [u8],
+    offset: usize,
+    tail_start: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 /// Consuming decoder stage — drop without `into_*` / `skip_*`
 /// skips remaining wire tails.
 #[must_use = "decoder stage must be advanced with into_*/skip_* or tails are skipped"]
 pub struct CarDecoderAfterManufacturer<'a> {
-    pub(crate) buf: &'a [u8],
-    pub(crate) offset: usize,
-    pub(crate) tail_start: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    buf: &'a [u8],
+    offset: usize,
+    tail_start: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 /// Consuming decoder stage — drop without `into_*` / `skip_*`
 /// skips remaining wire tails.
 #[must_use = "decoder stage must be advanced with into_*/skip_* or tails are skipped"]
 pub struct CarDecoderAfterModel<'a> {
-    pub(crate) buf: &'a [u8],
-    pub(crate) offset: usize,
-    pub(crate) tail_start: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    buf: &'a [u8],
+    offset: usize,
+    tail_start: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 /// Consuming decoder stage — drop without `into_*` / `skip_*`
 /// skips remaining wire tails.
 #[must_use = "decoder stage must be advanced with into_*/skip_* or tails are skipped"]
 pub struct CarDecoderComplete<'a> {
-    pub(crate) buf: &'a [u8],
-    pub(crate) offset: usize,
-    pub(crate) tail_start: usize,
-    pub(crate) acting_version: u16,
-    pub(crate) acting_block_length: usize,
+    buf: &'a [u8],
+    offset: usize,
+    tail_start: usize,
+    acting_version: u16,
+    acting_block_length: usize,
 }
 impl<'a> CarDecoderAfterFuelFigures<'a> {
     /// Schema version from the header or wrap args, which `sinceVersion` fields follow.
@@ -6526,7 +7016,7 @@ impl<'a> CarDecoderAfterPerformanceFigures<'a> {
         self,
     ) -> Result<(&'a [u8], CarDecoderAfterManufacturer<'a>), sbe_rt::DecodeError> {
         let offset = self.tail_start;
-        if offset.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "manufacturer",
@@ -6558,7 +7048,7 @@ impl<'a> CarDecoderAfterPerformanceFigures<'a> {
     #[inline]
     pub fn manufacturer_slice(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
         let offset = self.tail_start;
-        if offset.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "manufacturer",
@@ -6643,7 +7133,7 @@ impl<'a> CarDecoderAfterManufacturer<'a> {
         self,
     ) -> Result<(&'a [u8], CarDecoderAfterModel<'a>), sbe_rt::DecodeError> {
         let offset = self.tail_start;
-        if offset.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "model",
@@ -6675,7 +7165,7 @@ impl<'a> CarDecoderAfterManufacturer<'a> {
     #[inline]
     pub fn model_slice(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
         let offset = self.tail_start;
-        if offset.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "model",
@@ -6757,7 +7247,7 @@ impl<'a> CarDecoderAfterModel<'a> {
         self,
     ) -> Result<(&'a [u8], CarDecoderComplete<'a>), sbe_rt::DecodeError> {
         let offset = self.tail_start;
-        if offset.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "activationCode",
@@ -6789,7 +7279,7 @@ impl<'a> CarDecoderAfterModel<'a> {
     #[inline]
     pub fn activation_code_slice(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
         let offset = self.tail_start;
-        if offset.checked_add(4).is_none_or(|end| end > self.buf.len()) {
+        if offset + 4 > self.buf.len() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::BufferTooShort {
                 field: "activationCode",
@@ -6874,15 +7364,18 @@ impl<'a> FuelFiguresDecoder<'a, sbe_rt::Attached> {
         let count = self.total;
         let block_length = self.acting_block_length;
         while self.count > 0 {
-            let available = self.buf.len().saturating_sub(self.offset);
-            if block_length > available {
-                return Err(
-                    E::from(sbe_rt::DecodeError::BufferTooShort {
-                        field: "fuelFigures",
-                        needed: block_length,
-                        available,
-                    }),
-                );
+            if self.offset + self.acting_block_length + 4 > self.buf.len() {
+                sbe_rt::cold();
+                let available = self.buf.len() - self.offset;
+                if block_length > available {
+                    return Err(
+                        E::from(sbe_rt::DecodeError::BufferTooShort {
+                            field: "fuelFigures",
+                            needed: block_length,
+                            available,
+                        }),
+                    );
+                }
             }
             let entry = unsafe {
                 FuelFiguresEntryDecoder::wrap(
@@ -7042,7 +7535,7 @@ impl<'a> PerformanceFiguresDecoder<'a, sbe_rt::Attached> {
         let count = self.total;
         let block_length = self.acting_block_length;
         while self.count > 0 {
-            let available = self.buf.len().saturating_sub(self.offset);
+            let available = self.buf.len() - self.offset;
             if block_length > available {
                 return Err(
                     E::from(sbe_rt::DecodeError::BufferTooShort {
@@ -7783,7 +8276,7 @@ impl CarPerformanceFiguresEntryAccelerationEntryDomain {
     /// (entry block + nested groups + entry var-data).
     #[inline]
     pub fn length_contribution(&self) -> Result<usize, sbe_rt::EncodeError> {
-        let mut len: usize = 6;
+        let len: usize = 6;
         Ok(len)
     }
 }
@@ -8001,7 +8494,7 @@ impl CarDomain {
         buf: &[u8],
         message_offset: usize,
     ) -> Result<Self, sbe_rt::DecodeError> {
-        Self::try_from_decoder(CarDecoder::decode(buf, message_offset)?)
+        Self::try_from_decoder(CarDecoder::try_decode(buf, message_offset)?)
     }
 }
 impl CarDomain {
@@ -8017,12 +8510,12 @@ impl CarDomain {
         enc.vehicle_code(self.vehicle_code);
         enc.extras(self.extras);
         enc.engine(self.engine);
-        let enc = CarEncoder {
+        let enc: CarEncoder<'_, sbe_rt::HeaderPresent, sbe_rt::FieldsFixed, true> = CarEncoder {
             buf: enc.buf,
             msg_offset: enc.msg_offset,
             offset: enc.offset,
-            _header: core::marker::PhantomData::<sbe_rt::HeaderPresent>,
-            _fields: core::marker::PhantomData::<sbe_rt::FieldsFixed>,
+            _header: core::marker::PhantomData,
+            _fields: core::marker::PhantomData,
         };
         let count = <u16>::try_from(self.fuel_figures.len())
             .map_err(|_| {
@@ -8253,6 +8746,12 @@ impl<'a> CarMemoizedDecoder<'a> {
             #[cfg(debug_assertions)] self.cache.record_hit();
             return Ok(abs);
         }
+        self.walk_to_tail(idx)
+    }
+    /// The miss of [`Self::ensure_tail_start`], out of line: inlined, the
+    /// walk's registers are saved and restored on every hit too.
+    #[inline(never)]
+    fn walk_to_tail(&self, idx: usize) -> Result<usize, sbe_rt::DecodeError> {
         #[cfg(debug_assertions)] self.cache.record_miss();
         let mut k = self.cache.known_through();
         let mut pos = if k == 0 {
@@ -8483,7 +8982,7 @@ impl<'a> CarMemoizedDecoder<'a> {
     #[inline]
     pub fn activation_code_as_str(&self) -> Result<&'a str, sbe_rt::DecodeError> {
         let bytes = self.activation_code()?;
-        if bytes.iter().any(|b| *b > 0x7F) {
+        if !bytes.is_ascii() {
             sbe_rt::cold();
             return Err(sbe_rt::DecodeError::InvalidAscii {
                 field: "activation_code",
@@ -8523,11 +9022,14 @@ impl<'a> core::fmt::Debug for CarMemoizedDecoder<'a> {
 #[doc = concat!(
     "Encoder stage `", "CarEncoder", "` — call `fixed(&FixedFields)` before tails."
 )]
+///
+///`CHECKED` is `true` on every encoder safe code can build. `false` is the unchecked tier, reached only from `unsafe` `wrap_*_unchecked`: its fixed-size groups trust the group's extent in the buffer, but every entry is still carved from that extent with a length check.
 #[must_use = "encoder must be consumed to write the message"]
 pub struct CarEncoder<
     'a,
     H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
     F: sbe_rt::FieldsState = sbe_rt::FieldsUnfixed,
+    const CHECKED: bool = true,
 > {
     buf: &'a mut [u8],
     msg_offset: usize,
@@ -8535,8 +9037,12 @@ pub struct CarEncoder<
     _header: core::marker::PhantomData<H>,
     _fields: core::marker::PhantomData<F>,
 }
-impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> core::fmt::Display
-for CarEncoder<'a, H, F> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    F: sbe_rt::FieldsState,
+    const CHECKED: bool,
+> core::fmt::Display for CarEncoder<'a, H, F, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Display::fmt(&dec, f),
@@ -8544,8 +9050,12 @@ for CarEncoder<'a, H, F> {
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> core::fmt::Debug
-for CarEncoder<'a, H, F> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    F: sbe_rt::FieldsState,
+    const CHECKED: bool,
+> core::fmt::Debug for CarEncoder<'a, H, F, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Debug::fmt(&dec, f),
@@ -8563,13 +9073,18 @@ for CarEncoder<'a, H, F> {
     "Encoder stage `", "CarAfterFuelFigures", "` — write tail elements in wire order."
 )]
 #[must_use = "encoder must be consumed to write the message"]
-pub struct CarAfterFuelFigures<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent> {
+pub struct CarAfterFuelFigures<
+    'a,
+    H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
+    const CHECKED: bool = true,
+> {
     buf: &'a mut [u8],
     msg_offset: usize,
     offset: usize,
     _header: core::marker::PhantomData<H>,
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for CarAfterFuelFigures<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Display
+for CarAfterFuelFigures<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Display::fmt(&dec, f),
@@ -8577,7 +9092,8 @@ impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for CarAfterFuelFigures<'a, 
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarAfterFuelFigures<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Debug
+for CarAfterFuelFigures<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Debug::fmt(&dec, f),
@@ -8599,14 +9115,15 @@ impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarAfterFuelFigures<'a, H>
 pub struct CarAfterPerformanceFigures<
     'a,
     H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
+    const CHECKED: bool = true,
 > {
     buf: &'a mut [u8],
     msg_offset: usize,
     offset: usize,
     _header: core::marker::PhantomData<H>,
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Display
-for CarAfterPerformanceFigures<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Display
+for CarAfterPerformanceFigures<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Display::fmt(&dec, f),
@@ -8614,7 +9131,8 @@ for CarAfterPerformanceFigures<'a, H> {
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarAfterPerformanceFigures<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Debug
+for CarAfterPerformanceFigures<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Debug::fmt(&dec, f),
@@ -8632,13 +9150,18 @@ impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarAfterPerformanceFigures
     "Encoder stage `", "CarAfterManufacturer", "` — write tail elements in wire order."
 )]
 #[must_use = "encoder must be consumed to write the message"]
-pub struct CarAfterManufacturer<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent> {
+pub struct CarAfterManufacturer<
+    'a,
+    H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
+    const CHECKED: bool = true,
+> {
     buf: &'a mut [u8],
     msg_offset: usize,
     offset: usize,
     _header: core::marker::PhantomData<H>,
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for CarAfterManufacturer<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Display
+for CarAfterManufacturer<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Display::fmt(&dec, f),
@@ -8646,7 +9169,8 @@ impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for CarAfterManufacturer<'a,
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarAfterManufacturer<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Debug
+for CarAfterManufacturer<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Debug::fmt(&dec, f),
@@ -8664,13 +9188,18 @@ impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarAfterManufacturer<'a, H
     "Encoder stage `", "CarAfterModel", "` — write tail elements in wire order."
 )]
 #[must_use = "encoder must be consumed to write the message"]
-pub struct CarAfterModel<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent> {
+pub struct CarAfterModel<
+    'a,
+    H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
+    const CHECKED: bool = true,
+> {
     buf: &'a mut [u8],
     msg_offset: usize,
     offset: usize,
     _header: core::marker::PhantomData<H>,
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for CarAfterModel<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Display
+for CarAfterModel<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Display::fmt(&dec, f),
@@ -8678,7 +9207,8 @@ impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for CarAfterModel<'a, H> {
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarAfterModel<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Debug
+for CarAfterModel<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Debug::fmt(&dec, f),
@@ -8696,13 +9226,18 @@ impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarAfterModel<'a, H> {
     "Encoder stage `", "CarComplete", "` — write tail elements in wire order."
 )]
 #[must_use = "encoder must be consumed to write the message"]
-pub struct CarComplete<'a, H: sbe_rt::HeaderState = sbe_rt::HeaderPresent> {
+pub struct CarComplete<
+    'a,
+    H: sbe_rt::HeaderState = sbe_rt::HeaderPresent,
+    const CHECKED: bool = true,
+> {
     buf: &'a mut [u8],
     msg_offset: usize,
     offset: usize,
     _header: core::marker::PhantomData<H>,
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for CarComplete<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Display
+for CarComplete<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Display::fmt(&dec, f),
@@ -8710,7 +9245,8 @@ impl<'a, H: sbe_rt::HeaderState> core::fmt::Display for CarComplete<'a, H> {
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState> core::fmt::Debug for CarComplete<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> core::fmt::Debug
+for CarComplete<'a, H, CHECKED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match CarDecoder::decode(self.buf, self.msg_offset) {
             Ok(dec) => core::fmt::Debug::fmt(&dec, f),
@@ -8795,11 +9331,8 @@ impl<'a> CarRawFixedWriter<'a> {
     }
     ///Generated method `available_bool`.
     #[inline]
-    pub const fn available_bool(&mut self, val: bool) -> &mut Self {
-        unsafe {
-            *self.buf.as_mut_ptr().add(self.msg_offset + 10) = val as u8;
-        }
-        self
+    pub fn available_bool(&mut self, val: bool) -> &mut Self {
+        self.available(BooleanType::from(val))
     }
     ///Generated method `code`.
     #[inline]
@@ -8935,7 +9468,7 @@ impl<'a> CarEncoder<'a> {
             sbe_rt::cold();
             return Err(Self::buffer_too_short(buf, msg_offset, 53));
         }
-        Ok(unsafe { Self::wrap_unchecked(buf, msg_offset) })
+        Ok(unsafe { Self::wrap_unchecked(buf, msg_offset) }.into_checked())
     }
     /// Trusted body-only wrap. Proves header + fixed-body extent then
     /// constructs; **panics** if the buffer is too short. Field setters
@@ -8950,20 +9483,23 @@ impl<'a> CarEncoder<'a> {
         if 53 > buf.len().saturating_sub(msg_offset) {
             panic!("{}", Self::buffer_too_short(buf, msg_offset, 53));
         }
-        unsafe { Self::wrap_unchecked(buf, msg_offset) }
+        unsafe { Self::wrap_unchecked(buf, msg_offset) }.into_checked()
     }
     /// Zero-check body-only wrap — raw pointer ops, **UB** on OOB.
     /// Only for proven-tight hot loops where the panic machinery is
-    /// measurable in the critical path.
+    /// measurable in the critical path. Fixed-stride groups skip their
+    /// checks (`debug_assert!` only).
     ///
     /// # Safety
     /// `msg_offset + HEADER_LENGTH + BLOCK_LENGTH` must not overflow
-    /// and must be ≤ `buf.len()` for the lifetime of the encoder.
+    /// and must be ≤ `buf.len()` for the lifetime of the encoder. The
+    /// buffer must hold the whole frame and every group must receive
+    /// exactly its declared count of entries, at most its `numInGroup` `maxValue`.
     #[inline]
     pub const unsafe fn wrap_unchecked(
         buf: &'a mut [u8],
         msg_offset: usize,
-    ) -> CarEncoder<'a, sbe_rt::HeaderAbsent> {
+    ) -> CarEncoder<'a, sbe_rt::HeaderAbsent, sbe_rt::FieldsUnfixed, false> {
         let body_offset = msg_offset + 8;
         CarEncoder {
             buf,
@@ -8987,7 +9523,7 @@ impl<'a> CarEncoder<'a> {
             sbe_rt::cold();
             return Err(Self::buffer_too_short(buf, offset, 53));
         }
-        Ok(unsafe { Self::wrap_and_apply_header_unchecked(buf, offset) })
+        Ok(unsafe { Self::wrap_and_apply_header_unchecked(buf, offset) }.into_checked())
     }
     /// Trusted full-frame wrap + header. Proves header + fixed-body extent
     /// then writes the header; **panics** if the buffer is too short.
@@ -9004,19 +9540,22 @@ impl<'a> CarEncoder<'a> {
         if 53 > buf.len().saturating_sub(offset) {
             panic!("{}", Self::buffer_too_short(buf, offset, 53));
         }
-        unsafe { Self::wrap_and_apply_header_unchecked(buf, offset) }
+        unsafe { Self::wrap_and_apply_header_unchecked(buf, offset) }.into_checked()
     }
     /// Zero-check full-frame wrap + header — `copy_nonoverlapping`, **UB**
-    /// on OOB. Only for proven-tight hot loops.
+    /// on OOB. Only for proven-tight hot loops. Fixed-stride groups skip
+    /// their checks (`debug_assert!` only).
     ///
     /// # Safety
     /// `offset + HEADER_LENGTH + BLOCK_LENGTH` must not overflow and must be
-    /// ≤ `buf.len()` for the lifetime of the encoder.
+    /// ≤ `buf.len()` for the lifetime of the encoder. The buffer must hold
+    /// the whole frame and every group must receive exactly its declared
+    /// count of entries, at most its `numInGroup` `maxValue`.
     #[inline]
     pub const unsafe fn wrap_and_apply_header_unchecked(
         buf: &'a mut [u8],
         offset: usize,
-    ) -> CarEncoder<'a, sbe_rt::HeaderPresent> {
+    ) -> CarEncoder<'a, sbe_rt::HeaderPresent, sbe_rt::FieldsUnfixed, false> {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 Self::HEADER_TEMPLATE.as_ptr(),
@@ -9240,7 +9779,11 @@ impl<'a> CarEncoder<'a> {
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    const CHECKED: bool,
+> CarEncoder<'a, H, sbe_rt::FieldsUnfixed, CHECKED> {
     ///Generated method `serial_number`.
     #[inline]
     pub fn serial_number(&mut self, val: u64) -> &mut Self {
@@ -9276,11 +9819,8 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed> {
     }
     ///Generated method `available_bool`.
     #[inline]
-    pub const fn available_bool(&mut self, val: bool) -> &mut Self {
-        unsafe {
-            *self.buf.as_mut_ptr().add(self.msg_offset + 18) = val as u8;
-        }
-        self
+    pub fn available_bool(&mut self, val: bool) -> &mut Self {
+        self.available(BooleanType::from(val))
     }
     ///Generated method `code`.
     #[inline]
@@ -9373,7 +9913,7 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed> {
     pub fn fixed(
         mut self,
         fixed: &CarFixedFields,
-    ) -> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
+    ) -> CarEncoder<'a, H, sbe_rt::FieldsFixed, CHECKED> {
         self.serial_number(fixed.serial_number);
         self.model_year(fixed.model_year);
         self.available(fixed.available);
@@ -9402,7 +9942,23 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed> {
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
+impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed, false> {
+    #[inline]
+    const fn into_checked(self) -> CarEncoder<'a, H, sbe_rt::FieldsUnfixed, true> {
+        CarEncoder {
+            buf: self.buf,
+            msg_offset: self.msg_offset,
+            offset: self.offset,
+            _header: core::marker::PhantomData,
+            _fields: core::marker::PhantomData,
+        }
+    }
+}
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    const CHECKED: bool,
+> CarEncoder<'a, H, sbe_rt::FieldsFixed, CHECKED> {
     ///Generated method `serial_number`.
     #[inline]
     pub fn serial_number(&mut self, val: u64) -> &mut Self {
@@ -9438,11 +9994,8 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
     }
     ///Generated method `available_bool`.
     #[inline]
-    pub const fn available_bool(&mut self, val: bool) -> &mut Self {
-        unsafe {
-            *self.buf.as_mut_ptr().add(self.msg_offset + 18) = val as u8;
-        }
-        self
+    pub fn available_bool(&mut self, val: bool) -> &mut Self {
+        self.available(BooleanType::from(val))
     }
     ///Generated method `code`.
     #[inline]
@@ -9575,7 +10128,12 @@ impl<'m, H: sbe_rt::HeaderState> CarEncoderMetadata<'m, H> {
         self.encoder_buf
     }
 }
-impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> CarEncoder<'a, H, F> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    F: sbe_rt::FieldsState,
+    const CHECKED: bool,
+> CarEncoder<'a, H, F, CHECKED> {
     ///Generated method `get_metadata`.
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -9588,7 +10146,37 @@ impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> CarEncoder<'a, H, F> {
         }
     }
 }
-impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    const CHECKED: bool,
+> CarEncoder<'a, H, sbe_rt::FieldsFixed, CHECKED> {
+    ///Write this group from an exact-size iterator (`f` writes one entry from each item).
+    ///
+    ///The count is the iterator's `len()`. A count over the `numInGroup` maximum is `GroupCountOverflow`.
+    ///
+    ///The closure takes the entry encoder by value and must return the entry-complete proof, as for `add`.
+    ///
+    ///For an iterator without an exact length, use [`Self::fuel_figures_unknown_size`].
+    #[inline]
+    #[must_use]
+    pub fn fuel_figures_from<I, F>(
+        self,
+        iter: I,
+        mut f: F,
+    ) -> Result<CarAfterFuelFigures<'a, H, CHECKED>, sbe_rt::EncodeError>
+    where
+        I: ::core::iter::IntoIterator,
+        I::IntoIter: ::core::iter::ExactSizeIterator,
+        F: for<'b> ::core::ops::FnMut(
+            FuelFiguresEntryEncoder<'b>,
+            I::Item,
+        ) -> Result<FuelFiguresEntryComplete<'b>, sbe_rt::EncodeError>,
+    {
+        let mut it = iter.into_iter();
+        let n = sbe_rt::len_to_count(it.len(), u16::MAX)?;
+        self.fuel_figures(n, |g| it.try_for_each(|x| g.add(|e| f(e, x))))
+    }
     /// Encode this group with a known count up front.
     /// Closures return [`sbe_rt::GroupResult`]
     /// (`Result<(), EncodeError>`); `?` works — there is no
@@ -9596,10 +10184,10 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
     #[inline]
     #[must_use]
     pub fn fuel_figures<F>(
-        mut self,
+        self,
         count: u16,
         f: F,
-    ) -> Result<CarAfterFuelFigures<'a, H>, sbe_rt::EncodeError>
+    ) -> Result<CarAfterFuelFigures<'a, H, CHECKED>, sbe_rt::EncodeError>
     where
         F: for<'b> FnOnce(&mut FuelFiguresEncoder<'b>) -> sbe_rt::GroupResult,
     {
@@ -9618,34 +10206,41 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
             .copy_from_slice(&FuelFiguresEncoder::GROUP_DIM_TEMPLATE);
         self.buf[self.offset + 2..self.offset + 2 + 2]
             .copy_from_slice(&count.to_le_bytes());
-        let mut group = FuelFiguresEncoder::attach(self.buf, self.offset + 4, count);
-        f(&mut group)?;
-        let written = group.written();
-        if written != count {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::GroupCountMismatch {
-                declared: sbe_rt::group_diag_count(count as u64)?,
-                actual: sbe_rt::group_diag_count(written as u64)?,
-            });
-        }
+        let offset = {
+            let mut group = FuelFiguresEncoder::attach(
+                &mut *self.buf,
+                self.offset + 4,
+                count,
+            );
+            f(&mut group)?;
+            let written = group.written();
+            if written != count {
+                sbe_rt::cold();
+                return Err(sbe_rt::EncodeError::GroupCountMismatch {
+                    declared: sbe_rt::group_diag_count(count as u64)?,
+                    actual: sbe_rt::group_diag_count(written as u64)?,
+                });
+            }
+            group.cursor()
+        };
         Ok(CarAfterFuelFigures {
-            buf: group.buf,
+            buf: self.buf,
             msg_offset: self.msg_offset,
-            offset: group.offset,
+            offset,
             _header: core::marker::PhantomData,
         })
     }
     ///Encode this group without knowing the count up front.
     ///
-    ///The dimension header is written with a zero placeholder; after the closure returns, the actual entry count is back-patched into the header. No `GroupFull` check — overflow is the caller's responsibility.
+    ///The dimension header is written with a zero placeholder; after the closure returns, the actual entry count is back-patched into the header. An entry past the `numInGroup` maximum (its declared `maxValue`, else its type's maximum) is `GroupFull`.
     ///
     ///Prefer [`Self::fuel_figures`] when the count is known at compile time or from a small input.
     #[inline]
     #[must_use]
     pub fn fuel_figures_unknown_size<F>(
-        mut self,
+        self,
         f: F,
-    ) -> Result<CarAfterFuelFigures<'a, H>, sbe_rt::EncodeError>
+    ) -> Result<CarAfterFuelFigures<'a, H, CHECKED>, sbe_rt::EncodeError>
     where
         F: for<'b> FnOnce(&mut FuelFiguresEncoder<'b>) -> sbe_rt::GroupResult,
     {
@@ -9664,26 +10259,55 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsFixed> {
             .copy_from_slice(&FuelFiguresEncoder::GROUP_DIM_TEMPLATE);
         let count_offset = self.offset + 2;
         self.buf[count_offset..count_offset + 2].fill(0);
-        let (buf, offset, actual) = {
+        let (offset, actual) = {
             let mut group = FuelFiguresEncoder::attach(
-                self.buf,
+                &mut *self.buf,
                 self.offset + 4,
                 u16::MAX,
             );
             f(&mut group)?;
-            let n = group.written();
-            (group.buf, group.offset, n)
+            (group.cursor(), group.written())
         };
-        buf[count_offset..count_offset + 2].copy_from_slice(&actual.to_le_bytes());
+        self.buf[count_offset..count_offset + 2].copy_from_slice(&actual.to_le_bytes());
         Ok(CarAfterFuelFigures {
-            buf,
+            buf: self.buf,
             msg_offset: self.msg_offset,
             offset,
             _header: core::marker::PhantomData,
         })
     }
 }
-impl<'a, H: sbe_rt::HeaderState> CarAfterFuelFigures<'a, H> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    const CHECKED: bool,
+> CarAfterFuelFigures<'a, H, CHECKED> {
+    ///Write this group from an exact-size iterator (`f` writes one entry from each item).
+    ///
+    ///The count is the iterator's `len()`. A count over the `numInGroup` maximum is `GroupCountOverflow`.
+    ///
+    ///The closure takes the entry encoder by value and must return the entry-complete proof, as for `add`.
+    ///
+    ///For an iterator without an exact length, use [`Self::performance_figures_unknown_size`].
+    #[inline]
+    #[must_use]
+    pub fn performance_figures_from<I, F>(
+        self,
+        iter: I,
+        mut f: F,
+    ) -> Result<CarAfterPerformanceFigures<'a, H, CHECKED>, sbe_rt::EncodeError>
+    where
+        I: ::core::iter::IntoIterator,
+        I::IntoIter: ::core::iter::ExactSizeIterator,
+        F: for<'b> ::core::ops::FnMut(
+            PerformanceFiguresEntryEncoder<'b>,
+            I::Item,
+        ) -> Result<PerformanceFiguresEntryComplete<'b>, sbe_rt::EncodeError>,
+    {
+        let mut it = iter.into_iter();
+        let n = sbe_rt::len_to_count(it.len(), u16::MAX)?;
+        self.performance_figures(n, |g| it.try_for_each(|x| g.add(|e| f(e, x))))
+    }
     /// Encode this group with a known count up front.
     /// Closures return [`sbe_rt::GroupResult`]
     /// (`Result<(), EncodeError>`); `?` works — there is no
@@ -9691,10 +10315,10 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterFuelFigures<'a, H> {
     #[inline]
     #[must_use]
     pub fn performance_figures<F>(
-        mut self,
+        self,
         count: u16,
         f: F,
-    ) -> Result<CarAfterPerformanceFigures<'a, H>, sbe_rt::EncodeError>
+    ) -> Result<CarAfterPerformanceFigures<'a, H, CHECKED>, sbe_rt::EncodeError>
     where
         F: for<'b> FnOnce(&mut PerformanceFiguresEncoder<'b>) -> sbe_rt::GroupResult,
     {
@@ -9713,38 +10337,41 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterFuelFigures<'a, H> {
             .copy_from_slice(&PerformanceFiguresEncoder::GROUP_DIM_TEMPLATE);
         self.buf[self.offset + 2..self.offset + 2 + 2]
             .copy_from_slice(&count.to_le_bytes());
-        let mut group = PerformanceFiguresEncoder::attach(
-            self.buf,
-            self.offset + 4,
-            count,
-        );
-        f(&mut group)?;
-        let written = group.written();
-        if written != count {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::GroupCountMismatch {
-                declared: sbe_rt::group_diag_count(count as u64)?,
-                actual: sbe_rt::group_diag_count(written as u64)?,
-            });
-        }
+        let offset = {
+            let mut group = PerformanceFiguresEncoder::attach(
+                &mut *self.buf,
+                self.offset + 4,
+                count,
+            );
+            f(&mut group)?;
+            let written = group.written();
+            if written != count {
+                sbe_rt::cold();
+                return Err(sbe_rt::EncodeError::GroupCountMismatch {
+                    declared: sbe_rt::group_diag_count(count as u64)?,
+                    actual: sbe_rt::group_diag_count(written as u64)?,
+                });
+            }
+            group.cursor()
+        };
         Ok(CarAfterPerformanceFigures {
-            buf: group.buf,
+            buf: self.buf,
             msg_offset: self.msg_offset,
-            offset: group.offset,
+            offset,
             _header: core::marker::PhantomData,
         })
     }
     ///Encode this group without knowing the count up front.
     ///
-    ///The dimension header is written with a zero placeholder; after the closure returns, the actual entry count is back-patched into the header. No `GroupFull` check — overflow is the caller's responsibility.
+    ///The dimension header is written with a zero placeholder; after the closure returns, the actual entry count is back-patched into the header. An entry past the `numInGroup` maximum (its declared `maxValue`, else its type's maximum) is `GroupFull`.
     ///
     ///Prefer [`Self::performance_figures`] when the count is known at compile time or from a small input.
     #[inline]
     #[must_use]
     pub fn performance_figures_unknown_size<F>(
-        mut self,
+        self,
         f: F,
-    ) -> Result<CarAfterPerformanceFigures<'a, H>, sbe_rt::EncodeError>
+    ) -> Result<CarAfterPerformanceFigures<'a, H, CHECKED>, sbe_rt::EncodeError>
     where
         F: for<'b> FnOnce(&mut PerformanceFiguresEncoder<'b>) -> sbe_rt::GroupResult,
     {
@@ -9763,33 +10390,36 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterFuelFigures<'a, H> {
             .copy_from_slice(&PerformanceFiguresEncoder::GROUP_DIM_TEMPLATE);
         let count_offset = self.offset + 2;
         self.buf[count_offset..count_offset + 2].fill(0);
-        let (buf, offset, actual) = {
+        let (offset, actual) = {
             let mut group = PerformanceFiguresEncoder::attach(
-                self.buf,
+                &mut *self.buf,
                 self.offset + 4,
                 u16::MAX,
             );
             f(&mut group)?;
-            let n = group.written();
-            (group.buf, group.offset, n)
+            (group.cursor(), group.written())
         };
-        buf[count_offset..count_offset + 2].copy_from_slice(&actual.to_le_bytes());
+        self.buf[count_offset..count_offset + 2].copy_from_slice(&actual.to_le_bytes());
         Ok(CarAfterPerformanceFigures {
-            buf,
+            buf: self.buf,
             msg_offset: self.msg_offset,
             offset,
             _header: core::marker::PhantomData,
         })
     }
 }
-impl<'a, H: sbe_rt::HeaderState> CarAfterPerformanceFigures<'a, H> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    const CHECKED: bool,
+> CarAfterPerformanceFigures<'a, H, CHECKED> {
     ///Generated method `manufacturer`.
     #[inline]
     #[must_use]
     pub fn manufacturer(
-        mut self,
+        self,
         data: &[u8],
-    ) -> Result<CarAfterManufacturer<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarAfterManufacturer<'a, H, CHECKED>, sbe_rt::EncodeError> {
         if data.len() > 1073741824 {
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::VarDataTooLong {
@@ -9798,41 +10428,15 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterPerformanceFigures<'a, H> {
                 actual: data.len(),
             });
         }
-        let needed = 4 + data.len();
-        if self.offset + needed > self.buf.len() {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::BufferTooShort {
-                field: stringify!(manufacturer),
-                needed,
-                available: self.buf.len().saturating_sub(self.offset),
-            });
-        }
-        let wire_length = <u32>::try_from(data.len())
-            .map_err(|_| {
-                sbe_rt::EncodeError::VarDataTooLong {
-                    field: stringify!(manufacturer),
-                    max_length: <u32>::MAX as usize,
-                    actual: data.len(),
-                }
-            })?;
-        let len_bytes = wire_length.to_le_bytes();
-        self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
-        let start = self.offset + 4;
-        self.buf[start..start + data.len()].copy_from_slice(data);
-        Ok(CarAfterManufacturer {
-            buf: self.buf,
-            msg_offset: self.msg_offset,
-            offset: start + data.len(),
-            _header: core::marker::PhantomData,
-        })
+        self.manufacturer_unchecked(data)
     }
     ///Generated method `manufacturer_unchecked`.
     #[inline]
     #[must_use]
     pub fn manufacturer_unchecked(
-        mut self,
+        self,
         data: &[u8],
-    ) -> Result<CarAfterManufacturer<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarAfterManufacturer<'a, H, CHECKED>, sbe_rt::EncodeError> {
         let needed = 4 + data.len();
         if self.offset + needed > self.buf.len() {
             sbe_rt::cold();
@@ -9853,7 +10457,7 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterPerformanceFigures<'a, H> {
         let len_bytes = wire_length.to_le_bytes();
         self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
         let start = self.offset + 4;
-        self.buf[start..start + data.len()].copy_from_slice(data);
+        sbe_rt::copy_payload(&mut self.buf[start..start + data.len()], data);
         Ok(CarAfterManufacturer {
             buf: self.buf,
             msg_offset: self.msg_offset,
@@ -9883,10 +10487,10 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterPerformanceFigures<'a, H> {
     #[inline]
     #[must_use]
     pub fn manufacturer_with<E, F>(
-        mut self,
+        self,
         exact_len: usize,
         f: F,
-    ) -> Result<CarAfterManufacturer<'a, H>, E>
+    ) -> Result<CarAfterManufacturer<'a, H, CHECKED>, E>
     where
         E: From<sbe_rt::EncodeError>,
         F: FnOnce(&mut [u8]) -> Result<(), E>,
@@ -9902,18 +10506,13 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterPerformanceFigures<'a, H> {
                     .into(),
             );
         }
-        let needed = 4 + exact_len;
-        if self.offset + needed > self.buf.len() {
-            sbe_rt::cold();
-            return Err(
-                sbe_rt::EncodeError::BufferTooShort {
-                    field: stringify!(manufacturer),
-                    needed,
-                    available: self.buf.len().saturating_sub(self.offset),
-                }
-                    .into(),
-            );
-        }
+        let end = sbe_rt::var_data_extent(
+            self.buf.len(),
+            self.offset,
+            4,
+            exact_len,
+            stringify!(manufacturer),
+        )?;
         let wire_length = <u32>::try_from(exact_len)
             .map_err(|_| {
                 sbe_rt::EncodeError::VarDataTooLong {
@@ -9925,13 +10524,35 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterPerformanceFigures<'a, H> {
         let len_bytes = wire_length.to_le_bytes();
         self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
         let start = self.offset + 4;
-        f(&mut self.buf[start..start + exact_len])?;
+        f(&mut self.buf[start..end])?;
         Ok(CarAfterManufacturer {
             buf: self.buf,
             msg_offset: self.msg_offset,
-            offset: start + exact_len,
+            offset: end,
             _header: core::marker::PhantomData,
         })
+    }
+    /// Encode this var-data field from any [`sbe_rt::VarData`]
+    /// source: `&[u8]`, `&str`, [`sbe_rt::Lazy`] or a generated
+    /// message holder. The source states its length first, then
+    /// fills exactly that region of the frame. The length prefix
+    /// maximum and `maxValue` are checked before a byte is written;
+    /// a US-ASCII field's bytes are checked once written (on the
+    /// checked tier only).
+    #[inline]
+    #[must_use]
+    pub fn manufacturer_from<V: sbe_rt::VarData>(
+        self,
+        src: V,
+    ) -> Result<CarAfterManufacturer<'a, H, CHECKED>, sbe_rt::EncodeError> {
+        let exact_len = src.len();
+        self.manufacturer_with(
+            exact_len,
+            |dst| {
+                src.write(dst)?;
+                Ok(())
+            },
+        )
     }
     /// Encode this var-data field from a `&str`. The schema
     /// declares UTF-8, which `&str` already guarantees, so no
@@ -9941,18 +10562,22 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterPerformanceFigures<'a, H> {
     pub fn manufacturer_as_str(
         self,
         src: &str,
-    ) -> Result<CarAfterManufacturer<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarAfterManufacturer<'a, H, CHECKED>, sbe_rt::EncodeError> {
         self.manufacturer(src.as_bytes())
     }
 }
-impl<'a, H: sbe_rt::HeaderState> CarAfterManufacturer<'a, H> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    const CHECKED: bool,
+> CarAfterManufacturer<'a, H, CHECKED> {
     ///Generated method `model`.
     #[inline]
     #[must_use]
     pub fn model(
-        mut self,
+        self,
         data: &[u8],
-    ) -> Result<CarAfterModel<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarAfterModel<'a, H, CHECKED>, sbe_rt::EncodeError> {
         if data.len() > 1073741824 {
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::VarDataTooLong {
@@ -9961,41 +10586,15 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterManufacturer<'a, H> {
                 actual: data.len(),
             });
         }
-        let needed = 4 + data.len();
-        if self.offset + needed > self.buf.len() {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::BufferTooShort {
-                field: stringify!(model),
-                needed,
-                available: self.buf.len().saturating_sub(self.offset),
-            });
-        }
-        let wire_length = <u32>::try_from(data.len())
-            .map_err(|_| {
-                sbe_rt::EncodeError::VarDataTooLong {
-                    field: stringify!(model),
-                    max_length: <u32>::MAX as usize,
-                    actual: data.len(),
-                }
-            })?;
-        let len_bytes = wire_length.to_le_bytes();
-        self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
-        let start = self.offset + 4;
-        self.buf[start..start + data.len()].copy_from_slice(data);
-        Ok(CarAfterModel {
-            buf: self.buf,
-            msg_offset: self.msg_offset,
-            offset: start + data.len(),
-            _header: core::marker::PhantomData,
-        })
+        self.model_unchecked(data)
     }
     ///Generated method `model_unchecked`.
     #[inline]
     #[must_use]
     pub fn model_unchecked(
-        mut self,
+        self,
         data: &[u8],
-    ) -> Result<CarAfterModel<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarAfterModel<'a, H, CHECKED>, sbe_rt::EncodeError> {
         let needed = 4 + data.len();
         if self.offset + needed > self.buf.len() {
             sbe_rt::cold();
@@ -10016,7 +10615,7 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterManufacturer<'a, H> {
         let len_bytes = wire_length.to_le_bytes();
         self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
         let start = self.offset + 4;
-        self.buf[start..start + data.len()].copy_from_slice(data);
+        sbe_rt::copy_payload(&mut self.buf[start..start + data.len()], data);
         Ok(CarAfterModel {
             buf: self.buf,
             msg_offset: self.msg_offset,
@@ -10046,10 +10645,10 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterManufacturer<'a, H> {
     #[inline]
     #[must_use]
     pub fn model_with<E, F>(
-        mut self,
+        self,
         exact_len: usize,
         f: F,
-    ) -> Result<CarAfterModel<'a, H>, E>
+    ) -> Result<CarAfterModel<'a, H, CHECKED>, E>
     where
         E: From<sbe_rt::EncodeError>,
         F: FnOnce(&mut [u8]) -> Result<(), E>,
@@ -10065,18 +10664,13 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterManufacturer<'a, H> {
                     .into(),
             );
         }
-        let needed = 4 + exact_len;
-        if self.offset + needed > self.buf.len() {
-            sbe_rt::cold();
-            return Err(
-                sbe_rt::EncodeError::BufferTooShort {
-                    field: stringify!(model),
-                    needed,
-                    available: self.buf.len().saturating_sub(self.offset),
-                }
-                    .into(),
-            );
-        }
+        let end = sbe_rt::var_data_extent(
+            self.buf.len(),
+            self.offset,
+            4,
+            exact_len,
+            stringify!(model),
+        )?;
         let wire_length = <u32>::try_from(exact_len)
             .map_err(|_| {
                 sbe_rt::EncodeError::VarDataTooLong {
@@ -10088,13 +10682,35 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterManufacturer<'a, H> {
         let len_bytes = wire_length.to_le_bytes();
         self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
         let start = self.offset + 4;
-        f(&mut self.buf[start..start + exact_len])?;
+        f(&mut self.buf[start..end])?;
         Ok(CarAfterModel {
             buf: self.buf,
             msg_offset: self.msg_offset,
-            offset: start + exact_len,
+            offset: end,
             _header: core::marker::PhantomData,
         })
+    }
+    /// Encode this var-data field from any [`sbe_rt::VarData`]
+    /// source: `&[u8]`, `&str`, [`sbe_rt::Lazy`] or a generated
+    /// message holder. The source states its length first, then
+    /// fills exactly that region of the frame. The length prefix
+    /// maximum and `maxValue` are checked before a byte is written;
+    /// a US-ASCII field's bytes are checked once written (on the
+    /// checked tier only).
+    #[inline]
+    #[must_use]
+    pub fn model_from<V: sbe_rt::VarData>(
+        self,
+        src: V,
+    ) -> Result<CarAfterModel<'a, H, CHECKED>, sbe_rt::EncodeError> {
+        let exact_len = src.len();
+        self.model_with(
+            exact_len,
+            |dst| {
+                src.write(dst)?;
+                Ok(())
+            },
+        )
     }
     /// Encode this var-data field from a `&str`. The schema
     /// declares UTF-8, which `&str` already guarantees, so no
@@ -10104,18 +10720,18 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterManufacturer<'a, H> {
     pub fn model_as_str(
         self,
         src: &str,
-    ) -> Result<CarAfterModel<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarAfterModel<'a, H, CHECKED>, sbe_rt::EncodeError> {
         self.model(src.as_bytes())
     }
 }
-impl<'a, H: sbe_rt::HeaderState> CarAfterModel<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> CarAfterModel<'a, H, CHECKED> {
     ///Generated method `activation_code`.
     #[inline]
     #[must_use]
     pub fn activation_code(
-        mut self,
+        self,
         data: &[u8],
-    ) -> Result<CarComplete<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarComplete<'a, H, CHECKED>, sbe_rt::EncodeError> {
         if data.len() > 1073741824 {
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::VarDataTooLong {
@@ -10124,41 +10740,15 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterModel<'a, H> {
                 actual: data.len(),
             });
         }
-        let needed = 4 + data.len();
-        if self.offset + needed > self.buf.len() {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::BufferTooShort {
-                field: stringify!(activation_code),
-                needed,
-                available: self.buf.len().saturating_sub(self.offset),
-            });
-        }
-        let wire_length = <u32>::try_from(data.len())
-            .map_err(|_| {
-                sbe_rt::EncodeError::VarDataTooLong {
-                    field: stringify!(activation_code),
-                    max_length: <u32>::MAX as usize,
-                    actual: data.len(),
-                }
-            })?;
-        let len_bytes = wire_length.to_le_bytes();
-        self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
-        let start = self.offset + 4;
-        self.buf[start..start + data.len()].copy_from_slice(data);
-        Ok(CarComplete {
-            buf: self.buf,
-            msg_offset: self.msg_offset,
-            offset: start + data.len(),
-            _header: core::marker::PhantomData,
-        })
+        self.activation_code_unchecked(data)
     }
     ///Generated method `activation_code_unchecked`.
     #[inline]
     #[must_use]
     pub fn activation_code_unchecked(
-        mut self,
+        self,
         data: &[u8],
-    ) -> Result<CarComplete<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarComplete<'a, H, CHECKED>, sbe_rt::EncodeError> {
         let needed = 4 + data.len();
         if self.offset + needed > self.buf.len() {
             sbe_rt::cold();
@@ -10179,7 +10769,7 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterModel<'a, H> {
         let len_bytes = wire_length.to_le_bytes();
         self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
         let start = self.offset + 4;
-        self.buf[start..start + data.len()].copy_from_slice(data);
+        sbe_rt::copy_payload(&mut self.buf[start..start + data.len()], data);
         Ok(CarComplete {
             buf: self.buf,
             msg_offset: self.msg_offset,
@@ -10209,10 +10799,10 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterModel<'a, H> {
     #[inline]
     #[must_use]
     pub fn activation_code_with<E, F>(
-        mut self,
+        self,
         exact_len: usize,
         f: F,
-    ) -> Result<CarComplete<'a, H>, E>
+    ) -> Result<CarComplete<'a, H, CHECKED>, E>
     where
         E: From<sbe_rt::EncodeError>,
         F: FnOnce(&mut [u8]) -> Result<(), E>,
@@ -10228,18 +10818,13 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterModel<'a, H> {
                     .into(),
             );
         }
-        let needed = 4 + exact_len;
-        if self.offset + needed > self.buf.len() {
-            sbe_rt::cold();
-            return Err(
-                sbe_rt::EncodeError::BufferTooShort {
-                    field: stringify!(activation_code),
-                    needed,
-                    available: self.buf.len().saturating_sub(self.offset),
-                }
-                    .into(),
-            );
-        }
+        let end = sbe_rt::var_data_extent(
+            self.buf.len(),
+            self.offset,
+            4,
+            exact_len,
+            stringify!(activation_code),
+        )?;
         let wire_length = <u32>::try_from(exact_len)
             .map_err(|_| {
                 sbe_rt::EncodeError::VarDataTooLong {
@@ -10251,13 +10836,41 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterModel<'a, H> {
         let len_bytes = wire_length.to_le_bytes();
         self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
         let start = self.offset + 4;
-        f(&mut self.buf[start..start + exact_len])?;
+        f(&mut self.buf[start..end])?;
         Ok(CarComplete {
             buf: self.buf,
             msg_offset: self.msg_offset,
-            offset: start + exact_len,
+            offset: end,
             _header: core::marker::PhantomData,
         })
+    }
+    /// Encode this var-data field from any [`sbe_rt::VarData`]
+    /// source: `&[u8]`, `&str`, [`sbe_rt::Lazy`] or a generated
+    /// message holder. The source states its length first, then
+    /// fills exactly that region of the frame. The length prefix
+    /// maximum and `maxValue` are checked before a byte is written;
+    /// a US-ASCII field's bytes are checked once written (on the
+    /// checked tier only).
+    #[inline]
+    #[must_use]
+    pub fn activation_code_from<V: sbe_rt::VarData>(
+        self,
+        src: V,
+    ) -> Result<CarComplete<'a, H, CHECKED>, sbe_rt::EncodeError> {
+        let exact_len = src.len();
+        self.activation_code_with(
+            exact_len,
+            |dst| {
+                src.write(dst)?;
+                if CHECKED && !dst.is_ascii() {
+                    sbe_rt::cold();
+                    return Err(sbe_rt::EncodeError::InvalidAscii {
+                        field: "activationCode",
+                    });
+                }
+                Ok(())
+            },
+        )
     }
     /// Encode this var-data field from a `&str`, validating that
     /// it is ASCII (the schema-declared character encoding)
@@ -10267,7 +10880,7 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterModel<'a, H> {
     pub fn activation_code_as_str(
         self,
         src: &str,
-    ) -> Result<CarComplete<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarComplete<'a, H, CHECKED>, sbe_rt::EncodeError> {
         if !src.is_ascii() {
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::InvalidAscii {
@@ -10277,7 +10890,7 @@ impl<'a, H: sbe_rt::HeaderState> CarAfterModel<'a, H> {
         self.activation_code(src.as_bytes())
     }
 }
-impl<'a, H: sbe_rt::HeaderState> CarComplete<'a, H> {
+impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> CarComplete<'a, H, CHECKED> {
     /// SBE message body bytes (excluding the message header).
     #[must_use = "discarding this value is almost always a mistake"]
     #[inline]
@@ -10309,7 +10922,7 @@ impl<'a, H: sbe_rt::HeaderState> CarComplete<'a, H> {
         &mut self.buf[self.offset..]
     }
 }
-impl<'a> CarComplete<'a, sbe_rt::HeaderPresent> {
+impl<'a, const CHECKED: bool> CarComplete<'a, sbe_rt::HeaderPresent, CHECKED> {
     /// Header-inclusive bytes. Only available when the encoder was
     /// constructed via `wrap_and_apply_header` (not raw `wrap`).
     #[must_use = "discarding this value is almost always a mistake"]
@@ -10318,10 +10931,18 @@ impl<'a> CarComplete<'a, sbe_rt::HeaderPresent> {
         &self.buf[self.msg_offset..self.offset]
     }
 }
-impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> __sbe_message_sealed::Sealed
-for CarEncoder<'a, H, F> {}
-impl<'a, H: sbe_rt::HeaderState, F: sbe_rt::FieldsState> sbe_rt::SbeMessage
-for CarEncoder<'a, H, F> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    F: sbe_rt::FieldsState,
+    const CHECKED: bool,
+> __sbe_message_sealed::Sealed for CarEncoder<'a, H, F, CHECKED> {}
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    F: sbe_rt::FieldsState,
+    const CHECKED: bool,
+> sbe_rt::SbeMessage for CarEncoder<'a, H, F, CHECKED> {
     const TEMPLATE_ID: u16 = 1;
     const BLOCK_LENGTH: usize = 45;
     const SCHEMA_ID: u16 = 1;
@@ -10340,8 +10961,10 @@ pub type CarUnfixedEncoder<'a, H = sbe_rt::HeaderPresent> = CarEncoder<
     "Encoder for the `", stringify!(FuelFiguresEncoder),
     "` group — call `add()` to write entries."
 )]
+///
+///`CHECKED` is `true` on every encoder safe code can build. `false` is the unchecked tier, reached only from `unsafe` `wrap_*_unchecked`: its fixed-size groups trust the group's extent in the buffer, but every entry is still carved from that extent with a length check.
 #[must_use = "group encoder must call add() to write entries"]
-pub struct FuelFiguresEncoder<'a, C = sbe_rt::Attached> {
+pub struct FuelFiguresEncoder<'a, C = sbe_rt::Attached, const CHECKED: bool = true> {
     buf: &'a mut [u8],
     offset: usize,
     count: u16,
@@ -10389,6 +11012,8 @@ impl<'a> FuelFiguresEncoder<'a> {
             _c: core::marker::PhantomData,
         }
     }
+}
+impl<'a, const CHECKED: bool> FuelFiguresEncoder<'a, sbe_rt::Attached, CHECKED> {
     #[inline]
     const fn attach(buf: &'a mut [u8], offset: usize, count: u16) -> Self {
         Self {
@@ -10400,7 +11025,7 @@ impl<'a> FuelFiguresEncoder<'a> {
         }
     }
 }
-impl<'a, C> FuelFiguresEncoder<'a, C> {
+impl<'a, C, const CHECKED: bool> FuelFiguresEncoder<'a, C, CHECKED> {
     /// Write one group entry, proving required tails are complete.
     ///
     /// The closure takes the entry encoder **by value** and must return
@@ -10449,6 +11074,11 @@ impl<'a, C> FuelFiguresEncoder<'a, C> {
         }
         self.written += 1;
         Ok(())
+    }
+    /// Absolute offset just past the entries written so far.
+    #[inline]
+    pub(crate) const fn cursor(&self) -> usize {
+        self.offset
     }
     /// Number of entries written so far (for `_unknown_size` back-patch).
     #[must_use = "discarding this value is almost always a mistake"]
@@ -10547,7 +11177,7 @@ impl<'a> FuelFiguresEntryEncoder<'a> {
         let len_bytes = wire_length.to_le_bytes();
         self.buf[self.offset..self.offset + 4].copy_from_slice(&len_bytes);
         let start = self.offset + 4;
-        self.buf[start..start + data.len()].copy_from_slice(data);
+        sbe_rt::copy_payload(&mut self.buf[start..start + data.len()], data);
         self.offset = start + data.len();
         Ok(FuelFiguresEntryComplete {
             buf: self.buf,
@@ -10577,8 +11207,14 @@ impl<'a> FuelFiguresEntryEncoder<'a> {
     "Encoder for the `", stringify!(PerformanceFiguresEncoder),
     "` group — call `add()` to write entries."
 )]
+///
+///`CHECKED` is `true` on every encoder safe code can build. `false` is the unchecked tier, reached only from `unsafe` `wrap_*_unchecked`: its fixed-size groups trust the group's extent in the buffer, but every entry is still carved from that extent with a length check.
 #[must_use = "group encoder must call add() to write entries"]
-pub struct PerformanceFiguresEncoder<'a, C = sbe_rt::Attached> {
+pub struct PerformanceFiguresEncoder<
+    'a,
+    C = sbe_rt::Attached,
+    const CHECKED: bool = true,
+> {
     buf: &'a mut [u8],
     offset: usize,
     count: u16,
@@ -10626,6 +11262,8 @@ impl<'a> PerformanceFiguresEncoder<'a> {
             _c: core::marker::PhantomData,
         }
     }
+}
+impl<'a, const CHECKED: bool> PerformanceFiguresEncoder<'a, sbe_rt::Attached, CHECKED> {
     #[inline]
     const fn attach(buf: &'a mut [u8], offset: usize, count: u16) -> Self {
         Self {
@@ -10637,7 +11275,7 @@ impl<'a> PerformanceFiguresEncoder<'a> {
         }
     }
 }
-impl<'a, C> PerformanceFiguresEncoder<'a, C> {
+impl<'a, C, const CHECKED: bool> PerformanceFiguresEncoder<'a, C, CHECKED> {
     /// Write one group entry, proving required tails are complete.
     ///
     /// The closure takes the entry encoder **by value** and must return
@@ -10688,6 +11326,11 @@ impl<'a, C> PerformanceFiguresEncoder<'a, C> {
         }
         self.written += 1;
         Ok(())
+    }
+    /// Absolute offset just past the entries written so far.
+    #[inline]
+    pub(crate) const fn cursor(&self) -> usize {
+        self.offset
     }
     /// Number of entries written so far (for `_unknown_size` back-patch).
     #[must_use = "discarding this value is almost always a mistake"]
@@ -10744,11 +11387,32 @@ impl<'a> PerformanceFiguresEntryEncoder<'a> {
         self.buf[self.entry_start + 0] = val as u8;
         self
     }
+    ///Write this group from an exact-size iterator (one entry value per item).
+    ///
+    ///The count is the iterator's `len()`. A count over the `numInGroup` maximum is `GroupCountOverflow`.
+    ///
+    ///More items than `len()` are `GroupFull`, fewer are `GroupCountMismatch`. The unchecked tier trusts `len()`: items past it are not written.
+    ///
+    ///For an iterator without an exact length, use [`Self::acceleration_unknown_size`].
+    #[inline]
+    #[must_use]
+    pub fn acceleration_from<I>(
+        self,
+        iter: I,
+    ) -> Result<PerformanceFiguresEntryComplete<'a>, sbe_rt::EncodeError>
+    where
+        I: ::core::iter::IntoIterator<Item = PerformanceFiguresAccelerationEntry>,
+        I::IntoIter: ::core::iter::ExactSizeIterator,
+    {
+        let it = iter.into_iter();
+        let n = sbe_rt::len_to_count(it.len(), u16::MAX)?;
+        self.acceleration(n, |g| g.add_all(it))
+    }
     ///Generated method `acceleration`.
     #[inline]
     #[must_use]
     pub fn acceleration<F>(
-        mut self,
+        self,
         count: u16,
         f: F,
     ) -> Result<PerformanceFiguresEntryComplete<'a>, sbe_rt::EncodeError>
@@ -10768,15 +11432,22 @@ impl<'a> PerformanceFiguresEntryEncoder<'a> {
                     .into(),
             );
         }
+        let __end = sbe_rt::group_extent(
+            self.buf.len(),
+            self.offset + 4,
+            sbe_rt::count_to_usize(count as u64)?,
+            PerformanceFiguresAccelerationEncoder::ENTRY_BLOCK_LENGTH,
+        )?;
         self.buf[self.offset..self.offset + 4]
             .copy_from_slice(&PerformanceFiguresAccelerationEncoder::GROUP_DIM_TEMPLATE);
         self.buf[self.offset + 2..self.offset + 2 + 2]
             .copy_from_slice(&count.to_le_bytes());
         let __offset;
         {
-            let mut group = PerformanceFiguresAccelerationEncoder::attach(
+            let mut group = PerformanceFiguresAccelerationEncoder::attach_to(
                 &mut *self.buf,
                 self.offset + 4,
+                __end,
                 count,
             );
             f(&mut group)?;
@@ -10788,7 +11459,7 @@ impl<'a> PerformanceFiguresEntryEncoder<'a> {
                     actual: sbe_rt::group_diag_count(written as u64)?,
                 });
             }
-            __offset = group.offset;
+            __offset = group.cursor();
         }
         Ok(PerformanceFiguresEntryComplete {
             buf: self.buf,
@@ -10799,7 +11470,7 @@ impl<'a> PerformanceFiguresEntryEncoder<'a> {
     /// Nested-group `_unknown_size` variant — back-patches count.
     #[inline]
     pub fn acceleration_unknown_size<F>(
-        mut self,
+        self,
         f: F,
     ) -> Result<PerformanceFiguresEntryComplete<'a>, sbe_rt::EncodeError>
     where
@@ -10823,6 +11494,7 @@ impl<'a> PerformanceFiguresEntryEncoder<'a> {
         let count_offset = self.offset + 2;
         self.buf[count_offset..count_offset + 2].fill(0);
         let __offset;
+        let actual: u16;
         {
             let mut group = PerformanceFiguresAccelerationEncoder::attach(
                 &mut *self.buf,
@@ -10830,12 +11502,10 @@ impl<'a> PerformanceFiguresEntryEncoder<'a> {
                 u16::MAX,
             );
             f(&mut group)?;
-            let actual: u16 = group.written();
-            __offset = group.offset;
-            group
-                .buf[count_offset..count_offset + 2]
-                .copy_from_slice(&actual.to_le_bytes());
+            actual = group.written();
+            __offset = group.cursor();
         }
+        self.buf[count_offset..count_offset + 2].copy_from_slice(&actual.to_le_bytes());
         Ok(PerformanceFiguresEntryComplete {
             buf: self.buf,
             entry_start: self.entry_start,
@@ -10847,10 +11517,16 @@ impl<'a> PerformanceFiguresEntryEncoder<'a> {
     "Encoder for the `", stringify!(PerformanceFiguresAccelerationEncoder),
     "` group — call `add()` to write entries."
 )]
+///
+///`CHECKED` is `true` on every encoder safe code can build. `false` is the unchecked tier, reached only from `unsafe` `wrap_*_unchecked`: its fixed-size groups trust the group's extent in the buffer, but every entry is still carved from that extent with a length check.
 #[must_use = "group encoder must call add() to write entries"]
-pub struct PerformanceFiguresAccelerationEncoder<'a, C = sbe_rt::Attached> {
-    buf: &'a mut [u8],
-    offset: usize,
+pub struct PerformanceFiguresAccelerationEncoder<
+    'a,
+    C = sbe_rt::Attached,
+    const CHECKED: bool = true,
+> {
+    region: &'a mut [u8],
+    start: usize,
     count: u16,
     written: u16,
     _c: core::marker::PhantomData<C>,
@@ -10883,34 +11559,62 @@ impl<'a> PerformanceFiguresAccelerationEncoder<'a> {
     /// which this detached one cannot replace. Use this only for a
     /// standalone group; wrong framing gives a malformed group image.
     #[inline]
-    pub const fn wrap(
+    pub fn wrap(
         buf: &'a mut [u8],
         offset: usize,
         count: u16,
     ) -> PerformanceFiguresAccelerationEncoder<'a, sbe_rt::Detached> {
+        let end = Self::extent_end(buf.len(), offset, count);
         PerformanceFiguresAccelerationEncoder {
-            buf,
-            offset,
-            count,
-            written: 0,
-            _c: core::marker::PhantomData,
-        }
-    }
-    #[inline]
-    const fn attach(buf: &'a mut [u8], offset: usize, count: u16) -> Self {
-        Self {
-            buf,
-            offset,
+            region: buf.get_mut(offset..end).unwrap_or_default(),
+            start: offset,
             count,
             written: 0,
             _c: core::marker::PhantomData,
         }
     }
 }
-impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
-    /// Write one group entry. The closure may return `()` or
-    /// `Result<(), sbe_rt::EncodeError>` (both satisfy
-    /// [`sbe_rt::GroupResult`]), so `?` works without a `try_add`.
+impl<
+    'a,
+    const CHECKED: bool,
+> PerformanceFiguresAccelerationEncoder<'a, sbe_rt::Attached, CHECKED> {
+    /// End of the bytes `count` entries may use from `offset`, clipped to the buffer.
+    #[inline]
+    const fn extent_end(buf_len: usize, offset: usize, count: u16) -> usize {
+        let count = count as usize;
+        let end = offset.saturating_add(count.saturating_mul(6));
+        if end < buf_len { end } else { buf_len }
+    }
+    #[inline]
+    fn attach(buf: &'a mut [u8], offset: usize, count: u16) -> Self {
+        let end = Self::extent_end(buf.len(), offset, count);
+        Self::attach_to(buf, offset, end, count)
+    }
+    #[inline]
+    fn attach_to(buf: &'a mut [u8], offset: usize, end: usize, count: u16) -> Self {
+        let region = if CHECKED {
+            buf.get_mut(offset..end).unwrap_or_default()
+        } else {
+            unsafe { buf.get_unchecked_mut(offset..end) }
+        };
+        Self {
+            region,
+            start: offset,
+            count,
+            written: 0,
+            _c: core::marker::PhantomData,
+        }
+    }
+}
+impl<'a, C, const CHECKED: bool> PerformanceFiguresAccelerationEncoder<'a, C, CHECKED> {
+    /// Write one group entry. The closure returns
+    /// [`sbe_rt::GroupResult`], so `?` works inside it; end it with
+    /// `Ok(())`.
+    ///
+    /// An entry is exactly one block, whatever the closure returns
+    /// or swaps in. A closure that fails ends the group: its block is
+    /// not counted, and every later `add` returns an error, so the
+    /// entries before it stay a well-formed group.
     #[inline]
     #[must_use]
     pub fn add<'b, F>(&'b mut self, f: F) -> Result<(), sbe_rt::EncodeError>
@@ -10919,41 +11623,14 @@ impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
             &mut PerformanceFiguresAccelerationEntryEncoder<'b>,
         ) -> sbe_rt::GroupResult,
     {
-        if self.written >= self.count {
-            sbe_rt::cold();
-            return Err(
-                sbe_rt::EncodeError::GroupFull {
-                    declared: sbe_rt::group_diag_count(self.count as u64)?,
-                    attempted: sbe_rt::group_diag_count(self.written as u64)?
-                        .checked_add(1)
-                        .ok_or(sbe_rt::EncodeError::GroupCountOverflow {
-                            maximum: u32::MAX,
-                            actual: u32::MAX,
-                        })?,
-                }
-                    .into(),
-            );
+        let (slot, rest) = self.next_block()?;
+        let mut __entry = PerformanceFiguresAccelerationEntryEncoder {
+            block: slot,
+        };
+        if let Err(error) = f(&mut __entry) {
+            return Err(error);
         }
-        let block_len = 6;
-        if self.offset.checked_add(block_len).is_none_or(|end| end > self.buf.len()) {
-            sbe_rt::cold();
-            return Err(
-                sbe_rt::EncodeError::BufferTooShort {
-                    field: "group entry",
-                    needed: block_len,
-                    available: self.buf.len().saturating_sub(self.offset),
-                }
-                    .into(),
-            );
-        }
-        {
-            let __buf: &'a mut [u8] = unsafe { &mut *(self.buf as *mut [u8]) };
-            let mut __entry = unsafe {
-                PerformanceFiguresAccelerationEntryEncoder::wrap(__buf, self.offset)
-            };
-            f(&mut __entry)?;
-        }
-        self.offset += block_len;
+        self.region = rest;
         self.written += 1;
         Ok(())
     }
@@ -10972,41 +11649,13 @@ impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
                 sbe_rt::EncodeError,
             >,
     {
-        if self.written >= self.count {
-            sbe_rt::cold();
-            return Err(
-                sbe_rt::EncodeError::GroupFull {
-                    declared: sbe_rt::group_diag_count(self.count as u64)?,
-                    attempted: sbe_rt::group_diag_count(self.written as u64)?
-                        .checked_add(1)
-                        .ok_or(sbe_rt::EncodeError::GroupCountOverflow {
-                            maximum: u32::MAX,
-                            actual: u32::MAX,
-                        })?,
-                }
-                    .into(),
-            );
+        let (slot, rest) = self.next_block()?;
+        if let Err(error) = f(PerformanceFiguresAccelerationEntryEncoder {
+            block: slot,
+        }) {
+            return Err(error);
         }
-        let block_len = 6;
-        if self.offset.checked_add(block_len).is_none_or(|end| end > self.buf.len()) {
-            sbe_rt::cold();
-            return Err(
-                sbe_rt::EncodeError::BufferTooShort {
-                    field: "group entry",
-                    needed: block_len,
-                    available: self.buf.len().saturating_sub(self.offset),
-                }
-                    .into(),
-            );
-        }
-        {
-            let __buf: &'a mut [u8] = unsafe { &mut *(self.buf as *mut [u8]) };
-            let __entry = unsafe {
-                PerformanceFiguresAccelerationEntryEncoder::wrap(__buf, self.offset)
-            };
-            f(__entry)?;
-        }
-        self.offset += block_len;
+        self.region = rest;
         self.written += 1;
         Ok(())
     }
@@ -11018,9 +11667,45 @@ impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
     pub fn start_entry(
         &mut self,
     ) -> Result<PerformanceFiguresAccelerationEntryEncoder<'_>, sbe_rt::EncodeError> {
-        if self.written as u64 >= self.count as u64 {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::GroupFull {
+        let (slot, rest) = self.next_block()?;
+        self.region = rest;
+        self.written += 1;
+        Ok(PerformanceFiguresAccelerationEntryEncoder {
+            block: slot,
+        })
+    }
+    ///The next entry's block, or `GroupFull` / `BufferTooShort`.
+    ///
+    ///The region is sized to the declared entries (or to the buffer tail when the count is unknown), so this one length test is both the count check and the extent check.
+    #[inline]
+    fn next_block(
+        &mut self,
+    ) -> Result<(&'a mut [u8; 6], &'a mut [u8]), sbe_rt::EncodeError> {
+        let available = self.region.len();
+        if available < 6 {
+            return Err(self.block_error(available));
+        }
+        let Some((block, rest)) = core::mem::take(&mut self.region)
+            .split_first_chunk_mut::<6>() else {
+            return Err(self.block_error(available));
+        };
+        Ok((block, rest))
+    }
+    /// Why [`Self::next_block`] failed. Inline, though it is the cold path: the
+    /// compiler cannot tell an error returned by a call from `Ok`, so the
+    /// failure would branch back into the caller's entry loop.
+    #[inline(always)]
+    fn block_error(&self, available: usize) -> sbe_rt::EncodeError {
+        sbe_rt::cold();
+        let error = || -> Result<sbe_rt::EncodeError, sbe_rt::EncodeError> {
+            if self.written < self.count {
+                return Ok(sbe_rt::EncodeError::BufferTooShort {
+                    field: "group entry",
+                    needed: 6,
+                    available,
+                });
+            }
+            Ok(sbe_rt::EncodeError::GroupFull {
                 declared: sbe_rt::group_diag_count(self.count as u64)?,
                 attempted: sbe_rt::group_diag_count(self.written as u64)?
                     .checked_add(1)
@@ -11028,29 +11713,16 @@ impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
                         maximum: u32::MAX,
                         actual: u32::MAX,
                     })?,
-            });
+            })
+        };
+        match error() {
+            Ok(e) | Err(e) => e,
         }
-        let block_len = 6;
-        if self
-            .offset
-            .checked_add(block_len)
-            .map(|end| end > self.buf.len())
-            .unwrap_or(true)
-        {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::BufferTooShort {
-                field: "group entry",
-                needed: block_len,
-                available: self.buf.len().saturating_sub(self.offset),
-            });
-        }
-        let entry_offset = self.offset;
-        self.offset += block_len;
-        self.written += 1;
-        let __buf: &'a mut [u8] = unsafe { &mut *(self.buf as *mut [u8]) };
-        Ok(unsafe {
-            PerformanceFiguresAccelerationEntryEncoder::wrap(__buf, entry_offset)
-        })
+    }
+    /// Absolute offset just past the entries written so far.
+    #[inline]
+    pub(crate) fn cursor(&self) -> usize {
+        self.start + self.written as usize * 6
     }
     /// Number of entries written so far (for `_unknown_size` back-patch).
     #[must_use = "discarding this value is almost always a mistake"]
@@ -11067,7 +11739,38 @@ pub struct PerformanceFiguresAccelerationEntry {
     ///Generated field `seconds`.
     pub seconds: f32,
 }
-impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
+impl<'a, C, const CHECKED: bool> PerformanceFiguresAccelerationEncoder<'a, C, CHECKED> {
+    /// `<group>_from`: every item of `iter`, one block each, from a region
+    /// split into blocks once.
+    #[inline]
+    fn add_all<I>(&mut self, mut iter: I) -> Result<(), sbe_rt::EncodeError>
+    where
+        I: ::core::iter::Iterator<Item = PerformanceFiguresAccelerationEntry>,
+    {
+        let blocks = core::mem::take(&mut self.region).as_chunks_mut::<6>().0;
+        if !CHECKED {
+            for (slot, entry) in blocks.iter_mut().zip(iter) {
+                slot[0..0 + 2].copy_from_slice(&entry.mph.to_le_bytes());
+                slot[2..2 + 4].copy_from_slice(&entry.seconds.to_le_bytes());
+                self.written += 1;
+            }
+            return Ok(());
+        }
+        let total = blocks.len();
+        let mut blocks = blocks.iter_mut();
+        let taken = iter
+            .try_for_each(|entry| {
+                let slot = blocks.next()?;
+                slot[0..0 + 2].copy_from_slice(&entry.mph.to_le_bytes());
+                slot[2..2 + 4].copy_from_slice(&entry.seconds.to_le_bytes());
+                Some(())
+            });
+        self.written += (total - blocks.len()) as u16;
+        if taken.is_none() {
+            return Err(self.block_error(0));
+        }
+        Ok(())
+    }
     /// Write one entry from a struct. Faster than [`Self::add`] when
     /// the entry has no nested groups or var-data.
     #[inline]
@@ -11075,33 +11778,11 @@ impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
         &mut self,
         entry: &PerformanceFiguresAccelerationEntry,
     ) -> Result<(), sbe_rt::EncodeError> {
-        if self.written as u64 >= self.count as u64 {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::GroupFull {
-                declared: sbe_rt::group_diag_count(self.count as u64)?,
-                attempted: sbe_rt::group_diag_count(self.written as u64)?
-                    .checked_add(1)
-                    .ok_or(sbe_rt::EncodeError::GroupCountOverflow {
-                        maximum: u32::MAX,
-                        actual: u32::MAX,
-                    })?,
-            });
-        }
-        let block_len = 6;
-        if self.offset.checked_add(block_len).is_none_or(|end| end > self.buf.len()) {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::BufferTooShort {
-                field: "group entry",
-                needed: block_len,
-                available: self.buf.len().saturating_sub(self.offset),
-            });
-        }
-        let offset = self.offset;
-        self.offset += block_len;
+        let (slot, rest) = self.next_block()?;
+        self.region = rest;
         self.written += 1;
-        self.buf[offset + 0..offset + 0 + 2].copy_from_slice(&entry.mph.to_le_bytes());
-        self.buf[offset + 2..offset + 2 + 4]
-            .copy_from_slice(&entry.seconds.to_le_bytes());
+        slot[0..0 + 2].copy_from_slice(&entry.mph.to_le_bytes());
+        slot[2..2 + 4].copy_from_slice(&entry.seconds.to_le_bytes());
         Ok(())
     }
     #[inline]
@@ -11117,17 +11798,17 @@ impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
         if count == 0 {
             return Ok(());
         }
-        let attempted = (self.written as usize)
-            .checked_add(count)
+        let block_len = 6;
+        let attempted = (self.written as u64)
+            .checked_add(count as u64)
             .ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
-        if attempted > sbe_rt::count_to_usize(self.count as u64)? {
+        if attempted > self.count as u64 {
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::GroupFull {
                 declared: sbe_rt::group_diag_count(self.count as u64)?,
-                attempted: sbe_rt::group_diag_count(attempted as u64)?,
+                attempted: sbe_rt::group_diag_count(attempted)?,
             });
         }
-        let block_len = 6;
         if block_len == 0 {
             self.written = attempted as u16;
             return Ok(());
@@ -11135,25 +11816,19 @@ impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
         let needed = count
             .checked_mul(block_len)
             .ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
-        let end = self
-            .offset
-            .checked_add(needed)
-            .ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
-        if end > self.buf.len() {
+        let available = self.region.len();
+        let Some((head, _)) = self.region.split_at_mut_checked(needed) else {
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::BufferTooShort {
                 field: "group entry",
                 needed,
-                available: self.buf.len().saturating_sub(self.offset),
+                available,
             });
+        };
+        for (entry, slot) in entries.iter().zip(head.chunks_exact_mut(block_len)) {
+            write_entry(entry, slot)?;
         }
-        {
-            let region = &mut self.buf[self.offset..end];
-            for (entry, slot) in entries.iter().zip(region.chunks_exact_mut(block_len)) {
-                write_entry(entry, slot)?;
-            }
-        }
-        self.offset = end;
+        self.region = core::mem::take(&mut self.region).split_at_mut(needed).1;
         self.written = attempted as u16;
         Ok(())
     }
@@ -11179,15 +11854,7 @@ impl<'a, C> PerformanceFiguresAccelerationEncoder<'a, C> {
     stringify!(PerformanceFiguresAccelerationEntryComplete), "` group."
 )]
 pub struct PerformanceFiguresAccelerationEntryComplete<'a> {
-    buf: &'a mut [u8],
-    entry_start: usize,
-    offset: usize,
-}
-impl<'a> PerformanceFiguresAccelerationEntryComplete<'a> {
-    #[inline]
-    pub(crate) const fn into_cursor(self) -> usize {
-        self.offset
-    }
+    _entry: core::marker::PhantomData<&'a mut ()>,
 }
 #[doc = concat!(
     "Entry encoder for the `", stringify!(PerformanceFiguresAccelerationEntryEncoder),
@@ -11195,50 +11862,32 @@ impl<'a> PerformanceFiguresAccelerationEntryComplete<'a> {
 )]
 #[must_use = "entry encoder fields must be set before the next entry"]
 pub struct PerformanceFiguresAccelerationEntryEncoder<'a> {
-    buf: &'a mut [u8],
-    entry_start: usize,
-    offset: usize,
+    block: &'a mut [u8; 6],
 }
 impl<'a> PerformanceFiguresAccelerationEntryEncoder<'a> {
     ///`ENTRY_BLOCK_LENGTH` = 6.
     pub const ENTRY_BLOCK_LENGTH: usize = 6;
-    /// Private entry wrap after the group encoder proved the fixed block
-    /// region fits (via `add` / `start_entry` capacity checks).
-    ///
-    /// # Safety
-    /// `offset + ENTRY_BLOCK_LENGTH` must not overflow and must be ≤ `buf.len()`
-    /// for the lifetime of the returned encoder.
-    #[inline]
-    const unsafe fn wrap(buf: &'a mut [u8], offset: usize) -> Self {
-        Self {
-            buf,
-            entry_start: offset,
-            offset: offset + Self::ENTRY_BLOCK_LENGTH,
-        }
-    }
     ///Finish a flat entry, producing the `PerformanceFiguresAccelerationEntryComplete` that [`PerformanceFiguresAccelerationEncoder::add_checked`] requires.
     ///
     ///Only for entries with no required tails — an entry that has them reaches this type through its last tail method instead.
     #[inline]
     pub const fn complete(self) -> PerformanceFiguresAccelerationEntryComplete<'a> {
         PerformanceFiguresAccelerationEntryComplete {
-            buf: self.buf,
-            entry_start: self.entry_start,
-            offset: self.offset,
+            _entry: core::marker::PhantomData,
         }
     }
     ///Generated method `mph`.
     #[inline]
     pub fn mph(&mut self, val: u16) -> &mut Self {
-        let offset = self.entry_start + 0;
-        self.buf[offset..offset + 2].copy_from_slice(&val.to_le_bytes());
+        let offset = 0;
+        self.block[offset..offset + 2].copy_from_slice(&val.to_le_bytes());
         self
     }
     ///Generated method `seconds`.
     #[inline]
     pub fn seconds(&mut self, val: f32) -> &mut Self {
-        let offset = self.entry_start + 2;
-        self.buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+        let offset = 2;
+        self.block[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
         self
     }
 }
@@ -11401,8 +12050,33 @@ pub struct CarEncodedLengthComplete {
 #[must_use = "complete the nested shape or call finish_empty()"]
 pub struct CarFuelFiguresUniformEncodedLength {
     state: EncodedLengthAccumulator,
-    parent_multiplier: usize,
+    parents: [usize; 1],
     declared_count: u32,
+}
+impl CarFuelFiguresUniformEncodedLength {
+    /// Complete this group when the entry count is zero.
+    /// Returns an error if the declared count is non-zero.
+    #[inline]
+    pub const fn finish_empty(
+        mut self,
+    ) -> Result<CarEncodedLengthAfterFuelFigures, sbe_rt::EncodeError> {
+        if self.declared_count != 0 {
+            sbe_rt::cold();
+            return Err(sbe_rt::EncodeError::GroupCountMismatch {
+                declared: self.declared_count,
+                actual: 0,
+            });
+        }
+        self.state.leave_group(self.parents[0]);
+        match self.state.check() {
+            Ok(()) => {
+                Ok(CarEncodedLengthAfterFuelFigures {
+                    state: self.state,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 impl CarFuelFiguresUniformEncodedLength {
     ///Generated method `usage_description`.
@@ -11412,12 +12086,6 @@ impl CarFuelFiguresUniformEncodedLength {
         byte_len: usize,
     ) -> Result<CarEncodedLengthAfterFuelFigures, sbe_rt::EncodeError> {
         if byte_len > 1073741824 {
-            self.state
-                .fail(sbe_rt::EncodeError::VarDataTooLong {
-                    field: "usageDescription",
-                    max_length: 1073741824,
-                    actual: byte_len,
-                });
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::VarDataTooLong {
                 field: "usageDescription",
@@ -11428,35 +12096,11 @@ impl CarFuelFiguresUniformEncodedLength {
         let m = self.state.multiplier();
         self.state.add_scaled(4 as usize, m);
         self.state.add_scaled(byte_len, m);
-        self.state.leave_group(self.parent_multiplier);
+        self.state.leave_group(self.parents[0]);
         match self.state.check() {
             Ok(()) => {
                 Ok(CarEncodedLengthAfterFuelFigures {
                     state: self.state,
-                })
-            }
-            Err(e) => Err(e),
-        }
-    }
-    /// Complete this group when the entry count is zero.
-    /// Returns an error if the declared count is non-zero.
-    #[inline]
-    pub const fn finish_empty(
-        self,
-    ) -> Result<CarEncodedLengthAfterFuelFigures, sbe_rt::EncodeError> {
-        if self.declared_count != 0 {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::GroupCountMismatch {
-                declared: self.declared_count,
-                actual: 0,
-            });
-        }
-        let mut state = self.state;
-        state.leave_group(self.parent_multiplier);
-        match state.check() {
-            Ok(()) => {
-                Ok(CarEncodedLengthAfterFuelFigures {
-                    state,
                 })
             }
             Err(e) => Err(e),
@@ -11490,7 +12134,7 @@ impl CarEncodedLength {
         let pm = state.enter_group(count_usize, 4 as usize, 6 as usize);
         CarFuelFiguresUniformEncodedLength {
             state,
-            parent_multiplier: pm,
+            parents: [pm],
             declared_count,
         }
     }
@@ -11498,13 +12142,12 @@ impl CarEncodedLength {
     /// shapes: e.g. each bid has a different number of orders, or
     /// each entry carries var-data of a different length. The total
     /// entry count is known up-front (`count`); the closure describes
-    /// each entry's *variable* contribution (nested groups via
-    /// `builder.group(dim, block, count)` and var-data via
-    /// `builder.var_data(prefix, len)`), calling `builder.add()` once
-    /// per entry. The builder verifies `add()` was called exactly
+    /// each entry's *variable* contribution, calling `builder.add()`
+    /// once per entry. The builder verifies `add()` was called exactly
     /// `count` times. Each entry's fixed block is pre-counted, so
     /// `add()` only registers the entry — describe its variable tail
-    /// with `group()`/`var_data()`.
+    /// with the methods named after its nested groups (a closure) and
+    /// var-data fields (a length).
     #[inline]
     pub fn fuel_figures_ragged<F>(
         mut self,
@@ -11546,7 +12189,7 @@ impl CarEncodedLength {
     }
     ///**Unknown-size** group — the entry count is discovered from the data (e.g. draining an iterator), not known up front.
     ///
-    ///Like the ragged path but without a declared `count`: call `builder.add()` (or `builder.entries(n)`) once per entry; the builder counts completed entries and rejects overflow of the wire count type (`u16`). Each `add()` contributes the entry's fixed block, plus any `group()`/`var_data()` recorded for that entry.
+    ///Like the ragged path but without a declared `count`: call `builder.add()` once per entry (or `builder.uniform(n)` for `n` identical ones); the builder counts entries and rejects overflow of the wire count type (`u16`). Each `add()` contributes the entry's fixed block, plus whatever the methods named after its nested groups and var-data fields record.
     #[inline]
     pub fn fuel_figures_unknown_size<F>(
         mut self,
@@ -11557,7 +12200,6 @@ impl CarEncodedLength {
             &mut CarFuelFiguresRaggedBuilder<'_>,
         ) -> Result<(), sbe_rt::EncodeError>,
     {
-        let max_count = sbe_rt::count_to_usize(u16::MAX as u64)?;
         let pm = self.state.multiplier();
         self.state.add_scaled(4 as usize, pm);
         let mut builder = RaggedEntryBuilder::new(self.state, pm, 6 as usize);
@@ -11565,7 +12207,7 @@ impl CarEncodedLength {
             b: &mut builder,
         };
         f(&mut wrapper)?;
-        if builder.written > max_count {
+        if builder.written as u64 > u16::MAX as u64 {
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::GroupCountOverflow {
                 maximum: sbe_rt::group_diag_count(u16::MAX as u64)?,
@@ -11587,8 +12229,33 @@ impl CarEncodedLength {
 #[must_use = "complete the nested shape or call finish_empty()"]
 pub struct CarPerformanceFiguresUniformEncodedLength {
     state: EncodedLengthAccumulator,
-    parent_multiplier: usize,
+    parents: [usize; 1],
     declared_count: u32,
+}
+impl CarPerformanceFiguresUniformEncodedLength {
+    /// Complete this group when the entry count is zero.
+    /// Returns an error if the declared count is non-zero.
+    #[inline]
+    pub const fn finish_empty(
+        mut self,
+    ) -> Result<CarEncodedLengthAfterPerformanceFigures, sbe_rt::EncodeError> {
+        if self.declared_count != 0 {
+            sbe_rt::cold();
+            return Err(sbe_rt::EncodeError::GroupCountMismatch {
+                declared: self.declared_count,
+                actual: 0,
+            });
+        }
+        self.state.leave_group(self.parents[0]);
+        match self.state.check() {
+            Ok(()) => {
+                Ok(CarEncodedLengthAfterPerformanceFigures {
+                    state: self.state,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 impl CarPerformanceFiguresUniformEncodedLength {
     ///Generated method `acceleration`.
@@ -11603,34 +12270,11 @@ impl CarPerformanceFiguresUniformEncodedLength {
         };
         let pm = self.state.enter_group(count, 4 as usize, 6 as usize);
         self.state.leave_group(pm);
+        self.state.leave_group(self.parents[0]);
         match self.state.check() {
             Ok(()) => {
                 Ok(CarEncodedLengthAfterPerformanceFigures {
                     state: self.state,
-                })
-            }
-            Err(e) => Err(e),
-        }
-    }
-    /// Complete this group when the entry count is zero.
-    /// Returns an error if the declared count is non-zero.
-    #[inline]
-    pub const fn finish_empty(
-        self,
-    ) -> Result<CarEncodedLengthAfterPerformanceFigures, sbe_rt::EncodeError> {
-        if self.declared_count != 0 {
-            sbe_rt::cold();
-            return Err(sbe_rt::EncodeError::GroupCountMismatch {
-                declared: self.declared_count,
-                actual: 0,
-            });
-        }
-        let mut state = self.state;
-        state.leave_group(self.parent_multiplier);
-        match state.check() {
-            Ok(()) => {
-                Ok(CarEncodedLengthAfterPerformanceFigures {
-                    state,
                 })
             }
             Err(e) => Err(e),
@@ -11667,7 +12311,7 @@ impl CarEncodedLengthAfterFuelFigures {
         let pm = state.enter_group(count_usize, 4 as usize, 1 as usize);
         CarPerformanceFiguresUniformEncodedLength {
             state,
-            parent_multiplier: pm,
+            parents: [pm],
             declared_count,
         }
     }
@@ -11675,13 +12319,12 @@ impl CarEncodedLengthAfterFuelFigures {
     /// shapes: e.g. each bid has a different number of orders, or
     /// each entry carries var-data of a different length. The total
     /// entry count is known up-front (`count`); the closure describes
-    /// each entry's *variable* contribution (nested groups via
-    /// `builder.group(dim, block, count)` and var-data via
-    /// `builder.var_data(prefix, len)`), calling `builder.add()` once
-    /// per entry. The builder verifies `add()` was called exactly
+    /// each entry's *variable* contribution, calling `builder.add()`
+    /// once per entry. The builder verifies `add()` was called exactly
     /// `count` times. Each entry's fixed block is pre-counted, so
     /// `add()` only registers the entry — describe its variable tail
-    /// with `group()`/`var_data()`.
+    /// with the methods named after its nested groups (a closure) and
+    /// var-data fields (a length).
     #[inline]
     pub fn performance_figures_ragged<F>(
         mut self,
@@ -11723,7 +12366,7 @@ impl CarEncodedLengthAfterFuelFigures {
     }
     ///**Unknown-size** group — the entry count is discovered from the data (e.g. draining an iterator), not known up front.
     ///
-    ///Like the ragged path but without a declared `count`: call `builder.add()` (or `builder.entries(n)`) once per entry; the builder counts completed entries and rejects overflow of the wire count type (`u16`). Each `add()` contributes the entry's fixed block, plus any `group()`/`var_data()` recorded for that entry.
+    ///Like the ragged path but without a declared `count`: call `builder.add()` once per entry (or `builder.uniform(n)` for `n` identical ones); the builder counts entries and rejects overflow of the wire count type (`u16`). Each `add()` contributes the entry's fixed block, plus whatever the methods named after its nested groups and var-data fields record.
     #[inline]
     pub fn performance_figures_unknown_size<F>(
         mut self,
@@ -11734,7 +12377,6 @@ impl CarEncodedLengthAfterFuelFigures {
             &mut CarPerformanceFiguresRaggedBuilder<'_>,
         ) -> Result<(), sbe_rt::EncodeError>,
     {
-        let max_count = sbe_rt::count_to_usize(u16::MAX as u64)?;
         let pm = self.state.multiplier();
         self.state.add_scaled(4 as usize, pm);
         let mut builder = RaggedEntryBuilder::new(self.state, pm, 1 as usize);
@@ -11742,7 +12384,7 @@ impl CarEncodedLengthAfterFuelFigures {
             b: &mut builder,
         };
         f(&mut wrapper)?;
-        if builder.written > max_count {
+        if builder.written as u64 > u16::MAX as u64 {
             sbe_rt::cold();
             return Err(sbe_rt::EncodeError::GroupCountOverflow {
                 maximum: sbe_rt::group_diag_count(u16::MAX as u64)?,
@@ -12113,7 +12755,11 @@ fn __performance_figures_acceleration_entry_length_from<
 >(_src: &S) -> Result<usize, sbe_rt::EncodeError> {
     Ok(6)
 }
-impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed> {
+impl<
+    'a,
+    H: sbe_rt::HeaderState,
+    const CHECKED: bool,
+> CarEncoder<'a, H, sbe_rt::FieldsUnfixed, CHECKED> {
     /// Write every field of `src` in wire order — fixed block, groups, var-data — and return the finished stage.
     ///
     /// An absent optional field writes its null value, as `fixed()` does. Errors are the encoder's own, plus `SomeNullValue` for `Some` of a field's null value (NaN for a float), `Conversion` for a value its domain conversion refused (with the field's path and the conversion's error), and `ValueOutOfRange` for a group longer than its count type or a value outside a `minValue` / `maxValue` the schema declares.
@@ -12121,7 +12767,7 @@ impl<'a, H: sbe_rt::HeaderState> CarEncoder<'a, H, sbe_rt::FieldsUnfixed> {
     pub fn encode_from<S: CarSource + ?Sized>(
         mut self,
         src: &S,
-    ) -> Result<CarComplete<'a, H>, sbe_rt::EncodeError> {
+    ) -> Result<CarComplete<'a, H, CHECKED>, sbe_rt::EncodeError> {
         {
             let v = src.serial_number();
             self.serial_number(v);
@@ -12628,8 +13274,12 @@ impl RaggedEntryBuilder {
             EncodedLengthAccumulator::new(0),
         );
         let mut sub = RaggedEntryBuilder::new(state, pm, entry_block);
-        f(&mut sub)?;
+        let result = f(&mut sub);
         self.state = sub.state;
+        if let Err(error) = result {
+            self.state.fail(error);
+            return Err(error);
+        }
         self.state.check()?;
         Ok(())
     }
@@ -13072,9 +13722,11 @@ impl<'a> AnyMessage<'a> {
     }
 }
 impl<'a> AnyMessage<'a> {
-    /// Complete SBE frame (message header + body) — for
-    /// [`Self::Unknown`] this is the same header-plus-body range
-    /// the cursor matched.
+    /// The SBE frame (message header + body) as far as this schema
+    /// describes it: groups and var-data a newer version appended
+    /// are not included. To forward a frame unchanged use
+    /// [`DecodedFrame::as_bytes`]. For [`Self::Unknown`] this is the
+    /// same header-plus-body range the cursor matched.
     #[inline]
     pub fn as_bytes(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
         match self {
@@ -13083,8 +13735,22 @@ impl<'a> AnyMessage<'a> {
         }
     }
 }
+impl<'a> DecodedFrame<'a> {
+    /// The whole frame as received, `len` bytes from the header
+    /// on (fewer if the buffer ends first). Forward these bytes:
+    /// they keep what a newer schema version appended, which
+    /// [`AnyMessage::as_bytes`] cannot see.
+    #[inline]
+    pub fn as_bytes(&self) -> &'a [u8] {
+        let bytes = match &self.message {
+            AnyMessage::Car(d) => &d.buf[d.offset - 8..],
+            AnyMessage::Unknown { frame, .. } => frame,
+        };
+        &bytes[..self.len.min(bytes.len())]
+    }
+}
 impl<'a> AnyMessage<'a> {
-    /// Copy this message's header-inclusive frame into `buf`.
+    /// Copy the bytes [`Self::as_bytes`] returns into `buf`.
     /// Unknown templates copy the matched frame bytes.
     #[inline]
     pub fn encode(&self, buf: &mut [u8]) -> Result<usize, sbe_rt::EncodeError> {

@@ -4,11 +4,11 @@
 //! cargo run --example auction_client --features test-harness
 //! ```
 
+use ergo_aeron::cformat;
 use ergo_aeron_cluster::cluster_codec_types::{
     SessionConnectRequestEncoder, SessionConnectRequestFixedFields, SessionMessageHeaderEncoder,
 };
 use ergo_aeron_cluster_test_harness::TestCluster;
-use rusteron_client::cformat;
 use std::time::Duration;
 
 // Message layout matching `BasicAuctionClusteredService`:
@@ -26,20 +26,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cluster = TestCluster::single_node()?;
     let dir = cformat!("{}", cluster.aeron_dir().display());
-    let ctx = rusteron_client::AeronContext::new()?;
+    let ctx = ergo_aeron::AeronContext::new()?;
     ctx.set_dir(&dir)?;
-    let a = rusteron_client::Aeron::new(&ctx)?;
+    // A client that loses its driver ends the program.
+    ctx.exit_on_error()?;
+    let a = ergo_aeron::Aeron::new(&ctx)?;
     a.start()?;
 
     let ing = cformat!("{}", cluster.ingress_channel);
     let egr = cformat!("{}", cluster.egress_channel);
-    let egress = a.add_subscription(
-        &egr,
-        102,
-        rusteron_client::Handlers::NONE,
-        rusteron_client::Handlers::NONE,
-        Duration::from_secs(5),
-    )?;
+    let egress = a.add_subscription(&egr, 102, Duration::from_secs(5))?;
     let ingress = a.add_publication(&ing, 101, Duration::from_secs(5))?;
 
     // Connect + get session ID
@@ -61,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .client_info(b"")?;
         let bytes = complete.as_bytes_with_header();
         for _ in 0..20 {
-            if ingress.offer_raw(bytes, rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(bytes).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -72,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (mut csid, mut ltid) = (-1i64, -1i64);
         for _ in 0..30 {
             egress
-                .poll_fn(
+                .poll_fragments(
                     |data, _hdr| {
                         if data.len() >= 40 && u16::from_le_bytes([data[2], data[3]]) == 2 {
                             csid = i64::from_le_bytes(data[8..16].try_into().unwrap());
@@ -121,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Bid {bid_num}: cid={cid} customer={customer_id} price={price}");
 
         for _ in 0..10 {
-            if ingress.offer_raw(&msg[..total], rusteron_client::Handlers::NONE) > 0 {
+            if ingress.offer(&msg[..total]).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -131,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut got_response = false;
         for _ in 0..30 {
             egress
-                .poll_fn(
+                .poll_fragments(
                     |data, _hdr| {
                         if !got_response && data.len() >= 8 {
                             let t = u16::from_le_bytes([data[2], data[3]]);
@@ -159,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Keep running poll to drain any remaining messages
-        let _ = egress.poll_fn(|_, _| {}, 1).ok();
+        let _ = egress.poll_fragments(|_, _| {}, 1).ok();
     }
 
     println!("\n=== Done: final price = {last_bid_price} ===");

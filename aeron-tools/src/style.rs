@@ -28,7 +28,8 @@ use clap::ValueEnum;
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::health::{Health, Verdict, WATCHED_ARCHIVE_TYPES, WATCHED_SYSTEM};
-use crate::streams::IPC_PREFIX;
+pub use crate::streams::LAG_HEADROOM_PCT;
+use crate::streams::{IPC_PREFIX, StreamWarning, stream_warning};
 use crate::tables::{Tab, Table};
 
 /// The end of a coloured run.
@@ -577,19 +578,27 @@ fn fc_list_has_nerd_font() -> bool {
     else {
         return false;
     };
-    let Some(mut out) = child.stdout.take() else {
+    let Some(out) = child.stdout.take() else {
         return false;
     };
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = out.read_to_end(&mut bytes);
-        let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
+        let found = probe_text(out).is_some_and(|text| names_nerd_font(&text));
+        let _ = tx.send(found);
     });
     let listing = rx.recv_timeout(PROBE_TIMEOUT);
     let _ = child.kill();
     let _ = child.wait();
-    listing.is_ok_and(|l| names_nerd_font(&l))
+    listing.unwrap_or(false)
+}
+
+fn probe_text(reader: impl Read) -> Option<String> {
+    let limit = crate::budget::ICON_PROBE;
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= limit)
+        .then(|| String::from_utf8(bytes).ok())
+        .flatten()
 }
 
 /// Whether a Nerd Font is installed, read from `cache` when it holds an answer
@@ -600,7 +609,8 @@ fn fc_list_has_nerd_font() -> bool {
 #[must_use]
 pub fn nerd_font_installed(cache: Option<&Path>, now_s: u64) -> bool {
     if let Some(hit) = cache
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| crate::tap::open_regular(p).ok())
+        .and_then(probe_text)
         .and_then(|t| cached(&t, now_s))
     {
         return hit;
@@ -611,13 +621,53 @@ pub fn nerd_font_installed(cache: Option<&Path>, now_s: u64) -> bool {
         fc_list_has_nerd_font()
     };
     if let Some(path) = cache {
-        if let Some(dir) = path.parent() {
-            // Owner-only, like the history's own directory.
-            let _ = crate::history::create_dir(dir);
-        }
-        let _ = std::fs::write(path, cache_line(now_s, found));
+        let _ = cache_probe(path, cache_line(now_s, found).as_bytes());
     }
     found
+}
+
+#[cfg(unix)]
+fn cache_probe(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, open, openat, renameat, unlinkat};
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    crate::history::create_dir(parent)?;
+    let dir = open(
+        parent,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = fstat(&dir)?;
+    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
+        return Ok(());
+    }
+    let tmp = format!(
+        ".icons-probe-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let fd = openat(
+        &dir,
+        tmp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    std::fs::File::from(fd)
+        .write_all(text)
+        .and_then(|()| Ok(renameat(&dir, tmp.as_str(), &dir, name)?))
+        .inspect_err(|_| {
+            let _ = unlinkat(&dir, tmp.as_str(), AtFlags::empty());
+        })
+}
+
+#[cfg(not(unix))]
+const fn cache_probe(_path: &Path, _text: &[u8]) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The probe's cache file, beside the history file.
@@ -626,6 +676,30 @@ fn probe_cache(no_history: bool) -> Option<PathBuf> {
         return None;
     }
     crate::history::default_path().map(|p| p.with_file_name("icons-probe"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn f01_cache_refresh_preserves_the_previous_file_for_open_readers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("ergo-icon-cache-{}", std::process::id()));
+        crate::history::create_dir(&dir)?;
+        let path = dir.join("icons-probe");
+        fs::write(&path, "stale cache")?;
+        let mut previous = fs::File::open(&path)?;
+        let _ = nerd_font_installed(Some(&path), 100_000);
+        let refreshed = fs::read_to_string(&path)?;
+        let mut original = String::new();
+        previous.read_to_string(&mut original)?;
+        fs::remove_dir_all(dir)?;
+        assert!(cached(&refreshed, 100_000).is_some());
+        assert_eq!(original, "stale cache");
+        Ok(())
+    }
 }
 
 fn now_secs() -> u64 {
@@ -747,8 +821,6 @@ pub struct RowLook {
     pub whole_row: bool,
 }
 
-/// A publisher with less than this share of its window left is lagging.
-pub const LAG_HEADROOM_PCT: f64 = 50.0;
 /// An active recording more than this many bytes behind its stream is lagging.
 pub const LAG_RECORDING_BYTES: i64 = 1 << 20;
 
@@ -806,14 +878,11 @@ pub fn row_look(tab: Tab, columns: &[&str], row: &[String]) -> Option<RowLook> {
             let publishes = get("pub pos").is_some_and(|s| s != "-");
             let ipc = get("channel").is_some_and(|c| c.starts_with(IPC_PREFIX));
             let alone = get("subscribers (id@pos)").is_none_or(str::is_empty);
-            if (ipc && publishes && alone) || headroom.is_some_and(|h| h <= 0.0) {
-                looks(Icon::Stopped, Role::Error, true)
-            } else if headroom.is_some_and(|h| h < LAG_HEADROOM_PCT) {
-                looks(Icon::Lag, Role::Warn, true)
-            } else if publishes {
-                looks(Icon::Publication, Role::Ok, false)
-            } else {
-                looks(Icon::Subscription, Role::Ok, false)
+            match stream_warning(headroom, publishes, ipc, alone) {
+                Some(StreamWarning::Stopped) => looks(Icon::Stopped, Role::Error, true),
+                Some(StreamWarning::Lagging) => looks(Icon::Lag, Role::Warn, true),
+                None if publishes => looks(Icon::Publication, Role::Ok, false),
+                None => looks(Icon::Subscription, Role::Ok, false),
             }
         }
         Tab::Errors => looks(Icon::Error, Role::Error, true),
@@ -896,17 +965,34 @@ fn pad(look: Look, role: Role, text: &str, width: usize, right: bool) -> String 
 /// With no colour and no icon column it is exactly [`Table::render`].
 #[must_use]
 pub fn render_table(table: &Table, tab: Option<Tab>, look: &Look) -> String {
-    let gutter = look.gutter(tab);
-    if !look.color && gutter == 0 {
+    if !look.color && look.gutter(tab) == 0 {
         return table.render();
     }
+    let mut out = Vec::new();
+    let _ = write_rows(&mut out, table, tab, *look, || table.rows.iter());
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Measure the widths with the first pass and write one aligned row at a time
+/// on the second. Callers supply the same rows on both passes.
+pub(crate) fn write_rows<I, R>(
+    out: &mut impl std::io::Write,
+    table: &Table,
+    tab: Option<Tab>,
+    look: Look,
+    rows: impl Fn() -> I,
+) -> std::io::Result<()>
+where
+    I: Iterator<Item = R>,
+    R: AsRef<[String]>,
+{
+    let gutter = look.gutter(tab);
     let mut width: Vec<usize> = table.columns.iter().map(|c| c.chars().count()).collect();
-    for row in &table.rows {
-        for (w, c) in width.iter_mut().zip(row) {
+    for row in rows() {
+        for (w, c) in width.iter_mut().zip(row.as_ref()) {
             *w = (*w).max(c.chars().count());
         }
     }
-    let mut out = String::new();
     let mut line = |lead: String, cells: Vec<String>| {
         let mut text = lead;
         for (i, c) in cells.iter().enumerate() {
@@ -915,8 +1001,7 @@ pub fn render_table(table: &Table, tab: Option<Tab>, look: &Look) -> String {
             }
             text.push_str(c);
         }
-        out.push_str(text.trim_end());
-        out.push('\n');
+        writeln!(out, "{}", text.trim_end())
     };
     let lead = |s: String| if gutter > 0 { format!("{s}  ") } else { s };
     let right = |i: usize| table.numeric.get(i).copied().unwrap_or(false);
@@ -929,14 +1014,15 @@ pub fn render_table(table: &Table, tab: Option<Tab>, look: &Look) -> String {
             .enumerate()
             .map(|(i, name)| {
                 let w = if i == last && !right(i) { 0 } else { width[i] };
-                pad(*look, Role::Header, name, w, right(i))
+                pad(look, Role::Header, name, w, right(i))
             })
             .collect(),
-    );
-    for row in &table.rows {
+    )?;
+    for row in rows() {
+        let row = row.as_ref();
         let looked = tab.and_then(|t| row_look(t, &table.columns, row));
         let icon = match (look.icons, looked) {
-            (Some(set), Some(l)) if gutter > 0 => set.painted(look, l.icon, l.role),
+            (Some(set), Some(l)) if gutter > 0 => set.painted(&look, l.icon, l.role),
             _ => " ".repeat(gutter),
         };
         line(
@@ -946,12 +1032,12 @@ pub fn render_table(table: &Table, tab: Option<Tab>, look: &Look) -> String {
                 .map(|(i, c)| {
                     let name = table.columns.get(i).copied().unwrap_or("");
                     let w = if i == last && !right(i) { 0 } else { width[i] };
-                    pad(*look, cell_role(name, looked), c, w, right(i))
+                    pad(look, cell_role(name, looked), c, w, right(i))
                 })
                 .collect(),
-        );
+        )?;
     }
-    out
+    Ok(())
 }
 
 /// The health verdict and its reasons as [`Health`]'s `Display` prints them,

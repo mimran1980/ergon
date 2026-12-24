@@ -423,7 +423,8 @@ fn used_observer_compiles_under_deny_unused_must_use() -> Result<(), Box<dyn std
         "must_use_ok_atm",
         &fixed,
         r#"
-        let buf = [0u8; 256];
+        let mut buf = [0u8; 256];
+        let _ = TestMessage50001Encoder::wrap_and_apply_header(&mut buf, 0);
         let tail = TestMessage50001Decoder::after_this_message(&buf);
         assert!(tail.is_some());
         "#,

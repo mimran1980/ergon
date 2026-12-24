@@ -2,7 +2,8 @@ ergon-shared-cpus chart {{ .Chart.Version }} installed in namespace {{ include "
 
 Image {{ include "ergon-shared-cpus.image" . }}. Anyone can pull it.
 No image pull secret. The chart does not set the boot line, the kubelet,
-or containerd. EKS is not verified. Latency figures are not measured.
+or containerd. EKS was verified with chart 0.1.2 and not re-run since. Latency
+was measured once, not for this version: BENCHMARKS.md in the chart's source.
 
 {{- if .Values.admission.create }}
 Admission objects from the two named files are included (policy, binding, ergon-hot, ergon-helper).

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::{cell::Cell, rc::Rc};
 
 use crate::catalogue::Catalogue;
 use crate::reading::{
@@ -24,6 +25,7 @@ pub struct Detector<'c> {
     pub limits_hit: Vec<Limit>,
     /// Group entries walked so far in this call.
     pub entries: u64,
+    pub allocation_room: Option<Rc<Cell<usize>>>,
     /// Pending bytes do not count against a framing (a stream prefix).
     pub stream: bool,
     /// The budget refused work while the current payload's candidates were
@@ -118,6 +120,7 @@ impl<'c> Detector<'c> {
             walks: 0,
             limits_hit: Vec::new(),
             entries: 0,
+            allocation_room: None,
             stream: false,
             starved: false,
         }

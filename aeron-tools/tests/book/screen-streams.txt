@@ -1,4 +1,4 @@
-ergo-aeron  [READ ONLY]  PASSIVE: files only, no Aeron client  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms
+ergo-aeron-tools  [READ ONLY]  PASSIVE: files only, no Aeron client  dir=/dev/shm/aeron-test  driver pid 4121  heartbeat 3 ms
 ALARM  Sender flow control limits, i.e. back-pressure events: rose by 3 to 3
  Counters   Streams   Errors   Loss   Driver   Messages
 w messages  Enter detail  q quit  ? keys  / filter  s sort  Space pause  o history

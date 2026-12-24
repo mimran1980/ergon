@@ -1,8 +1,16 @@
 # Bulk arrays
 
-For repeating groups with fixed-size entries (no var-data, no nested
-groups), generated encoders offer a `bulk_add(&[Entry])` path that validates
-the destination region once and writes every entry.
+For a group whose entries have a fixed size (no var-data, no nested groups):
+
+| You want to | Call | Checks |
+|---|---|---|
+| Write entries you hold as structs | `bulk_add(&[Entry])` | One for the whole group |
+| Read every entry as a struct | `bulk_decode_into(&mut vec)`, which reuses the `Vec` | One for the whole group |
+
+`bulk_decode_into` clears the `Vec` first and returns the number of entries. It is
+generated only when every field is required and in every version of the schema. Costs:
+[Short text and whole groups](../benchmarks/text-and-groups.md). From an iterator
+instead of a slice: [`<group>_from`](iterator-groups.md).
 
 Car `fuelFigures` has var-data (`usageDescription`), so it is not eligible.
 The nested `acceleration` group is eligible: each row is `mph` + `seconds` only:

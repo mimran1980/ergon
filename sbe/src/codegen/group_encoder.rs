@@ -5,8 +5,8 @@
 
 use crate::ir::{ByteOrder, Presence, PrimitiveType};
 use crate::structured_ir::{
-    FieldType, MessageGroup, SchemaElements, get_dim_block_layout, get_dim_num_layout,
-    get_dimension_info, get_vardata_info, rust_type,
+    FieldType, MessageGroup, SchemaElements, get_dim_block_layout, get_dim_num_declared_max,
+    get_dim_num_layout, get_dimension_info, get_vardata_info, rust_type,
 };
 
 use super::conversion_helpers::{
@@ -15,6 +15,172 @@ use super::conversion_helpers::{
 use super::field_type::field_type_ident;
 use super::message_encoder::vardata_encode_str_setter;
 use super::runtime::{to_pascal_case, to_snake_case};
+
+/// The rustdoc line for the `CHECKED` parameter of an encoder or group encoder.
+pub(crate) const CHECKED_DOC: &str = "`CHECKED` is `true` on every encoder safe code can build. `false` is the unchecked tier, reached only from `unsafe` `wrap_*_unchecked`: its fixed-size groups trust the group's extent in the buffer, but every entry is still carved from that extent with a length check.";
+
+/// The most entries a group may hold, as a typed constant: the dimension's
+/// declared `numInGroup` `maxValue`, else the count type's `MAX`.
+pub(crate) fn count_max_tokens(
+    elements: &SchemaElements,
+    dim_type: &str,
+    count_ty: &syn::Type,
+) -> proc_macro2::TokenStream {
+    let (_, _, prim) = get_dim_num_layout(elements, dim_type);
+    match get_dim_num_declared_max(elements, dim_type) {
+        Some(max) => {
+            let lit = syn::LitInt::new(
+                &format!("{max}{}", rust_type(prim)),
+                proc_macro2::Span::call_site(),
+            );
+            quote::quote! { #lit }
+        }
+        None => quote::quote! { #count_ty::MAX },
+    }
+}
+
+/// For a dimension that declares a `numInGroup` `maxValue` below its count
+/// type's maximum: `(over, error)`, the test that the integer expression `count`
+/// is over it and the `GroupCountOverflow` that reports it, both usable in a
+/// `const fn`. `None` otherwise, so a schema without one pays nothing. Every
+/// encoder and length helper that takes a count uses this one rule.
+pub(crate) fn declared_count_overflow(
+    elements: &SchemaElements,
+    dim_type: &str,
+    count: &proc_macro2::TokenStream,
+) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
+    let max = get_dim_num_declared_max(elements, dim_type)?;
+    let maximum = u32::try_from(max).unwrap_or(u32::MAX);
+    Some((
+        quote::quote! { (#count as u64) > #max },
+        quote::quote! {
+            sbe_rt::EncodeError::GroupCountOverflow {
+                maximum: #maximum,
+                actual: if (#count as u64) > u32::MAX as u64 { u32::MAX } else { #count as u32 },
+            }
+        },
+    ))
+}
+
+/// `GroupCountOverflow` for an encoder method's `count` over the declared
+/// `numInGroup` `maxValue`. `checked_only`: the unchecked tier trusts the count
+/// (its safety contract), asserted in debug builds only. Empty when no maximum
+/// below the count type's own is declared.
+pub(crate) fn count_max_check(
+    elements: &SchemaElements,
+    dim_type: &str,
+    checked_only: bool,
+) -> proc_macro2::TokenStream {
+    let Some((over, error)) = declared_count_overflow(elements, dim_type, &quote::quote! { count })
+    else {
+        return proc_macro2::TokenStream::new();
+    };
+    let refuse = quote::quote! {
+        if #over {
+            sbe_rt::cold();
+            return Err(#error.into());
+        }
+    };
+    if checked_only {
+        quote::quote! {
+            if CHECKED {
+                #refuse
+            } else {
+                debug_assert!(!(#over), "unchecked group: count over the numInGroup maxValue");
+            }
+        }
+    } else {
+        refuse
+    }
+}
+
+/// The entry count a fixed-stride group's extent check multiplies by its block,
+/// as a `usize` expression over the generated `count`. A zero-width entry takes
+/// no bytes at any count, so it passes `0`: a `uint64` count past a 32-bit
+/// `usize` is valid there and must not be refused by the conversion.
+pub(crate) fn extent_count(g: &MessageGroup) -> proc_macro2::TokenStream {
+    if g.effective_block_length() == 0 {
+        quote::quote! { 0 }
+    } else {
+        quote::quote! { sbe_rt::count_to_usize(count as u64)? }
+    }
+}
+
+/// What [`group_from_method`] needs to name one group's types.
+pub(crate) struct GroupFromSpec {
+    /// The group's snake-case method name (`levels`); `_from` is added to it.
+    pub snake: String,
+    /// The group's scoped PascalCase name: `{scoped}Entry`, `{scoped}EntryEncoder`, `{scoped}EntryComplete`.
+    pub scoped: String,
+    /// The most entries the group may hold, from [`count_max_tokens`].
+    pub count_max: proc_macro2::TokenStream,
+    /// The stage `<group>_from` returns, with its generic arguments.
+    pub next_stage: proc_macro2::TokenStream,
+    /// Whether the group's entries are fixed-stride (a value struct per entry).
+    pub fixed: bool,
+}
+
+/// `<group>_from`: the whole group from an exact-size iterator, on the stage that has `<group>(count, f)`.
+pub(crate) fn group_from_method(spec: &GroupFromSpec) -> proc_macro2::TokenStream {
+    let span = proc_macro2::Span::call_site();
+    let ident = |s: String| syn::Ident::new(&s, span);
+    let snake = ident(spec.snake.clone());
+    let from = ident(format!("{}_from", spec.snake));
+    let (count_max, next) = (&spec.count_max, &spec.next_stage);
+    let (what, closure_doc) = if spec.fixed {
+        (
+            "one entry value per item",
+            "\n\nMore items than `len()` are `GroupFull`, fewer are `GroupCountMismatch`. \
+             The unchecked tier trusts `len()`: items past it are not written.",
+        )
+    } else {
+        (
+            "`f` writes one entry from each item",
+            "\n\nThe closure takes the entry encoder by value and must return the entry-complete proof, as for `add`.",
+        )
+    };
+    let doc = crate::codegen::runtime::doc_lines_tokens(&format!(
+        "Write this group from an exact-size iterator ({what}).\n\n\
+         The count is the iterator's `len()`. A count over the `numInGroup` maximum \
+         is `GroupCountOverflow`.{closure_doc}\n\n\
+         For an iterator without an exact length, use [`Self::{}_unknown_size`].",
+        spec.snake
+    ));
+    if spec.fixed {
+        let entry = ident(format!("{}Entry", spec.scoped));
+        return quote::quote! {
+            #doc
+            #[inline]
+            #[must_use]
+            pub fn #from<I>(self, iter: I) -> Result<#next, sbe_rt::EncodeError>
+            where
+                I: ::core::iter::IntoIterator<Item = #entry>,
+                I::IntoIter: ::core::iter::ExactSizeIterator,
+            {
+                let it = iter.into_iter();
+                let n = sbe_rt::len_to_count(it.len(), #count_max)?;
+                self.#snake(n, |g| g.add_all(it))
+            }
+        };
+    }
+    let enc = ident(format!("{}EntryEncoder", spec.scoped));
+    let done = ident(format!("{}EntryComplete", spec.scoped));
+    quote::quote! {
+        #doc
+        #[inline]
+        #[must_use]
+        pub fn #from<I, F>(self, iter: I, mut f: F) -> Result<#next, sbe_rt::EncodeError>
+        where
+            I: ::core::iter::IntoIterator,
+            I::IntoIter: ::core::iter::ExactSizeIterator,
+            F: for<'b> ::core::ops::FnMut(#enc<'b>, I::Item) -> Result<#done<'b>, sbe_rt::EncodeError>,
+        {
+            let mut it = iter.into_iter();
+            let n = sbe_rt::len_to_count(it.len(), #count_max)?;
+            self.#snake(n, |g| it.try_for_each(|x| g.add(|e| f(e, x))))
+        }
+    }
+}
 
 pub(crate) fn generate_group_encoder(
     src: &mut String,
@@ -115,20 +281,28 @@ pub(crate) fn generate_group_encoder(
         .collect();
     let to_endian = syn::Ident::new(&format!("to_{order_suffix}_bytes"), span);
 
+    let is_dynamic = !g.has_fixed_stride();
+
     // The same null image `fixed()` writes for a `None` message field, so an
     // entry over a reused buffer cannot leak a previous optional value. Every
     // field lies inside `ENTRY_BLOCK_LENGTH`, which each caller bounds-checks
-    // before these run.
+    // before these run. A fixed-stride entry is exactly its block (`slot`, a
+    // `&mut [u8; ENTRY_BLOCK_LENGTH]`), so its offsets are the field offsets.
     let mut null_stmts = proc_macro2::TokenStream::new();
-    let buf_expr: syn::Expr = syn::parse_quote!(self.buf);
+    let buf_expr: syn::Expr = if is_dynamic {
+        syn::parse_quote!(self.buf)
+    } else {
+        syn::parse_quote!(slot)
+    };
     for f in &g.fields {
         let f_offset = syn::Index::from(f.offset);
+        let null_at = if is_dynamic {
+            quote::quote! { self.offset + #f_offset }
+        } else {
+            quote::quote! { #f_offset }
+        };
         match super::nullification::null_image_stmts_for_field(
-            f,
-            quote::quote! { self.offset + #f_offset },
-            &buf_expr,
-            byte_order,
-            elements,
+            f, null_at, &buf_expr, byte_order, elements,
         ) {
             Ok(Some(stmts)) => null_stmts.extend(stmts),
             Ok(None) => {}
@@ -145,9 +319,8 @@ pub(crate) fn generate_group_encoder(
         }
     }
 
-    let is_dynamic = !g.has_fixed_stride();
-
-    // Capacity / null-init prelude shared by both add forms.
+    // Dynamic entries only: capacity / null-init prelude of `add`. A
+    // fixed-stride group carves its blocks from a pre-sized region instead.
     let mut capacity_body = quote::quote! {
         if self.written >= self.count {
             sbe_rt::cold();
@@ -177,8 +350,35 @@ pub(crate) fn generate_group_encoder(
         capacity_body.extend(null_stmts.clone());
     }
 
-    // Dynamic (T-19): add commits only from EntryComplete.
+    // Dynamic: add commits only from EntryComplete.
     // Fixed-stride: add still accepts &mut + GroupResult; add_checked needs Complete.
+    // A failed entry has consumed its block but is not counted, and the region
+    // stays empty (`next_block`), so the group takes no more entries on either
+    // tier. A zero-width entry needs no region, so an empty one cannot end the
+    // group: only the count can (the declared count stays in the caller's check).
+    let end_zero_width = if group_block_length == 0 {
+        quote::quote! { self.count = self.written; }
+    } else {
+        proc_macro2::TokenStream::new()
+    };
+    // A zero-width group's region is empty even in bounds, so a standalone `wrap`
+    // past the buffer marks `start` instead (`usize::MAX`: no in-bounds offset is),
+    // and every entry path refuses it as `BufferTooShort`.
+    let (standalone_start, bulk_past_buffer) = if group_block_length == 0 {
+        (
+            quote::quote! { let offset = if offset > buf.len() { usize::MAX } else { offset }; },
+            quote::quote! {
+                if self.start == usize::MAX {
+                    return Err(self.block_error(0));
+                }
+            },
+        )
+    } else {
+        (
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+        )
+    };
     let add_fn: proc_macro2::TokenStream = if is_dynamic {
         let mut body = capacity_body.clone();
         body.extend(quote::quote! {
@@ -210,46 +410,57 @@ pub(crate) fn generate_group_encoder(
             }
         }
     } else {
-        let mut body = capacity_body.clone();
-        body.extend(quote::quote! {
-            {
-                let __buf: &'a mut [u8] = unsafe { &mut *(self.buf as *mut [u8]) };
-                let mut __entry = unsafe { #entry_enc_ident::wrap(__buf, self.offset) };
-                f(&mut __entry)?;
-            }
-            // One block, never the cursor of an entry the closure swapped in.
-            self.offset += block_len;
-            self.written += 1;
-            Ok(())
-        });
         quote::quote! {
-            /// Write one group entry. The closure may return `()` or
-            /// `Result<(), sbe_rt::EncodeError>` (both satisfy
-            /// [`sbe_rt::GroupResult`]), so `?` works without a `try_add`.
+            /// Write one group entry. The closure returns
+            /// [`sbe_rt::GroupResult`], so `?` works inside it; end it with
+            /// `Ok(())`.
+            ///
+            /// An entry is exactly one block, whatever the closure returns
+            /// or swaps in. A closure that fails ends the group: its block is
+            /// not counted, and every later `add` returns an error, so the
+            /// entries before it stay a well-formed group.
             #[inline]
             #[must_use]
             pub fn add<'b, F>(&'b mut self, f: F) -> Result<(), sbe_rt::EncodeError>
             where
                 F: FnOnce(&mut #entry_enc_ident<'b>) -> sbe_rt::GroupResult,
             {
-                #body
+                let (slot, rest) = self.next_block()?;
+                #null_stmts
+                let mut __entry = #entry_enc_ident { block: slot };
+                if let Err(error) = f(&mut __entry) {
+                    #end_zero_width
+                    return Err(error);
+                }
+                self.region = rest;
+                self.written += 1;
+                Ok(())
             }
         }
     };
 
     let fixed_stride_methods: proc_macro2::TokenStream = if g.has_fixed_stride() {
-        let mut checked_body = capacity_body.clone();
-        checked_body.extend(quote::quote! {
-            {
-                let __buf: &'a mut [u8] = unsafe { &mut *(self.buf as *mut [u8]) };
-                let __entry = unsafe { #entry_enc_ident::wrap(__buf, self.offset) };
-                f(__entry)?;
+        let fit_check = if group_block_length == 0 {
+            // A zero-width block fits wherever the group is in bounds, so only the
+            // count, or a standalone `wrap` past the buffer (`start == usize::MAX`,
+            // which no in-bounds offset can be), ends the group.
+            quote::quote! {
+                if self.written >= self.count || self.start == usize::MAX {
+                    return Err(self.block_error(available));
+                }
             }
-            // One block, never the cursor of a proof from another group.
-            self.offset += block_len;
-            self.written += 1;
-            Ok(())
-        });
+        } else {
+            quote::quote! {
+                if available < #block_len_lit {
+                    return Err(self.block_error(available));
+                }
+            }
+        };
+        let next_block_doc = "The next entry's block, or `GroupFull` / `BufferTooShort`.\n\n\
+             The region is sized to the declared entries (or to the buffer tail \
+             when the count is unknown), so this one length test is both the \
+             count check and the extent check.";
+        let next_block_doc_tokens = crate::codegen::runtime::doc_lines_tokens(next_block_doc);
         quote::quote! {
             #add_checked_doc_tokens
             #[inline]
@@ -257,7 +468,16 @@ pub(crate) fn generate_group_encoder(
             where
                 F: FnOnce(#entry_enc_ident<'b>) -> Result<#entry_complete_ident<'b>, sbe_rt::EncodeError>,
             {
-                #checked_body
+                // One block, never the cursor of a proof from another group.
+                let (slot, rest) = self.next_block()?;
+                #null_stmts
+                if let Err(error) = f(#entry_enc_ident { block: slot }) {
+                    #end_zero_width
+                    return Err(error);
+                }
+                self.region = rest;
+                self.written += 1;
+                Ok(())
             }
 
             /// Manual entry creation: returns a borrowed entry encoder.
@@ -266,9 +486,43 @@ pub(crate) fn generate_group_encoder(
             #[must_use]
             #[inline]
             pub fn start_entry(&mut self) -> Result<#entry_enc_ident<'_>, sbe_rt::EncodeError> {
-                if self.written as u64 >= self.count as u64 {
-                    sbe_rt::cold();
-                    return Err(sbe_rt::EncodeError::GroupFull {
+                let (slot, rest) = self.next_block()?;
+                self.region = rest;
+                #null_stmts
+                self.written += 1;
+                Ok(#entry_enc_ident { block: slot })
+            }
+
+            #next_block_doc_tokens
+            #[inline]
+            fn next_block(&mut self) -> Result<(&'a mut [u8; #block_len_lit], &'a mut [u8]), sbe_rt::EncodeError> {
+                let available = self.region.len();
+                #fit_check
+                // The caller puts `rest` back once the entry is written: until then the
+                // region is empty, so an entry closure that panics ends the group.
+                let Some((block, rest)) = core::mem::take(&mut self.region)
+                    .split_first_chunk_mut::<#block_len_lit>()
+                else {
+                    return Err(self.block_error(available));
+                };
+                Ok((block, rest))
+            }
+
+            /// Why [`Self::next_block`] failed. Inline, though it is the cold path: the
+            /// compiler cannot tell an error returned by a call from `Ok`, so the
+            /// failure would branch back into the caller's entry loop.
+            #[inline(always)]
+            fn block_error(&self, available: usize) -> sbe_rt::EncodeError {
+                sbe_rt::cold();
+                let error = || -> Result<sbe_rt::EncodeError, sbe_rt::EncodeError> {
+                    if self.written < self.count {
+                        return Ok(sbe_rt::EncodeError::BufferTooShort {
+                            field: "group entry",
+                            needed: #block_len_lit,
+                            available,
+                        });
+                    }
+                    Ok(sbe_rt::EncodeError::GroupFull {
                         declared: sbe_rt::group_diag_count(self.count as u64)?,
                         attempted: sbe_rt::group_diag_count(self.written as u64)?
                             .checked_add(1)
@@ -276,41 +530,135 @@ pub(crate) fn generate_group_encoder(
                                 maximum: u32::MAX,
                                 actual: u32::MAX,
                             })?,
-                    });
+                    })
+                };
+                match error() {
+                    Ok(e) | Err(e) => e,
                 }
-                let block_len = #block_len_lit;
-                if self
-                    .offset
-                    .checked_add(block_len)
-                    .map(|end| end > self.buf.len())
-                    .unwrap_or(true)
-                {
-                    sbe_rt::cold();
-                    return Err(sbe_rt::EncodeError::BufferTooShort {
-                        field: "group entry",
-                        needed: block_len,
-                        available: self.buf.len().saturating_sub(self.offset),
-                    });
-                }
-                #null_stmts
-                let entry_offset = self.offset;
-                self.offset += block_len;
-                self.written += 1;
-                let __buf: &'a mut [u8] = unsafe { &mut *(self.buf as *mut [u8]) };
-                Ok(unsafe { #entry_enc_ident::wrap(__buf, entry_offset) })
+            }
+
+            /// Absolute offset just past the entries written so far.
+            #[inline]
+            pub(crate) fn cursor(&self) -> usize {
+                self.start + self.written as usize * #block_len_lit
             }
         }
     } else {
-        quote::quote! {}
+        quote::quote! {
+            /// Absolute offset just past the entries written so far.
+            #[inline]
+            pub(crate) const fn cursor(&self) -> usize {
+                self.offset
+            }
+        }
+    };
+
+    // Only a u64 count can pass a 32-bit usize: saturate it there, never truncate.
+    let count_to_usize = if matches!(num_prim, PrimitiveType::UInt64) {
+        quote::quote! {
+            let count = if count > usize::MAX as u64 { usize::MAX } else { count as usize };
+        }
+    } else {
+        quote::quote! { let count = count as usize; }
+    };
+
+    // The standalone `wrap` cannot return an error, so a count over the declared
+    // `numInGroup` maximum is capped: `add` is then `GroupFull` past it.
+    let wrap_count_clamp =
+        match declared_count_overflow(elements, &g.dimension_type, &quote::quote! { count }) {
+            Some((over, _)) => {
+                let max = count_max_tokens(elements, &g.dimension_type, &count_ty);
+                quote::quote! { let count = if #over { #max } else { count }; }
+            }
+            None => proc_macro2::TokenStream::new(),
+        };
+
+    // A dynamic group walks its buffer by offset (entries carry tails). A
+    // fixed-stride group holds only the bytes its entries may use, so the
+    // block carve is the one check per entry.
+    let (group_fields, wrap_fn, wrap_body, attach_fns) = if is_dynamic {
+        (
+            quote::quote! { buf: &'a mut [u8], offset: usize, },
+            quote::quote! { pub const fn },
+            quote::quote! {
+                #group_enc_ident { buf, offset, count, written: 0, _c: core::marker::PhantomData }
+            },
+            quote::quote! {
+                // Private: only the group built over the frame's own buffer can
+                // be the one a closure holds, so none can be assigned in its place.
+                #[inline]
+                const fn attach(buf: &'a mut [u8], offset: usize, count: #count_ty) -> Self {
+                    Self { buf, offset, count, written: 0, _c: core::marker::PhantomData }
+                }
+            },
+        )
+    } else {
+        (
+            quote::quote! { region: &'a mut [u8], start: usize, },
+            quote::quote! { pub fn },
+            quote::quote! {
+                let end = Self::extent_end(buf.len(), offset, count);
+                #standalone_start
+                #group_enc_ident {
+                    region: buf.get_mut(offset..end).unwrap_or_default(),
+                    start: offset,
+                    count,
+                    written: 0,
+                    _c: core::marker::PhantomData,
+                }
+            },
+            quote::quote! {
+                /// End of the bytes `count` entries may use from `offset`, clipped to the buffer.
+                #[inline]
+                const fn extent_end(buf_len: usize, offset: usize, count: #count_ty) -> usize {
+                    #count_to_usize
+                    let end = offset.saturating_add(count.saturating_mul(#block_len_lit));
+                    if end < buf_len { end } else { buf_len }
+                }
+
+                // Private: only the group built over the frame's own buffer can
+                // be the one a closure holds, so none can be assigned in its place.
+                // The count is not proven against the buffer, so the region is clipped to it.
+                #[inline]
+                fn attach(buf: &'a mut [u8], offset: usize, count: #count_ty) -> Self {
+                    let end = Self::extent_end(buf.len(), offset, count);
+                    Self::attach_to(buf, offset, end, count)
+                }
+
+                // Private: `end` is the extent `sbe_rt::group_extent` proved for `count` entries,
+                // or, on the unchecked tier, the extent the caller of `wrap_*_unchecked` promised.
+                #[inline]
+                fn attach_to(buf: &'a mut [u8], offset: usize, end: usize, count: #count_ty) -> Self {
+                    let region = if CHECKED {
+                        buf.get_mut(offset..end).unwrap_or_default()
+                    } else {
+                        // SAFETY: the caller of `wrap_*_unchecked` promised the buffer
+                        // holds the whole frame, so `offset..end` (the extent of `count`
+                        // entries from `offset`) is in bounds; `group_extent_trusted`
+                        // asserted it in debug builds.
+                        unsafe { buf.get_unchecked_mut(offset..end) }
+                    };
+                    Self {
+                        region,
+                        start: offset,
+                        count,
+                        written: 0,
+                        _c: core::marker::PhantomData,
+                    }
+                }
+            },
+        )
     };
 
     let mut ts = proc_macro2::TokenStream::new();
+    let checked_doc = syn::LitStr::new(CHECKED_DOC, span);
     ts.extend(quote::quote! {
         #[doc = concat!("Encoder for the `", stringify!(#group_enc_ident), "` group — call `add()` to write entries.")]
+        #[doc = ""]
+        #[doc = #checked_doc]
         #[must_use = "group encoder must call add() to write entries"]
-        pub struct #group_enc_ident<'a, C = sbe_rt::Attached> {
-            buf: &'a mut [u8],
-            offset: usize,
+        pub struct #group_enc_ident<'a, C = sbe_rt::Attached, const CHECKED: bool = true> {
+            #group_fields
             count: #count_ty,
             written: #count_ty,
             _c: core::marker::PhantomData<C>,
@@ -345,19 +693,21 @@ pub(crate) fn generate_group_encoder(
             /// which this detached one cannot replace. Use this only for a
             /// standalone group; wrong framing gives a malformed group image.
             #[inline]
-            pub const fn wrap(buf: &'a mut [u8], offset: usize, count: #count_ty) -> #group_enc_ident<'a, sbe_rt::Detached> {
-                #group_enc_ident { buf, offset, count, written: 0, _c: core::marker::PhantomData }
-            }
-
-            // Private: only the group built over the frame's own buffer can
-            // be the one a closure holds, so none can be assigned in its place.
-            #[inline]
-            const fn attach(buf: &'a mut [u8], offset: usize, count: #count_ty) -> Self {
-                Self { buf, offset, count, written: 0, _c: core::marker::PhantomData }
+            #wrap_fn wrap(buf: &'a mut [u8], offset: usize, count: #count_ty) -> #group_enc_ident<'a, sbe_rt::Detached> {
+                #wrap_count_clamp
+                #wrap_body
             }
         }
 
-        impl<'a, C> #group_enc_ident<'a, C> {
+        // `CHECKED = false` is the unchecked tier, reached only from an encoder
+        // built by an `unsafe` `wrap_*_unchecked`; its groups trust the group's
+        // extent (see `attach_to`), and `next_block` and `bulk_add_with` carve
+        // every entry from it with a length check, as on the checked tier.
+        impl<'a, const CHECKED: bool> #group_enc_ident<'a, sbe_rt::Attached, CHECKED> {
+            #attach_fns
+        }
+
+        impl<'a, C, const CHECKED: bool> #group_enc_ident<'a, C, CHECKED> {
             #add_fn
             #fixed_stride_methods
             /// Number of entries written so far (for `_unknown_size` back-patch).
@@ -372,7 +722,6 @@ pub(crate) fn generate_group_encoder(
     if g.has_fixed_stride() {
         let entry_struct_ident = syn::Ident::new(&format!("{}Entry", name), span);
         let mut struct_fields = proc_macro2::TokenStream::new();
-        let mut struct_write = proc_macro2::TokenStream::new();
         let mut bulk_struct_write = proc_macro2::TokenStream::new();
         for f in &g.fields {
             if f.presence == Presence::Constant {
@@ -385,19 +734,12 @@ pub(crate) fn generate_group_encoder(
             struct_fields.extend(quote::quote! { pub #f_name: #f_ty, });
             match &f.field_type {
                 FieldType::Composite { .. } => {
-                    struct_write.extend(quote::quote! {
-                        self.buf[offset + #f_offset..offset + #f_offset + #f_size].copy_from_slice(&entry.#f_name.0);
-                    });
                     bulk_struct_write.extend(quote::quote! {
                         slot[#f_offset..#f_offset + #f_size].copy_from_slice(&entry.#f_name.0);
                     });
                 }
                 FieldType::Enum { encoding_type, .. } | FieldType::Set { encoding_type, .. } => {
                     let r_ty = syn::Ident::new(&rust_type(*encoding_type), span);
-                    struct_write.extend(quote::quote! {
-                        self.buf[offset + #f_offset..offset + #f_offset + #f_size]
-                            .copy_from_slice(&(#r_ty::from(entry.#f_name)).#to_endian());
-                    });
                     bulk_struct_write.extend(quote::quote! {
                         slot[#f_offset..#f_offset + #f_size]
                             .copy_from_slice(&(#r_ty::from(entry.#f_name)).#to_endian());
@@ -406,15 +748,6 @@ pub(crate) fn generate_group_encoder(
                 FieldType::Primitive(pt, Some(len)) => {
                     let len_lit = syn::LitInt::new(&len.to_string(), span);
                     let prim_size_lit = syn::LitInt::new(&pt.size().to_string(), span);
-                    struct_write.extend(quote::quote! {
-                        let mut idx = 0usize;
-                        while idx < #len_lit {
-                            let offset = offset + #f_offset + idx * #prim_size_lit;
-                            self.buf[offset..offset + #prim_size_lit]
-                                .copy_from_slice(&entry.#f_name[idx].#to_endian());
-                            idx += 1;
-                        }
-                    });
                     bulk_struct_write.extend(quote::quote! {
                         let mut idx = 0usize;
                         while idx < #len_lit {
@@ -426,10 +759,6 @@ pub(crate) fn generate_group_encoder(
                     });
                 }
                 FieldType::Primitive(_, None) => {
-                    struct_write.extend(quote::quote! {
-                        self.buf[offset + #f_offset..offset + #f_offset + #f_size]
-                            .copy_from_slice(&entry.#f_name.#to_endian());
-                    });
                     bulk_struct_write.extend(quote::quote! {
                         slot[#f_offset..#f_offset + #f_size]
                             .copy_from_slice(&entry.#f_name.#to_endian());
@@ -444,37 +773,55 @@ pub(crate) fn generate_group_encoder(
                 #struct_fields
             }
         });
+        // A zero-width entry has no block to hand out: only the count ends its group.
+        let add_all_body = if group_block_length == 0 {
+            quote::quote! { iter.try_for_each(|entry| self.add_struct(&entry)) }
+        } else {
+            quote::quote! {
+                let blocks = core::mem::take(&mut self.region).as_chunks_mut::<#block_len_lit>().0;
+                if !CHECKED {
+                    // The caller promised exactly `len()` items: `zip` then needs one counter.
+                    for (slot, entry) in blocks.iter_mut().zip(iter) {
+                        #bulk_struct_write
+                        self.written += 1;
+                    }
+                    return Ok(());
+                }
+                let total = blocks.len();
+                let mut blocks = blocks.iter_mut();
+                let taken = iter.try_for_each(|entry| {
+                    let slot = blocks.next()?;
+                    #bulk_struct_write
+                    Some(())
+                });
+                self.written += (total - blocks.len()) as #count_ty;
+                if taken.is_none() {
+                    // An item past the count `len()` gave.
+                    return Err(self.block_error(0));
+                }
+                Ok(())
+            }
+        };
         ts.extend(quote::quote! {
-            impl<'a, C> #group_enc_ident<'a, C> {
+            impl<'a, C, const CHECKED: bool> #group_enc_ident<'a, C, CHECKED> {
+                /// `<group>_from`: every item of `iter`, one block each, from a region
+                /// split into blocks once.
+                #[inline]
+                fn add_all<I>(&mut self, mut iter: I) -> Result<(), sbe_rt::EncodeError>
+                where
+                    I: ::core::iter::Iterator<Item = #entry_struct_ident>,
+                {
+                    #add_all_body
+                }
+
                 /// Write one entry from a struct. Faster than [`Self::add`] when
                 /// the entry has no nested groups or var-data.
                 #[inline]
                 pub fn add_struct(&mut self, entry: &#entry_struct_ident) -> Result<(), sbe_rt::EncodeError> {
-                    if self.written as u64 >= self.count as u64 {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::EncodeError::GroupFull {
-                            declared: sbe_rt::group_diag_count(self.count as u64)?,
-                            attempted: sbe_rt::group_diag_count(self.written as u64)?
-                                .checked_add(1)
-                                .ok_or(sbe_rt::EncodeError::GroupCountOverflow {
-                                    maximum: u32::MAX,
-                                    actual: u32::MAX,
-                                })?,
-                        });
-                    }
-                    let block_len = #block_len_lit;
-                    if self.offset.checked_add(block_len).is_none_or(|end| end > self.buf.len()) {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::EncodeError::BufferTooShort {
-                            field: "group entry",
-                            needed: block_len,
-                            available: self.buf.len().saturating_sub(self.offset),
-                        });
-                    }
-                    let offset = self.offset;
-                    self.offset += block_len;
+                    let (slot, rest) = self.next_block()?;
+                    self.region = rest;
                     self.written += 1;
-                    #struct_write
+                    #bulk_struct_write
                     Ok(())
                 }
 
@@ -491,46 +838,41 @@ pub(crate) fn generate_group_encoder(
                     if count == 0 {
                         return Ok(());
                     }
-                    let attempted = (self.written as usize)
-                        .checked_add(count)
+                    let block_len = #block_len_lit;
+                    // Both tiers: these checks run once per call, not per entry. In
+                    // u64, so a count limit past a 32-bit usize is not an overflow.
+                    let attempted = (self.written as u64)
+                        .checked_add(count as u64)
                         .ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
-                    if attempted > sbe_rt::count_to_usize(self.count as u64)? {
+                    if attempted > self.count as u64 {
                         sbe_rt::cold();
                         return Err(sbe_rt::EncodeError::GroupFull {
                             declared: sbe_rt::group_diag_count(self.count as u64)?,
-                            attempted: sbe_rt::group_diag_count(attempted as u64)?,
+                            attempted: sbe_rt::group_diag_count(attempted)?,
                         });
                     }
-                    let block_len = #block_len_lit;
                     if block_len == 0 {
+                        #bulk_past_buffer
                         self.written = attempted as #count_ty;
                         return Ok(());
                     }
                     let needed = count
                         .checked_mul(block_len)
                         .ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
-                    let end = self
-                        .offset
-                        .checked_add(needed)
-                        .ok_or(sbe_rt::EncodeError::EncodedLengthOverflow)?;
-                    if end > self.buf.len() {
+                    let available = self.region.len();
+                    let Some((head, _)) = self.region.split_at_mut_checked(needed) else {
                         sbe_rt::cold();
                         return Err(sbe_rt::EncodeError::BufferTooShort {
                             field: "group entry",
                             needed,
-                            available: self.buf.len().saturating_sub(self.offset),
+                            available,
                         });
+                    };
+                    for (entry, slot) in entries.iter().zip(head.chunks_exact_mut(block_len)) {
+                        write_entry(entry, slot)?;
                     }
-                    {
-                        let region = &mut self.buf[self.offset..end];
-                        for (entry, slot) in entries
-                            .iter()
-                            .zip(region.chunks_exact_mut(block_len))
-                        {
-                            write_entry(entry, slot)?;
-                        }
-                    }
-                    self.offset = end;
+                    // Only now is the region consumed: a failed entry leaves the group as it was.
+                    self.region = core::mem::take(&mut self.region).split_at_mut(needed).1;
                     self.written = attempted as #count_ty;
                     Ok(())
                 }
@@ -585,33 +927,43 @@ pub(crate) fn generate_group_encoder(
     let mut entry_methods = proc_macro2::TokenStream::new();
     entry_methods.extend(quote::quote! {
         pub const ENTRY_BLOCK_LENGTH: usize = #block_len_lit;
-
-        /// Private entry wrap after the group encoder proved the fixed block
-        /// region fits (via `add` / `start_entry` capacity checks).
-        ///
-        /// # Safety
-        /// `offset + ENTRY_BLOCK_LENGTH` must not overflow and must be ≤ `buf.len()`
-        /// for the lifetime of the returned encoder.
-        #[inline]
-        const unsafe fn wrap(buf: &'a mut [u8], offset: usize) -> Self {
-            Self {
-                buf,
-                entry_start: offset,
-                offset: offset + Self::ENTRY_BLOCK_LENGTH,
-            }
-        }
     });
 
-    if g.has_fixed_stride() {
+    // Where a setter writes, and the offset of the entry's first byte. A
+    // fixed-stride entry owns its block, so its offsets are the field offsets
+    // and the compiler sees every index against the block's constant length.
+    let (buf_field, entry_base) = if is_dynamic {
+        (
+            quote::quote! { self.buf },
+            quote::quote! { self.entry_start + },
+        )
+    } else {
+        (quote::quote! { self.block }, quote::quote! {})
+    };
+
+    if is_dynamic {
+        entry_methods.extend(quote::quote! {
+            /// Private entry wrap after the group encoder proved the fixed block
+            /// region fits (via `add` / `start_entry` capacity checks).
+            ///
+            /// # Safety
+            /// `offset + ENTRY_BLOCK_LENGTH` must not overflow and must be ≤ `buf.len()`
+            /// for the lifetime of the returned encoder.
+            #[inline]
+            const unsafe fn wrap(buf: &'a mut [u8], offset: usize) -> Self {
+                Self {
+                    buf,
+                    entry_start: offset,
+                    offset: offset + Self::ENTRY_BLOCK_LENGTH,
+                }
+            }
+        });
+    } else {
         entry_methods.extend(quote::quote! {
             #complete_doc_tokens
             #[inline]
             pub const fn complete(self) -> #entry_complete_ident<'a> {
-                #entry_complete_ident {
-                    buf: self.buf,
-                    entry_start: self.entry_start,
-                    offset: self.offset,
-                }
+                #entry_complete_ident { _entry: core::marker::PhantomData }
             }
         });
     }
@@ -638,10 +990,10 @@ pub(crate) fn generate_group_encoder(
                     entry_methods.extend(quote::quote! {
                         #[inline]
                         pub fn #f_ident(&mut self, val: [#r_ty; #len_lit]) -> &mut Self {
-                            let offset = self.entry_start + #f_offset;
+                            let offset = #entry_base #f_offset;
                             let mut idx = 0;
                             while idx < #len_lit {
-                                self.buf[offset + idx * #sz..][..#sz]
+                                #buf_field[offset + idx * #sz..][..#sz]
                                     .copy_from_slice(&val[idx].#to_endian());
                                 idx += 1;
                             }
@@ -670,7 +1022,7 @@ pub(crate) fn generate_group_encoder(
                     entry_methods.extend(quote::quote! {
                         #[inline]
                         pub const fn #f_ident(&mut self, val: #r_ty) -> &mut Self {
-                            self.buf[self.entry_start + #f_offset] = val as u8;
+                            #buf_field[#entry_base #f_offset] = val as u8;
                             self
                         }
                     });
@@ -679,8 +1031,8 @@ pub(crate) fn generate_group_encoder(
                     entry_methods.extend(quote::quote! {
                         #[inline]
                         pub fn #f_ident(&mut self, val: #r_ty) -> &mut Self {
-                            let offset = self.entry_start + #f_offset;
-                            self.buf[offset..offset + #sz].copy_from_slice(&val.#to_endian());
+                            let offset = #entry_base #f_offset;
+                            #buf_field[offset..offset + #sz].copy_from_slice(&val.#to_endian());
                             self
                         }
                     });
@@ -695,8 +1047,8 @@ pub(crate) fn generate_group_encoder(
                 entry_methods.extend(quote::quote! {
                     #[inline]
                     pub fn #f_ident(&mut self, val: #target) -> &mut Self {
-                        let offset = self.entry_start + #f_offset;
-                        self.buf[offset..offset + #sz].copy_from_slice(&val.0);
+                        let offset = #entry_base #f_offset;
+                        #buf_field[offset..offset + #sz].copy_from_slice(&val.0);
                         self
                     }
                 });
@@ -711,8 +1063,8 @@ pub(crate) fn generate_group_encoder(
                 entry_methods.extend(quote::quote! {
                     #[inline]
                     pub fn #f_ident(&mut self, val: #target) -> &mut Self {
-                        let offset = self.entry_start + #f_offset;
-                        self.buf[offset..offset + #sz]
+                        let offset = #entry_base #f_offset;
+                        #buf_field[offset..offset + #sz]
                             .copy_from_slice(&(val as #r_ty).#to_endian());
                         self
                     }
@@ -721,9 +1073,8 @@ pub(crate) fn generate_group_encoder(
                     let f_name_bool = syn::Ident::new(&format!("{}_bool", f_snake), span);
                     entry_methods.extend(quote::quote! {
                         #[inline]
-                        pub const fn #f_name_bool(&mut self, val: bool) -> &mut Self {
-                            self.buf[self.entry_start + #f_offset] = val as u8;
-                            self
+                        pub fn #f_name_bool(&mut self, val: bool) -> &mut Self {
+                            self.#f_ident(#target::from(val))
                         }
                     });
                 }
@@ -737,8 +1088,8 @@ pub(crate) fn generate_group_encoder(
                 entry_methods.extend(quote::quote! {
                     #[inline]
                     pub fn #f_ident(&mut self, val: #target) -> &mut Self {
-                        let offset = self.entry_start + #f_offset;
-                        self.buf[offset..offset + #sz]
+                        let offset = #entry_base #f_offset;
+                        #buf_field[offset..offset + #sz]
                             .copy_from_slice(&val.0.#to_endian());
                         self
                     }
@@ -747,8 +1098,14 @@ pub(crate) fn generate_group_encoder(
         }
     }
 
+    // The entry encoder's setters: a field owning its first tail's `_from` keeps it.
+    let entry_setters =
+        super::conversion_helpers::setter_names(&g.fields, conversions, domain_types, &[]);
     // Emit one consuming nested-group method pair for a stage → next_stage.
-    let emit_nested = |ng: &MessageGroup, next_stage: &syn::Ident| -> proc_macro2::TokenStream {
+    let emit_nested = |ng: &MessageGroup,
+                       next_stage: &syn::Ident,
+                       first: bool|
+     -> proc_macro2::TokenStream {
         let ng_pascal_scoped = format!("{}{}", name, to_pascal_case(&ng.name));
         let ng_snake = syn::Ident::new(&to_snake_case(&ng.name), span);
         let ng_snake_unknown =
@@ -760,10 +1117,53 @@ pub(crate) fn generate_group_encoder(
         let num_off_idx = syn::Index::from(num_off);
         let num_sz_lit = syn::LitInt::new(&num_sz.to_string(), span);
         let ng_count_ty: syn::Type = syn::parse_str(rust_type(ng_num_prim)).unwrap();
+        // A fixed-stride group's whole extent is known from its count: check it
+        // once, before anything is written, then hand the group exactly that region.
+        let ng_extent_count = extent_count(ng);
+        let (ng_extent, ng_attach) = if ng.has_fixed_stride() {
+            (
+                quote::quote! {
+                    let __end = sbe_rt::group_extent(
+                        self.buf.len(),
+                        self.offset + #ng_dim,
+                        #ng_extent_count,
+                        #ng_enc::ENTRY_BLOCK_LENGTH,
+                    )?;
+                },
+                quote::quote! { #ng_enc::attach_to(&mut *self.buf, self.offset + #ng_dim, __end, count) },
+            )
+        } else {
+            (
+                quote::quote! {},
+                quote::quote! { #ng_enc::attach(&mut *self.buf, self.offset + #ng_dim, count) },
+            )
+        };
+        let ng_count_max = count_max_tokens(elements, &ng.dimension_type, &ng_count_ty);
+        let ng_count_check = count_max_check(elements, &ng.dimension_type, false);
+        let ng_from = if first
+            && super::conversion_helpers::tail_accessor_ident(
+                &to_snake_case(&ng.name),
+                "from",
+                &entry_setters,
+            )
+            .is_none()
+        {
+            proc_macro2::TokenStream::new()
+        } else {
+            group_from_method(&GroupFromSpec {
+                snake: to_snake_case(&ng.name),
+                scoped: ng_pascal_scoped.clone(),
+                count_max: ng_count_max.clone(),
+                next_stage: quote::quote! { #next_stage<'a> },
+                fixed: ng.has_fixed_stride(),
+            })
+        };
         quote::quote! {
+            #ng_from
+
             #[inline]
             #[must_use]
-            pub fn #ng_snake<F>(mut self, count: #ng_count_ty, f: F) -> Result<#next_stage<'a>, sbe_rt::EncodeError>
+            pub fn #ng_snake<F>(self, count: #ng_count_ty, f: F) -> Result<#next_stage<'a>, sbe_rt::EncodeError>
             where
                 F: for<'b> FnOnce(&mut #ng_enc<'b>) -> sbe_rt::GroupResult,
             {
@@ -776,13 +1176,15 @@ pub(crate) fn generate_group_encoder(
                     }
                     .into());
                 }
+                #ng_count_check
+                #ng_extent
                 self.buf[self.offset..self.offset + #ng_dim]
                     .copy_from_slice(&#ng_enc::GROUP_DIM_TEMPLATE);
                 self.buf[self.offset + #num_off_idx..self.offset + #num_off_idx + #num_sz_lit]
                     .copy_from_slice(&count.#to_endian());
                 let __offset;
                 {
-                    let mut group = #ng_enc::attach(&mut *self.buf, self.offset + #ng_dim, count);
+                    let mut group = #ng_attach;
                     f(&mut group)?;
                     let written = group.written();
                     if written != count {
@@ -792,7 +1194,7 @@ pub(crate) fn generate_group_encoder(
                             actual: sbe_rt::group_diag_count(written as u64)?,
                         });
                     }
-                    __offset = group.offset;
+                    __offset = group.cursor();
                 }
                 Ok(#next_stage {
                     buf: self.buf,
@@ -803,7 +1205,7 @@ pub(crate) fn generate_group_encoder(
 
             /// Nested-group `_unknown_size` variant — back-patches count.
             #[inline]
-            pub fn #ng_snake_unknown<F>(mut self, f: F) -> Result<#next_stage<'a>, sbe_rt::EncodeError>
+            pub fn #ng_snake_unknown<F>(self, f: F) -> Result<#next_stage<'a>, sbe_rt::EncodeError>
             where
                 F: for<'b> FnOnce(&mut #ng_enc<'b>) -> sbe_rt::GroupResult,
             {
@@ -821,14 +1223,15 @@ pub(crate) fn generate_group_encoder(
                 let count_offset = self.offset + #num_off_idx;
                 self.buf[count_offset..count_offset + #num_sz_lit].fill(0);
                 let __offset;
+                let actual: #ng_count_ty;
                 {
-                    let mut group = #ng_enc::attach(&mut *self.buf, self.offset + #ng_dim, #ng_count_ty::MAX);
+                    let mut group = #ng_enc::attach(&mut *self.buf, self.offset + #ng_dim, #ng_count_max);
                     f(&mut group)?;
-                    let actual: #ng_count_ty = group.written();
-                    __offset = group.offset;
-                    group.buf[count_offset..count_offset + #num_sz_lit]
-                        .copy_from_slice(&actual.#to_endian());
+                    actual = group.written();
+                    __offset = group.cursor();
                 }
+                self.buf[count_offset..count_offset + #num_sz_lit]
+                    .copy_from_slice(&actual.#to_endian());
                 Ok(#next_stage {
                     buf: self.buf,
                     entry_start: self.entry_start,
@@ -899,7 +1302,7 @@ pub(crate) fn generate_group_encoder(
                 let len_bytes = wire_length.#to_endian();
                 self.buf[self.offset..self.offset + #pfx].copy_from_slice(&len_bytes);
                 let start = self.offset + #pfx;
-                self.buf[start..start + data.len()].copy_from_slice(data);
+                sbe_rt::copy_payload(&mut self.buf[start..start + data.len()], data);
                 self.offset = start + data.len();
                 Ok(#next_stage {
                     buf: self.buf,
@@ -918,7 +1321,7 @@ pub(crate) fn generate_group_encoder(
             let next = &stage_idents[1];
             match *first {
                 TailRef::Nested(j) => {
-                    entry_methods.extend(emit_nested(&g.groups[j], next));
+                    entry_methods.extend(emit_nested(&g.groups[j], next, true));
                 }
                 TailRef::Var(j) => {
                     entry_methods.extend(emit_var(&g.var_data[j], next));
@@ -928,20 +1331,31 @@ pub(crate) fn generate_group_encoder(
     }
 
     // EntryComplete always generated (fixed-stride complete() + dynamic tails).
-    ts.extend(quote::quote! {
-        #[doc = concat!("Proven-complete entry for the `", stringify!(#entry_complete_ident), "` group.")]
-        pub struct #entry_complete_ident<'a> {
-            buf: &'a mut [u8],
-            entry_start: usize,
-            offset: usize,
-        }
-        impl<'a> #entry_complete_ident<'a> {
-            #[inline]
-            pub(crate) const fn into_cursor(self) -> usize {
-                self.offset
+    if is_dynamic {
+        ts.extend(quote::quote! {
+            #[doc = concat!("Proven-complete entry for the `", stringify!(#entry_complete_ident), "` group.")]
+            pub struct #entry_complete_ident<'a> {
+                buf: &'a mut [u8],
+                entry_start: usize,
+                offset: usize,
             }
-        }
-    });
+            impl<'a> #entry_complete_ident<'a> {
+                #[inline]
+                pub(crate) const fn into_cursor(self) -> usize {
+                    self.offset
+                }
+            }
+        });
+    } else {
+        // An entry is exactly one block, so the proof carries no cursor: the
+        // group advances by `ENTRY_BLOCK_LENGTH` whatever proof comes back.
+        ts.extend(quote::quote! {
+            #[doc = concat!("Proven-complete entry for the `", stringify!(#entry_complete_ident), "` group.")]
+            pub struct #entry_complete_ident<'a> {
+                _entry: core::marker::PhantomData<&'a mut ()>,
+            }
+        });
+    }
 
     let entry_complete_note: &str = if is_dynamic {
         " — write required tails in wire order to reach EntryComplete"
@@ -949,13 +1363,20 @@ pub(crate) fn generate_group_encoder(
         " — set fields then call `complete()`"
     };
 
+    let entry_fields = if is_dynamic {
+        quote::quote! {
+            buf: &'a mut [u8],
+            entry_start: usize,
+            offset: usize,
+        }
+    } else {
+        quote::quote! { block: &'a mut [u8; #block_len_lit], }
+    };
     ts.extend(quote::quote! {
         #[doc = concat!("Entry encoder for the `", stringify!(#entry_enc_ident), "` group", #entry_complete_note, ".")]
         #[must_use = "entry encoder fields must be set before the next entry"]
         pub struct #entry_enc_ident<'a> {
-            buf: &'a mut [u8],
-            entry_start: usize,
-            offset: usize,
+            #entry_fields
         }
 
         impl<'a> #entry_enc_ident<'a> {
@@ -969,7 +1390,7 @@ pub(crate) fn generate_group_encoder(
             let cur = &stage_idents[k];
             let next = &stage_idents[k + 1];
             let methods = match tails[k] {
-                TailRef::Nested(j) => emit_nested(&g.groups[j], next),
+                TailRef::Nested(j) => emit_nested(&g.groups[j], next, false),
                 TailRef::Var(j) => emit_var(&g.var_data[j], next),
             };
             ts.extend(quote::quote! {

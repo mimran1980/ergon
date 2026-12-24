@@ -11,7 +11,7 @@ and upstream reference trees. Those live on GitHub.
 | `ergo-aeron-cluster` | Cluster client |
 | `ergon-tune` | host and NIC checks |
 | `ergo-sbe-inspect` | [run-time decoding](../inspect/overview.md) and the `sbe-inspect` filter |
-| `ergo-aeron-tools` | [`ergo-aeron`](../ergo-aeron/overview.md) |
+| `ergo-aeron-tools` | [`ergo-aeron-tools`](../ergo-aeron-tools/overview.md) |
 
 Samples, `ergo-sbe-benchmarks`, `ergo-aeron-cluster-test-harness`, `ergo-cpus`,
 `ergo-sbe-inspect-oracle` (test support), `ergo-sbe-fuzz` and

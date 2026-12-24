@@ -9,7 +9,7 @@
 //! # Never set `CARGO_NET_OFFLINE` on the scratch-crate builds
 //!
 //! The `compile_and_run*` helpers write a throwaway crate and `cargo build`
-//! it. That crate resolves its own dependency graph (`chrono`, `rust_decimal`,
+//! it. That crate resolves its own dependency graph (`jiff`, `rust_decimal`,
 //! `proptest`, …), whose transitive closure is not a subset of this
 //! workspace's, so a CI runner's cargo cache does not contain it. Forcing
 //! offline fails on whichever transitive crate happens to be missing, while
@@ -46,7 +46,9 @@ fn scratch_dir(krate: &ScratchCrate) -> PathBuf {
     std::env::temp_dir().join(krate.name())
 }
 
-use ergo_sbe::{DomainVarData, GenerationConfig, Generator, Schema, SchemaSource, parse};
+use ergo_sbe::{
+    DomainVarData, GenerateError, GenerationConfig, Generator, Schema, SchemaSource, parse,
+};
 
 pub struct Paths;
 
@@ -205,6 +207,25 @@ pub fn generate(xml_path: &Path, module_name: &str) -> (Schema, String) {
     (schema, module.source)
 }
 
+/// The first module's source, generated from inline schema XML.
+///
+/// # Panics
+/// When the XML does not parse: a bug in the test, not what it checks.
+pub fn generate_inline(xml: &str, config: GenerationConfig) -> Result<String, GenerateError> {
+    let schema = Schema::from_ir(parse(SchemaSource::xml(xml)).expect("schema parses"));
+    let set = Generator::new(config).generate(&schema)?;
+    Ok(set.modules().next().expect("one module").source.clone())
+}
+
+/// The `L2Depth` benchmark schema's source.
+pub fn l2_source(module: &str) -> String {
+    generate(
+        &Paths::sbe_dir().join("benchmarks/schemas/l2-depth.xml"),
+        module,
+    )
+    .1
+}
+
 /// Verify generated source parses as valid Rust syntax and contains expected items.
 pub fn assert_source_ok(src: &str, expected: &[&str]) {
     syn::parse_file(src).expect("generated code is not valid Rust");
@@ -256,7 +277,7 @@ pub fn compile_and_run_capture(module_name: &str, source: &str, code: &str) -> S
 }
 
 /// Like [`compile_and_run`] but appends `deps` to `[dependencies]` in the
-/// temp crate's `Cargo.toml` (e.g. `"chrono = \"0.4\"\n"`).
+/// temp crate's `Cargo.toml` (e.g. `"jiff = \"1\"\n"`).
 pub fn compile_and_run_with_deps(module_name: &str, source: &str, code: &str, deps: &str) {
     let _ = _compile_and_run(module_name, source, code, &[], deps);
 }
@@ -311,7 +332,7 @@ pub fn compile_fails_with_diagnostics_excluding(
     let cargo = format!(
         "[package]\nname=\"{}\"\nversion=\"0.1.0\"\nedition=\"2024\"\n\
          [dependencies]\n\
-         ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"chrono\"] }}\n",
+         ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"jiff\"] }}\n",
         krate.name(),
         sbe_path.display(),
     );
@@ -381,7 +402,7 @@ pub fn run_doctests(
     let cargo = format!(
         "[package]\nname=\"{}\"\nversion=\"0.1.0\"\nedition=\"2024\"\n\
          [dependencies]\n\
-         ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"chrono\"] }}\n{deps}",
+         ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"jiff\"] }}\n{deps}",
         krate.name(),
         sbe_path.display(),
     );
@@ -446,7 +467,7 @@ fn _compile_and_run(
     // Only add ergo-sbe if the caller hasn't already provided a custom dep string.
     if !deps.contains("ergo-sbe") {
         cargo.push_str(&format!(
-            "ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"chrono\"] }}\n",
+            "ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"jiff\"] }}\n",
             sbe_path.display(),
         ));
     }
@@ -637,7 +658,7 @@ edition = "2024"
 
 [dependencies]
 tool = {{ path = "{tool_path_toml}", package = "{package}" }}
-ergo-sbe = {{ path = "{sbe_path_toml}", features = ["compact_str", "smol_str", "bytes", "chrono"] }}
+ergo-sbe = {{ path = "{sbe_path_toml}", features = ["compact_str", "smol_str", "bytes", "jiff"] }}
 "#,
         name = krate.name(),
     );
@@ -668,9 +689,33 @@ ergo-sbe = {{ path = "{sbe_path_toml}", features = ["compact_str", "smol_str", "
 /// pass. `big_endian` is supplied by the test matrix rather than read from
 /// ergo-sbe's IR, so a byte-order regression cannot bless itself.
 pub fn dual_header_decode_run(test_name: &str, schema: &Path, tool_key: &str, big_endian: bool) {
+    let (ergo_header, tool_header, header_len, extra_checks) = if tool_key == "custom_header" {
+        (
+            "CustomMessageHeader",
+            "custom_message_header_codec::CustomMessageHeaderDecoder",
+            "12",
+            r#"
+            assert_eq!(ergo_header.extra(), 0, "ergo extra");
+            assert_eq!(tool_header.extra(), 0, "tool extra");
+            "#,
+        )
+    } else {
+        (
+            "MessageHeader",
+            "message_header_codec::MessageHeaderDecoder",
+            "MESSAGE_HEADER_ENCODED_LENGTH",
+            r#"
+            assert_eq!(
+                MessageHeader::peek_header(&wire),
+                Some(PeekedHeader { template_id, schema_id }),
+                "ergo header peek",
+            );
+            "#,
+        )
+    };
     let code = format!(
         r###"
-        use tool::message_header_codec::MessageHeaderDecoder as ToolHeaderDecoder;
+        use tool::{tool_header} as ToolHeaderDecoder;
 
         let cases = [
             (0u16, 1u16, 2u16, 3u16),
@@ -687,22 +732,17 @@ pub fn dual_header_decode_run(test_name: &str, schema: &Path, tool_key: &str, bi
                 }}
             }};
 
-            let mut wire = [0u8; MESSAGE_HEADER_ENCODED_LENGTH];
+            let mut wire = [0u8; {header_len}];
             wire[0..2].copy_from_slice(&to_wire(block_length));
             wire[2..4].copy_from_slice(&to_wire(template_id));
             wire[4..6].copy_from_slice(&to_wire(schema_id));
             wire[6..8].copy_from_slice(&to_wire(version));
 
-            let ergo_header = MessageHeader(wire);
+            let ergo_header = {ergo_header}(wire);
             assert_eq!(ergo_header.block_length(), block_length, "ergo blockLength");
             assert_eq!(ergo_header.template_id(), template_id, "ergo templateId");
             assert_eq!(ergo_header.schema_id(), schema_id, "ergo schemaId");
             assert_eq!(ergo_header.version(), version, "ergo version");
-            assert_eq!(
-                MessageHeader::peek_header(&wire),
-                Some(PeekedHeader {{ template_id, schema_id }}),
-                "ergo header peek",
-            );
 
             let tool_header =
                 ToolHeaderDecoder::default().wrap(tool::ReadBuf::new(&wire), 0);
@@ -710,7 +750,7 @@ pub fn dual_header_decode_run(test_name: &str, schema: &Path, tool_key: &str, bi
             assert_eq!(tool_header.template_id(), template_id, "tool templateId");
             assert_eq!(tool_header.schema_id(), schema_id, "tool schemaId");
             assert_eq!(tool_header.version(), version, "tool version");
-
+            {extra_checks}
         }}
         "###,
     );
@@ -738,6 +778,16 @@ pub fn compile_and_run_two_modules(
 /// Generate `modules` (name, source) into one temp crate, compile, and run.
 /// `code` goes inside `main()` and can `use` every named module.
 pub fn compile_and_run_modules(test_name: &str, modules: &[(&str, &str)], code: &str) {
+    compile_and_run_modules_with_deps(test_name, modules, code, "");
+}
+
+/// [`compile_and_run_modules`] with `deps` appended to `[dependencies]`.
+pub fn compile_and_run_modules_with_deps(
+    test_name: &str,
+    modules: &[(&str, &str)],
+    code: &str,
+    deps: &str,
+) {
     assert!(
         !modules.is_empty(),
         "compile_and_run_modules({test_name}) requires at least one module"
@@ -769,7 +819,7 @@ pub fn compile_and_run_modules(test_name: &str, modules: &[(&str, &str)], code: 
     let cargo = format!(
         "[package]\nname=\"{}\"\nversion=\"0.1.0\"\nedition=\"2024\"\n\
          [dependencies]\n\
-         ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"chrono\"] }}\n",
+         ergo-sbe = {{ path = \"{}\", features = [\"compact_str\", \"smol_str\", \"bytes\", \"jiff\"] }}\n{deps}",
         krate.name(),
         sbe_path.display(),
     );

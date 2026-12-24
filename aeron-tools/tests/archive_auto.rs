@@ -33,7 +33,7 @@ fn with_archive(taken_ms: i64) -> Snapshot {
             201,
             113,
             7,
-            "control-session: name=app version=1.54.3 - archiveId=42",
+            "control-session: name=app version=1.54.4 - archiveId=42",
         ),
         counter(
             202,

@@ -9,17 +9,20 @@
 //! Nothing here reads a file: it all comes from the counters already read,
 //! except the Streams detail's last message.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::interpret::Interpreter;
 use crate::links::{client_name, client_version, heartbeats, ids_for, owner_id};
 use crate::log::Log;
 use crate::messages::Schemas;
-use crate::snapshot::{Counter, LossEntry, Snapshot};
-use crate::streams::{IPC_PREFIX, Stream, channel_identity, same_stream, streams};
+use crate::snapshot::{Counter, Snapshot};
+use crate::streams::{
+    ArchiveControl, ArchiveStreams, IPC_PREFIX, Stream, archive_channel, channel_identity,
+    same_stream, stream_warning, streams,
+};
 use crate::tables::{Table, clean, utc};
-use crate::tap::{Captured, PUBLISHER_POSITION, RECEIVER_POSITION};
+use crate::tap::{Captured, PUBLISHER_POSITION, RECEIVER_POSITION, TapRequest};
 
 const PUBLISHER_LIMIT: i32 = 1;
 const RECEIVER_HWM: i32 = 3;
@@ -37,6 +40,192 @@ const KEY_CHANNEL_MOST: usize = 92;
 const STATUS_KEY_CHANNEL_MOST: usize = 108;
 /// Characters of the last message's reading the detail shows.
 const LINE_SHOWN: usize = 300;
+
+/// The Archive identification and whether Hide may omit the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveClass {
+    Other,
+    Keep,
+    Hideable,
+}
+
+impl ArchiveClass {
+    pub(crate) fn identified(self) -> bool {
+        self != Self::Other
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveMarks {
+    pub(crate) rows: Vec<ArchiveClass>,
+    pub(crate) identified: usize,
+    pub(crate) hideable: usize,
+}
+
+/// The streams and their classification for one shown sample.
+#[derive(Clone, Debug)]
+pub struct ClassifiedStreams {
+    pub(crate) streams: Vec<Stream>,
+    pub(crate) marks: ArchiveMarks,
+}
+
+impl ClassifiedStreams {
+    pub(crate) fn new(s: &Snapshot, pairs: &[ArchiveControl]) -> Self {
+        let streams = streams(s);
+        let marks = Names::new(s).classify_archive(&streams, pairs);
+        Self { streams, marks }
+    }
+}
+
+/// Stable partition for Bottom, using the cached classification in each pass.
+pub fn archive_order<'a>(
+    streams: &'a [Stream],
+    marks: &'a [ArchiveClass],
+    mode: ArchiveStreams,
+) -> impl Iterator<Item = (&'a Stream, ArchiveClass)> {
+    let rows = move || {
+        streams
+            .iter()
+            .enumerate()
+            .map(|(i, st)| (st, marks.get(i).copied().unwrap_or(ArchiveClass::Other)))
+    };
+    rows()
+        .filter(move |(_, class)| match mode {
+            ArchiveStreams::Show => true,
+            ArchiveStreams::Bottom => !class.identified(),
+            ArchiveStreams::Hide => *class != ArchiveClass::Hideable,
+        })
+        .chain(
+            (mode == ArchiveStreams::Bottom)
+                .then(rows)
+                .into_iter()
+                .flatten()
+                .filter(|(_, class)| class.identified()),
+        )
+}
+
+#[derive(Default)]
+struct ArchiveEvidence {
+    owners: HashSet<i64>,
+    recorded: HashSet<(i32, i32)>,
+    /// More than one log behind a grouped Streams row gives `None`.
+    logs: HashMap<(i32, i32, String), Option<i64>>,
+}
+
+impl ArchiveEvidence {
+    fn new(who: &Names<'_>) -> Self {
+        let mut evidence = Self::default();
+        for c in &who.s.counters {
+            match c.type_id {
+                crate::archive::RECORDING_POSITION_TYPE => {
+                    let ids = ids_for(who.s, c);
+                    evidence.recorded.extend(ids.stream_id.zip(ids.session_id));
+                }
+                // Archive error, control-session count and duty-cycle/I/O gauges.
+                101..=112 => {
+                    let ids = ids_for(who.s, c);
+                    let archive_id = who
+                        .live_name(ids.owner_id)
+                        .and_then(|name| name.strip_prefix("archive archiveId="))
+                        .and_then(|n| n.parse::<i64>().ok());
+                    if archive_id.is_some() && archive_id == ids.archive_id {
+                        evidence.owners.extend(ids.owner_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !evidence.owners.is_empty() {
+            for c in &who.s.counters {
+                if matches!(
+                    c.type_id,
+                    PUBLISHER_POSITION | PUBLISHER_LIMIT | RECEIVER_POSITION | RECEIVER_HWM
+                ) && let Some(k) = &c.stream
+                {
+                    evidence
+                        .logs
+                        .entry((k.stream_id, k.session_id, channel_identity(&k.channel)))
+                        .and_modify(|id| {
+                            if *id != Some(k.registration_id) {
+                                *id = None;
+                            }
+                        })
+                        .or_insert(Some(k.registration_id));
+                }
+            }
+        }
+        evidence
+    }
+
+    fn identifies(&self, who: &Names<'_>, st: &Stream, pairs: Option<&HashSet<&str>>) -> bool {
+        if self.recorded.contains(&(st.stream_id, st.session_id))
+            || st.channel.len() >= KEY_CHANNEL_MOST
+            || (st.publisher.is_some() && st.receiver.is_some())
+        {
+            return false;
+        }
+        let publisher = who.publisher(st);
+        if let Some(p) = st.publisher {
+            let conflicting = [PUBLISHER_POSITION, PUBLISHER_LIMIT]
+                .into_iter()
+                .filter_map(|kind| who.owner(who.counter(st, &[kind], p.registration_id)))
+                .any(|owner| Some(owner) != publisher);
+            if conflicting {
+                return false;
+            }
+        }
+        let published_by_archive = publisher.is_some_and(|id| self.owners.contains(&id));
+        (published_by_archive || self.control_request(who, st, publisher, pairs))
+            && self
+                .logs
+                .get(&(st.stream_id, st.session_id, channel_identity(&st.channel)))
+                .is_some_and(Option::is_some)
+    }
+
+    fn control_request(
+        &self,
+        who: &Names<'_>,
+        st: &Stream,
+        publisher: Option<i64>,
+        pairs: Option<&HashSet<&str>>,
+    ) -> bool {
+        let Some(pairs) = pairs else { return false };
+        if st.publisher.is_some() && who.live_name(publisher) != Some("archive-client") {
+            return false;
+        }
+        if st.publisher.is_none() && st.receiver.is_none() {
+            return false;
+        }
+        let Some(channel) = archive_channel(&st.channel).filter(|ch| pairs.contains(ch.as_str()))
+        else {
+            return false;
+        };
+        st.subscribers.iter().filter(|sub| !sub.spy).any(|sub| {
+            let c = who.counter(st, &[SUBSCRIBER_POSITION], sub.registration_id);
+            who.owner(c).is_some_and(|id| self.owners.contains(&id))
+                && c.and_then(|c| c.stream.as_ref()).is_some_and(|key| {
+                    key.channel.len() < KEY_CHANNEL_MOST
+                        && archive_channel(&key.channel).as_ref() == Some(&channel)
+                })
+        })
+    }
+}
+
+fn archive_row_needs_attention(st: &Stream) -> bool {
+    let stopped = st.publisher.is_some_and(|p| {
+        p.position
+            .zip(p.limit)
+            .is_none_or(|(pos, limit)| pos >= limit)
+    });
+    stopped
+        || stream_warning(
+            st.headroom_pct,
+            st.publisher.is_some_and(|p| p.position.is_some()),
+            st.channel.starts_with(IPC_PREFIX),
+            st.subscribers.is_empty(),
+        )
+        .is_some()
+}
 
 /// A channel URI, and whether every counter holding it cut it short.
 #[derive(Clone, Debug, Default)]
@@ -192,6 +381,65 @@ impl<'a> Names<'a> {
             .find_map(|&t| self.owner(self.counter(st, &[t], p.registration_id)))
     }
 
+    fn live_name(&self, owner: Option<i64>) -> Option<&str> {
+        let beat = self.beat(owner)?;
+        let age = self.s.taken_ms.saturating_sub(beat.value).max(0);
+        let timeout = self.s.driver.client_liveness_timeout_ns / 1_000_000;
+        (beat.value > 0 && (0..timeout).contains(&age))
+            .then(|| client_name(&beat.label))
+            .flatten()
+    }
+
+    pub(crate) fn classify_archive(
+        &self,
+        streams: &[Stream],
+        controls: &[ArchiveControl],
+    ) -> ArchiveMarks {
+        let mut marks = ArchiveMarks::default();
+        if self
+            .s
+            .notes
+            .iter()
+            .any(|note| note.starts_with("partial data: counter"))
+        {
+            return marks;
+        }
+        let evidence = ArchiveEvidence::new(self);
+        if evidence.owners.is_empty() {
+            return marks;
+        }
+        let mut pairs: HashMap<i32, HashSet<&str>> = HashMap::new();
+        if controls.is_empty() {
+            pairs
+                .entry(crate::archive::DEFAULT_CONTROL_STREAM)
+                .or_default()
+                .insert(IPC_PREFIX);
+        } else {
+            for pair in controls {
+                pairs
+                    .entry(pair.stream_id)
+                    .or_default()
+                    .insert(&pair.channel);
+            }
+        }
+        marks.rows = streams
+            .iter()
+            .map(|st| {
+                if !evidence.identifies(self, st, pairs.get(&st.stream_id)) {
+                    return ArchiveClass::Other;
+                }
+                marks.identified += 1;
+                if archive_row_needs_attention(st) {
+                    ArchiveClass::Keep
+                } else {
+                    marks.hideable += 1;
+                    ArchiveClass::Hideable
+                }
+            })
+            .collect();
+        marks
+    }
+
     pub fn subscriber(&self, st: &Stream, registration_id: i64) -> Option<i64> {
         self.owner(self.counter(st, &[SUBSCRIBER_POSITION], registration_id))
     }
@@ -274,10 +522,13 @@ impl<'a> Names<'a> {
         let names: Vec<String> = st
             .subscribers
             .iter()
+            .take(crate::budget::ENRICHMENT)
             .map(|sub| self.client(self.subscriber(st, sub.registration_id)))
             .collect();
         if names.is_empty() {
             "none".into()
+        } else if names.len() < st.subscribers.len() {
+            format!("{}, …", names.join(", "))
         } else {
             names.join(", ")
         }
@@ -356,13 +607,16 @@ impl<'a> Names<'a> {
         parts.join(" ")
     }
 
-    /// What an error's text names that this read knows: each channel's alias,
-    /// and each client and registration id it spells out.
-    pub fn mentioned(&self, text: &str) -> String {
+    /// A bounded set of channel aliases and client or registration IDs
+    /// mentioned in an error, and whether more were found.
+    pub fn mentioned(&self, text: &str) -> (String, bool) {
         let mut found = BTreeSet::new();
         for word in text.split(|c: char| {
             c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')
         }) {
+            if found.len() > crate::budget::ENRICHMENT {
+                break;
+            }
             if let Some(alias) = labelled(word).and_then(|c| c.alias()) {
                 found.insert(bracketed(&alias));
             }
@@ -391,16 +645,13 @@ impl<'a> Names<'a> {
                 }
             }
         }
-        found.into_iter().collect::<Vec<_>>().join(", ")
-    }
-
-    /// The streams of `all` a loss row is about: same ids and channel.
-    pub fn lost<'s>(all: &'s [Stream], l: &LossEntry) -> Option<&'s Stream> {
-        all.iter().find(|st| {
-            st.stream_id == l.stream_id
-                && st.session_id == l.session_id
-                && same_stream(&st.channel, &l.channel)
-        })
+        let cut = found.len() > crate::budget::ENRICHMENT;
+        let context = found
+            .into_iter()
+            .take(crate::budget::ENRICHMENT)
+            .collect::<Vec<_>>()
+            .join(", ");
+        (context, cut)
     }
 }
 
@@ -432,7 +683,7 @@ pub fn client_rows(who: &Names<'_>, st: &Stream) -> Vec<(String, String)> {
     if st.subscribers.is_empty() {
         row("subscriber", "none".into());
     }
-    for sub in &st.subscribers {
+    for sub in st.subscribers.iter().take(crate::budget::ENRICHMENT) {
         let client = who.subscriber(st, sub.registration_id);
         let behind = st.behind(sub);
         // Alone and caught up, "slowest" would say nothing.
@@ -452,6 +703,9 @@ pub fn client_rows(who: &Names<'_>, st: &Stream) -> Vec<(String, String)> {
                 if slowest { "  SLOWEST" } else { "" },
             ),
         );
+    }
+    if st.subscribers.len() > crate::budget::ENRICHMENT {
+        row("subscriber", crate::budget::cut("subscriber details"));
     }
     rows
 }
@@ -495,12 +749,14 @@ fn head_of<'a>(s: &'a Snapshot, st: &Stream) -> Option<(&'a Counter, i64, &'stat
 /// length, then the decoded line (the bytes without a schema); or why there
 /// is none. With `read_message` false (production safe mode) no message is
 /// read: the log's 352-byte header gives the fields, and the row says so.
+/// With `raw`, the message is shown as a capped hex and ASCII dump.
 pub fn log_rows(
     s: &Snapshot,
     st: &Stream,
     schemas: Schemas<'_>,
     interpreter: Option<&Interpreter>,
     read_message: bool,
+    raw: bool,
 ) -> Vec<(String, String)> {
     let all = (String::new(), "(w: all messages)".to_owned());
     let Some((head, registration_id, folder)) = head_of(s, st) else {
@@ -556,7 +812,7 @@ pub fn log_rows(
     } else if head.value == 0 {
         vec![("last message".to_owned(), "none yet".to_owned())]
     } else {
-        message_rows(s, st, &mut log, head.value, schemas, interpreter)
+        message_rows(s, st, &mut log, head.value, schemas, interpreter, raw)
     };
     rows.push(all);
     rows.extend(crate::log::log_fields(&log));
@@ -571,6 +827,7 @@ fn message_rows(
     end: i64,
     schemas: Schemas<'_>,
     interpreter: Option<&Interpreter>,
+    raw: bool,
 ) -> Vec<(String, String)> {
     let one = |value: String| vec![("last message".to_owned(), value)];
     match log.last_message(end) {
@@ -581,6 +838,29 @@ fn message_rows(
         ),
         Ok(Some((at, bytes))) => {
             let length = bytes.len();
+            let time = utc(s.taken_ms);
+            let time = time.split_once(' ').map_or("", |(_, t)| t);
+            let location = format!("pos {at}  {time} UTC  {length} B");
+            let text = if raw {
+                Some(crate::payload::raw(&bytes, length))
+            } else {
+                crate::payload::json(&bytes).map(|json| format!("{json:#}"))
+            };
+            if let Some(text) = text {
+                let mut rows = one(location);
+                let mut lines = text.lines();
+                rows.extend(lines.by_ref().take(16).map(|line| {
+                    let mut shown: String = line.chars().take(LINE_SHOWN).collect();
+                    if shown.len() < line.len() {
+                        shown.push_str(" [truncated]");
+                    }
+                    (String::new(), clean(&shown))
+                }));
+                if lines.next().is_some() {
+                    rows.push((String::new(), "[truncated]".to_owned()));
+                }
+                return rows;
+            }
             let message = Captured {
                 position: at,
                 session_id: st.session_id,
@@ -594,8 +874,6 @@ fn message_rows(
             if line.len() < decoded.line.len() {
                 line.push_str(" ..");
             }
-            let time = utc(s.taken_ms);
-            let time = time.split_once(' ').map_or("", |(_, t)| t);
             // The line is cut to `LINE_SHOWN`, which can take the row's own
             // `[first N bytes read]`: say it here too.
             let read = if length > crate::budget::DECODE_INPUT {
@@ -603,7 +881,7 @@ fn message_rows(
             } else {
                 String::new()
             };
-            let mut rows = one(format!("pos {at}  {time} UTC  {length} B{read}"));
+            let mut rows = one(format!("{location}{read}"));
             rows.push((String::new(), line));
             rows
         }
@@ -612,21 +890,19 @@ fn message_rows(
 
 /// The stream picker's table: every stream of the driver with its alias and
 /// its publisher's and subscribers' clients, and each row's stream and
-/// session id.
-pub fn picker_table(s: &Snapshot) -> (Table, Vec<(i32, i32)>) {
+/// tap request, with the Archive streams arranged and the hidden candidates counted.
+pub fn picker_table(
+    s: &Snapshot,
+    classified: &ClassifiedStreams,
+    mode: ArchiveStreams,
+) -> (Table, Vec<TapRequest>, usize) {
     let who = Names::new(s);
-    // Only what a tap can read: a publication or an image has the log.
-    let all: Vec<Stream> = streams(s)
-        .into_iter()
-        .filter(|st| {
-            // An IPC publication is tapped through its limit counter too.
-            let ipc = st.channel.starts_with(IPC_PREFIX);
-            st.publisher
-                .is_some_and(|p| p.position.is_some() && (!ipc || p.limit.is_some()))
-                || st.receiver.is_some_and(|r| r.position.is_some())
-        })
-        .collect();
-    let table = Table {
+    let order = if mode == ArchiveStreams::Hide {
+        ArchiveStreams::Show
+    } else {
+        mode
+    };
+    let mut table = Table {
         columns: vec![
             "stream",
             "session",
@@ -636,38 +912,63 @@ pub fn picker_table(s: &Snapshot) -> (Table, Vec<(i32, i32)>) {
             "channel",
         ],
         numeric: vec![true, true, false, false, false, false],
-        rows: all
-            .iter()
-            .map(|st| {
-                let channel = who.channel_of(st);
-                vec![
-                    st.stream_id.to_string(),
-                    st.session_id.to_string(),
-                    channel.alias().unwrap_or_else(|| "-".into()),
-                    if st.publisher.is_some() {
-                        who.client(who.publisher(st))
-                    } else {
-                        "not on this driver".into()
-                    },
-                    who.subscribers(st),
-                    channel.shown(),
-                ]
-            })
-            .collect(),
+        rows: Vec::new(),
     };
-    let ids = all.iter().map(|st| (st.stream_id, st.session_id)).collect();
-    (table, ids)
+    let mut requests = Vec::new();
+    let mut hidden = 0;
+    for (st, class) in archive_order(&classified.streams, &classified.marks.rows, order) {
+        // Only a publication or an image has the log. An IPC publication also
+        // needs its limit counter for the tap to read safely.
+        let ipc = st.channel.starts_with(IPC_PREFIX);
+        if !(st
+            .publisher
+            .is_some_and(|p| p.position.is_some() && (!ipc || p.limit.is_some()))
+            || st.receiver.is_some_and(|r| r.position.is_some()))
+        {
+            continue;
+        }
+        if mode == ArchiveStreams::Hide && class == ArchiveClass::Hideable {
+            hidden += 1;
+            continue;
+        }
+        let channel = who.channel_of(st);
+        requests.push(TapRequest {
+            stream_id: st.stream_id,
+            session_id: st.session_id,
+            channel: Some(st.channel.clone()),
+        });
+        table.rows.push(vec![
+            st.stream_id.to_string(),
+            st.session_id.to_string(),
+            channel.alias().unwrap_or_else(|| "-".into()),
+            if st.publisher.is_some() {
+                who.client(who.publisher(st))
+            } else {
+                "not on this driver".into()
+            },
+            who.subscribers(st),
+            channel.shown(),
+        ]);
+    }
+    (table, requests, hidden)
 }
 
 /// `1002 (orders)  pub 7 md-writer | subs 9 recorder, 3`: the clients of the
-/// tapped stream, a publication on this driver before an image.
-pub fn header(s: &Snapshot, stream_id: i32, session_id: i32) -> String {
-    let mut found: Vec<Stream> = streams(s)
+/// tapped stream on its selected channel, if given.
+pub fn header(s: &Snapshot, tap: &TapRequest) -> String {
+    let stream_id = tap.stream_id;
+    let found = streams(s)
         .into_iter()
-        .filter(|st| st.stream_id == stream_id && st.session_id == session_id)
-        .collect();
-    found.sort_by_key(|st| st.publisher.is_none());
-    let Some(st) = found.first() else {
+        .filter(|st| {
+            st.stream_id == stream_id
+                && st.session_id == tap.session_id
+                && tap
+                    .channel
+                    .as_deref()
+                    .is_none_or(|ch| same_stream(&st.channel, ch))
+        })
+        .min_by_key(|st| st.publisher.is_none());
+    let Some(st) = found.as_ref() else {
         return format!("{stream_id}  not on the driver any more");
     };
     let who = Names::new(s);

@@ -8,10 +8,10 @@
 //!   --test admin_snapshot -- --test-threads=1
 //! ```
 
+use ergo_aeron::cformat;
 use ergo_aeron_cluster::cluster_codec_types::{AdminRequestType, AdminResponseCode, EventCode};
 use ergo_aeron_cluster::egress::EgressListener;
 use ergo_aeron_cluster::{AeronCluster, SessionBuilder};
-use rusteron_client::cformat;
 use serial_test::serial;
 use std::time::{Duration, Instant};
 
@@ -168,8 +168,8 @@ fn an_authorised_snapshot_request_is_answered_ok() -> Result<(), Box<dyn std::er
 #[test]
 #[serial]
 fn an_invalid_admin_request_is_answered_with_an_error() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_aeron::{Aeron, AeronContext};
     use ergo_aeron_cluster::cluster_codec_types::{AdminRequestEncoder, AdminRequestFixedFields};
-    use rusteron_client::{Aeron, AeronContext, Handlers};
 
     let cluster = ergo_aeron_cluster_test_harness::TestCluster::single_node_admin_allowed()?;
     let mut client = connect(&cluster)?;
@@ -192,7 +192,7 @@ fn an_invalid_admin_request_is_answered_with_an_error() -> Result<(), Box<dyn st
         })
         .payload(&[])?;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while ingress.offer_raw(&request, Handlers::NONE) < 0 {
+    while ingress.offer(&request).is_err() {
         if Instant::now() >= deadline {
             return Err("the request was never offered".into());
         }
