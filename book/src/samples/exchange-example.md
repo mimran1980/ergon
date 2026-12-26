@@ -1,7 +1,7 @@
 # Exchange example
 
-Multi-schema exchange-shaped sample. It uses `with_conversion` only for Decimal,
-with no `with_domain_type`. `publish = false`. The Aeron calls it makes
+Three schemas in one crate: a small exchange feed of its own and two published venue
+schemas. The Aeron calls it makes
 (connect, offer, poll, close) one by one: [ergo-aeron](https://docs.rs/ergo-aeron).
 
 ## Conversion style

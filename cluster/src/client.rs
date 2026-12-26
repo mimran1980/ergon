@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use ergo_aeron::{
     Aeron, AeronAsyncAddExclusivePublication, AeronAsyncAddSubscription, AeronCError, AeronClaim, AeronContext,
-    AeronControlledFragmentClosureAssembler, AeronErrorType, AeronExclusivePublication, AeronImage, AeronOfferError,
-    AeronSubscription, IdleStrategy, cformat,
+    AeronControlledFragmentClosureAssembler, AeronDriverErrorCode, AeronErrorType, AeronExclusivePublication,
+    AeronImage, AeronOfferError, AeronSubscription, cformat,
 };
 
 use crate::protocol::{self, HandshakeEvent};
@@ -49,17 +49,6 @@ fn checked_deadline(phase: &'static str, timeout_ms: u64) -> Result<Instant, Clu
             phase,
             reason: "deadline exceeds Instant::MAX",
         })
-}
-
-fn connect_time_left(deadline: Instant, timeout_ms: u64) -> Result<Duration, ClusterError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(ClusterError::Timeout {
-            phase: "connect",
-            after_ms: timeout_ms,
-        });
-    }
-    Ok(remaining)
 }
 
 use crate::egress::{ControlledAction, ControlledEgressListener, EgressListener};
@@ -124,7 +113,8 @@ struct LeaderIdentity {
 /// The new leader's ingress publication while Aeron adds it and it connects.
 /// The session adopts the new term and leader only once it has connected.
 struct PendingIngress {
-    /// Kept until the publication is added, to try again after a full buffer.
+    /// Kept until the publication is added, to add it again after a refusal
+    /// that [`add_can_be_retried`].
     channel: Option<CString>,
     /// `None` once the add has resolved or failed. A failed add leaves the
     /// session waiting out `message_timeout`, as Java's
@@ -135,13 +125,40 @@ struct PendingIngress {
     leader_member_id: i32,
 }
 
-/// A full client or driver command buffer: the add never reached the driver.
+/// Whether the same add can succeed later: a client or driver command buffer
+/// was full, or the driver is still closing an endpoint that the add needs.
 /// The kind is the native cause; `error.code` is only the call's status.
-fn ingress_enqueue_back_pressured(error: &AeronCError) -> bool {
-    matches!(
-        error.kind(),
-        AeronErrorType::ClientErrorBufferFull | AeronErrorType::ClientErrorDriverBufferFull
-    )
+fn add_can_be_retried(error: &AeronCError) -> bool {
+    match error.kind() {
+        AeronErrorType::ClientErrorBufferFull | AeronErrorType::ClientErrorDriverBufferFull => true,
+        // Aeron's client negates the driver's code.
+        AeronErrorType::Native(code) => code == -AeronDriverErrorCode::ResourceTemporarilyUnavailable.code(),
+        _ => false,
+    }
+}
+
+/// Moves one add along without waiting: starts it, or asks whether it has
+/// finished. After a refusal that [`add_can_be_retried`] the next call starts
+/// it again, so the caller must have a deadline.
+fn poll_add<A, R>(
+    pending: &mut Option<A>,
+    start: impl FnOnce() -> Result<A, AeronCError>,
+    poll: impl FnOnce(&A) -> Result<Option<R>, AeronCError>,
+) -> Result<Option<R>, AeronCError> {
+    let result = match pending {
+        Some(add) => poll(add),
+        None => start().map(|add| {
+            *pending = Some(add);
+            None
+        }),
+    };
+    if !matches!(result, Ok(None)) {
+        *pending = None;
+    }
+    match result {
+        Err(error) if add_can_be_retried(&error) => Ok(None),
+        result => result,
+    }
 }
 
 #[cold]
@@ -333,6 +350,8 @@ const MAX_OFFER_PARTS: usize = 8;
 /// to connect. Steady state keeps only the leader.
 struct MemberIngress {
     endpoint: String,
+    /// The channel still to be added. `None` once the publication exists.
+    channel: Option<CString>,
     add: Option<AeronAsyncAddExclusivePublication>,
     publication: Option<AeronExclusivePublication>,
 }
@@ -349,7 +368,6 @@ struct ConnectAttempt {
     challenged: bool,
     /// The connect request has landed on the ingress publication.
     sent: bool,
-    credentials: Vec<u8>,
     client_info: Vec<u8>,
     response_stream_id: i32,
 }
@@ -370,15 +388,15 @@ impl ConnectAttempt {
             challenge_bytes: None,
             challenged: false,
             sent: false,
-            credentials: encoded_credentials(builder),
             client_info: protocol::client_info_bytes(builder_client_name(builder)),
             response_stream_id: builder.egress_stream_id,
         }
     }
 
     /// Encodes the connect request once the response channel and a correlation
-    /// id exist. A challenge in flight is left alone.
-    fn prepare(&mut self, aeron: &Aeron) -> Result<(), ClusterError> {
+    /// id exist. A challenge in flight is left alone. Each request asks for the
+    /// credentials anew, as Java's does: a token may be short-lived.
+    fn prepare(&mut self, aeron: &Aeron, builder: &crate::SessionBuilder) -> Result<(), ClusterError> {
         if self.challenged || self.connect_bytes.is_some() {
             return Ok(());
         }
@@ -395,7 +413,7 @@ impl ConnectAttempt {
             correlation_id,
             self.response_stream_id,
             channel,
-            &self.credentials,
+            &encoded_credentials(builder),
             &self.client_info,
         )?);
         Ok(())
@@ -503,19 +521,6 @@ fn offer_handshake(
     }
 }
 
-fn idle_once(idle: Option<&std::sync::Arc<std::sync::Mutex<dyn IdleStrategy + Send + Sync>>>) {
-    if let Some(idle) = idle {
-        // A poisoned lock is safe to reuse: the strategy holds no invariant a
-        // panicking holder could break.
-        idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).idle(0);
-    } else {
-        for _ in 0..10 {
-            std::hint::spin_loop();
-        }
-        std::thread::sleep(Duration::from_micros(1));
-    }
-}
-
 fn install_error_handler(ctx: &AeronContext, handler: Option<crate::config::ErrorHandler>) -> Result<(), ClusterError> {
     let callback = move |code: std::os::raw::c_int, message: &str| {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -565,6 +570,7 @@ fn return_member(
     if let Some(endpoint) = active_endpoint.take() {
         members.push(MemberIngress {
             endpoint,
+            channel: None,
             add: None,
             publication: ingress.take(),
         });
@@ -573,7 +579,6 @@ fn return_member(
 
 /// Keeps only the target member after a redirect and waits for it to connect.
 fn redirect_members(
-    aeron: &Aeron,
     builder: &crate::SessionBuilder,
     members: &mut Vec<MemberIngress>,
     ingress: &mut Option<AeronExclusivePublication>,
@@ -583,44 +588,47 @@ fn redirect_members(
     return_member(members, ingress, active_endpoint);
     members.retain(|member| member.endpoint == endpoint);
     if members.is_empty() {
-        members.push(open_member(aeron, builder, endpoint)?);
+        members.push(new_member(builder, endpoint)?);
     }
     Ok(())
 }
 
-fn open_member(aeron: &Aeron, builder: &crate::SessionBuilder, endpoint: &str) -> Result<MemberIngress, ClusterError> {
+fn new_member(builder: &crate::SessionBuilder, endpoint: &str) -> Result<MemberIngress, ClusterError> {
     let channel = uri::ingress_channel_for_endpoint(builder.ingress_channel_c_str(), endpoint)?;
-    let add = aeron
-        .async_add_exclusive_publication(&channel, builder.ingress_stream_id)
-        .map_err(|error| ClusterError::reconnect(format!("ingress to {endpoint}: {error}")))?;
     Ok(MemberIngress {
         endpoint: endpoint.to_owned(),
-        add: Some(add),
+        channel: Some(channel),
+        add: None,
         publication: None,
     })
 }
 
-/// Polls each member's pending add. A member whose add fails is skipped: it is
-/// removed, so its add is not polled again and a REDIRECT to it adds afresh,
-/// and noted in `failures` for a connect that times out. The add's error is
-/// returned once no member is left. Java skips it too, but adds again after a
-/// "temporarily unavailable" error, which this does not.
-fn poll_member_adds(members: &mut Vec<MemberIngress>, failures: &mut String) -> Result<(), ClusterError> {
+/// Moves each member's add along. A member whose add fails for good is skipped,
+/// as Java does: it is removed, so a REDIRECT to it adds afresh, and noted in
+/// `skipped` for a connect that times out. The add's error is returned once no
+/// member is left.
+fn poll_member_adds(
+    aeron: &Aeron,
+    stream_id: i32,
+    members: &mut Vec<MemberIngress>,
+    skipped: &mut Vec<String>,
+) -> Result<(), ClusterError> {
     let mut last_error = None;
     members.retain_mut(|member| {
-        let Some(add) = member.add.as_ref() else {
+        let Some(channel) = &member.channel else {
             return true;
         };
-        match add.poll() {
+        let start = || aeron.async_add_exclusive_publication(channel, stream_id);
+        match poll_add(&mut member.add, start, AeronAsyncAddExclusivePublication::poll) {
             Ok(Some(publication)) => {
                 member.publication = Some(publication);
-                member.add = None;
+                member.channel = None;
                 true
             }
             Ok(None) => true,
             Err(error) => {
                 let error = ClusterError::aeron("pub", error);
-                *failures = format!("{failures}; ingress to {} not added: {error}", member.endpoint);
+                skipped.push(format!("{}: {error}", member.endpoint));
                 last_error = Some(error);
                 false
             }
@@ -749,37 +757,65 @@ impl AeronCluster {
 
     /// Connects to a cluster whose media driver lives at `aeron_dir`.
     ///
-    /// Runs the SBE handshake: a `SessionConnectRequest`, then egress until
+    /// It waits: first for a media driver that is not up yet, until Aeron's
+    /// driver timeout, then for the cluster, until the message timeout. So call
+    /// it before your loop. Inside the loop, use [`Self::connect_async`] with an
+    /// Aeron client that you have already started, and poll it once a turn:
+    /// that never waits.
+    ///
+    /// ```rust,no_run
+    /// use ergo_aeron_cluster::{AeronCluster, AsyncClusterConnect, ClusterError, SessionBuilder};
+    ///
+    /// /// `builder` has your started client, from `SessionBuilder::aeron`.
+    /// fn reconnect_turn(
+    ///     builder: &SessionBuilder,
+    ///     connecting: &mut Option<AsyncClusterConnect>,
+    /// ) -> Result<Option<AeronCluster>, ClusterError> {
+    ///     let connect = connecting.get_or_insert_with(|| builder.clone().connect_async(""));
+    ///     match connect.poll() {
+    ///         Ok(true) => Ok(None),
+    ///         Ok(false) => connecting.take().map(AsyncClusterConnect::finish).transpose(),
+    ///         Err(error) => {
+    ///             *connecting = None;
+    ///             // Nobody answered in time: the next turn starts again.
+    ///             if matches!(error, ClusterError::Timeout { .. }) { Ok(None) } else { Err(error) }
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// The handshake is a `SessionConnectRequest`, then egress until
     /// `SessionEvent(OK)`. When ingress endpoints are set, it adds a
     /// publication to every member at once and offers the request to the first
-    /// connected member once the egress response channel is ready. With a
-    /// single ingress channel, the transport adds, handshake and redirects
-    /// share one message timeout.
+    /// connected member once the egress response channel is ready. One message
+    /// timeout covers the transport adds, the handshake and redirects.
     ///
     /// # Errors
     ///
-    /// [`ClusterError::ConnectFailed`], [`ClusterError::AuthRejected`] or
-    /// [`ClusterError::Timeout`] when the handshake does not end in
-    /// `SessionEvent(OK)` within the message timeout.
-    /// [`ClusterError::ConnectFailed`] with the cluster's detail, at once, when
-    /// it answers `SessionEvent(ERROR)` (a client version it does not accept,
-    /// or its session limit reached). [`ClusterError::Publication`] if the
-    /// selected ingress publication returns a fatal send result. If the
-    /// publication reports `NotConnected`, connect retries under the same deadline.
-    /// [`ClusterError::Aeron`] when the client, its publication or its
-    /// subscription cannot be created. With ingress
-    /// endpoints, a member whose publication cannot be added is skipped: that
-    /// error is returned only once no member is left, which includes a
-    /// REDIRECT to a leader that cannot be added, and a connect that times
-    /// out names the skipped members. A channel or builder error when the
-    /// builder's settings are invalid.
+    /// - [`ClusterError::Timeout`] when the message timeout ran out first. This
+    ///   is the one to try again: no answer came, as on a slow start or during
+    ///   an election.
+    /// - [`ClusterError::ConnectFailed`] with the cluster's detail, at once,
+    ///   when it answers `SessionEvent(ERROR)`: a client version it does not
+    ///   accept, or its session limit reached. Also when the builder lacks a
+    ///   setting.
+    /// - [`ClusterError::AuthRejected`] when the cluster rejects the credentials.
+    /// - [`ClusterError::Aeron`] when the client, its publication or its
+    ///   subscription cannot be created. With ingress endpoints, a member whose
+    ///   publication cannot be added is skipped: that error is returned only
+    ///   once no member is left, which includes a REDIRECT to a leader that
+    ///   cannot be added.
+    /// - [`ClusterError::Publication`] when the ingress publication returns a
+    ///   fatal send result.
+    /// - [`ClusterError::ReconnectFailed`] when a REDIRECT names no endpoint for
+    ///   the leader.
     pub fn connect(builder: &crate::SessionBuilder, aeron_dir: &str) -> Result<Self, ClusterError> {
-        builder.validate()?;
-        if builder.ingress_endpoints.is_some() {
-            Self::connect_fanout(builder, aeron_dir)
-        } else {
-            Self::connect_single(builder, aeron_dir)
+        let mut connecting = Self::connect_async(builder.clone(), aeron_dir);
+        match builder.idle.clone() {
+            Some(idle) => crate::poll_connect_until_done(&mut connecting, &mut crate::idle::SharedIdle(idle))?,
+            None => crate::poll_connect_until_done(&mut connecting, &mut crate::default_idle())?,
         }
+        connecting.finish()
     }
 
     /// A client on these publications with no session yet (`Closed`).
@@ -814,229 +850,6 @@ impl AeronCluster {
             egress_poll_mode: None,
             controlled_assembler,
         })
-    }
-
-    fn connect_single(builder: &crate::SessionBuilder, aeron_dir: &str) -> Result<Self, ClusterError> {
-        let aeron = create_aeron(builder, aeron_dir)?;
-        let timeout_ms = builder.message_timeout_ms;
-        let deadline = checked_deadline("connect", timeout_ms)?;
-        let egress_channel = uri::egress_channel_disabling_rejoin(builder.egress_for_aeron()?)?;
-        let ingress_channel = builder.resolve_initial_ingress_for_aeron()?;
-        let egress = aeron.add_subscription(
-            &egress_channel,
-            builder.egress_stream_id,
-            connect_time_left(deadline, timeout_ms)?,
-        );
-        let remaining = connect_time_left(deadline, timeout_ms)?;
-        let egress = egress.map_err(|error| ClusterError::aeron("add_subscription", error))?;
-        let ingress = aeron.add_exclusive_publication(&ingress_channel, builder.ingress_stream_id, remaining);
-        connect_time_left(deadline, timeout_ms)?;
-        let ingress = ingress.map_err(|error| ClusterError::aeron("add_exclusive_publication", error))?;
-        let controlled_assembler = AeronControlledFragmentClosureAssembler::new()
-            .map_err(|error| ClusterError::aeron("AeronControlledFragmentClosureAssembler", error))?;
-        let mut client = Self::unconnected(builder, aeron, ingress, egress, controlled_assembler)?;
-        client.handshake(builder, deadline)?;
-        Ok(client)
-    }
-
-    /// Connects through a publication to every ingress endpoint, with one
-    /// deadline for the adds and the handshake. Only the leader's publication
-    /// is kept.
-    fn connect_fanout(builder: &crate::SessionBuilder, aeron_dir: &str) -> Result<Self, ClusterError> {
-        let aeron = create_aeron(builder, aeron_dir)?;
-        let egress_channel = uri::egress_channel_disabling_rejoin(builder.egress_for_aeron()?)?;
-        let pending_egress = aeron
-            .async_add_subscription(&egress_channel, builder.egress_stream_id)
-            .map_err(|error| ClusterError::aeron("sub", error))?;
-        let map = builder.ingress_endpoints.as_deref().unwrap_or("");
-        let mut members = crate::endpoints::parse_ingress_endpoints(map)?
-            .iter()
-            .map(|endpoint| open_member(&aeron, builder, &endpoint.endpoint))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut controlled_assembler = AeronControlledFragmentClosureAssembler::new()
-            .map_err(|error| ClusterError::aeron("AeronControlledFragmentClosureAssembler", error))?;
-        let mut egress = None;
-        let mut ingress = None;
-        let mut active_endpoint = None;
-        let mut member_failures = String::new();
-        let mut attempt = ConnectAttempt::new(builder);
-        let deadline = checked_deadline("connect", builder.message_timeout_ms)?;
-        let idle = builder.idle.clone();
-        let mut established = None;
-        while Instant::now() < deadline && established.is_none() {
-            if egress.is_none() {
-                egress = pending_egress
-                    .poll()
-                    .map_err(|error| ClusterError::aeron("sub", error))?;
-            }
-            poll_member_adds(&mut members, &mut member_failures)?;
-            if attempt.response_channel.is_none() {
-                attempt.response_channel = egress.as_ref().and_then(resolve_response_channel);
-            }
-            if ingress.is_none()
-                && attempt.response_channel.is_some()
-                && let Some((endpoint, publication)) = take_connected(&mut members)
-            {
-                active_endpoint = Some(endpoint);
-                ingress = Some(publication);
-            }
-            if let Some(publication) = ingress.as_ref() {
-                attempt.prepare(&aeron)?;
-                if attempt.offer(publication)? == HandshakeOffer::Disconnected {
-                    return_member(&mut members, &mut ingress, &mut active_endpoint);
-                }
-            }
-            if ingress.is_some()
-                && let Some(subscription) = &egress
-                && let Some((event, image_session_id)) = poll_subscription(subscription, &mut controlled_assembler)?
-                && let Some(correlation_id) = attempt.correlation_id
-            {
-                match protocol::classify_handshake(event, correlation_id, image_session_id)? {
-                    event @ HandshakeEvent::Established { .. } => established = Some(event),
-                    HandshakeEvent::AuthRejected { detail } => return Err(ClusterError::AuthRejected { detail }),
-                    HandshakeEvent::Redirect { endpoint } => {
-                        redirect_members(
-                            &aeron,
-                            builder,
-                            &mut members,
-                            &mut ingress,
-                            &mut active_endpoint,
-                            &endpoint,
-                        )?;
-                        attempt.on_redirect();
-                    }
-                    HandshakeEvent::Challenge {
-                        cluster_session_id,
-                        encoded_challenge,
-                    } => {
-                        let response = challenge_response_bytes(builder, &encoded_challenge);
-                        attempt.on_challenge(&aeron, cluster_session_id, &response)?;
-                    }
-                    HandshakeEvent::Ignore => {}
-                }
-            }
-            if established.is_none() {
-                idle_once(idle.as_ref());
-            }
-        }
-        let Some(established) = established else {
-            return Err(ClusterError::ConnectFailed {
-                reason: format!("timeout waiting for SessionEvent(OK){member_failures}"),
-            });
-        };
-        drop(members);
-        let ingress =
-            ingress.ok_or_else(|| ClusterError::connect("fan-out finished without an ingress publication"))?;
-        let egress = egress.ok_or_else(|| ClusterError::connect("fan-out finished without an egress subscription"))?;
-        let mut client = Self::unconnected(builder, aeron, ingress, egress, controlled_assembler)?;
-        client.on_established(builder, &established)?;
-        Ok(client)
-    }
-
-    /// Adopts the session that a fan-out handshake's `SessionEvent(OK)` established.
-    fn on_established(&mut self, builder: &crate::SessionBuilder, event: &HandshakeEvent) -> Result<(), ClusterError> {
-        let HandshakeEvent::Established {
-            cluster_session_id,
-            leadership_term_id,
-            leader_member_id,
-            leader_heartbeat_timeout_ns,
-            image_session_id,
-        } = *event
-        else {
-            return Err(ClusterError::connect(
-                "fan-out handshake ended without SessionEvent(OK)",
-            ));
-        };
-        self.egress_image = EgressImage::bind(&self.egress, image_session_id);
-        self.cluster_session_id = cluster_session_id;
-        self.leadership_term_id = leadership_term_id;
-        self.leader_member_id = leader_member_id;
-        self.state = SessionState::Connected;
-        self.new_leader_timeout_ms =
-            protocol::conclude_new_leader_timeout_ms(builder.new_leader_timeout_ms, leader_heartbeat_timeout_ns);
-        Ok(())
-    }
-
-    /// Resolves the egress port, offers one correlated connect request and
-    /// accepts only the `SessionEvent` or `Challenge` that echoes its id.
-    ///
-    /// A redirect replaces the ingress publication and mints a new id. A
-    /// challenge response also mints a new id, and the original connect is not
-    /// offered again. The request lands once, then the handshake waits for the
-    /// answer until the deadline.
-    fn handshake(&mut self, builder: &crate::SessionBuilder, deadline: Instant) -> Result<(), ClusterError> {
-        let mut attempt = ConnectAttempt::new(builder);
-        let idle = builder.idle.clone();
-        loop {
-            connect_time_left(deadline, builder.message_timeout_ms)?;
-            if attempt.response_channel.is_none() {
-                attempt.response_channel = resolve_response_channel(&self.egress);
-            }
-            attempt.prepare(&self.aeron)?;
-            let _ = attempt.offer(&self.ingress)?;
-            if let Some((event, image_session_id)) = poll_subscription(&self.egress, &mut self.controlled_assembler)?
-                && let Some(correlation_id) = attempt.correlation_id
-            {
-                match protocol::classify_handshake(event, correlation_id, image_session_id)? {
-                    HandshakeEvent::Established {
-                        cluster_session_id,
-                        leadership_term_id,
-                        leader_member_id,
-                        leader_heartbeat_timeout_ns,
-                        image_session_id,
-                    } => {
-                        connect_time_left(deadline, builder.message_timeout_ms)?;
-                        self.cluster_session_id = cluster_session_id;
-                        self.leadership_term_id = leadership_term_id;
-                        self.leader_member_id = leader_member_id;
-                        self.new_leader_timeout_ms = protocol::conclude_new_leader_timeout_ms(
-                            builder.new_leader_timeout_ms,
-                            leader_heartbeat_timeout_ns,
-                        );
-                        self.egress_image = EgressImage::bind(&self.egress, image_session_id);
-                        self.state = SessionState::Connected;
-                        self.last_keep_alive = Instant::now();
-                        return Ok(());
-                    }
-                    HandshakeEvent::AuthRejected { detail } => return Err(ClusterError::AuthRejected { detail }),
-                    HandshakeEvent::Redirect { endpoint } => {
-                        self.reconnect_ingress(builder, &endpoint, deadline)?;
-                        attempt.on_redirect();
-                    }
-                    HandshakeEvent::Challenge {
-                        cluster_session_id,
-                        encoded_challenge,
-                    } => {
-                        let response = challenge_response_bytes(builder, &encoded_challenge);
-                        attempt.on_challenge(&self.aeron, cluster_session_id, &response)?;
-                    }
-                    HandshakeEvent::Ignore => {}
-                }
-            }
-            idle_once(idle.as_ref());
-        }
-    }
-
-    /// Recreates the ingress publication on the leader's endpoint after a
-    /// REDIRECT in a blocking connect, keeping the configured channel settings.
-    fn reconnect_ingress(
-        &mut self,
-        builder: &crate::SessionBuilder,
-        endpoint: &str,
-        deadline: Instant,
-    ) -> Result<(), ClusterError> {
-        let channel = uri::ingress_channel_for_endpoint(builder.ingress_channel_c_str(), endpoint)?;
-        let remaining = connect_time_left(deadline, builder.message_timeout_ms)?;
-        let ingress = self
-            .aeron
-            .add_exclusive_publication(&channel, builder.ingress_stream_id, remaining);
-        connect_time_left(deadline, builder.message_timeout_ms)?;
-        let ingress = ingress.map_err(|e| ClusterError::reconnect(format!("ingress to {endpoint}: {e}")))?;
-        let (max_message_length, max_payload_length) = publication_limits(&ingress)?;
-        self.ingress = ingress;
-        self.max_message_length = max_message_length;
-        self.max_payload_length = max_payload_length;
-        Ok(())
     }
 
     /// Publishes an application message with a `SessionMessageHeader`
@@ -1203,14 +1016,46 @@ impl AeronCluster {
     /// Sends a keep-alive when the interval has elapsed.
     ///
     /// [`Self::poll`] does not call this, so call it from the loop that polls
-    /// egress.
+    /// egress. It reads the clock each time: a busy-spin loop, which reads its
+    /// own clock once a turn, calls [`Self::keep_alive_if_due_at`].
     ///
     /// # Errors
     ///
     /// As [`Self::send_keep_alive`], when one is due.
     #[inline]
     pub fn keep_alive_if_due(&mut self) -> Result<(), ClusterError> {
-        let now = Instant::now();
+        self.keep_alive_if_due_at(Instant::now())
+    }
+
+    /// [`Self::keep_alive_if_due`] at your loop's time `now`, so a turn with
+    /// nothing due reads no clock.
+    ///
+    /// `now` must come from one monotonic clock for the whole session, in step
+    /// with [`Instant::now`], which connect and [`Self::send_keep_alive`] use.
+    /// A `now` that is ahead makes the next keep-alive late, and the cluster
+    /// can close the session.
+    ///
+    /// With a clock of another type, such as the TSC, read [`Instant::now`]
+    /// once before the loop and add the time since then:
+    ///
+    /// ```rust,no_run
+    /// use ergo_aeron_cluster::{AeronCluster, ClusterError};
+    /// use std::time::{Duration, Instant};
+    ///
+    /// /// `elapsed` is your clock's time since it started.
+    /// fn turn(client: &mut AeronCluster, started: Instant, elapsed: Duration) -> Result<(), ClusterError> {
+    ///     match client.keep_alive_if_due_at(started + elapsed) {
+    ///         Err(error) if !error.is_retryable() => Err(error),
+    ///         _ => Ok(()),
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_keep_alive`], when one is due.
+    #[inline]
+    pub fn keep_alive_if_due_at(&mut self, now: Instant) -> Result<(), ClusterError> {
         if self.state == SessionState::Connected
             && now.saturating_duration_since(self.last_keep_alive) >= Duration::from_millis(self.keep_alive_interval_ms)
         {
@@ -1546,9 +1391,9 @@ impl AeronCluster {
         self.poll_state()
     }
 
-    /// Resolves the new leader's ingress channel before changing session state. The
-    /// reconnect step enqueues the add and waits up to `message_timeout` for
-    /// the publication to connect.
+    /// Resolves the new leader's ingress channel before changing session state.
+    /// Later polls add the publication and adopt it once it connects, within
+    /// `message_timeout`.
     #[cold]
     fn on_new_leader_event(&mut self, event: NewLeader) -> Result<(), ClusterError> {
         if !matches!(self.state, SessionState::Connected | SessionState::AwaitingNewLeader) {
@@ -1588,8 +1433,8 @@ impl AeronCluster {
     }
 
     /// Swaps in the new leader's ingress publication once Aeron has added it
-    /// and it has connected. A full command buffer leaves the channel queued
-    /// for a retry within the original deadline. Other add failures are
+    /// and it has connected. A refusal that [`add_can_be_retried`] leaves the
+    /// channel queued, within the original deadline. Other add failures are
     /// reported once, leaving the session awaiting a leader or its timeout.
     fn poll_pending_ingress(
         &mut self,
@@ -1606,8 +1451,7 @@ impl AeronCluster {
             match polled {
                 Ok(None) => return Ok(()),
                 Ok(Some(publication)) => pending.added = Some(publication),
-                // The client took the add, but the driver's buffer had no room.
-                Err(e) if ingress_enqueue_back_pressured(&e) => {
+                Err(e) if add_can_be_retried(&e) => {
                     pending.add = None;
                     return Ok(());
                 }
@@ -1622,7 +1466,7 @@ impl AeronCluster {
         } else if let Some(channel) = pending.channel.as_deref() {
             match enqueue(&self.aeron, channel, self.ingress_stream_id) {
                 Ok(add) => pending.add = Some(add),
-                Err(error) if ingress_enqueue_back_pressured(&error) => {}
+                Err(error) if add_can_be_retried(&error) => {}
                 Err(error) => {
                     pending.channel = None;
                     return Err(ClusterError::aeron("enqueue new leader ingress publication", error));
@@ -1816,7 +1660,8 @@ impl AeronCluster {
     }
 
     /// Starts a poll-driven connect. Call `poll()` on the returned
-    /// [`AsyncClusterConnect`] to advance the handshake.
+    /// [`AsyncClusterConnect`] to advance the handshake. [`Self::connect`]
+    /// shows it inside a loop.
     pub fn connect_async(builder: crate::SessionBuilder, aeron_dir: impl Into<String>) -> AsyncClusterConnect {
         AsyncClusterConnect::new(builder, aeron_dir.into())
     }
@@ -2007,13 +1852,18 @@ impl ClusterClaim<'_> {
 ///
 /// No poll waits on the media driver for a subscription or publication. They
 /// are added with Aeron's async add and picked up by later polls, including the
-/// publication a REDIRECT asks for. The first poll creates the Aeron client,
-/// which maps the driver's `CnC` file and waits only if the driver is not
-/// running yet.
+/// publication a REDIRECT asks for. Without [`crate::SessionBuilder::aeron`],
+/// the first poll creates the Aeron client, which waits if the driver is not
+/// running yet: see [`AeronCluster::connect`]. With a client in invoker mode,
+/// call its `main_do_work` in your loop too.
 #[must_use = "poll until is_complete(), then finish() to obtain the cluster client"]
 pub struct AsyncClusterConnect {
     /// Declared first so the retained image is released before `egress`.
     egress_image: Option<EgressImage>,
+    /// Set with `aeron`, like `ingress_channel`.
+    egress_channel: Option<CString>,
+    /// The one ingress channel to add. `None` while `members` are in use.
+    ingress_channel: Option<CString>,
     pending_egress: Option<AeronAsyncAddSubscription>,
     pending_ingress: Option<AeronAsyncAddExclusivePublication>,
     aeron: Option<Aeron>,
@@ -2023,8 +1873,8 @@ pub struct AsyncClusterConnect {
     connect_assembler: Option<AeronControlledFragmentClosureAssembler>,
     /// Every member while `ingressEndpoints` is set. Empty for one channel.
     members: Vec<MemberIngress>,
-    /// The members skipped because their add failed, for the timeout's reason.
-    member_failures: String,
+    /// For [`ClusterError::Timeout`]: the members whose add failed.
+    skipped_members: Vec<String>,
     builder: crate::SessionBuilder,
     aeron_dir: String,
     attempt: ConnectAttempt,
@@ -2033,8 +1883,8 @@ pub struct AsyncClusterConnect {
     /// The user's timeout, else 20 s, until an OK replaces it with twice the heartbeat.
     concluded_new_leader_timeout_ms: u64,
     step: ConnectStep,
-    started: Instant,
-    /// Computed on the first poll so `new` cannot fail on an overflowing timeout.
+    /// Set once the Aeron client exists, so that a wait for the media driver
+    /// takes nothing from the message timeout.
     deadline: Option<Instant>,
     cluster_session_id: i64,
     leadership_term_id: i64,
@@ -2065,6 +1915,8 @@ impl AsyncClusterConnect {
             protocol::conclude_new_leader_timeout_ms(builder.new_leader_timeout_ms, None);
         Self {
             egress_image: None,
+            egress_channel: None,
+            ingress_channel: None,
             pending_egress: None,
             pending_ingress: None,
             aeron: None,
@@ -2072,14 +1924,13 @@ impl AsyncClusterConnect {
             egress: None,
             connect_assembler: None,
             members: Vec::new(),
-            member_failures: String::new(),
+            skipped_members: Vec::new(),
             builder,
             aeron_dir,
             attempt,
             active_endpoint: None,
             concluded_new_leader_timeout_ms,
             step: ConnectStep::CreateTransport,
-            started: Instant::now(),
             deadline: None,
             cluster_session_id: -1,
             leadership_term_id: -1,
@@ -2128,36 +1979,28 @@ impl AsyncClusterConnect {
     ///
     /// # Errors
     ///
-    /// [`ClusterError::Timeout`] when the connect has not completed within the
-    /// message timeout, or [`ClusterError::ConnectFailed`] naming the members
-    /// when some could not be added; otherwise as [`AeronCluster::connect`] for
-    /// the step that failed.
+    /// As [`AeronCluster::connect`]. An error ends this connect: to try again,
+    /// start another.
     pub fn poll(&mut self) -> Result<bool, ClusterError> {
-        let deadline = if let Some(deadline) = self.deadline {
-            deadline
-        } else {
-            let deadline = checked_deadline("async_connect", self.builder.message_timeout_ms)?;
-            self.deadline = Some(deadline);
-            deadline
-        };
+        if self.aeron.is_none() {
+            self.open()?;
+        }
+        if self.deadline.is_none() {
+            self.deadline = Some(checked_deadline("connect", self.builder.message_timeout_ms)?);
+        }
         // No deadline check once complete: an extra poll after a slow but
         // successful connect must not throw the connection away.
-        if !self.is_complete() && Instant::now() > deadline {
-            let timeout = ClusterError::Timeout {
-                phase: "async_connect",
-                after_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            };
-            if self.member_failures.is_empty() {
-                return Err(timeout);
-            }
-            return Err(ClusterError::ConnectFailed {
-                reason: format!("{timeout}{}", self.member_failures),
-            });
+        if !self.is_complete() {
+            self.check_deadline()?;
+            // Also while waiting for the reply: a member can be refused late.
+            self.poll_adds()?;
         }
         match self.step {
-            ConnectStep::CreateTransport => self.poll_create_transport(),
+            ConnectStep::CreateTransport => {
+                self.poll_create_transport();
+                Ok(true)
+            }
             ConnectStep::SendConnect => {
-                self.poll_pending_transport()?;
                 if self.send_handshake()? == HandshakeOffer::Sent {
                     self.step = ConnectStep::PollResponse;
                 }
@@ -2168,36 +2011,47 @@ impl AsyncClusterConnect {
         }
     }
 
-    /// The `CreateTransport` step: adds the client, the egress subscription and
-    /// the ingress publications, then polls until all are ready.
-    fn poll_create_transport(&mut self) -> Result<bool, ClusterError> {
-        if self.aeron.is_none() {
-            self.builder.validate()?;
-            let aeron = create_aeron(&self.builder, &self.aeron_dir)?;
-            let egress_channel = uri::egress_channel_disabling_rejoin(self.builder.egress_for_aeron()?)?;
-            self.pending_egress = Some(
-                aeron
-                    .async_add_subscription(&egress_channel, self.builder.egress_stream_id)
-                    .map_err(|error| ClusterError::aeron("sub", error))?,
-            );
-            if self.builder.ingress_endpoints.is_some() {
-                let map = self.builder.ingress_endpoints.clone().unwrap_or_default();
-                for endpoint in crate::endpoints::parse_ingress_endpoints(&map)? {
-                    self.members
-                        .push(open_member(&aeron, &self.builder, &endpoint.endpoint)?);
-                }
-            } else {
-                let ingress = self.builder.resolve_initial_ingress_for_aeron()?;
-                self.pending_ingress = Some(
-                    aeron
-                        .async_add_exclusive_publication(&ingress, self.builder.ingress_stream_id)
-                        .map_err(|error| ClusterError::aeron("pub", error))?,
-                );
-            }
-            self.aeron = Some(aeron);
+    fn check_deadline(&self) -> Result<(), ClusterError> {
+        if self.deadline.is_some_and(|deadline| Instant::now() > deadline) {
+            return Err(ClusterError::Timeout {
+                phase: "connect",
+                after_ms: self.builder.message_timeout_ms,
+                skipped_members: self.skipped_members.clone().into(),
+            });
         }
-        self.poll_pending_transport()?;
-        poll_member_adds(&mut self.members, &mut self.member_failures)?;
+        Ok(())
+    }
+
+    /// Runs the conductor of a client in invoker mode, which has no thread of
+    /// its own, and returns the work it did.
+    pub(crate) fn run_invoker(&self) -> Result<i32, ClusterError> {
+        match &self.aeron {
+            Some(aeron) if aeron.context().get_use_conductor_agent_invoker() => aeron
+                .main_do_work()
+                .map_err(|error| ClusterError::aeron("main_do_work", error)),
+            _ => Ok(0),
+        }
+    }
+
+    /// Resolves the channels to add and gets the Aeron client.
+    fn open(&mut self) -> Result<(), ClusterError> {
+        self.builder.validate()?;
+        self.egress_channel = Some(uri::egress_channel_disabling_rejoin(self.builder.egress_for_aeron()?)?);
+        if let Some(map) = &self.builder.ingress_endpoints {
+            self.members = crate::endpoints::parse_ingress_endpoints(map)?
+                .iter()
+                .map(|member| new_member(&self.builder, &member.endpoint))
+                .collect::<Result<_, _>>()?;
+        } else {
+            self.ingress_channel = Some(self.builder.resolve_initial_ingress_for_aeron()?);
+        }
+        self.aeron = Some(create_aeron(&self.builder, &self.aeron_dir)?);
+        Ok(())
+    }
+
+    /// The `CreateTransport` step: waits for the egress subscription and an
+    /// ingress publication.
+    fn poll_create_transport(&mut self) {
         if self.attempt.response_channel.is_none()
             && let Some(egress) = &self.egress
         {
@@ -2209,19 +2063,23 @@ impl AsyncClusterConnect {
                 self.step = ConnectStep::SendConnect;
             }
         }
-        Ok(true)
     }
 
     fn send_handshake(&mut self) -> Result<HandshakeOffer, ClusterError> {
-        if self.ingress.is_none() {
-            poll_member_adds(&mut self.members, &mut self.member_failures)?;
-            self.adopt_connected_member();
-        }
+        self.adopt_connected_member();
         let (Some(aeron), Some(ingress)) = (&self.aeron, &self.ingress) else {
             return Ok(HandshakeOffer::Pending);
         };
-        self.attempt.prepare(aeron)?;
-        let result = self.attempt.offer(ingress)?;
+        // As in Java, the credentials are asked for once the ingress is
+        // connected. A closed one goes on to the offer, which reports it.
+        let result = if ingress.is_connected() || ingress.is_closed() {
+            self.attempt.prepare(aeron, &self.builder)?;
+            // The supplier may be slow, and a late request could open an unused session.
+            self.check_deadline()?;
+            self.attempt.offer(ingress)?
+        } else {
+            HandshakeOffer::Disconnected
+        };
         if result == HandshakeOffer::Disconnected {
             return_member(&mut self.members, &mut self.ingress, &mut self.active_endpoint);
         }
@@ -2266,6 +2124,8 @@ impl AsyncClusterConnect {
                     encoded_challenge,
                 } => {
                     let response = challenge_response_bytes(&self.builder, &encoded_challenge);
+                    // As in `send_handshake`: the supplier may be slow.
+                    self.check_deadline()?;
                     begin_challenge(&mut self.attempt, self.aeron.as_ref(), cluster_session_id, &response)?;
                     let _ = self.send_handshake()?;
                 }
@@ -2287,48 +2147,21 @@ impl AsyncClusterConnect {
                 reason: "connect not complete".into(),
             });
         }
-        let keep_alive_interval_ms = keep_alive_interval_ms(self.builder.message_timeout_ms);
-        let concluded_new_leader_timeout_ms = self.concluded_new_leader_timeout_ms;
-        let Self {
-            egress_image,
-            aeron,
-            ingress,
-            egress,
-            builder,
-            cluster_session_id,
-            leadership_term_id,
-            leader_member_id,
-            connect_assembler,
-            ..
-        } = self;
-        let ingress =
-            ingress.ok_or_else(|| ClusterError::connect("async connect finished without ingress publication"))?;
-        let (max_message_length, max_payload_length) = publication_limits(&ingress)?;
-        Ok(AeronCluster {
-            egress_image,
-            pending_ingress: None,
-            aeron: aeron.ok_or_else(|| ClusterError::connect("async connect finished without Aeron client"))?,
-            ingress,
-            egress: egress
-                .ok_or_else(|| ClusterError::connect("async connect finished without egress subscription"))?,
-            cluster_session_id,
-            leadership_term_id,
-            accepted_leadership_term_id: None,
-            leader_member_id,
-            state: SessionState::Connected,
-            awaiting_leader_since: None,
-            ingress_stream_id: builder.ingress_stream_id,
-            ingress_channel: builder.ingress_channel_c_str().map(CStr::to_owned),
-            new_leader_timeout_ms: concluded_new_leader_timeout_ms,
-            message_timeout_ms: builder.message_timeout_ms,
-            last_keep_alive: Instant::now(),
-            max_message_length,
-            max_payload_length,
-            keep_alive_interval_ms,
-            egress_poll_mode: None,
-            controlled_assembler: connect_assembler
-                .ok_or_else(|| ClusterError::connect("async connect finished without an egress assembler"))?,
-        })
+        let missing = |what: &str| ClusterError::connect(format!("connect finished without {what}"));
+        let mut client = AeronCluster::unconnected(
+            &self.builder,
+            self.aeron.ok_or_else(|| missing("an Aeron client"))?,
+            self.ingress.ok_or_else(|| missing("an ingress publication"))?,
+            self.egress.ok_or_else(|| missing("an egress subscription"))?,
+            self.connect_assembler.ok_or_else(|| missing("an egress assembler"))?,
+        )?;
+        client.egress_image = self.egress_image;
+        client.cluster_session_id = self.cluster_session_id;
+        client.leadership_term_id = self.leadership_term_id;
+        client.leader_member_id = self.leader_member_id;
+        client.new_leader_timeout_ms = self.concluded_new_leader_timeout_ms;
+        client.state = SessionState::Connected;
+        Ok(client)
     }
 
     /// Follows a REDIRECT. A single-channel connect adds the leader without
@@ -2336,13 +2169,11 @@ impl AsyncClusterConnect {
     /// already exists.
     fn follow_redirect(&mut self, endpoint: &str) -> Result<(), ClusterError> {
         if self.members.is_empty() && self.active_endpoint.is_none() {
-            self.queue_single_redirect(endpoint)?;
+            let channel = uri::ingress_channel_for_endpoint(self.builder.ingress_channel_c_str(), endpoint)?;
+            self.ingress_channel = Some(channel);
+            self.ingress = None;
         } else {
-            let aeron = self.aeron.as_ref().ok_or_else(|| ClusterError::ReconnectFailed {
-                reason: "no aeron client for redirect".into(),
-            })?;
             redirect_members(
-                aeron,
                 &self.builder,
                 &mut self.members,
                 &mut self.ingress,
@@ -2352,20 +2183,6 @@ impl AsyncClusterConnect {
         }
         self.attempt.on_redirect();
         self.step = ConnectStep::SendConnect;
-        Ok(())
-    }
-
-    fn queue_single_redirect(&mut self, endpoint: &str) -> Result<(), ClusterError> {
-        let channel = uri::ingress_channel_for_endpoint(self.builder.ingress_channel_c_str(), endpoint)?;
-        let stream_id = self.builder.ingress_stream_id;
-        let aeron = self.aeron.as_ref().ok_or_else(|| ClusterError::ReconnectFailed {
-            reason: "no aeron client for redirect".into(),
-        })?;
-        let publication = aeron
-            .async_add_exclusive_publication(&channel, stream_id)
-            .map_err(|error| ClusterError::reconnect(format!("redirect publication: {error}")))?;
-        self.pending_ingress = Some(publication);
-        self.ingress = None;
         Ok(())
     }
 
@@ -2379,22 +2196,34 @@ impl AsyncClusterConnect {
         }
     }
 
-    /// Picks up the subscriptions and publications Aeron has finished adding,
-    /// without waiting (Java `getSubscription(registrationId)`).
-    fn poll_pending_transport(&mut self) -> Result<(), ClusterError> {
-        if let Some(add) = &self.pending_egress
-            && let Some(egress) = add.poll().map_err(|e| ClusterError::aeron("sub", e))?
+    /// Moves the adds of the subscription and publications along without
+    /// waiting (Java `getSubscription(registrationId)`).
+    fn poll_adds(&mut self) -> Result<(), ClusterError> {
+        let Some(aeron) = &self.aeron else {
+            return Ok(());
+        };
+        if self.egress.is_none()
+            && let Some(channel) = &self.egress_channel
         {
-            self.egress = Some(egress);
-            self.pending_egress = None;
+            let start = || aeron.async_add_subscription(channel, self.builder.egress_stream_id);
+            self.egress = poll_add(&mut self.pending_egress, start, AeronAsyncAddSubscription::poll)
+                .map_err(|error| ClusterError::aeron("sub", error))?;
         }
-        if let Some(add) = &self.pending_ingress
-            && let Some(ingress) = add.poll().map_err(|e| ClusterError::aeron("pub", e))?
+        let stream_id = self.builder.ingress_stream_id;
+        if self.ingress.is_none()
+            && let Some(channel) = &self.ingress_channel
         {
-            self.ingress = Some(ingress);
-            self.pending_ingress = None;
+            let start = || aeron.async_add_exclusive_publication(channel, stream_id);
+            self.ingress = poll_add(
+                &mut self.pending_ingress,
+                start,
+                AeronAsyncAddExclusivePublication::poll,
+            )
+            .map_err(|error| ClusterError::aeron("pub", error))?;
         }
-        Ok(())
+        let members = poll_member_adds(aeron, stream_id, &mut self.members, &mut self.skipped_members);
+        // A refused member does not matter to the one that has the request.
+        if self.ingress.is_some() { Ok(()) } else { members }
     }
 
     /// Polls one egress event, with the session id of the image that delivered it.
@@ -2420,10 +2249,13 @@ mod tests {
     use std::error::Error;
 
     use crate::codecs::session::{
-        EventCode, NewLeaderEventEncoder, NewLeaderEventFixedFields, SessionEventEncoder, SessionEventFixedFields,
-        SessionMessageHeaderDecoder,
+        AnyMessage, ChallengeEncoder, ChallengeFixedFields, EventCode, NewLeaderEventEncoder,
+        NewLeaderEventFixedFields, SessionEventEncoder, SessionEventFixedFields, SessionMessageHeaderDecoder,
     };
-    use ergo_aeron::{AeronDriver, AeronDriverContext, EmbeddedMediaDriver};
+    use ergo_aeron::{
+        AeronDriver, AeronDriverContext, DriverIdleStrategies, EmbeddedMediaDriver, IdleStrategy, IdleStrategyRole,
+    };
+    use std::sync::mpsc;
 
     const IPC: &CStr = c"aeron:ipc?term-length=64k";
     const TEST_SESSION: i64 = 99;
@@ -2444,24 +2276,44 @@ mod tests {
 
     /// An embedded driver's context over a fresh directory, and that directory.
     fn driver_context(name: &str) -> Result<(AeronDriverContext, CString), Box<dyn Error>> {
+        let context = AeronDriverContext::new()?;
+        let dir = set_fresh_dir(&context, name)?;
+        Ok((context, dir))
+    }
+
+    fn set_fresh_dir(context: &AeronDriverContext, name: &str) -> Result<CString, Box<dyn Error>> {
         let dir = std::env::temp_dir().join(format!("cluster-{name}-{}", std::process::id()));
         let dir = cformat!("{}", dir.display());
-        let context = AeronDriverContext::new()?;
         context.set_dir(&dir)?;
         context.set_dir_delete_on_start(true)?;
         context.set_dir_delete_on_shutdown(true)?;
-        Ok((context, dir))
+        Ok(dir)
     }
 
     fn ipc_client(
         name: &str,
     ) -> Result<(EmbeddedMediaDriver, AeronCluster, AeronExclusivePublication), Box<dyn Error>> {
-        let (driver_ctx, dir) = driver_context(name)?;
+        ipc_client_on(name, AeronDriverContext::new()?)
+    }
+
+    fn driver_and_client(
+        name: &str,
+        driver_ctx: AeronDriverContext,
+    ) -> Result<(EmbeddedMediaDriver, Aeron), Box<dyn Error>> {
+        let dir = set_fresh_dir(&driver_ctx, name)?;
         let driver = AeronDriver::launch_embedded(driver_ctx)?;
         let ctx = AeronContext::new()?;
         ctx.set_dir(&dir)?;
         let aeron = Aeron::new(&ctx)?;
         aeron.start()?;
+        Ok((driver, aeron))
+    }
+
+    fn ipc_client_on(
+        name: &str,
+        driver_ctx: AeronDriverContext,
+    ) -> Result<(EmbeddedMediaDriver, AeronCluster, AeronExclusivePublication), Box<dyn Error>> {
+        let (driver, aeron) = driver_and_client(name, driver_ctx)?;
         let builder = crate::SessionBuilder::default().ingress_channel(IPC.to_str()?)?;
         let egress = aeron.add_subscription(IPC, builder.egress_stream_id, TEST_TIMEOUT)?;
         let ingress = aeron.add_exclusive_publication(IPC, builder.ingress_stream_id, TEST_TIMEOUT)?;
@@ -2588,6 +2440,7 @@ mod tests {
         connect.aeron = Some(client.aeron.clone());
         connect.members.push(MemberIngress {
             endpoint: "first:9000".into(),
+            channel: None,
             add: None,
             publication: Some(first.clone()),
         });
@@ -2597,6 +2450,7 @@ mod tests {
         wait_until("the first member stayed connected", || Ok(!first.is_connected()))?;
         connect.members.push(MemberIngress {
             endpoint: "second:9000".into(),
+            channel: None,
             add: None,
             publication: Some(live),
         });
@@ -2624,6 +2478,7 @@ mod tests {
         let mut connect = fanout_sending_connect(&client);
         connect.members.push(MemberIngress {
             endpoint: "second:9000".into(),
+            channel: None,
             add: None,
             publication: Some(live),
         });
@@ -2710,13 +2565,7 @@ mod tests {
         std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
         let result = connect.poll();
         assert!(
-            matches!(
-                result,
-                Err(ClusterError::Timeout {
-                    phase: "async_connect",
-                    ..
-                })
-            ),
+            matches!(result, Err(ClusterError::Timeout { phase: "connect", .. })),
             "{result:?}"
         );
         Ok(())
@@ -2730,6 +2579,7 @@ mod tests {
         connect.attempt.on_challenge(&client.aeron, TEST_SESSION, b"response")?;
         connect.members.push(MemberIngress {
             endpoint: "second:9000".into(),
+            channel: None,
             add: None,
             publication: Some(live),
         });
@@ -3024,7 +2874,7 @@ mod tests {
             }
             assert!(queued.len() < 100_000, "the command queue never filled");
         };
-        assert!(ingress_enqueue_back_pressured(&error), "{error:?}");
+        assert!(add_can_be_retried(&error), "{error:?}");
         Ok(())
     }
 
@@ -3054,11 +2904,441 @@ mod tests {
                 error,
                 ClusterError::Timeout {
                     phase: "connect",
-                    after_ms: 100
+                    after_ms: 100,
+                    ..
                 }
             ),
             "{error}"
         );
+        Ok(())
+    }
+
+    /// A driver context whose `role` thread stops after every cycle. Each send
+    /// lets it go on: the first returns once the thread has stopped, the second
+    /// starts its next cycle. Drop the sender to let the thread run, before the
+    /// driver drops: that joins the thread. Without a send the thread goes on
+    /// after [`TEST_TIMEOUT`], so a test that fails early still ends.
+    fn stepped_driver(role: IdleStrategyRole) -> Result<(AeronDriverContext, mpsc::SyncSender<()>), Box<dyn Error>> {
+        let (step, steps) = mpsc::sync_channel(0);
+        let idle = move |_| {
+            let _ = steps.recv_timeout(TEST_TIMEOUT);
+            let _ = steps.recv_timeout(TEST_TIMEOUT);
+        };
+        let context = AeronDriverContext::with_idle_strategies(DriverIdleStrategies::default().with(role, idle))?;
+        Ok((context, step))
+    }
+
+    /// An app that reconnects at once can find its driver still closing the
+    /// endpoint of the old egress.
+    #[test]
+    fn connect_adds_the_egress_again_while_its_endpoint_is_closing() -> Result<(), Box<dyn Error>> {
+        let egress = c"aeron:udp?endpoint=localhost:19351";
+        let (context, step) = stepped_driver(IdleStrategyRole::Receiver)?;
+        let (_driver, aeron) = driver_and_client("egress-closing", context)?;
+        let receiver = step;
+        let old = aeron.add_subscription(egress, 102, TEST_TIMEOUT)?;
+        receiver.send(())?;
+        old.close()?;
+
+        let mut connect = crate::SessionBuilder::default()
+            .ingress_channel("aeron:udp?endpoint=localhost:19352")?
+            .egress_channel(egress.to_str()?)?
+            .aeron(aeron)
+            .connect_async("");
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        let mut asked = false;
+        while !asked || connect.pending_egress.is_some() {
+            connect.poll()?;
+            asked |= connect.pending_egress.is_some();
+            assert!(Instant::now() < deadline, "the driver never answered the add");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(connect.egress.is_none(), "the endpoint was not closing");
+
+        drop(receiver);
+        while connect.egress.is_none() {
+            connect.poll()?;
+            assert!(Instant::now() < deadline, "the egress was never added");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// A leader that moves back soon after it moved away can find this client's
+    /// driver still closing the endpoint of the old ingress.
+    #[test]
+    fn failover_adds_the_ingress_again_while_its_endpoint_is_closing() -> Result<(), Box<dyn Error>> {
+        const SENDER_POSITION_TYPE_ID: i32 = 2;
+        let leader = c"aeron:udp?term-length=64k|endpoint=localhost:19353";
+        let (context, step) = stepped_driver(IdleStrategyRole::Sender)?;
+        context.set_publication_linger_timeout(Duration::from_nanos(1))?;
+        context.set_timer_interval(Duration::from_nanos(1))?;
+        let (_driver, mut client, publication) = ipc_client_on("ingress-closing", context)?;
+        let sender = step;
+        let stream_id = client.ingress_stream_id;
+        let _reader = client.aeron.add_subscription(leader, stream_id, TEST_TIMEOUT)?;
+
+        client
+            .aeron
+            .add_exclusive_publication(leader, stream_id, TEST_TIMEOUT)?
+            .close()?;
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            sender.send(())?;
+            // An answered add means the conductor has run since the sender stopped.
+            client.aeron.add_subscription(IPC, 999, TEST_TIMEOUT)?.close()?;
+            let mut publications = 0;
+            client
+                .aeron
+                .counters_reader()
+                .foreach_counter_fn(|_, _, type_id, _, _| {
+                    publications += i32::from(type_id == SENDER_POSITION_TYPE_ID);
+                });
+            if publications == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the old ingress never closed");
+            sender.send(())?;
+        }
+
+        client.ingress_channel = Some(c"aeron:udp?term-length=64k".to_owned());
+        client.on_new_leader_event(NewLeader {
+            leadership_term_id: 12,
+            leader_member_id: 1,
+            ingress_endpoints: "1=localhost:19353".into(),
+            image_session_id: Some(publication.get_constants()?.session_id()),
+        })?;
+        let since = client.awaiting_leader_since;
+        let add_is_pending = |client: &AeronCluster| client.pending_ingress.as_ref().is_some_and(|p| p.add.is_some());
+        let mut asked = false;
+        while !asked || add_is_pending(&client) {
+            client.poll(&mut Payloads::default(), 0)?;
+            asked |= add_is_pending(&client);
+            assert!(Instant::now() < deadline, "the driver never answered the add");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            client.pending_ingress.as_ref().is_some_and(|p| p.added.is_none()),
+            "the endpoint was not closing"
+        );
+        assert_eq!(
+            client.awaiting_leader_since, since,
+            "a retry must not extend the deadline"
+        );
+
+        drop(sender);
+        while client.state() != SessionState::Connected {
+            client.poll(&mut Payloads::default(), 0)?;
+            assert!(Instant::now() < deadline, "the new leader's ingress never connected");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(client.leadership_term_id(), 12);
+        Ok(())
+    }
+
+    /// Nobody answers, so another connect may succeed: the error must not
+    /// depend on how the caller connects.
+    #[test]
+    fn every_way_to_connect_times_out_with_the_same_error() -> Result<(), Box<dyn Error>> {
+        let (_driver, aeron) = driver_and_client("silent-members", AeronDriverContext::new()?)?;
+        let builder = crate::SessionBuilder::default()
+            .egress_channel("aeron:udp?endpoint=localhost:0")?
+            .message_timeout(Duration::from_millis(200))?
+            .aeron(aeron);
+        let single = builder.clone().ingress_channel("aeron:udp?endpoint=localhost:19354")?;
+        let fan_out = builder.ingress_endpoints("0=localhost:19354,1=localhost:19355")?;
+        for builder in [single, fan_out] {
+            let blocking = AeronCluster::connect(&builder, "").err();
+            let mut connecting = builder.connect_async("");
+            let polled = crate::poll_connect_until_done(&mut connecting, &mut crate::default_idle()).err();
+            for error in [blocking, polled] {
+                assert!(
+                    matches!(
+                        error,
+                        Some(ClusterError::Timeout {
+                            phase: "connect",
+                            after_ms: 200,
+                            ..
+                        })
+                    ),
+                    "{error:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_message_timeout_starts_once_the_driver_is_up() -> Result<(), Box<dyn Error>> {
+        let message_timeout = Duration::from_secs(1);
+        let dir = std::env::temp_dir().join(format!("cluster-late-driver-{}", std::process::id()));
+        let dir = dir.display().to_string();
+        let (stop, stopped) = mpsc::channel::<()>();
+        let driver_dir = cformat!("{dir}");
+        let driver = std::thread::spawn(move || {
+            std::thread::sleep(message_timeout + Duration::from_millis(200));
+            let context = AeronDriverContext::new()?;
+            context.set_dir(&driver_dir)?;
+            context.set_dir_delete_on_shutdown(true)?;
+            let _driver = AeronDriver::launch_embedded(context)?;
+            let _ = stopped.recv();
+            Ok::<_, AeronCError>(())
+        });
+        let mut connect = crate::SessionBuilder::default()
+            .ingress_channel(IPC.to_str()?)?
+            .egress_channel(IPC.to_str()?)?
+            .message_timeout(message_timeout)?
+            .connect_async(dir);
+        connect.poll()?;
+        assert!(connect.poll()?, "the wait for the driver used up the message timeout");
+        drop(connect);
+        drop(stop);
+        driver.join().map_err(|_| "the driver thread panicked")??;
+        Ok(())
+    }
+
+    /// A cluster member on its own thread and Aeron client, over IPC: it
+    /// answers the first connect request with OK. It leaves when the sender
+    /// drops.
+    fn answering_member(dir: &CStr) -> (mpsc::Sender<()>, std::thread::JoinHandle<Result<(), String>>) {
+        fn answer(dir: &CStr, stopped: &mpsc::Receiver<()>) -> Result<(), Box<dyn Error>> {
+            let ctx = AeronContext::new()?;
+            ctx.set_dir(dir)?;
+            let aeron = Aeron::new(&ctx)?;
+            aeron.start()?;
+            let requests = aeron.add_subscription(IPC, 101, TEST_TIMEOUT)?;
+            let egress = aeron.add_exclusive_publication(IPC, 102, TEST_TIMEOUT)?;
+            let mut correlation_id = None;
+            while correlation_id.is_none() {
+                requests.poll_fragments(
+                    |data, _| {
+                        if let Ok(AnyMessage::SessionConnectRequest(request)) = AnyMessage::decode(data, 0) {
+                            correlation_id = Some(request.correlation_id());
+                        }
+                    },
+                    1,
+                )?;
+                if stopped.recv_timeout(Duration::from_millis(1)) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                    return Ok(());
+                }
+            }
+            let mut frame = [0; 128];
+            let ok = SessionEventEncoder::wrap_and_apply_header(&mut frame, 0)
+                .fixed(&SessionEventFixedFields {
+                    correlation_id: correlation_id.unwrap_or_default(),
+                    cluster_session_id: TEST_SESSION,
+                    leadership_term_id: 10,
+                    leader_member_id: 0,
+                    code: EventCode::OK,
+                    version: Some(0),
+                    leader_heartbeat_timeout_ns: None,
+                })
+                .detail(b"")?;
+            send_frame(&egress, ok.as_bytes_with_header())?;
+            let _ = stopped.recv();
+            Ok(())
+        }
+        let dir = dir.to_owned();
+        let (stop, stopped) = mpsc::channel();
+        let member = std::thread::spawn(move || answer(&dir, &stopped).map_err(|error| error.to_string()));
+        (stop, member)
+    }
+
+    /// Connects over IPC to an [`answering_member`].
+    fn connect_to_member(aeron: Aeron, builder: crate::SessionBuilder) -> Result<AeronCluster, Box<dyn Error>> {
+        let (stop, member) = answering_member(&cformat!("{}", aeron.context().get_dir_owned()));
+        let connected = builder
+            .ingress_channel(IPC.to_str()?)?
+            .egress_channel(IPC.to_str()?)?
+            .aeron(aeron)
+            .connect("");
+        drop(stop);
+        member.join().map_err(|_| "the member panicked")??;
+        Ok(connected?)
+    }
+
+    /// In invoker mode the client has no thread of its own, so nothing answers
+    /// an add unless the waiting connect runs its conductor.
+    #[test]
+    #[allow(unsafe_code, reason = "Aeron's invoker setting is an unsafe call")]
+    fn a_blocking_connect_runs_the_conductor_of_an_invoker_client() -> Result<(), Box<dyn Error>> {
+        let (_driver, started) = driver_and_client("invoker", AeronDriverContext::new()?)?;
+        let ctx = AeronContext::new()?;
+        ctx.set_dir(&cformat!("{}", started.context().get_dir_owned()))?;
+        // SAFETY: the context has no client yet, and only this thread uses the one it gets.
+        unsafe { ctx.set_use_conductor_agent_invoker(true)? };
+        let invoker = Aeron::new(&ctx)?;
+        invoker.start()?;
+        let builder = crate::SessionBuilder::default().message_timeout(Duration::from_secs(2))?;
+        let client = connect_to_member(invoker, builder)?;
+        assert_eq!(client.cluster_session_id(), TEST_SESSION);
+        Ok(())
+    }
+
+    /// One long sleep for each step would use up the timeout although the
+    /// cluster answers at once.
+    #[test]
+    fn a_blocking_connect_sleeps_only_when_nothing_moved() -> Result<(), Box<dyn Error>> {
+        #[derive(Clone, Default)]
+        struct Sleeper(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+        impl Sleeper {
+            fn log(&self, call: &'static str) {
+                self.0.lock().unwrap().push(call);
+            }
+        }
+        impl IdleStrategy for Sleeper {
+            fn idle(&mut self, _: i32) {
+                self.log("idle");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            fn reset(&mut self) {
+                self.log("reset");
+            }
+        }
+
+        let (_driver, aeron) = driver_and_client("sleeping-idle", AeronDriverContext::new()?)?;
+        let sleeper = Sleeper::default();
+        let builder = crate::SessionBuilder::default()
+            .message_timeout(Duration::from_millis(2_500))?
+            .idle_strategy(sleeper.clone());
+        let connected = connect_to_member(aeron, builder).map(|client| client.cluster_session_id());
+        let calls = sleeper.0.lock().unwrap().clone();
+        assert_eq!(connected.map_err(|error| format!("{error}: {calls:?}"))?, TEST_SESSION);
+        assert!(calls.contains(&"reset"), "{calls:?}");
+        Ok(())
+    }
+
+    /// A token can expire while a cold start waits for the media driver, or for
+    /// the cluster to subscribe to the ingress.
+    #[test]
+    fn credentials_are_asked_for_when_the_connect_request_is_sent() -> Result<(), Box<dyn Error>> {
+        #[derive(Default)]
+        struct Counted(std::sync::atomic::AtomicUsize);
+        impl Counted {
+            fn asked(&self) -> usize {
+                self.0.load(std::sync::atomic::Ordering::Relaxed)
+            }
+        }
+        impl crate::CredentialsSupplier for Counted {
+            fn encoded_credentials(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(b"token".into())
+            }
+        }
+
+        let (_driver, aeron) = driver_and_client("late-credentials", AeronDriverContext::new()?)?;
+        let supplier = std::sync::Arc::new(Counted::default());
+        let builder = crate::SessionBuilder::default()
+            .ingress_channel(IPC.to_str()?)?
+            .egress_channel(IPC.to_str()?)?
+            .credentials(supplier.clone())
+            .aeron(aeron.clone());
+        let ingress_stream_id = builder.ingress_stream_id;
+        let mut connect = builder.connect_async("");
+        assert_eq!(supplier.asked(), 0, "asked before the connect had a driver");
+        wait_until("the ingress publication was never added", || {
+            connect.poll()?;
+            Ok(connect.step() == ConnectStep::SendConnect)
+        })?;
+        for _ in 0..3 {
+            connect.poll()?;
+        }
+        assert_eq!(connect.step(), ConnectStep::SendConnect);
+        assert_eq!(supplier.asked(), 0, "asked before the ingress was connected");
+
+        let _reader = aeron.add_subscription(IPC, ingress_stream_id, TEST_TIMEOUT)?;
+        wait_until("the connect request was never sent", || {
+            connect.poll()?;
+            Ok(connect.step() == ConnectStep::PollResponse)
+        })?;
+        assert_eq!(supplier.asked(), 1, "asked once for one request");
+        Ok(())
+    }
+
+    /// A late answer could open a session that the caller has given up.
+    #[test]
+    fn a_challenge_answered_after_the_deadline_is_not_sent() -> Result<(), Box<dyn Error>> {
+        struct Slow(std::sync::atomic::AtomicBool);
+        impl crate::CredentialsSupplier for Slow {
+            fn encoded_credentials(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+                None
+            }
+            fn on_challenge(&self, _: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(1_100));
+                Some(b"late".into())
+            }
+        }
+
+        let (_driver, client, responses) = ipc_client("late-challenge")?;
+        let _reader = client
+            .aeron
+            .add_subscription(IPC, client.ingress_stream_id, TEST_TIMEOUT)?;
+        wait_for_ingress(&client.ingress, true)?;
+        let supplier = std::sync::Arc::new(Slow(false.into()));
+        let mut connect = fanout_sending_connect(&client);
+        connect.builder = connect.builder.credentials(supplier.clone());
+        connect.egress = Some(client.aeron.add_subscription(IPC, 102, TEST_TIMEOUT)?);
+        wait_for_ingress(&responses, true)?;
+        assert!(connect.poll()?);
+        assert_eq!(connect.step(), ConnectStep::PollResponse);
+        let requested = client.ingress_position();
+
+        let mut frame = [0; 128];
+        let challenge = ChallengeEncoder::wrap_and_apply_header(&mut frame, 0)
+            .fixed(&ChallengeFixedFields {
+                correlation_id: connect.attempt.correlation_id.ok_or("no correlation id")?,
+                cluster_session_id: TEST_SESSION,
+            })
+            .encoded_challenge(b"who?")?;
+        send_frame(&responses, challenge.as_bytes_with_header())?;
+        connect.deadline = Some(Instant::now() + Duration::from_secs(1));
+        let error = loop {
+            match connect.poll() {
+                Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error, ClusterError::Timeout { .. }), "{error:?}");
+        assert!(
+            supplier.0.load(std::sync::atomic::Ordering::Relaxed),
+            "no challenge arrived"
+        );
+        assert_eq!(client.ingress_position(), requested, "the late response was sent");
+        Ok(())
+    }
+
+    /// The driver can refuse one member's add long after the request went to
+    /// another member, which then stays silent.
+    #[test]
+    fn a_member_refused_while_waiting_for_the_reply_is_reported() -> Result<(), Box<dyn Error>> {
+        let (_driver, client, _responses) = ipc_client("late-refusal")?;
+        let _reader = client
+            .aeron
+            .add_subscription(IPC, client.ingress_stream_id, TEST_TIMEOUT)?;
+        wait_for_ingress(&client.ingress, true)?;
+        let mut connect = fanout_sending_connect(&client);
+        assert!(connect.poll()?);
+        assert_eq!(connect.step(), ConnectStep::PollResponse);
+
+        connect.members.push(MemberIngress {
+            endpoint: "localhost:99999".into(),
+            channel: Some(c"aeron:udp?endpoint=localhost:99999".to_owned()),
+            add: None,
+            publication: None,
+        });
+        connect.deadline = Some(Instant::now() + Duration::from_secs(1));
+        let error = loop {
+            match connect.poll() {
+                Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                Err(error) => break error,
+            }
+        };
+        let ClusterError::Timeout { skipped_members, .. } = &error else {
+            return Err(format!("expected Timeout, got {error:?}").into());
+        };
+        assert_eq!(skipped_members.len(), 1, "{error}");
+        assert!(skipped_members[0].starts_with("localhost:99999: "), "{error}");
         Ok(())
     }
 
@@ -3128,7 +3408,7 @@ mod tests {
         while queued.len() < 11 {
             match enqueue_leader_ingress(&busy, &long, 1) {
                 Ok(add) => queued.push(add),
-                Err(error) if ingress_enqueue_back_pressured(&error) && Instant::now() < deadline => {
+                Err(error) if add_can_be_retried(&error) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(error) => return Err(error.into()),
@@ -3216,6 +3496,26 @@ mod tests {
             (11, TEST_SESSION)
         );
         assert_eq!(header.get_metadata().remaining(), b"order");
+        Ok(())
+    }
+
+    #[test]
+    fn a_keep_alive_is_due_by_the_callers_clock() -> Result<(), Box<dyn Error>> {
+        let (_driver, mut client, _egress) = ipc_client("keep-alive-clock")?;
+        let _reader = client
+            .aeron
+            .add_subscription(IPC, client.ingress_stream_id, TEST_TIMEOUT)?;
+        wait_for_ingress(&client.ingress, true)?;
+        let last = client.last_keep_alive;
+        let due = last + Duration::from_millis(client.keep_alive_interval_ms);
+
+        client.keep_alive_if_due_at(last)?;
+        assert_eq!(client.ingress_position(), 0);
+        client.keep_alive_if_due_at(due)?;
+        let after_one = client.ingress_position();
+        assert!(after_one > 0);
+        client.keep_alive_if_due_at(due)?;
+        assert_eq!(client.ingress_position(), after_one);
         Ok(())
     }
 

@@ -24,7 +24,7 @@ EOF
     cat > "$dir/src/anim/demo.js" <<'EOF'
 // Demo.
 // Sources:
-//   sbe/src/lib.rs:1   what it shows
+//   sbe/src/lib.rs   what it shows
 Anim.register('demo', (stage, api) => ({ steps: [{ caption: 'one', show() {} }] }));
 EOF
     cat > "$dir/src/page.md" <<'EOF'

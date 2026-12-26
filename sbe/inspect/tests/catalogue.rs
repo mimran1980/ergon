@@ -144,6 +144,68 @@ fn a_dtd_entity_bomb_is_refused_cleanly() -> TestResult {
     Ok(())
 }
 
+/// A `ConfigMap` mount that holds `file`: the volume's generation, `..data`
+/// linked to it, and one visible link for the first part of the path, to a file
+/// or, for `items` paths, to a folder.
+#[cfg(unix)]
+fn mount(name: &str, file: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("projected-{name}-{}", std::process::id()));
+    let target = dir.join("..generation").join(file);
+    std::fs::create_dir_all(target.parent().ok_or("no parent")?)?;
+    std::fs::write(target, tiny_schema("inside", 1, ""))?;
+    symlink("..generation", dir.join("..data"))?;
+    let visible = file.split('/').next().ok_or("empty path")?;
+    symlink(format!("..data/{visible}"), dir.join(visible))?;
+    Ok(dir)
+}
+
+fn packages(catalogue: &Catalogue) -> Vec<&str> {
+    catalogue.schemas().map(|s| s.package.as_str()).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_path_reads_a_configmap_mount_once() -> TestResult {
+    let dir = mount("flat", "car.xml")?;
+    let catalogue = Catalogue::builder().path(&dir)?.build()?;
+    assert_eq!(packages(&catalogue), ["inside"]);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_path_reads_configmap_items_in_subfolders_once() -> TestResult {
+    let dir = mount("items", "venues/car.xml")?;
+    let catalogue = Catalogue::builder().path(&dir)?.build()?;
+    assert_eq!(packages(&catalogue), ["inside"]);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// The scans behind `--schema-dir --recursive` and the tools' `--schema DIR`
+/// enter the folder link a volume makes, and no other.
+#[cfg(unix)]
+#[test]
+fn a_recursive_scan_reads_configmap_items_in_subfolders() -> TestResult {
+    let dir = mount("scanned-items", "venues/car.xml")?;
+    let outside = dir.with_extension("outside");
+    std::fs::create_dir_all(&outside)?;
+    std::fs::write(outside.join("other.xml"), tiny_schema("outside", 2, ""))?;
+    std::os::unix::fs::symlink(&outside, dir.join("other"))?;
+
+    let mut scanned = Catalogue::builder();
+    scanned.add_directory(&dir, true, None, |_, _| {})?;
+    assert_eq!(packages(&scanned.build()?), ["inside"]);
+    let named = Catalogue::builder().bounded_path(&dir)?.build()?;
+    assert_eq!(packages(&named), ["inside"]);
+    std::fs::remove_dir_all(dir)?;
+    std::fs::remove_dir_all(outside)?;
+    Ok(())
+}
+
 /// A Kubernetes `ConfigMap` mount: each file is a link into `..data`, which links
 /// to the current generation beside them. A directory scan reads it; a link
 /// that leaves the scanned directory is still refused.

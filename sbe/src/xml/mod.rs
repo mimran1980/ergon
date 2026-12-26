@@ -28,6 +28,7 @@
 //! Errors are span-bearing [`ParseError`]s ([`miette`]).
 
 mod attr;
+mod document;
 mod entry;
 mod error;
 mod ext;
@@ -35,11 +36,11 @@ mod message;
 mod registry;
 mod schema;
 mod types;
-mod warn;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use document::place;
 pub use entry::{SchemaSource, parse};
 pub use error::{IncludeCause, ParseError};
 pub(crate) use ext::is_extension_element as ext_is_extension_element;

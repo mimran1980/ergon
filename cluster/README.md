@@ -3,11 +3,12 @@
 [![Crates.io](https://img.shields.io/crates/v/ergo-aeron-cluster)](https://crates.io/crates/ergo-aeron-cluster)
 [![CI](https://github.com/mimran1980/ergon/actions/workflows/ci.yml/badge.svg)](https://github.com/mimran1980/ergon/actions/workflows/ci.yml)
 [![API Docs](https://docs.rs/ergo-aeron-cluster/badge.svg)](https://docs.rs/ergo-aeron-cluster/)
-[![Book](https://img.shields.io/badge/book-mimran1980.github.io%2Fergon-blue)](https://mimran1980.github.io/ergon/)
+[![Book](https://img.shields.io/badge/book-mimran1980.github.io%2Fergon-blue)](https://mimran1980.github.io/ergon/cluster/overview.html)
 
 `ergo-aeron-cluster` is an experimental Rust client for Aeron Cluster. It uses
 ergo-aeron for transport and ergo-sbe-generated codecs for Aeron's Cluster
-protocol.
+protocol. For plain Aeron, without a cluster, use
+[ergo-aeron](https://crates.io/crates/ergo-aeron) ([book](https://mimran1980.github.io/ergo-aeron/)).
 
 > Hobby project. Do not use it as a production substitute for official Aeron
 > Cluster client support.
@@ -67,31 +68,38 @@ fn main() -> Result<(), ergo_aeron_cluster::ClusterError> {
 }
 ```
 
-Connection remains poll-driven internally; the crate does not require Tokio or
-another async runtime. `AsyncClusterConnect` is a poll-driven Aeron state
-machine, not a Rust `Future`. When the application owns the poll loop, the
-shortest supported path is `SessionBuilder` → `connect_async` → `default_idle`
-→ `poll_connect_until_done` → `finish`:
+<!-- ANCHOR: connect-in-loop -->
+`connect` waits for the cluster, so call it before your loop. Inside a loop that
+serves other feeds, poll `connect_async` once a turn, on an Aeron client that
+you started before the loop. No poll then waits:
 
 ```rust,no_run
-use ergo_aeron_cluster::{default_idle, poll_connect_until_done, SessionBuilder};
+use ergo_aeron::Aeron;
+use ergo_aeron_cluster::{AeronCluster, ClusterError, SessionBuilder};
 
-fn connect(aeron_dir: &str) -> Result<ergo_aeron_cluster::AeronCluster, ergo_aeron_cluster::ClusterError> {
-    let builder = SessionBuilder::default()
+fn run(started_client: Aeron) -> Result<AeronCluster, ClusterError> {
+    let mut connecting = SessionBuilder::default()
         .ingress_channel("aeron:udp?endpoint=localhost:9010")?
-        .egress_channel("aeron:udp?endpoint=localhost:9020")?;
-    let mut connecting = builder.connect_async(aeron_dir);
-    let mut idle = default_idle();
-    poll_connect_until_done(&mut connecting, &mut idle)?;
-    connecting.finish()
+        .egress_channel("aeron:udp?endpoint=localhost:9020")?
+        .aeron(started_client)
+        .connect_async(""); // no driver directory: your client has its own
+    loop {
+        // Poll your other feeds here.
+        if !connecting.poll()? {
+            return connecting.finish();
+        }
+    }
 }
 ```
 
-Drive `poll` / `step` yourself when you need to inspect connect steps or plug
-in a custom idle strategy.
+Without `.aeron(..)` the first poll creates the client, and stalls the loop while
+the media driver is not up: 10 seconds by default. How to reconnect after a
+`Timeout`: [`AeronCluster::connect`](https://docs.rs/ergo-aeron-cluster/latest/ergo_aeron_cluster/struct.AeronCluster.html#method.connect).
+The crate needs no Tokio or other async runtime: `AsyncClusterConnect` is a state
+machine, not a Rust `Future`.
+<!-- ANCHOR_END: connect-in-loop -->
 
-The first `AsyncClusterConnect::poll` can wait for the media driver while
-creating the Aeron client. It uses Aeron's async adds for the egress subscription
+`AsyncClusterConnect` uses Aeron's async adds for the egress subscription
 and the ingress publications, including any publication a REDIRECT asks for.
 After a `NewLeaderEvent`, the established client's `poll` also uses an async
 add. It adopts the connected publication before `message_timeout` expires
@@ -116,35 +124,22 @@ close. A `fragment_limit` of 0 drives the state alone. An accepted
 from a newer term before that leader announces itself. Both poll methods
 return zero once the session is closed.
 
-```rust,no_run
-use ergo_aeron_cluster::{AeronCluster, ClusterError, EgressListener, SessionState};
+The [cluster tutorial](https://github.com/mimran1980/ergon/blob/main/samples/cluster-tutorial/src/lib.rs)
+has the whole loop: poll, keep-alives, sends and retries, and a leader change.
+Its rules:
 
-struct Fills(usize);
-
-impl EgressListener for Fills {
-    fn on_message(&mut self, _session: i64, _timestamp: i64, payload: &[u8]) {
-        self.0 += payload.len();
-    }
-}
-
-fn run(client: &mut AeronCluster) -> Result<(), ClusterError> {
-    let mut fills = Fills(0);
-    while client.state() != SessionState::Closed {
-        client.poll(&mut fills, 10)?;
-        match client.keep_alive_if_due() {
-            Err(error) if !error.is_retryable() => return Err(error),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-```
-
-Test for `Closed`, because a poll of a closed session returns zero, not an error. A
-retryable keep-alive error means back pressure or a lost leader. Give your own
-`offer` retries a deadline. A lost leader ends in a new one or a closed
-session, but back pressure lasts as long as the cluster stops reading. Add an
-idle strategy when `poll` returns zero, unless the thread may spin.
+- Test for `Closed`, because a poll of a closed session returns zero, not an error.
+- `poll` sends no keep-alives: call `keep_alive_if_due` in the same loop.
+- A retryable error from it, or from `offer`, means back pressure or a lost
+  leader. Poll on, and offer the message again next turn.
+- Give your sends a deadline. A lost leader ends in a new one or a closed
+  session, but back pressure lasts as long as the cluster stops reading.
+- An accepted `offer` is not an answer. A leader that dies may take the message
+  with it, or process it and never answer.
+- A message sent again to the new leader may reach the service twice, so give it
+  an id the service checks. If the service has no such check, do not send again:
+  report that the outcome is unknown.
+- Add an idle strategy when `poll` returns zero, unless the thread may spin.
 
 | Callback | Default | Override to |
 |---|---|---|

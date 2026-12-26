@@ -40,3 +40,14 @@ let fixed: FixedPrice = dec.price_as()?;
 assert_eq!(fixed.mantissa, 12345);
 assert_eq!(fixed.exponent, -2);
 // ANCHOR_END: conversion_encode_decode
+
+// ANCHOR: domain_type_fixed
+let mut buf = [0u8; QuoteEncoder::compute_length_with_header()];
+let price = rust_decimal::Decimal::new(12345, 2); // 123.45
+let quote = QuoteEncoder::try_wrap_and_apply_header(&mut buf, 0)?.fixed(&QuoteFixedFields {
+    price: price.try_to_sbe()?,
+    size: rust_decimal::Decimal::from(10).try_to_sbe()?,
+    manual_price: ManualDecimal::new(0, 0), // not mapped: the wire type
+});
+assert_eq!(QuoteDecoder::try_from(quote.as_bytes_with_header())?.price()?, price);
+// ANCHOR_END: domain_type_fixed

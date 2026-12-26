@@ -37,7 +37,7 @@ exclude = ["samples", "sbe/fuzz", "sbe/miri-fixtures"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.47"
+version = "0.1.48"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -49,9 +49,9 @@ authors = ["Mohammed Imran <mimran1980@gmail.com>"]
 # Inherited by the cluster crate for both edges. Cargo 1.95 rejects
 # overriding default-features on an inherited dependency, so fancy is
 # disabled here.
-ergo-sbe = { version = "0.1.47", path = "sbe", default-features = false }
+ergo-sbe = { version = "0.1.48", path = "sbe", default-features = false }
 # Inherited by ergo-aeron-tools; a version bump updates it too.
-ergo-sbe-inspect = { version = "0.1.47", path = "sbe/inspect", default-features = false }
+ergo-sbe-inspect = { version = "0.1.48", path = "sbe/inspect", default-features = false }
 # The Aeron client, archive client and media driver (Aeron 1.54.4). Always linked statically.
 ergo-aeron = "0.1.1"
 

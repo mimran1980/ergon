@@ -63,6 +63,17 @@
             <choice name="safe">1</choice>
         </set>
 
+        <enum name="NewSide" encodingType="uint8" sinceVersion="1">
+            <validValue name="Buy">0</validValue>
+        </enum>
+        <set name="NewOpts" encodingType="uint8" sinceVersion="1">
+            <choice name="fast">0</choice>
+        </set>
+        <composite name="NewPair" sinceVersion="1">
+            <type name="lo" primitiveType="uint32"/>
+        </composite>
+        <type name="OptLenOne" primitiveType="int16" length="1" presence="optional" nullValue="-1"/>
+
         <type name="Scaled" primitiveType="int64"/>
         <type name="OptScaled" primitiveType="int64" presence="optional"/>
         <type name="OptPlain" primitiveType="int32" presence="optional"/>
@@ -205,29 +216,41 @@
         <!-- field with extension defaults -->
         <field name="xDefV0" id="61" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true"/>
         <field name="xDefV1" id="62" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true" sinceVersion="1"/>
+        <!-- enum with a sinceVersion of its own -->
+        <field name="eNewerV0" id="63" type="NewSide"/>
+        <field name="eNewerV1" id="64" type="NewSide" sinceVersion="1"/>
+        <!-- bitset with a sinceVersion of its own -->
+        <field name="setNewerV0" id="65" type="NewOpts"/>
+        <field name="setNewerV1" id="66" type="NewOpts" sinceVersion="1"/>
+        <!-- composite with a sinceVersion of its own -->
+        <field name="cNewerV0" id="67" type="NewPair"/>
+        <field name="cNewerV1" id="68" type="NewPair" sinceVersion="1"/>
+        <!-- optional scalar whose type says length 1 -->
+        <field name="sLenOneV0" id="69" type="OptLenOne"/>
+        <field name="sLenOneV1" id="70" type="OptLenOne" sinceVersion="1"/>
         <!-- exponent target for the xLink shapes -->
-        <field name="xLinkExp" id="63" type="int8"/>
+        <field name="xLinkExp" id="71" type="int8"/>
         <!-- Rust keyword name -->
-        <field name="type" id="64" type="uint8"/>
+        <field name="type" id="72" type="uint8"/>
         <!-- composite with escaped char constants -->
-        <field name="escapes" id="65" type="Escapes"/>
+        <field name="escapes" id="73" type="Escapes"/>
         <!-- char constants that need escaping -->
-        <field name="kQuote" id="66" type="QuoteChar" presence="constant"/>
-        <field name="kSlash" id="67" type="char" presence="constant" constantValue="\"/>
-        <field name="kLineFeed" id="68" type="char" presence="constant" constantValue="&#10;"/>
+        <field name="kQuote" id="74" type="QuoteChar" presence="constant"/>
+        <field name="kSlash" id="75" type="char" presence="constant" constantValue="\"/>
+        <field name="kLineFeed" id="76" type="char" presence="constant" constantValue="&#10;"/>
         <!-- char constants set by valueRef -->
-        <field name="kCharRef" id="69" type="char" presence="constant" valueRef="Model.B"/>
-        <field name="kCharRefTag" id="70" type="TagPlain" presence="constant" valueRef="Model.B"/>
-        <field name="kCharRefDom" id="71" type="Tag" semanticType="TagText" presence="constant" valueRef="Model.B"/>
+        <field name="kCharRef" id="77" type="char" presence="constant" valueRef="Model.B"/>
+        <field name="kCharRefTag" id="78" type="TagPlain" presence="constant" valueRef="Model.B"/>
+        <field name="kCharRefDom" id="79" type="Tag" semanticType="TagText" presence="constant" valueRef="Model.B"/>
         <!-- float constants: Infinity, -Infinity, NaN -->
-        <field name="kInfF" id="72" type="InfF" presence="constant"/>
-        <field name="kNegInfD" id="73" type="NegInfD" presence="constant"/>
-        <field name="kNanD" id="74" type="NanD" presence="constant"/>
+        <field name="kInfF" id="80" type="InfF" presence="constant"/>
+        <field name="kNegInfD" id="81" type="NegInfD" presence="constant"/>
+        <field name="kNanD" id="82" type="NanD" presence="constant"/>
         <!-- constant enums: plain and bool -->
-        <field name="kEnum" id="75" type="Model" presence="constant" valueRef="Model.A"/>
-        <field name="kBool" id="76" type="BooleanType" presence="constant" valueRef="BooleanType.T"/>
+        <field name="kEnum" id="83" type="Model" presence="constant" valueRef="Model.A"/>
+        <field name="kBool" id="84" type="BooleanType" presence="constant" valueRef="BooleanType.T"/>
         <!-- constant: excluded from the DTO entirely -->
-        <field name="kConst" id="77" type="Model" presence="constant" valueRef="Model.B"/>
+        <field name="kConst" id="85" type="Model" presence="constant" valueRef="Model.B"/>
         <data name="note" id="900" type="varStringEncoding"/>
     </sbe:message>
 
@@ -235,249 +258,273 @@
         <field name="seq" id="800" type="uint32"/>
         <group name="rows" id="810" dimensionType="groupSizeEncoding">
             <!-- primitive scalar, domain-mapped -->
-            <field name="sDomV0" id="78" type="Scaled" semanticType="ScaledPrice"/>
-            <field name="sDomV1" id="79" type="Scaled" semanticType="ScaledPrice" sinceVersion="1"/>
+            <field name="sDomV0" id="86" type="Scaled" semanticType="ScaledPrice"/>
+            <field name="sDomV1" id="87" type="Scaled" semanticType="ScaledPrice" sinceVersion="1"/>
             <!-- primitive scalar, unmapped -->
-            <field name="sPlainV0" id="80" type="uint32"/>
-            <field name="sPlainV1" id="81" type="uint32" sinceVersion="1"/>
+            <field name="sPlainV0" id="88" type="uint32"/>
+            <field name="sPlainV1" id="89" type="uint32" sinceVersion="1"/>
             <!-- optional scalar, domain-mapped (domain not applied) -->
-            <field name="sOptDomV0" id="82" type="OptScaled" semanticType="ScaledPrice"/>
-            <field name="sOptDomV1" id="83" type="OptScaled" semanticType="ScaledPrice" sinceVersion="1"/>
+            <field name="sOptDomV0" id="90" type="OptScaled" semanticType="ScaledPrice"/>
+            <field name="sOptDomV1" id="91" type="OptScaled" semanticType="ScaledPrice" sinceVersion="1"/>
             <!-- optional scalar, unmapped -->
-            <field name="sOptPlainV0" id="84" type="OptPlain"/>
-            <field name="sOptPlainV1" id="85" type="OptPlain" sinceVersion="1"/>
+            <field name="sOptPlainV0" id="92" type="OptPlain"/>
+            <field name="sOptPlainV1" id="93" type="OptPlain" sinceVersion="1"/>
             <!-- fixed array, domain-mapped (domain not applied) -->
-            <field name="aDomV0" id="86" type="Tag" semanticType="TagText"/>
-            <field name="aDomV1" id="87" type="Tag" semanticType="TagText" sinceVersion="1"/>
+            <field name="aDomV0" id="94" type="Tag" semanticType="TagText"/>
+            <field name="aDomV1" id="95" type="Tag" semanticType="TagText" sinceVersion="1"/>
             <!-- fixed array, unmapped -->
-            <field name="aPlainV0" id="88" type="TagPlain"/>
-            <field name="aPlainV1" id="89" type="TagPlain" sinceVersion="1"/>
+            <field name="aPlainV0" id="96" type="TagPlain"/>
+            <field name="aPlainV1" id="97" type="TagPlain" sinceVersion="1"/>
             <!-- fixed text with a schema-owned string accessor name -->
-            <field name="aCollisionV0" id="90" type="TagPlain"/>
-            <field name="aCollisionV0AsStr" id="91" type="uint32"/>
-            <field name="aCollisionV1" id="92" type="TagPlain" sinceVersion="1"/>
-            <field name="aCollisionV1AsStr" id="93" type="uint32" sinceVersion="1"/>
+            <field name="aCollisionV0" id="98" type="TagPlain"/>
+            <field name="aCollisionV0AsStr" id="99" type="uint32"/>
+            <field name="aCollisionV1" id="100" type="TagPlain" sinceVersion="1"/>
+            <field name="aCollisionV1AsStr" id="101" type="uint32" sinceVersion="1"/>
             <!-- composite, domain-mapped via NamedType -->
-            <field name="cDomV0" id="94" type="Money"/>
-            <field name="cDomV1" id="95" type="Money" sinceVersion="1"/>
+            <field name="cDomV0" id="102" type="Money"/>
+            <field name="cDomV1" id="103" type="Money" sinceVersion="1"/>
             <!-- composite, unmapped -->
-            <field name="cPlainV0" id="96" type="Pair"/>
-            <field name="cPlainV1" id="97" type="Pair" sinceVersion="1"/>
+            <field name="cPlainV0" id="104" type="Pair"/>
+            <field name="cPlainV1" id="105" type="Pair" sinceVersion="1"/>
             <!-- bool enum, required -->
-            <field name="eBoolV0" id="98" type="BooleanType"/>
-            <field name="eBoolV1" id="99" type="BooleanType" sinceVersion="1"/>
+            <field name="eBoolV0" id="106" type="BooleanType"/>
+            <field name="eBoolV1" id="107" type="BooleanType" sinceVersion="1"/>
             <!-- bool enum, optional (field-level presence) -->
-            <field name="eBoolOptV0" id="100" type="BooleanType" presence="optional"/>
-            <field name="eBoolOptV1" id="101" type="BooleanType" presence="optional" sinceVersion="1"/>
+            <field name="eBoolOptV0" id="108" type="BooleanType" presence="optional"/>
+            <field name="eBoolOptV1" id="109" type="BooleanType" presence="optional" sinceVersion="1"/>
             <!-- non-bool enum -->
-            <field name="eNormV0" id="102" type="Model"/>
-            <field name="eNormV1" id="103" type="Model" sinceVersion="1"/>
+            <field name="eNormV0" id="110" type="Model"/>
+            <field name="eNormV1" id="111" type="Model" sinceVersion="1"/>
             <!-- non-bool enum, optional (field-level presence) -->
-            <field name="eNormOptV0" id="104" type="Model" presence="optional"/>
-            <field name="eNormOptV1" id="105" type="Model" presence="optional" sinceVersion="1"/>
+            <field name="eNormOptV0" id="112" type="Model" presence="optional"/>
+            <field name="eNormOptV1" id="113" type="Model" presence="optional" sinceVersion="1"/>
             <!-- bitset -->
-            <field name="setOptV0" id="106" type="Opts"/>
-            <field name="setOptV1" id="107" type="Opts" sinceVersion="1"/>
+            <field name="setOptV0" id="114" type="Opts"/>
+            <field name="setOptV1" id="115" type="Opts" sinceVersion="1"/>
             <!-- bitset, optional (field-level presence) -->
-            <field name="setPresOptV0" id="108" type="Opts" presence="optional"/>
-            <field name="setPresOptV1" id="109" type="Opts" presence="optional" sinceVersion="1"/>
+            <field name="setPresOptV0" id="116" type="Opts" presence="optional"/>
+            <field name="setPresOptV1" id="117" type="Opts" presence="optional" sinceVersion="1"/>
             <!-- deprecated scalar (with_deprecated_attrs) -->
-            <field name="sDepV0" id="110" type="uint32" deprecated="2"/>
-            <field name="sDepV1" id="111" type="uint32" deprecated="2" sinceVersion="1"/>
+            <field name="sDepV0" id="118" type="uint32" deprecated="2"/>
+            <field name="sDepV1" id="119" type="uint32" deprecated="2" sinceVersion="1"/>
             <!-- optional float, nullValue Infinity -->
-            <field name="fOptInfV0" id="112" type="OptInfF"/>
-            <field name="fOptInfV1" id="113" type="OptInfF" sinceVersion="1"/>
+            <field name="fOptInfV0" id="120" type="OptInfF"/>
+            <field name="fOptInfV1" id="121" type="OptInfF" sinceVersion="1"/>
             <!-- optional double, finite nullValue -1.0 -->
-            <field name="dOptNegV0" id="114" type="OptNegD"/>
-            <field name="dOptNegV1" id="115" type="OptNegD" sinceVersion="1"/>
+            <field name="dOptNegV0" id="122" type="OptNegD"/>
+            <field name="dOptNegV1" id="123" type="OptNegD" sinceVersion="1"/>
             <!-- enum whose encodingType typedef declares nullValue -->
-            <field name="eTdNullV0" id="116" type="Side"/>
-            <field name="eTdNullV1" id="117" type="Side" sinceVersion="1"/>
+            <field name="eTdNullV0" id="124" type="Side"/>
+            <field name="eTdNullV1" id="125" type="Side" sinceVersion="1"/>
             <!-- enum that is optional by its own presence -->
-            <field name="eOwnOptV0" id="118" type="Liquidity"/>
-            <field name="eOwnOptV1" id="119" type="Liquidity" sinceVersion="1"/>
+            <field name="eOwnOptV0" id="126" type="Liquidity"/>
+            <field name="eOwnOptV1" id="127" type="Liquidity" sinceVersion="1"/>
             <!-- composite with float constant and non-NaN optional nulls -->
-            <field name="cFloatNullV0" id="120" type="Bounds"/>
-            <field name="cFloatNullV1" id="121" type="Bounds" sinceVersion="1"/>
+            <field name="cFloatNullV0" id="128" type="Bounds"/>
+            <field name="cFloatNullV1" id="129" type="Bounds" sinceVersion="1"/>
             <!-- millisecond timestamp, built-in jiff domain type -->
-            <field name="tsMsV0" id="122" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
-            <field name="tsMsV1" id="123" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond" sinceVersion="1"/>
+            <field name="tsMsV0" id="130" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+            <field name="tsMsV1" id="131" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond" sinceVersion="1"/>
             <!-- signed microsecond timestamp, built-in jiff domain type -->
-            <field name="tsSignedV0" id="124" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond"/>
-            <field name="tsSignedV1" id="125" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond" sinceVersion="1"/>
+            <field name="tsSignedV0" id="132" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond"/>
+            <field name="tsSignedV1" id="133" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond" sinceVersion="1"/>
             <!-- bool enum known only by its value pair (with_bool_domain_type) -->
-            <field name="eFlagV0" id="126" type="BooleanFlag"/>
-            <field name="eFlagV1" id="127" type="BooleanFlag" sinceVersion="1"/>
+            <field name="eFlagV0" id="134" type="BooleanFlag"/>
+            <field name="eFlagV1" id="135" type="BooleanFlag" sinceVersion="1"/>
             <!-- optional decimal with an optional mantissa, built-in Decimal domain type -->
-            <field name="cNullDomV0" id="128" type="OptMoney" presence="optional"/>
-            <field name="cNullDomV1" id="129" type="OptMoney" presence="optional" sinceVersion="1"/>
+            <field name="cNullDomV0" id="136" type="OptMoney" presence="optional"/>
+            <field name="cNullDomV1" id="137" type="OptMoney" presence="optional" sinceVersion="1"/>
             <!-- optional fixed array (element null in every slot) -->
-            <field name="aOptV0" id="130" type="OptPair16"/>
-            <field name="aOptV1" id="131" type="OptPair16" sinceVersion="1"/>
+            <field name="aOptV0" id="138" type="OptPair16"/>
+            <field name="aOptV1" id="139" type="OptPair16" sinceVersion="1"/>
             <!-- optional composite (field-level presence) -->
-            <field name="cOptV0" id="132" type="Pair" presence="optional"/>
-            <field name="cOptV1" id="133" type="Pair" presence="optional" sinceVersion="1"/>
+            <field name="cOptV0" id="140" type="Pair" presence="optional"/>
+            <field name="cOptV1" id="141" type="Pair" presence="optional" sinceVersion="1"/>
             <!-- optional composite holding enum-type-optional members -->
-            <field name="cEnumOptV0" id="134" type="Fill" presence="optional"/>
-            <field name="cEnumOptV1" id="135" type="Fill" presence="optional" sinceVersion="1"/>
+            <field name="cEnumOptV0" id="142" type="Fill" presence="optional"/>
+            <field name="cEnumOptV1" id="143" type="Fill" presence="optional" sinceVersion="1"/>
             <!-- mantissa linked to its exponent field -->
-            <field name="xLinkV0" id="136" type="uint64" ext:exponent="xLinkExp"/>
-            <field name="xLinkV1" id="137" type="uint64" ext:exponent="xLinkExp" sinceVersion="1"/>
+            <field name="xLinkV0" id="144" type="uint64" ext:exponent="xLinkExp"/>
+            <field name="xLinkV1" id="145" type="uint64" ext:exponent="xLinkExp" sinceVersion="1"/>
             <!-- field with extension defaults -->
-            <field name="xDefV0" id="138" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true"/>
-            <field name="xDefV1" id="139" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true" sinceVersion="1"/>
+            <field name="xDefV0" id="146" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true"/>
+            <field name="xDefV1" id="147" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true" sinceVersion="1"/>
+            <!-- enum with a sinceVersion of its own -->
+            <field name="eNewerV0" id="148" type="NewSide"/>
+            <field name="eNewerV1" id="149" type="NewSide" sinceVersion="1"/>
+            <!-- bitset with a sinceVersion of its own -->
+            <field name="setNewerV0" id="150" type="NewOpts"/>
+            <field name="setNewerV1" id="151" type="NewOpts" sinceVersion="1"/>
+            <!-- composite with a sinceVersion of its own -->
+            <field name="cNewerV0" id="152" type="NewPair"/>
+            <field name="cNewerV1" id="153" type="NewPair" sinceVersion="1"/>
+            <!-- optional scalar whose type says length 1 -->
+            <field name="sLenOneV0" id="154" type="OptLenOne"/>
+            <field name="sLenOneV1" id="155" type="OptLenOne" sinceVersion="1"/>
             <!-- exponent target for the xLink shapes -->
-            <field name="xLinkExp" id="140" type="int8"/>
+            <field name="xLinkExp" id="156" type="int8"/>
             <!-- Rust keyword name -->
-            <field name="type" id="141" type="uint8"/>
+            <field name="type" id="157" type="uint8"/>
             <!-- composite with escaped char constants -->
-            <field name="escapes" id="142" type="Escapes"/>
+            <field name="escapes" id="158" type="Escapes"/>
             <!-- char constants that need escaping -->
-            <field name="kQuote" id="143" type="QuoteChar" presence="constant"/>
-            <field name="kSlash" id="144" type="char" presence="constant" constantValue="\"/>
-            <field name="kLineFeed" id="145" type="char" presence="constant" constantValue="&#10;"/>
+            <field name="kQuote" id="159" type="QuoteChar" presence="constant"/>
+            <field name="kSlash" id="160" type="char" presence="constant" constantValue="\"/>
+            <field name="kLineFeed" id="161" type="char" presence="constant" constantValue="&#10;"/>
             <!-- char constants set by valueRef -->
-            <field name="kCharRef" id="146" type="char" presence="constant" valueRef="Model.B"/>
-            <field name="kCharRefTag" id="147" type="TagPlain" presence="constant" valueRef="Model.B"/>
-            <field name="kCharRefDom" id="148" type="Tag" semanticType="TagText" presence="constant" valueRef="Model.B"/>
+            <field name="kCharRef" id="162" type="char" presence="constant" valueRef="Model.B"/>
+            <field name="kCharRefTag" id="163" type="TagPlain" presence="constant" valueRef="Model.B"/>
+            <field name="kCharRefDom" id="164" type="Tag" semanticType="TagText" presence="constant" valueRef="Model.B"/>
             <!-- float constants: Infinity, -Infinity, NaN -->
-            <field name="kInfF" id="149" type="InfF" presence="constant"/>
-            <field name="kNegInfD" id="150" type="NegInfD" presence="constant"/>
-            <field name="kNanD" id="151" type="NanD" presence="constant"/>
+            <field name="kInfF" id="165" type="InfF" presence="constant"/>
+            <field name="kNegInfD" id="166" type="NegInfD" presence="constant"/>
+            <field name="kNanD" id="167" type="NanD" presence="constant"/>
             <!-- constant enums: plain and bool -->
-            <field name="kEnum" id="152" type="Model" presence="constant" valueRef="Model.A"/>
-            <field name="kBool" id="153" type="BooleanType" presence="constant" valueRef="BooleanType.T"/>
+            <field name="kEnum" id="168" type="Model" presence="constant" valueRef="Model.A"/>
+            <field name="kBool" id="169" type="BooleanType" presence="constant" valueRef="BooleanType.T"/>
             <group name="cells" id="820" dimensionType="groupSizeEncoding">
                 <!-- primitive scalar, domain-mapped -->
-                <field name="sDomV0" id="154" type="Scaled" semanticType="ScaledPrice"/>
-                <field name="sDomV1" id="155" type="Scaled" semanticType="ScaledPrice" sinceVersion="1"/>
+                <field name="sDomV0" id="170" type="Scaled" semanticType="ScaledPrice"/>
+                <field name="sDomV1" id="171" type="Scaled" semanticType="ScaledPrice" sinceVersion="1"/>
                 <!-- primitive scalar, unmapped -->
-                <field name="sPlainV0" id="156" type="uint32"/>
-                <field name="sPlainV1" id="157" type="uint32" sinceVersion="1"/>
+                <field name="sPlainV0" id="172" type="uint32"/>
+                <field name="sPlainV1" id="173" type="uint32" sinceVersion="1"/>
                 <!-- optional scalar, domain-mapped (domain not applied) -->
-                <field name="sOptDomV0" id="158" type="OptScaled" semanticType="ScaledPrice"/>
-                <field name="sOptDomV1" id="159" type="OptScaled" semanticType="ScaledPrice" sinceVersion="1"/>
+                <field name="sOptDomV0" id="174" type="OptScaled" semanticType="ScaledPrice"/>
+                <field name="sOptDomV1" id="175" type="OptScaled" semanticType="ScaledPrice" sinceVersion="1"/>
                 <!-- optional scalar, unmapped -->
-                <field name="sOptPlainV0" id="160" type="OptPlain"/>
-                <field name="sOptPlainV1" id="161" type="OptPlain" sinceVersion="1"/>
+                <field name="sOptPlainV0" id="176" type="OptPlain"/>
+                <field name="sOptPlainV1" id="177" type="OptPlain" sinceVersion="1"/>
                 <!-- fixed array, domain-mapped (domain not applied) -->
-                <field name="aDomV0" id="162" type="Tag" semanticType="TagText"/>
-                <field name="aDomV1" id="163" type="Tag" semanticType="TagText" sinceVersion="1"/>
+                <field name="aDomV0" id="178" type="Tag" semanticType="TagText"/>
+                <field name="aDomV1" id="179" type="Tag" semanticType="TagText" sinceVersion="1"/>
                 <!-- fixed array, unmapped -->
-                <field name="aPlainV0" id="164" type="TagPlain"/>
-                <field name="aPlainV1" id="165" type="TagPlain" sinceVersion="1"/>
+                <field name="aPlainV0" id="180" type="TagPlain"/>
+                <field name="aPlainV1" id="181" type="TagPlain" sinceVersion="1"/>
                 <!-- fixed text with a schema-owned string accessor name -->
-                <field name="aCollisionV0" id="166" type="TagPlain"/>
-                <field name="aCollisionV0AsStr" id="167" type="uint32"/>
-                <field name="aCollisionV1" id="168" type="TagPlain" sinceVersion="1"/>
-                <field name="aCollisionV1AsStr" id="169" type="uint32" sinceVersion="1"/>
+                <field name="aCollisionV0" id="182" type="TagPlain"/>
+                <field name="aCollisionV0AsStr" id="183" type="uint32"/>
+                <field name="aCollisionV1" id="184" type="TagPlain" sinceVersion="1"/>
+                <field name="aCollisionV1AsStr" id="185" type="uint32" sinceVersion="1"/>
                 <!-- composite, domain-mapped via NamedType -->
-                <field name="cDomV0" id="170" type="Money"/>
-                <field name="cDomV1" id="171" type="Money" sinceVersion="1"/>
+                <field name="cDomV0" id="186" type="Money"/>
+                <field name="cDomV1" id="187" type="Money" sinceVersion="1"/>
                 <!-- composite, unmapped -->
-                <field name="cPlainV0" id="172" type="Pair"/>
-                <field name="cPlainV1" id="173" type="Pair" sinceVersion="1"/>
+                <field name="cPlainV0" id="188" type="Pair"/>
+                <field name="cPlainV1" id="189" type="Pair" sinceVersion="1"/>
                 <!-- bool enum, required -->
-                <field name="eBoolV0" id="174" type="BooleanType"/>
-                <field name="eBoolV1" id="175" type="BooleanType" sinceVersion="1"/>
+                <field name="eBoolV0" id="190" type="BooleanType"/>
+                <field name="eBoolV1" id="191" type="BooleanType" sinceVersion="1"/>
                 <!-- bool enum, optional (field-level presence) -->
-                <field name="eBoolOptV0" id="176" type="BooleanType" presence="optional"/>
-                <field name="eBoolOptV1" id="177" type="BooleanType" presence="optional" sinceVersion="1"/>
+                <field name="eBoolOptV0" id="192" type="BooleanType" presence="optional"/>
+                <field name="eBoolOptV1" id="193" type="BooleanType" presence="optional" sinceVersion="1"/>
                 <!-- non-bool enum -->
-                <field name="eNormV0" id="178" type="Model"/>
-                <field name="eNormV1" id="179" type="Model" sinceVersion="1"/>
+                <field name="eNormV0" id="194" type="Model"/>
+                <field name="eNormV1" id="195" type="Model" sinceVersion="1"/>
                 <!-- non-bool enum, optional (field-level presence) -->
-                <field name="eNormOptV0" id="180" type="Model" presence="optional"/>
-                <field name="eNormOptV1" id="181" type="Model" presence="optional" sinceVersion="1"/>
+                <field name="eNormOptV0" id="196" type="Model" presence="optional"/>
+                <field name="eNormOptV1" id="197" type="Model" presence="optional" sinceVersion="1"/>
                 <!-- bitset -->
-                <field name="setOptV0" id="182" type="Opts"/>
-                <field name="setOptV1" id="183" type="Opts" sinceVersion="1"/>
+                <field name="setOptV0" id="198" type="Opts"/>
+                <field name="setOptV1" id="199" type="Opts" sinceVersion="1"/>
                 <!-- bitset, optional (field-level presence) -->
-                <field name="setPresOptV0" id="184" type="Opts" presence="optional"/>
-                <field name="setPresOptV1" id="185" type="Opts" presence="optional" sinceVersion="1"/>
+                <field name="setPresOptV0" id="200" type="Opts" presence="optional"/>
+                <field name="setPresOptV1" id="201" type="Opts" presence="optional" sinceVersion="1"/>
                 <!-- deprecated scalar (with_deprecated_attrs) -->
-                <field name="sDepV0" id="186" type="uint32" deprecated="2"/>
-                <field name="sDepV1" id="187" type="uint32" deprecated="2" sinceVersion="1"/>
+                <field name="sDepV0" id="202" type="uint32" deprecated="2"/>
+                <field name="sDepV1" id="203" type="uint32" deprecated="2" sinceVersion="1"/>
                 <!-- optional float, nullValue Infinity -->
-                <field name="fOptInfV0" id="188" type="OptInfF"/>
-                <field name="fOptInfV1" id="189" type="OptInfF" sinceVersion="1"/>
+                <field name="fOptInfV0" id="204" type="OptInfF"/>
+                <field name="fOptInfV1" id="205" type="OptInfF" sinceVersion="1"/>
                 <!-- optional double, finite nullValue -1.0 -->
-                <field name="dOptNegV0" id="190" type="OptNegD"/>
-                <field name="dOptNegV1" id="191" type="OptNegD" sinceVersion="1"/>
+                <field name="dOptNegV0" id="206" type="OptNegD"/>
+                <field name="dOptNegV1" id="207" type="OptNegD" sinceVersion="1"/>
                 <!-- enum whose encodingType typedef declares nullValue -->
-                <field name="eTdNullV0" id="192" type="Side"/>
-                <field name="eTdNullV1" id="193" type="Side" sinceVersion="1"/>
+                <field name="eTdNullV0" id="208" type="Side"/>
+                <field name="eTdNullV1" id="209" type="Side" sinceVersion="1"/>
                 <!-- enum that is optional by its own presence -->
-                <field name="eOwnOptV0" id="194" type="Liquidity"/>
-                <field name="eOwnOptV1" id="195" type="Liquidity" sinceVersion="1"/>
+                <field name="eOwnOptV0" id="210" type="Liquidity"/>
+                <field name="eOwnOptV1" id="211" type="Liquidity" sinceVersion="1"/>
                 <!-- composite with float constant and non-NaN optional nulls -->
-                <field name="cFloatNullV0" id="196" type="Bounds"/>
-                <field name="cFloatNullV1" id="197" type="Bounds" sinceVersion="1"/>
+                <field name="cFloatNullV0" id="212" type="Bounds"/>
+                <field name="cFloatNullV1" id="213" type="Bounds" sinceVersion="1"/>
                 <!-- millisecond timestamp, built-in jiff domain type -->
-                <field name="tsMsV0" id="198" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
-                <field name="tsMsV1" id="199" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond" sinceVersion="1"/>
+                <field name="tsMsV0" id="214" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond"/>
+                <field name="tsMsV1" id="215" type="uint64" semanticType="UTCTimestamp" timeUnit="millisecond" sinceVersion="1"/>
                 <!-- signed microsecond timestamp, built-in jiff domain type -->
-                <field name="tsSignedV0" id="200" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond"/>
-                <field name="tsSignedV1" id="201" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond" sinceVersion="1"/>
+                <field name="tsSignedV0" id="216" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond"/>
+                <field name="tsSignedV1" id="217" type="int64" semanticType="UTCTimestamp" timeUnit="microsecond" sinceVersion="1"/>
                 <!-- bool enum known only by its value pair (with_bool_domain_type) -->
-                <field name="eFlagV0" id="202" type="BooleanFlag"/>
-                <field name="eFlagV1" id="203" type="BooleanFlag" sinceVersion="1"/>
+                <field name="eFlagV0" id="218" type="BooleanFlag"/>
+                <field name="eFlagV1" id="219" type="BooleanFlag" sinceVersion="1"/>
                 <!-- optional decimal with an optional mantissa, built-in Decimal domain type -->
-                <field name="cNullDomV0" id="204" type="OptMoney" presence="optional"/>
-                <field name="cNullDomV1" id="205" type="OptMoney" presence="optional" sinceVersion="1"/>
+                <field name="cNullDomV0" id="220" type="OptMoney" presence="optional"/>
+                <field name="cNullDomV1" id="221" type="OptMoney" presence="optional" sinceVersion="1"/>
                 <!-- optional fixed array (element null in every slot) -->
-                <field name="aOptV0" id="206" type="OptPair16"/>
-                <field name="aOptV1" id="207" type="OptPair16" sinceVersion="1"/>
+                <field name="aOptV0" id="222" type="OptPair16"/>
+                <field name="aOptV1" id="223" type="OptPair16" sinceVersion="1"/>
                 <!-- optional composite (field-level presence) -->
-                <field name="cOptV0" id="208" type="Pair" presence="optional"/>
-                <field name="cOptV1" id="209" type="Pair" presence="optional" sinceVersion="1"/>
+                <field name="cOptV0" id="224" type="Pair" presence="optional"/>
+                <field name="cOptV1" id="225" type="Pair" presence="optional" sinceVersion="1"/>
                 <!-- optional composite holding enum-type-optional members -->
-                <field name="cEnumOptV0" id="210" type="Fill" presence="optional"/>
-                <field name="cEnumOptV1" id="211" type="Fill" presence="optional" sinceVersion="1"/>
+                <field name="cEnumOptV0" id="226" type="Fill" presence="optional"/>
+                <field name="cEnumOptV1" id="227" type="Fill" presence="optional" sinceVersion="1"/>
                 <!-- mantissa linked to its exponent field -->
-                <field name="xLinkV0" id="212" type="uint64" ext:exponent="xLinkExp"/>
-                <field name="xLinkV1" id="213" type="uint64" ext:exponent="xLinkExp" sinceVersion="1"/>
+                <field name="xLinkV0" id="228" type="uint64" ext:exponent="xLinkExp"/>
+                <field name="xLinkV1" id="229" type="uint64" ext:exponent="xLinkExp" sinceVersion="1"/>
                 <!-- field with extension defaults -->
-                <field name="xDefV0" id="214" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true"/>
-                <field name="xDefV1" id="215" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true" sinceVersion="1"/>
+                <field name="xDefV0" id="230" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true"/>
+                <field name="xDefV1" id="231" type="int64" ext:jsonDefaultValue="-1" ext:jsonOmitNull="true" sinceVersion="1"/>
+                <!-- enum with a sinceVersion of its own -->
+                <field name="eNewerV0" id="232" type="NewSide"/>
+                <field name="eNewerV1" id="233" type="NewSide" sinceVersion="1"/>
+                <!-- bitset with a sinceVersion of its own -->
+                <field name="setNewerV0" id="234" type="NewOpts"/>
+                <field name="setNewerV1" id="235" type="NewOpts" sinceVersion="1"/>
+                <!-- composite with a sinceVersion of its own -->
+                <field name="cNewerV0" id="236" type="NewPair"/>
+                <field name="cNewerV1" id="237" type="NewPair" sinceVersion="1"/>
+                <!-- optional scalar whose type says length 1 -->
+                <field name="sLenOneV0" id="238" type="OptLenOne"/>
+                <field name="sLenOneV1" id="239" type="OptLenOne" sinceVersion="1"/>
                 <!-- exponent target for the xLink shapes -->
-                <field name="xLinkExp" id="216" type="int8"/>
+                <field name="xLinkExp" id="240" type="int8"/>
                 <!-- Rust keyword name -->
-                <field name="type" id="217" type="uint8"/>
+                <field name="type" id="241" type="uint8"/>
                 <!-- composite with escaped char constants -->
-                <field name="escapes" id="218" type="Escapes"/>
+                <field name="escapes" id="242" type="Escapes"/>
                 <!-- char constants that need escaping -->
-                <field name="kQuote" id="219" type="QuoteChar" presence="constant"/>
-                <field name="kSlash" id="220" type="char" presence="constant" constantValue="\"/>
-                <field name="kLineFeed" id="221" type="char" presence="constant" constantValue="&#10;"/>
+                <field name="kQuote" id="243" type="QuoteChar" presence="constant"/>
+                <field name="kSlash" id="244" type="char" presence="constant" constantValue="\"/>
+                <field name="kLineFeed" id="245" type="char" presence="constant" constantValue="&#10;"/>
                 <!-- char constants set by valueRef -->
-                <field name="kCharRef" id="222" type="char" presence="constant" valueRef="Model.B"/>
-                <field name="kCharRefTag" id="223" type="TagPlain" presence="constant" valueRef="Model.B"/>
-                <field name="kCharRefDom" id="224" type="Tag" semanticType="TagText" presence="constant" valueRef="Model.B"/>
+                <field name="kCharRef" id="246" type="char" presence="constant" valueRef="Model.B"/>
+                <field name="kCharRefTag" id="247" type="TagPlain" presence="constant" valueRef="Model.B"/>
+                <field name="kCharRefDom" id="248" type="Tag" semanticType="TagText" presence="constant" valueRef="Model.B"/>
                 <!-- float constants: Infinity, -Infinity, NaN -->
-                <field name="kInfF" id="225" type="InfF" presence="constant"/>
-                <field name="kNegInfD" id="226" type="NegInfD" presence="constant"/>
-                <field name="kNanD" id="227" type="NanD" presence="constant"/>
+                <field name="kInfF" id="249" type="InfF" presence="constant"/>
+                <field name="kNegInfD" id="250" type="NegInfD" presence="constant"/>
+                <field name="kNanD" id="251" type="NanD" presence="constant"/>
                 <!-- constant enums: plain and bool -->
-                <field name="kEnum" id="228" type="Model" presence="constant" valueRef="Model.A"/>
-                <field name="kBool" id="229" type="BooleanType" presence="constant" valueRef="BooleanType.T"/>
+                <field name="kEnum" id="252" type="Model" presence="constant" valueRef="Model.A"/>
+                <field name="kBool" id="253" type="BooleanType" presence="constant" valueRef="BooleanType.T"/>
             </group>
             <data name="rowNote" id="901" type="varStringEncoding"/>
         </group>
     </sbe:message>
     <sbe:message name="IteratorSurface" id="3">
-        <group name="items" id="1000" dimensionType="groupSizeEncoding">
+        <group name="items" id="1000" dimensionType="groupSizeEncoding" deprecated="2">
             <field name="value" id="1001" type="uint32"/>
         </group>
-        <group name="records" id="1002" dimensionType="groupSizeEncoding">
-            <group name="items" id="1010" dimensionType="groupSizeEncoding">
+        <group name="records" id="1002" dimensionType="groupSizeEncoding" deprecated="2">
+            <group name="items" id="1010" dimensionType="groupSizeEncoding" deprecated="2">
                 <field name="value" id="1011" type="uint32"/>
             </group>
-            <group name="records" id="1012" dimensionType="groupSizeEncoding">
-                <group name="items" id="1020" dimensionType="groupSizeEncoding">
+            <group name="records" id="1012" dimensionType="groupSizeEncoding" deprecated="2">
+                <group name="items" id="1020" dimensionType="groupSizeEncoding" deprecated="2">
                     <field name="value" id="1021" type="uint32"/>
                 </group>
-                <group name="records" id="1022" dimensionType="groupSizeEncoding">
+                <group name="records" id="1022" dimensionType="groupSizeEncoding" deprecated="2">
                     <data name="payload" id="1030" type="varStringEncoding"/>
                 </group>
                 <group name="futureItems" id="1120" dimensionType="groupSizeEncoding" sinceVersion="1">
@@ -486,7 +533,7 @@
                 <group name="futureRecords" id="1122" dimensionType="groupSizeEncoding" sinceVersion="1">
                     <data name="payload" id="1123" type="varStringEncoding"/>
                 </group>
-                <data name="note" id="1023" type="varStringEncoding"/>
+                <data name="note" id="1023" type="varStringEncoding" deprecated="2"/>
                 <data name="extra" id="1024" type="varStringEncoding" sinceVersion="1"/>
             </group>
             <group name="futureItems" id="1110" dimensionType="groupSizeEncoding" sinceVersion="1">
@@ -495,7 +542,7 @@
             <group name="futureRecords" id="1112" dimensionType="groupSizeEncoding" sinceVersion="1">
                 <data name="payload" id="1113" type="varStringEncoding"/>
             </group>
-            <data name="note" id="1013" type="varStringEncoding"/>
+            <data name="note" id="1013" type="varStringEncoding" deprecated="2"/>
             <data name="extra" id="1014" type="varStringEncoding" sinceVersion="1"/>
         </group>
         <group name="futureItems" id="1100" dimensionType="groupSizeEncoding" sinceVersion="1">
@@ -504,7 +551,7 @@
         <group name="futureRecords" id="1102" dimensionType="groupSizeEncoding" sinceVersion="1">
             <data name="payload" id="1103" type="varStringEncoding"/>
         </group>
-        <data name="note" id="1003" type="varStringEncoding"/>
+        <data name="note" id="1003" type="varStringEncoding" deprecated="2"/>
         <data name="extra" id="1004" type="varStringEncoding" sinceVersion="1"/>
     </sbe:message>
 

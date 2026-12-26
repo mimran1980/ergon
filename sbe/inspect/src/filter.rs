@@ -14,10 +14,11 @@ use std::ops::Range;
 
 use crate::catalogue::Catalogue;
 use crate::detect::{as_text, plain};
+use crate::framing::AERON_HEADER;
 use crate::inspector::Inspector;
 use crate::reading::{
     EvidenceKind, Framed, Framing, LengthPrefix, Limits, MatchClass, Message, PrefixWidth, Reading,
-    Value,
+    Record, Value,
 };
 use crate::render::one_line;
 
@@ -90,6 +91,35 @@ pub struct Outcome {
     /// Input not recognised: bytes in `Bin` mode, lines with nothing decoded
     /// in `Lines` mode.
     pub unrecognised: u64,
+    /// Those of them that are messages of a loaded schema.
+    pub undescribed: Undescribed,
+}
+
+/// Messages read to their end but written as they came, because they hold
+/// bytes their schema does not describe: most often a newer writer's fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Undescribed {
+    /// How many.
+    pub messages: u64,
+    /// The highest version one of them had on the wire.
+    pub wire_version: u64,
+}
+
+impl Undescribed {
+    /// Count what `r`, which is written unchanged, holds of them.
+    fn add(&mut self, r: &Reading<'_>) {
+        match r {
+            Reading::Message(m)
+                if m.class == MatchClass::Exact && m.truncated.is_none() && skips_bytes(m) =>
+            {
+                self.messages += 1;
+                self.wire_version = self.wire_version.max(m.acting_version);
+            }
+            Reading::Framed(f) => f.records.iter().for_each(|rec| self.add(&rec.reading)),
+            Reading::Ambiguous(a) => a.candidates.iter().take(1).for_each(|c| self.add(c)),
+            _ => {}
+        }
+    }
 }
 
 /// Bytes `Auto` reads, at most, to choose between `Bin` and `Lines`.
@@ -120,17 +150,9 @@ pub fn run<R: Read, W: Write>(
     };
     if mode == Input::Lines {
         let reader = BufReader::new(first.as_slice().chain(input));
-        let unrecognised = lines(catalogue, options, reader, &mut output)?;
-        return Ok(Outcome {
-            input: Input::Lines,
-            unrecognised,
-        });
+        return lines(catalogue, options, reader, &mut output);
     }
-    let unrecognised = binary(catalogue, options, first, &mut input, &mut output)?;
-    Ok(Outcome {
-        input: Input::Bin,
-        unrecognised,
-    })
+    binary(catalogue, options, first, &mut input, &mut output)
 }
 
 /// One read, retried when interrupted.
@@ -204,19 +226,20 @@ fn inspector<'c>(catalogue: &'c Catalogue, framing: Option<&Framing>) -> Inspect
 }
 
 /// `Bin` mode: read, inspect what is held, write the regions that are
-/// settled, keep the rest for more input. Returns the unrecognised bytes.
+/// settled, keep the rest for more input.
 fn binary<R: Read, W: Write>(
     catalogue: &Catalogue,
     options: &Options,
     mut held: Vec<u8>,
     input: &mut R,
     out: &mut W,
-) -> io::Result<u64> {
+) -> io::Result<Outcome> {
     let max = options.max_buffer.clamp(1, Limits::default().max_input);
     let mut framing = options.framing.clone();
     let mut inspect = inspector(catalogue, framing.as_ref());
     let mut chunk = vec![0u8; READ];
     let mut unrecognised = 0u64;
+    let mut undescribed = Undescribed::default();
     let mut eof = false;
     let mut wait_for = 0usize;
     let mut before = Before::default();
@@ -226,8 +249,14 @@ fn binary<R: Read, W: Write>(
             inspect = inspect.with_stream_prefix(!flush);
             let reading = inspect.inspect(&held);
             let skipped = matches!(&reading, Reading::Framed(f) if matches!(f.framing, Framing::SkipThen { .. }));
-            let Emitted { done, bad, last } = emit(&reading, &held, (flush, before), options, out)?;
+            let Emitted {
+                done,
+                bad,
+                last,
+                seen,
+            } = emit(&reading, &held, (flush, before, undescribed), options, out)?;
             drop(reading);
+            undescribed = seen;
             before = last;
             unrecognised += u64::try_from(bad).unwrap_or(u64::MAX);
             if flush && done < held.len() {
@@ -259,7 +288,11 @@ fn binary<R: Read, W: Write>(
             }
         }
         if eof {
-            return Ok(unrecognised);
+            return Ok(Outcome {
+                input: Input::Bin,
+                unrecognised,
+                undescribed,
+            });
         }
         if held.len() < max {
             let room = (max - held.len()).min(READ);
@@ -309,6 +342,51 @@ struct Region<'r, 'a> {
     recognised: bool,
     /// What it leaves for the next region ([`Before::tail`]).
     tail: bool,
+    /// Where the Aeron data frame header of a decoded record starts.
+    frame: Option<usize>,
+}
+
+/// Whether the records of `framing` are Aeron data frames.
+fn aeron_frames(framing: &Framing) -> bool {
+    match framing {
+        Framing::AeronFrame => true,
+        Framing::SkipThen { then, .. } => aeron_frames(then),
+        _ => false,
+    }
+}
+
+/// The `json` member naming an Aeron data frame's ids, from its header
+/// (`aeron_udp_protocol.h`: term offset at byte 8, then the session, stream
+/// and term ids, little-endian).
+fn frame_member(header: &[u8]) -> Option<String> {
+    let at = |n: usize| {
+        let bytes = header.get(n..n + 4)?.try_into().ok()?;
+        Some(i32::from_le_bytes(bytes))
+    };
+    Some(format!(
+        r#""frame":{{"session_id":{},"stream_id":{},"term_id":{},"term_offset":{}}}"#,
+        at(12)?,
+        at(16)?,
+        at(20)?,
+        at(8)?
+    ))
+}
+
+/// `json`, an object, with the ids of the Aeron frame `header` first.
+fn with_frame(json: &str, header: &[u8]) -> String {
+    match (frame_member(header), json.strip_prefix('{')) {
+        (Some(member), Some(rest)) => format!("{{{member},{rest}"),
+        _ => json.to_owned(),
+    }
+}
+
+/// Where the Aeron data frame header of `record` starts, in a framing of such
+/// frames. Only a decoded record is sure to start at a frame's payload.
+fn frame_start(framing: &Framing, record: &Record<'_>) -> Option<usize> {
+    record.offset.checked_sub(AERON_HEADER).filter(|_| {
+        aeron_frames(framing)
+            && matches!(record.reading, Reading::Message(_) | Reading::Ambiguous(_))
+    })
 }
 
 /// Which records of `f` are recognised: messages by [`recognised`], zero
@@ -455,6 +533,7 @@ fn regions<'r, 'a>(reading: &'r Reading<'a>, len: usize, before: Before) -> Vec<
                 reading: Some(&record.reading),
                 recognised,
                 tail: recognised && tail,
+                frame: frame_start(&f.framing, record),
             })
             .collect();
         if f.pending_at < len {
@@ -463,6 +542,7 @@ fn regions<'r, 'a>(reading: &'r Reading<'a>, len: usize, before: Before) -> Vec<
                 reading: None,
                 recognised: false,
                 tail: false,
+                frame: None,
             });
         }
         return out;
@@ -473,6 +553,7 @@ fn regions<'r, 'a>(reading: &'r Reading<'a>, len: usize, before: Before) -> Vec<
         reading: Some(reading),
         recognised: recognised(reading, len) || tail,
         tail,
+        frame: None,
     }]
 }
 
@@ -484,6 +565,8 @@ struct Emitted {
     bad: usize,
     /// The last region written (as it was when nothing was).
     last: Before,
+    /// The count so far, with what was written here.
+    seen: Undescribed,
 }
 
 /// Write the settled regions: all of them on a flush; else, in a framing
@@ -492,7 +575,7 @@ struct Emitted {
 fn emit<W: Write>(
     reading: &Reading<'_>,
     held: &[u8],
-    (flush, before): (bool, Before),
+    (flush, before, seen): (bool, Before, Undescribed),
     options: &Options,
     out: &mut W,
 ) -> io::Result<Emitted> {
@@ -525,6 +608,7 @@ fn emit<W: Write>(
         done: 0,
         bad: 0,
         last: before,
+        seen,
     };
     for region in regions.iter().take(settled) {
         let raw = held.get(region.span.clone()).unwrap_or(&[]);
@@ -535,9 +619,21 @@ fn emit<W: Write>(
         };
         let bad = &mut emitted.bad;
         match (region.recognised, region.reading) {
-            (true, Some(r)) => show(out, r, options.format)?,
-            _ if !options.terminal => {
+            (true, Some(r)) => {
+                let header = region.frame.and_then(|at| held.get(at..at + AERON_HEADER));
+                match header {
+                    Some(header) if options.format == Format::Json => {
+                        let json = with_frame(&r.json().to_string(), header);
+                        out.write_all(json.as_bytes())?;
+                    }
+                    _ => show(out, r, options.format)?,
+                }
+            }
+            (_, r) if !options.terminal => {
                 *bad += raw.len();
+                if let Some(r) = r {
+                    emitted.seen.add(r);
+                }
                 out.write_all(raw)?;
             }
             (_, Some(r)) => {
@@ -563,24 +659,28 @@ fn show<W: Write>(out: &mut W, r: &Reading<'_>, format: Format) -> io::Result<()
     }
 }
 
-/// `Lines` mode. Returns the count of lines with nothing decoded.
+/// `Lines` mode.
 fn lines<B: BufRead, W: Write>(
     catalogue: &Catalogue,
     options: &Options,
     mut input: B,
     out: &mut W,
-) -> io::Result<u64> {
+) -> io::Result<Outcome> {
     let max = u64::try_from(options.max_buffer.max(1)).unwrap_or(u64::MAX);
     let mut line = Vec::new();
-    let mut unrecognised = 0u64;
+    let mut outcome = Outcome {
+        input: Input::Lines,
+        unrecognised: 0,
+        undescribed: Undescribed::default(),
+    };
     loop {
         line.clear();
         if (&mut input).take(max).read_until(b'\n', &mut line)? == 0 {
-            return Ok(unrecognised);
+            return Ok(outcome);
         }
-        let (text, decoded) = filter_line(catalogue, options, &line);
+        let (text, decoded) = filter_line(catalogue, options, &line, &mut outcome.undescribed);
         if !decoded {
-            unrecognised += 1;
+            outcome.unrecognised += 1;
         }
         out.write_all(&text)?;
         out.flush()?;
@@ -594,7 +694,12 @@ const fn run_byte(b: u8) -> bool {
 
 /// `line` with each recognised hex or base64 run replaced by its decoded
 /// text; `true` when something was replaced.
-fn filter_line(catalogue: &Catalogue, options: &Options, line: &[u8]) -> (Vec<u8>, bool) {
+fn filter_line(
+    catalogue: &Catalogue,
+    options: &Options,
+    line: &[u8],
+    seen: &mut Undescribed,
+) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(line.len());
     let mut decoded = false;
     let mut kept = 0;
@@ -615,7 +720,8 @@ fn filter_line(catalogue: &Catalogue, options: &Options, line: &[u8]) -> (Vec<u8
             .take_while(|&&b| b == b'=')
             .count();
         let end = at + word + pad;
-        if let Some(text) = decode_run(catalogue, options, line.get(at..end).unwrap_or(&[])) {
+        let run = line.get(at..end).unwrap_or(&[]);
+        if let Some(text) = decode_run(catalogue, options, run, seen) {
             plain_text(
                 &mut out,
                 line.get(kept..at).unwrap_or(&[]),
@@ -632,7 +738,12 @@ fn filter_line(catalogue: &Catalogue, options: &Options, line: &[u8]) -> (Vec<u8
 }
 
 /// The decoded text of a run, if it is hex or base64 of recognised bytes.
-fn decode_run(catalogue: &Catalogue, options: &Options, run: &[u8]) -> Option<String> {
+fn decode_run(
+    catalogue: &Catalogue,
+    options: &Options,
+    run: &[u8],
+    seen: &mut Undescribed,
+) -> Option<String> {
     let digits = run
         .strip_prefix(b"0x")
         .or_else(|| run.strip_prefix(b"0X"))
@@ -643,13 +754,30 @@ fn decode_run(catalogue: &Catalogue, options: &Options, run: &[u8]) -> Option<St
         .filter(|bytes| bytes.len() >= MIN_RUN)
         .find_map(|bytes| {
             let reading = inspector(catalogue, options.framing.as_ref()).inspect(&bytes);
-            recognised(&reading, bytes.len()).then(|| match options.format {
-                Format::Json => reading
-                    .json()
-                    .to_string()
-                    .replace('\n', " ")
-                    .trim_end()
-                    .to_string(),
+            if !recognised(&reading, bytes.len()) {
+                seen.add(&reading);
+                return None;
+            }
+            Some(match options.format {
+                Format::Json => {
+                    let header = |i| {
+                        let Reading::Framed(f) = &reading else {
+                            return None;
+                        };
+                        let at = frame_start(&f.framing, f.records.get(i)?)?;
+                        bytes.get(at..at + AERON_HEADER)
+                    };
+                    // A framed reading's `json` is one line per record, in order.
+                    let json = reading.json().to_string();
+                    let records: Vec<_> = json
+                        .lines()
+                        .enumerate()
+                        .map(|(i, line)| {
+                            header(i).map_or_else(|| line.to_owned(), |h| with_frame(line, h))
+                        })
+                        .collect();
+                    records.join(" ")
+                }
                 Format::Compact | Format::Pretty => one_line(&reading),
             })
         })

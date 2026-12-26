@@ -15,9 +15,9 @@ fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 
     }
 }
 
-const PCI: &str = "RUSTERON_DPDK_SENDER_PCI";
-const CIDR: &str = "RUSTERON_DPDK_SENDER_IPV4_CIDR";
-const GATEWAY: &str = "RUSTERON_DPDK_SENDER_GATEWAY";
+const PCI: &str = "ERGON_DPDK_SENDER_PCI";
+const CIDR: &str = "ERGON_DPDK_SENDER_IPV4_CIDR";
+const GATEWAY: &str = "ERGON_DPDK_SENDER_GATEWAY";
 const ADDR_GATEWAY_LINE: &str = "addr=10.0.1.20,gateway=10.0.1.1,port=0000:00:06.0";
 const PORT_IP_EAL_LINE: &str = "port=0000:00:06.0,ip=10.0.1.20/24,eal=-a 0000:00:06.0";
 const PAIR: [(&str, &str); 3] = [

@@ -121,6 +121,139 @@ fn dispatch_compiles_with_standalone_shared_and_custom_headers() -> TestResult {
     Ok(())
 }
 
+/// Two headers with their fields in other places, and schemas that select one.
+/// `MessageHeader` and its helpers read the header the module's schema selects,
+/// also when another schema owns the type and selects the other header.
+#[test]
+fn each_schema_peeks_at_the_header_it_selects() -> TestResult {
+    let headers = r#"<types>
+        <composite name="messageHeader">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="templateId" primitiveType="uint16"/>
+          <type name="schemaId" primitiveType="uint16"/>
+          <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="longHeader">
+          <type name="sequence" primitiveType="uint32"/>
+          <type name="schemaId" primitiveType="uint16"/>
+          <type name="templateId" primitiveType="uint16"/>
+          <type name="version" primitiveType="uint16"/>
+          <type name="blockLength" primitiveType="uint16"/>
+        </composite></types>"#;
+    let schema = |id: u16, header: &str| -> Result<Schema, Box<dyn std::error::Error>> {
+        Ok(Schema::from_ir(parse(SchemaSource::xml(&format!(
+            r#"<messageSchema package="p{id}" id="{id}" version="0" headerType="{header}">{headers}
+            <message name="Ping" id="7"><field name="value" id="1" type="uint32"/></message>
+            </messageSchema>"#
+        )))?))
+    };
+    let (short, long, long_too) = (
+        schema(11, "messageHeader")?,
+        schema(22, "longHeader")?,
+        schema(33, "longHeader")?,
+    );
+    // `MessageHeader` is the selected header, but not in a module that declares
+    // the schema's own type of that name.
+    let check = |(module, id, len): (&str, u16, usize), header: &str| {
+        format!(
+            r#"{{
+            use {module}::*;
+            let mut frame = [0u8; 64];
+            PingEncoder::wrap_and_apply_header(&mut frame, 0).fixed(&PingFixedFields {{ value: 1 }});
+            assert_eq!(MESSAGE_HEADER_ENCODED_LENGTH, {len}, "{module}");
+            let peeked = {header}::peek_header(&frame);
+            assert_eq!(peeked, Some(PeekedHeader {{ template_id: 7, schema_id: {id} }}), "{module}");
+            assert_eq!({header}::peek_template_id(&frame), Some(7), "{module}");
+            assert_eq!({header}::peek_for_schema(&frame, {id}), Some(7), "{module}");
+            }}"#
+        )
+    };
+    let (alias, own) = ("MessageHeader", "LongHeader");
+    for (case, order, names) in [
+        ("short_owner", [0, 1, 2], [alias, alias, alias]),
+        ("long_owner", [1, 0, 2], [alias, own, alias]),
+        ("separate", [0, 1, 2], [alias, own, own]),
+    ] {
+        let checks = [("a", 11, 8), ("b", 22, 12), ("c", 33, 12)];
+        let checks: Vec<_> = checks
+            .into_iter()
+            .zip(names)
+            .map(|(c, name)| check(c, name))
+            .collect();
+        let all = [(&short, "a"), (&long, "b"), (&long_too, "c")];
+        let schemas = order.map(|i| all[i]);
+        let mut config = GenerationConfig::new(schemas[0].1);
+        if case != "separate" {
+            config = config.with_shared_module(schemas[0].1);
+        }
+        let set = Generator::new(config).generate_multi(&schemas)?;
+        let modules: Vec<_> = set
+            .modules()
+            .map(|m| (m.path.trim_end_matches(".rs"), m.source.as_str()))
+            .collect();
+        common::compile_and_run_modules(
+            &format!("selected_header_{case}"),
+            &modules,
+            &checks.concat(),
+        );
+    }
+    Ok(())
+}
+
+/// A message that carries another message's header has a `messageHeader` field.
+/// Its module may select the shared module's other header for its own frames, and
+/// `MessageHeader` is then the field's type, as in a module that shares nothing.
+#[test]
+fn a_shared_header_is_a_field_type_beside_the_selected_one() -> TestResult {
+    let schema = |id: u16,
+                  header: &str,
+                  field: &str|
+     -> Result<Schema, Box<dyn std::error::Error>> {
+        Ok(Schema::from_ir(parse(SchemaSource::xml(&format!(
+            r#"<messageSchema package="p{id}" id="{id}" version="0" headerType="{header}"><types>
+            <composite name="messageHeader">
+              <type name="blockLength" primitiveType="uint16"/>
+              <type name="templateId" primitiveType="uint16"/>
+              <type name="schemaId" primitiveType="uint16"/>
+              <type name="version" primitiveType="uint16"/>
+            </composite>
+            <composite name="longHeader">
+              <type name="sequence" primitiveType="uint32"/>
+              <type name="schemaId" primitiveType="uint16"/>
+              <type name="templateId" primitiveType="uint16"/>
+              <type name="version" primitiveType="uint16"/>
+              <type name="blockLength" primitiveType="uint16"/>
+            </composite></types>
+            <message name="Forward" id="7"><field name="inner" id="1" type="{field}"/></message>
+            </messageSchema>"#
+        )))?))
+    };
+    let owner = schema(11, "messageHeader", "uint32")?;
+    let consumer = schema(22, "longHeader", "messageHeader")?;
+    let set = Generator::new(GenerationConfig::new("a").with_shared_module("a"))
+        .generate_multi(&[(&owner, "a"), (&consumer, "b")])?;
+    let modules: Vec<_> = set
+        .modules()
+        .map(|m| (m.path.trim_end_matches(".rs"), m.source.as_str()))
+        .collect();
+    common::compile_and_run_modules(
+        "shared_header_as_field",
+        &modules,
+        r"
+        use b::*;
+        let mut frame = [0u8; 20];
+        let inner = MessageHeader::new(4, 5, 6, 0);
+        let len = ForwardEncoder::wrap_and_apply_header(&mut frame, 0)
+            .fixed(&ForwardFixedFields { inner })
+            .encoded_length_with_header();
+        assert_eq!((len, MESSAGE_HEADER_ENCODED_LENGTH), (20, 12));
+        assert_eq!(LongHeader::peek_template_id(&frame), Some(7));
+        assert_eq!(ForwardDecoder::try_decode(&frame, 0)?.inner_value(), inner);
+        ",
+    );
+    Ok(())
+}
+
 #[test]
 fn ambiguous_dispatch_sets_are_rejected() -> TestResult {
     let a = schema(11, "littleEndian", false)?;

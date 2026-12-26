@@ -113,6 +113,33 @@ mod short_length_tests {
     }
     type DecodeErrorOfL2 = super::l2_depth::sbe_rt::DecodeError;
 
+    /// `add_struct` tests a whole string entry once, then writes through a
+    /// pointer: every copy path on a heap buffer of exactly the frame's size.
+    #[test]
+    fn string_entry_is_written_in_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        use super::short_lengths::{FillsEncoder, FillsFixedFields, TradesEntry};
+        let lengths = [0, 1, 3, 4, 7, 8, 15, 16, 31, 63, 64, 65];
+        for (n, len) in lengths.into_iter().enumerate() {
+            let [id, buyer, seller] = [len, lengths[(n + 5) % 12], lengths[(n + 7) % 12]]
+                .map(|len| vec![b'a' + n as u8; len]);
+            let entry = TradesEntry { qty: 9, trade_id: &id, buyer: &buyer, seller: &seller };
+            let size = 8 + 8 + 4 + 2 * (4 + 6 + id.len() + buyer.len() + seller.len()) + 7;
+            let mut exact = vec![0u8; size].into_boxed_slice();
+            let written = FillsEncoder::wrap_and_apply_header(&mut exact, 0)
+                .fixed(&FillsFixedFields { seq: 1 })
+                .trades(2, |g| {
+                    g.add_struct(&entry)?;
+                    g.add_struct(&entry)
+                })?
+                .note_text(b"ab")?
+                .memo(b"c")?
+                .encoded_length_with_header();
+            assert_eq!(written, size);
+            assert_eq!(read_all(&exact), 14, "strings of {len} bytes first");
+        }
+        Ok(())
+    }
+
     /// `from_raw` copies a value it has range-tested.
     #[test]
     fn two_value_enum_reads_every_byte() {

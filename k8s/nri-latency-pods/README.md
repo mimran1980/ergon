@@ -9,7 +9,7 @@ Latency-pod extensions for Kubernetes. One directory, three kinds of thing:
 | admission | things a policy should refuse or strip | `admission/` here (ValidatingAdmissionPolicy) |
 
 The grants are in the published `ergon-shared-cpus` image
-(`ghcr.io/mimran1980/ergon-shared-cpus:0.1.7`). This directory is not a
+(`ghcr.io/mimran1980/ergon-shared-cpus:0.1.8`). This directory is not a
 second image. Its admission YAML and node units stay in the repo. Experimental.
 On EKS the plugin's install is verified (`k8s/nri-shared-cpus/RELEASE.md`); the five
 grants' latency effect has not been measured there.
@@ -86,7 +86,7 @@ even with a full pool, so the storage layer has to map and fault.
 Default off: without the annotation the five keys below stay unset. With
 `dpdk.ergon.io/<ctr>: "ena-pair"`, the plugin copies the NIC pair a NIC
 device plugin (not shipped here) already injected into this container
-(`RUSTERON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}`) into:
+(`ERGON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}`) into:
 
 | env the app sees | value from the granted pair |
 |---|---|
@@ -99,9 +99,9 @@ An app that reads the three variables itself does not need this opt-in.
 The copies are for apps that log the lines or pass them on. They are
 copied from the granted pair, never guessed. The pod is refused, naming the key,
 when the annotation is set and any of the three is missing, empty or does not
-parse. The plugin never scans sysfs, never runs `dpdk-devbind`, never takes a
+parse. Images up to 0.1.7 read the older names they print there. The plugin never scans sysfs, never runs `dpdk-devbind`, never takes a
 value from the node's default route (that is the management NIC), and sets no
-`AERON_DIR`, no pre-touch and no `RUSTERON_DPDK_HUGE_DIR`.
+`AERON_DIR`, no pre-touch and no `ERGON_DPDK_HUGE_DIR`.
 
 ### Item 2: move-then-pin
 
@@ -304,7 +304,7 @@ test/e2e.sh
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.7 \
+     --version 0.1.8 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
@@ -321,7 +321,7 @@ test/e2e.sh
    `kubeletConfigDir` mounts that directory and the hot-pod check merges
    it as the kubelet does. Without `kubeletConfigDir` every hot pod is refused on AL2023.
 
-   Image: `ghcr.io/mimran1980/ergon-shared-cpus:0.1.7` (the chart's
+   Image: `ghcr.io/mimran1980/ergon-shared-cpus:0.1.8` (the chart's
    `appVersion`). The chart writes
    `seccomp.ioUring` and `ptp` as `"off"`. A node that grants those sets
    `config.seccomp.ioUring=allow` and `config.ptp=auto`; the keys are in `k8s/nri-shared-cpus/README.md`.

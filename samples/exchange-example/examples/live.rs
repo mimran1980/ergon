@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ergo_aeron::cformat;
+use ergo_aeron::{BackoffIdleStrategy, IdleStrategy, cformat};
 use exchange_example::config::SYMBOL;
 use exchange_example::market::{Level, NormalizedEventRef, WireDec};
 use exchange_example::normalized_app::{AnyMessage, AppMessageDecoder};
@@ -206,6 +206,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let asked = Arc::new(AtomicBool::new(!cfg!(feature = "archive")));
     #[cfg(feature = "archive")]
     let mut querying = false;
+    let mut idle = BackoffIdleStrategy::new();
     loop {
         let stopping = !running.load(Ordering::SeqCst);
         if !stopping && Instant::now() >= next {
@@ -216,8 +217,9 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
             cars_sent += u64::from(cars.offer(CAR).is_ok());
         }
+        let mut fragments = 0;
         for (_, subscription, assembler, received) in &mut consumers {
-            assembler.poll(subscription, |buf, _| received.on_message(buf), 16)?;
+            fragments += assembler.poll(subscription, |buf, _| received.on_message(buf), 16)?;
         }
         #[cfg(feature = "archive")]
         events_assembler.poll(&events, |_, _| {}, 16)?;
@@ -244,7 +246,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(1));
+        idle.idle(fragments);
     }
 
     if terminated.load(Ordering::SeqCst) {

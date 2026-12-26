@@ -298,7 +298,8 @@ fn rows() -> Table {
 fn the_recordings_tab_hints() -> TestResult {
     let mut m = Monitor::new(BUILT).with_archive_tabs(&[Tab::Recordings]);
     m.update(healthy(10_000));
-    m.take_archive(Tab::Recordings, rows(), "archive 42".into());
+    let answered = ergo_aeron_tools::archive::Status::connected(42, "archive 42");
+    m.take_archive(Tab::Recordings, rows(), answered);
     on(&mut m, Tab::Recordings);
     // A run given `--control` has a client: `c` detaches it, and says so.
     // Without the archive feature there is no reader, so no client to detach.

@@ -2,37 +2,45 @@
 //! decoders and encoders (including nested group entries).
 
 use super::conversion_helpers::{
-    DECODER_RESERVED, ENCODER_RESERVED, builtin_timestamp_wire, constant_converts,
-    domain_accessor_ident, field_has_conversion_free, find_domain_selector, find_domain_type,
+    DECODER_RESERVED, ENCODER_RESERVED, constant_converts, domain_accessor_ident,
+    field_has_conversion_free, find_domain_type,
 };
-use super::runtime::{to_pascal_case, to_snake_case};
+use super::conversion_traits::{
+    BuiltInImpl, BuiltInType, WireType, built_in_for, manual_impl_snippet,
+};
+use super::runtime::{append_getters, to_pascal_case, to_snake_case};
 use crate::ir::PrimitiveType;
-use crate::structured_ir::{FieldType, MessageField, MessageGroup, MessageStructure, rust_type};
+use crate::structured_ir::{
+    FieldType, MessageField, MessageGroup, MessageStructure, SchemaElements, rust_type,
+};
 
-/// Nanoseconds per wire tick, for a `timeUnit` coarser than nanoseconds.
-pub(super) fn ns_per_tick(f: &MessageField) -> Option<u32> {
-    match f.time_unit.as_deref()? {
-        "second" => Some(1_000_000_000),
-        "millisecond" => Some(1_000_000),
-        "microsecond" => Some(1_000),
-        _ => None,
+/// Nanoseconds per wire tick, one without a `timeUnit`. That is free text in a
+/// schema, so an unknown spelling is an `Err` that holds it.
+pub(super) fn ns_per_tick(f: &MessageField) -> Result<u32, &str> {
+    match f.time_unit.as_deref() {
+        Some("second") => Ok(1_000_000_000),
+        Some("millisecond") => Ok(1_000_000),
+        Some("microsecond") => Ok(1_000),
+        Some("nanosecond") | None => Ok(1),
+        Some(unknown) => Err(unknown),
     }
 }
 
 /// [`ns_per_tick`], as a literal of the wire type, of a field the
-/// built-in jiff conversion serves ([`builtin_timestamp_wire`]) whose `timeUnit`
-/// is coarser than the nanoseconds that conversion works in. `None` passes the
+/// built-in jiff conversion serves ([`built_in_for`]) whose `timeUnit` is
+/// coarser than the nanoseconds that conversion works in. `None` passes the
 /// wire value through unchanged: every other field, a manual impl included, gets
 /// its own unit. Shared by the message-level and group-entry paths so the rescale
 /// decision cannot drift between them.
 fn jiff_ns_per_tick(
     f: &MessageField,
-    domain_types: &[(crate::ConversionSelector, String)],
-    manual_selectors: &[crate::ConversionSelector],
+    built_in: Option<&BuiltInImpl>,
 ) -> Option<proc_macro2::Literal> {
-    let wire = builtin_timestamp_wire(f, domain_types, manual_selectors)?;
-    let ns = ns_per_tick(f)?;
-    Some(if wire == PrimitiveType::Int64 {
+    let wire = built_in
+        .filter(|b| b.ty == BuiltInType::Timestamp)
+        .map(|b| &b.wire)?;
+    let ns = ns_per_tick(f).ok().filter(|ns| *ns != 1)?;
+    Some(if *wire == WireType::Scalar(PrimitiveType::Int64) {
         proc_macro2::Literal::i64_suffixed(ns.into())
     } else {
         proc_macro2::Literal::u64_suffixed(ns.into())
@@ -106,7 +114,7 @@ pub(crate) fn is_optional_domain_field(
 ) -> bool {
     match &f.field_type {
         // A fixed array accessor is never `Option`: when the field predates the
-        // acting version it returns a zero-filled array, not `None`.
+        // acting version it returns nulls (`absent_array`), not `None`.
         FieldType::Primitive(_, Some(_)) => false,
         // A scalar primitive null-maps to `Option` when declared optional.
         FieldType::Primitive(_, None) => {
@@ -133,16 +141,11 @@ pub(crate) fn is_optional_domain_field(
 /// hand-written conversion gets the null and decides. The raw value tells the
 /// null from an undeclared one, which the enum getter folds into `NullVal` and
 /// the conversion refuses.
-fn bool_null_arm(
-    f: &MessageField,
-    domain_type: &str,
-    generated_bools: &[String],
-) -> proc_macro2::TokenStream {
+fn bool_null_arm(f: &MessageField, built_in: Option<&BuiltInImpl>) -> proc_macro2::TokenStream {
     let FieldType::Enum { name, .. } = &f.field_type else {
         return proc_macro2::TokenStream::new();
     };
-    if domain_type != "bool"
-        || !generated_bools.contains(name)
+    if built_in.is_none_or(|b| b.ty != BuiltInType::Bool)
         || f.presence != crate::ir::Presence::Optional
         || f.since_version == 0
     {
@@ -181,11 +184,11 @@ fn primitive_wire_type(rust_name: &str, length: Option<usize>) -> syn::Type {
 /// field would otherwise shadow them.
 pub(crate) fn generate_converter_impls(
     msg: &MessageStructure,
+    elements: &SchemaElements,
     conversions: &[crate::ConversionSelector],
     domain_types: &[(crate::ConversionSelector, String)],
-    manual_impl_snippets: &[(crate::ConversionSelector, String)],
-    manual_selectors: &[crate::ConversionSelector],
-    generated_bools: &[String],
+    manual_impl_selectors: &[crate::ConversionSelector],
+    built_ins: &[BuiltInImpl],
     _multi_message: bool,
     null_as_option: &[crate::ConversionSelector],
     all_enums_as_option: bool,
@@ -218,6 +221,7 @@ pub(crate) fn generate_converter_impls(
             continue;
         }
 
+        let earlier = std::mem::take(&mut decoder_methods);
         let field_snake = to_snake_case(&f.name);
         let domain_type_path = find_domain_type(f, domain_types);
 
@@ -240,21 +244,22 @@ pub(crate) fn generate_converter_impls(
             let set_ident = domain_accessor_ident(&field_snake, ENCODER_RESERVED);
             let is_optional =
                 !is_constant && is_optional_domain_field(f, null_as_option, all_enums_as_option);
-            // DomainImpl::Manual doc comment: a ready-to-paste starting point,
+            // `with_manual_domain_type` doc comment: a ready-to-paste starting point,
             // shown on both the decoder and encoder accessor (IDE hover /
             // `cargo doc`) so a missing-impl compile error has somewhere to
             // point the caller.
-            let manual_impl_doc = find_domain_selector(f, domain_types)
-                .and_then(|sel| manual_impl_snippets.iter().find(|(s, _)| s == sel))
-                .map(|(_, snippet)| {
-                    let doc = format!(
-                        "This field uses `DomainImpl::Manual` — provide these impls \
-                         yourself (starting point, copy-paste and adjust):\n\n\
+            let manual_impl_doc =
+                manual_impl_snippet(f, elements, domain_types, manual_impl_selectors)
+                    .map(|snippet| {
+                        let doc = format!(
+                            "This field is mapped with `with_manual_domain_type`: provide \
+                         these impls yourself (starting point, copy-paste and adjust):\n\n\
                          ```text\n{snippet}```"
-                    );
-                    super::runtime::doc_lines_tokens(&doc)
-                })
-                .unwrap_or_default();
+                        );
+                        super::runtime::doc_lines_tokens(&doc)
+                    })
+                    .unwrap_or_default();
+            let built_in = built_in_for(f, domain_types, built_ins);
             let DomainBodies {
                 decode,
                 decode_some,
@@ -263,10 +268,10 @@ pub(crate) fn generate_converter_impls(
                 &dt_ty,
                 &wire_type_ident,
                 &raw_decoder_getter,
-                jiff_ns_per_tick(f, domain_types, manual_selectors),
+                jiff_ns_per_tick(f, built_in),
             );
             if is_optional {
-                let null_arm = bool_null_arm(f, dt, generated_bools);
+                let null_arm = bool_null_arm(f, built_in);
                 decoder_methods.extend(quote::quote! {
                     #manual_impl_doc
                     #[inline]
@@ -353,6 +358,7 @@ pub(crate) fn generate_converter_impls(
                 });
             }
         }
+        decoder_methods = append_getters(earlier, decoder_methods, f.deprecated);
     }
 
     // Group entries (recursively): concrete methods when domain type is
@@ -362,9 +368,7 @@ pub(crate) fn generate_converter_impls(
         g: &MessageGroup,
         conversions: &[crate::ConversionSelector],
         domain_types: &[(crate::ConversionSelector, String)],
-        manual_impl_snippets: &[(crate::ConversionSelector, String)],
-        manual_selectors: &[crate::ConversionSelector],
-        generated_bools: &[String],
+        built_ins: &[BuiltInImpl],
         null_as_option: &[crate::ConversionSelector],
         all_enums_as_option: bool,
         out: &mut String,
@@ -385,6 +389,7 @@ pub(crate) fn generate_converter_impls(
             if !field_has_conversion_free(f, conversions) {
                 continue;
             }
+            let earlier = std::mem::take(&mut dec_methods);
             let field_snake = to_snake_case(&f.name);
             let wire_type_ident: syn::Type = match &f.field_type {
                 FieldType::Composite { name, .. } => pascal_type(name, span),
@@ -407,6 +412,7 @@ pub(crate) fn generate_converter_impls(
                 let set_ident = get_ident.clone();
                 let is_optional = !is_constant
                     && is_optional_domain_field(f, null_as_option, all_enums_as_option);
+                let built_in = built_in_for(f, domain_types, built_ins);
                 let DomainBodies {
                     decode,
                     decode_some,
@@ -415,10 +421,10 @@ pub(crate) fn generate_converter_impls(
                     &dt_ty,
                     &wire_type_ident,
                     &raw_decoder_getter,
-                    jiff_ns_per_tick(f, domain_types, manual_selectors),
+                    jiff_ns_per_tick(f, built_in),
                 );
                 if is_optional {
-                    let null_arm = bool_null_arm(f, dt, generated_bools);
+                    let null_arm = bool_null_arm(f, built_in);
                     dec_methods.extend(quote::quote! {
                         #[inline]
                         pub fn #get_ident(
@@ -490,6 +496,7 @@ pub(crate) fn generate_converter_impls(
                     });
                 }
             }
+            dec_methods = append_getters(earlier, dec_methods, f.deprecated);
         }
         if !dec_methods.is_empty() {
             let ts = quote::quote! {
@@ -508,9 +515,7 @@ pub(crate) fn generate_converter_impls(
                 ng,
                 &conversions,
                 domain_types,
-                manual_impl_snippets,
-                manual_selectors,
-                generated_bools,
+                built_ins,
                 null_as_option,
                 all_enums_as_option,
                 out,
@@ -530,9 +535,7 @@ pub(crate) fn generate_converter_impls(
             g,
             &conversions,
             domain_types,
-            manual_impl_snippets,
-            manual_selectors,
-            generated_bools,
+            built_ins,
             null_as_option,
             all_enums_as_option,
             &mut entry_impls,

@@ -1,0 +1,19 @@
+# Which names are production, for each way of writing ERGO_AERON_PROD_PATTERNS. Read by
+# tests/safe_mode.rs and by scripts/tests/test-k8s-ergo-aeron-tools.sh (the `kubectl aeron` plugin).
+# Columns, tab separated: the list (- is unset, "" is set and empty; \n, \r and \xff stand for
+# those bytes), a name, whether that name is production and, where it is set, ERGO_AERON_PROD.
+-	eu-PROD-7	yes
+-	box-1	no
+""	eu-prod-7	no
+staging,prod	prod-1	yes
+staging\nprod	prod-1	yes
+prod\nstaging	staging-1	yes
+uat\r\nlive\r\n	ny-Live-1	yes
+ uat , live ,	ny-live-1	yes
+uat,live	eu-prod-7	no
+,\n,	eu-prod-7	no
+pr*d	prod-1	no
+p\xffr	box-1	yes
+-	box-1	yes	context eu-1
+""	box-1	yes	0
+-	box-1	no	""

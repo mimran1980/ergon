@@ -145,6 +145,9 @@ pub struct Encoding {
     pub primitive_type: Option<PrimitiveType>,
     /// Byte offset within the enclosing block; `None` when not declared.
     pub offset: Option<usize>,
+    /// Whether [`Self::offset`] is where the field or member before ends, because
+    /// the schema declares none. Set by [`crate::resolve_schema`].
+    pub offset_computed: bool,
     /// Presence of the value.
     pub presence: Presence,
     /// An `<enum>`'s own `presence` attribute, which a field of the enum takes
@@ -191,7 +194,7 @@ pub struct Encoding {
     pub char_length_dropped: bool,
     /// Epoch for timestamp encoding (e.g. "unix"); `None` when not declared.
     pub epoch: Option<String>,
-    /// Time unit for timestamp encoding (e.g. "nanoseconds"); `None` when not declared.
+    /// Time unit for timestamp encoding (e.g. "nanosecond"); `None` when not declared.
     pub time_unit: Option<String>,
     /// Whether this token's wire size is variable; used for var-data composites.
     pub is_variable_length: bool,
@@ -321,6 +324,16 @@ impl ExtensionElement {
     }
 }
 
+/// Where a token is declared, for diagnostics. A schema can be split over
+/// files, so the place names its document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenSpan {
+    /// The document's text under its file path, or `<xml>` for inline input.
+    pub document: std::sync::Arc<miette::NamedSource<String>>,
+    /// The element's opening tag: a byte range in that text.
+    pub range: std::ops::Range<usize>,
+}
+
 /// One token in the flat IR stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
@@ -332,9 +345,8 @@ pub struct Token {
     pub signal: Signal,
     /// Wire-encoding metadata. Populated on `BeginField`; default elsewhere.
     pub encoding: Encoding,
-    /// Source span into the input XML text, for miette diagnostics.
-    /// `None` for synthetic tokens not originating from the schema source.
-    pub span: Option<std::ops::Range<usize>>,
+    /// Where the schema declares this token; `None` for one built by hand.
+    pub span: Option<TokenSpan>,
     /// Extension content of the schema element this token represents.
     /// Empty unless the schema annotates that element; never read by
     /// code generation without an explicit opt-in.
@@ -362,8 +374,8 @@ pub struct Ir {
     pub tokens: Vec<Token>,
     /// Schema files read to build this IR, each once and canonical where
     /// possible: the root file, then its resolved includes (sorted), then the
-    /// shared schema's files (see `SchemaSource::with_shared`). Empty for
-    /// inline XML without a shared file schema.
+    /// shared schema's files (see `SchemaSource::with_shared`). Inline XML has
+    /// no root file, only its includes.
     /// [`crate::GeneratedModuleSet::write_to`] watches these with
     /// `cargo::rerun-if-changed`.
     pub sources: Vec<std::path::PathBuf>,

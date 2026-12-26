@@ -1,24 +1,23 @@
 // Wire order stages: encoding the feature-tour Car through its type-state chain.
 //
 // Sources:
-//   samples/sbe-feature-tour/src/lib.rs:125            encode_sample_car: the calls and values shown
-//   samples/sbe-feature-tour/schemas/feature-tour.xml:99   Car: fixed block, fuelFigures, performanceFigures
+//   samples/sbe-feature-tour/src/lib.rs            encode_sample_car: the calls and values shown
+//   samples/sbe-feature-tour/schemas/feature-tour.xml   Car: fixed block, fuelFigures, performanceFigures
 //                                                      (nested acceleration), manufacturer, model, activationCode
-//   sbe/src/codegen/message_encoder.rs:129             stage names: After{Tail}, the last tail returns {Name}Complete
-//   sbe/src/codegen/message_encoder.rs:162             root stage: buf, msg_offset, offset + _header, _fields markers
-//   sbe/src/codegen/message_encoder.rs:403             wrap sets offset = header + block length (53), before fixed()
-//   sbe/src/codegen/message_encoder.rs:1037            fixed() returns the same CarEncoder with F = FieldsFixed
-//   sbe/src/codegen/message_encoder.rs:1309            the first group method exists only on the FieldsFixed root
-//   sbe/src/codegen/message_encoder.rs:1324            group: 4-byte header extent check, closure, written == count
-//   sbe/src/codegen/message_encoder.rs:1512            var-data: length cap and extent check, then the next stage
-//   sbe/src/codegen/message_encoder.rs:1636            as_bytes_with_header exists only on CarComplete
-//   sbe/src/codegen/group_encoder.rs:150               add(): count check and entry extent check
-//   sbe/src/codegen/group_encoder.rs:202               dynamic add(): closure must return the EntryComplete proof
-//   sbe/src/codegen/tail_stages.rs:73                  decoder stages: the same idea, same-layout structs
-//   api/generated/car_lean.txt:210                     CarEncoder::fixed / fuel_figures signatures
-//   sbe/tests/typestate_budgets_test.rs:11             asks-before-bids must not compile ("no method named `asks`")
-//   sbe/tests/typestate_budgets_test.rs:123            size_of CarEncoder == CarAfterFuelFigures == CarComplete
-//   sbe/tests/reserved_name_clash_test.rs:176          fixed / as_bytes_with_header are reserved stage method names
+//   sbe/src/codegen/message_encoder.rs             stage names: After{Tail}, the last tail returns {Name}Complete
+//   sbe/src/codegen/message_encoder.rs             root stage: buf, msg_offset, offset + _header, _fields markers
+//   sbe/src/codegen/message_encoder.rs             wrap sets offset = header + block length (53), before fixed()
+//   sbe/src/codegen/message_encoder.rs            fixed() returns the same CarEncoder with F = FieldsFixed
+//   sbe/src/codegen/message_encoder.rs            the first group method exists only on the FieldsFixed root
+//   sbe/src/codegen/message_encoder.rs            group: 4-byte header extent check, closure, written == count
+//   sbe/src/codegen/message_encoder.rs            var-data: length cap and extent check, then the next stage
+//   sbe/src/codegen/message_encoder.rs            as_bytes_with_header exists only on CarComplete
+//   sbe/src/codegen/group_encoder.rs               add(): count check and entry extent check
+//   sbe/src/codegen/group_encoder.rs               dynamic add(): closure must return the EntryComplete proof
+//   sbe/src/codegen/tail_stages.rs                  decoder stages: the same idea, same-layout structs
+//   sbe/tests/typestate_budgets_test.rs             asks-before-bids must not compile ("no method named `asks`")
+//   sbe/tests/typestate_budgets_test.rs            size_of CarEncoder == CarAfterFuelFigures == CarComplete
+//   sbe/tests/reserved_name_clash_test.rs          fixed / as_bytes_with_header are reserved stage method names
 // Byte map measured from encode_sample_car (142 bytes): header 0-8, fixed 8-53,
 // fuelFigures 53-89 (dim 4, "Urban" entry 15, "Highway" entry 17),
 // performanceFigures 89-110, manufacturer 110-119, model 119-132, activationCode 132-142.
@@ -329,7 +328,7 @@ Anim.register('wire-order-stages', (stage, api) => {
       callN: '.performance_figures(1, |g| … e.acceleration(2, …))?',
       written: upTo('perf'), hot: ['perf'], offset: 110,
       note: 'Nested: the entry is complete only after acceleration(2, …) writes its group.',
-      cost: ['21 B: header 4, octane 1, nested header 4, two 6 B rows', 'The nested group repeats the same header, count and extent checks.', 'Now CarAfterPerformanceFigures.'],
+      cost: ['21 B: header 4, octane 1, nested header 4, two 6 B rows', 'Fixed-size rows: room for both is checked once, before the first.', 'Now CarAfterPerformanceFigures.'],
       caption: 'performance_figures has one entry holding a nested group. The same pattern repeats a level down: the entry closure must return its EntryComplete, which only acceleration(2, …) can produce. 21 bytes, ending at 110.',
     },
     {
@@ -345,7 +344,7 @@ Anim.register('wire-order-stages', (stage, api) => {
       caption: 'The last tail returns CarComplete, not an After stage. Only CarComplete has as_bytes_with_header and encoded_length_with_header, which is offset minus msg_offset: 142. A message cannot be sent half-written.',
     },
     {
-      ms: 7000, held: 6, panel: 'runtime', title: 'Runtime representation', call: 'struct CarComplete<\'a, H> { buf, msg_offset, offset, _header }',
+      ms: 7000, held: 6, panel: 'runtime', title: 'Runtime representation', call: 'struct CarComplete<\'a, H, CHECKED> { buf, msg_offset, offset, _header }',
       written: ALL, offset: 142,
       cost: ['7 types, one layout: the stage is the type, never a field.', 'No stage needs Drop (measured); CI asserts Send + Sync and no Drop for CarEncoder.', ''],
       caption: 'At run time every stage is the same 32 bytes on a 64-bit target: the buffer slice (pointer and length), msg_offset and offset. HeaderPresent and FieldsFixed are zero-sized markers. There is no enum tag to store and no "which stage?" branch to take.',

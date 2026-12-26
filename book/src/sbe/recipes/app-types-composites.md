@@ -1,8 +1,7 @@
 # App types on composites
 
-SBE composite types like `Decimal { mantissa, exponent }` have a fixed wire
-layout. Mapping them to Rust domain types is done at configuration time, with no
-hand-rolled per-field converters.
+A wire `Decimal { mantissa, exponent }` can read and write as a Rust type of your
+choice. You choose in `build.rs`:
 
 Option A, generic converter (`with_conversion`): the generated codec
 emits `price_from<T: TryToSbe<Decimal>>()` and `price_as<T: TryFromSbe<Decimal>>()`.
@@ -83,24 +82,33 @@ being absent, so a mapped enum that such a field uses needs
 `GenerateError::InvalidConfiguration` naming the field, instead of every
 valid frame that leaves the field out failing to decode.
 
-## Optional composites with a null image
+## A price that can be absent
 
-A composite member itself can carry `presence="optional"` with a schema
-`nullValue` (for example a `PriceNull9`-style Decimal whose `mantissa` is optional
-while `exponent` stays constant). That member decodes as `Option<i64>`
-(checked against the wire null sentinel), not a bare `i64`. This is distinct
-from a composite *field* gated by `sinceVersion` (which the whole composite
-accessor wraps in `Option<Decoder>`), and from a composite with no `nullValue`
-anywhere (which has no null image to check, so it decodes as a plain value;
-see [with_conversion vs with_domain_type](../configuration/conversion-vs-domain.md)).
+SBE has no null for a whole composite, so one member must be optional:
 
-Because the wire null sentinel is not a valid `rust_decimal::Decimal`, the
-`with_domain_type` accessor fails closed with a typed error rather than
-silently decoding the sentinel as a huge/wrong number:
-
-```rust,ignore
-{{#include ../../../../sbe/tests/baseline_test.rs:optional_composite_null_image}}
+```xml
+<composite name="OptionalDecimal">
+  <type name="mantissa" primitiveType="int64" presence="optional"/>
+  <type name="exponent" primitiveType="int8"/>
+</composite>
+<!-- ... -->
+<field name="stopPrice" id="3" type="OptionalDecimal" presence="optional"/>
 ```
-*(From `optional_composite_member_null_image_roundtrip` in
-`sbe/tests/baseline_test.rs`, a real generated-and-compiled test, not a
-standalone snippet.)*
+
+Without it, `None` is written as zeros and reads back as a price of 0, and the build
+warns about the field. With it, map the composite to an `Option`:
+
+```rust,no_run
+{{#include ../../../examples/conversion-config.rs:optional_decimal}}
+```
+
+| Mapped to | `stop_price()` of an absent price |
+|---|---|
+| `Option<rust_decimal::Decimal>` | `Ok(None)`. The setter and the DTO take the `Option` too |
+| `rust_decimal::Decimal` | `Err("null Decimal mantissa")`, and a DTO refuses the message with that reason |
+| nothing | an `OptionalDecimal`, whose `mantissa()` is `None` |
+
+A price that is the schema's null value is refused, because it would read back as absent.
+
+A field with `sinceVersion` adds an `Option` of its own: `Ok(None)` is a message from
+before the field, and `Ok(Some(None))` a price that is absent.

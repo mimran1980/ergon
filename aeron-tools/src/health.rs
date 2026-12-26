@@ -4,28 +4,24 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::snapshot::{AERON_VERSION_LABEL, Counter, Delta, Snapshot};
+use crate::archive::readable_lags;
+use crate::counter_docs::{Watch, doc, system_doc};
+use crate::snapshot::{AERON_VERSION_LABEL, Counter, Delta, Pulse, Snapshot};
 use crate::streams::{IPC_PREFIX, streams};
 use crate::tables::clean;
 
-/// Driver system counters (`aeron_system_counters.h` ids) that stay flat.
-///
-/// Flow-control limits (back pressure), unblocked
-/// publications and commands, client timeouts, invalid packets, driver errors, short
-/// sends, retransmit pool overflow, rejected images, error frames received,
-/// the three proxy fail counts, and the conductor, sender and receiver
-/// cycle-time threshold counts.
-pub const WATCHED_SYSTEM: [i32; 16] = [18, 19, 20, 24, 14, 15, 16, 37, 42, 38, 2, 3, 4, 27, 29, 31];
-
-/// Archive counter types that stay flat: error count (101) and cycle-time
-/// threshold exceeded (104).
-pub const WATCHED_ARCHIVE_TYPES: [i32; 2] = [101, 104];
-
-/// Gauges shown with the verdict: driver max cycle times (system ids 26, 28,
-/// 30) and the archive's max cycle time (type 103) and recorder max write
-/// time (type 105), in nanoseconds.
-const GAUGE_SYSTEM: [i32; 3] = [26, 28, 30];
-const GAUGE_ARCHIVE_TYPES: [i32; 2] = [103, 105];
+/// How the health line reads the counter of type `type_id` (0: a system
+/// counter) and id `id`, as its catalogue entry ([`crate::counter_docs`])
+/// says.
+#[must_use]
+pub fn watch(type_id: i32, id: i32) -> Option<Watch> {
+    if type_id == 0 {
+        system_doc(id)
+    } else {
+        doc(type_id)
+    }?
+    .watch
+}
 
 /// The `CnC` layout version this tool was built against
 /// (`AERON_CNC_VERSION` in Aeron 1.54.4's `aeron_cnc_file_descriptor.h`:
@@ -36,6 +32,10 @@ pub const BUILT_CNC_VERSION: i32 = 2 << 8;
 /// `aeron_system_counters.h`).
 pub const BUILT_SYSTEM_COUNTERS: usize = 46;
 
+/// The shortest time between two reads over which a recording that has not
+/// moved is reported: closer reads can catch a busy recorder between writes.
+const STANDING_MS: i64 = 500;
+
 /// How the driver looks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Verdict {
@@ -44,7 +44,8 @@ pub enum Verdict {
     #[serde(rename = "OK")]
     Ok,
     /// A watched counter is non-zero since start or the mark, an IPC publisher
-    /// is back-pressured, a version differs or the read is partial.
+    /// is back-pressured, a recording stands still behind its stream, a
+    /// version differs or the read is partial.
     #[serde(rename = "WARN")]
     Warn,
     /// The driver's heartbeat is older than its liveness timeout, or a
@@ -146,11 +147,11 @@ pub fn version_guard(s: &Snapshot, built: Built) -> Vec<String> {
 }
 
 fn watched(c: &Counter) -> bool {
-    (c.type_id == 0 && WATCHED_SYSTEM.contains(&c.id)) || WATCHED_ARCHIVE_TYPES.contains(&c.type_id)
+    watch(c.type_id, c.id) == Some(Watch::Flat)
 }
 
 fn gauge(c: &Counter) -> bool {
-    (c.type_id == 0 && GAUGE_SYSTEM.contains(&c.id)) || GAUGE_ARCHIVE_TYPES.contains(&c.type_id)
+    watch(c.type_id, c.id) == Some(Watch::Gauge)
 }
 
 /// C1: judge `now`, given the read before it and the mark baseline (counter
@@ -178,14 +179,27 @@ pub(crate) enum DriverGone {
 
 /// Check the heartbeat at the time of this read, including on a copied snapshot.
 pub(crate) const fn driver_liveness(now: &Snapshot) -> Result<(), DriverGone> {
-    let timeout = now.driver.client_liveness_timeout_ns / 1_000_000;
-    let age = now.heartbeat_age_ms();
-    if now.driver.heartbeat_ms < 0 {
-        Err(DriverGone::Closed)
-    } else if age > timeout {
-        Err(DriverGone::Stale { age, timeout })
-    } else {
-        Ok(())
+    let d = &now.driver;
+    Pulse {
+        pid: d.pid,
+        start_ms: d.start_ms,
+        heartbeat_ms: d.heartbeat_ms,
+        client_liveness_timeout_ns: d.client_liveness_timeout_ns,
+    }
+    .liveness(now.taken_ms)
+}
+
+impl Pulse {
+    /// Whether this is a live driver's header at `now_ms`.
+    pub(crate) const fn liveness(&self, now_ms: i64) -> Result<(), DriverGone> {
+        let (age, timeout) = (self.heartbeat_age_ms(now_ms), self.liveness_ms());
+        if self.heartbeat_ms < 0 {
+            Err(DriverGone::Closed)
+        } else if age > timeout {
+            Err(DriverGone::Stale { age, timeout })
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -199,6 +213,34 @@ pub(crate) fn judge_delta(
     let mut warns = Vec::new();
     if let Err(reason) = driver_liveness(now) {
         alarms.push(reason.to_string());
+    }
+    // First of the warnings: it is happening now, and names the stream. IPC
+    // back pressure does not increment the sender flow-control counter.
+    for stream in streams(now) {
+        if stream.channel.starts_with(IPC_PREFIX)
+            && stream.headroom_pct == Some(0.0)
+            && let Some(behind @ 1..) = stream.slowest_backlog
+        {
+            warns.push(format!(
+                "IPC stream {} session {}: publisher at its limit, slowest subscriber {behind} bytes behind",
+                stream.stream_id, stream.session_id
+            ));
+        }
+    }
+    if let Some(previous) = previous {
+        let ms = now.taken_ms.saturating_sub(previous.taken_ms);
+        for l in readable_lags(now) {
+            if ms >= STANDING_MS
+                // Behind at both: a burst just before the second read is not a stall.
+                && previous.behind.get(&l.counter_id) == Some(&l.recorded)
+                && let Some(behind @ 1..) = l.lag
+            {
+                warns.push(format!(
+                    "recording {} of stream {} session {}: stood at {} for {ms} ms, {behind} bytes behind",
+                    l.recording_id, l.stream_id, l.session_id, l.recorded
+                ));
+            }
+        }
     }
     let mut flagged = false;
     for c in now.counters.iter().filter(|c| watched(c)) {
@@ -216,26 +258,15 @@ pub(crate) fn judge_delta(
             flagged = true;
         }
     }
+    warns.extend(version_guard(now, built));
+    warns.extend(now.notes.iter().cloned());
     if flagged {
-        // A zero gauge is an agent that never ran (shared threading modes).
+        // Last: context for the lines above, not a finding. A zero gauge is an
+        // agent that never ran (shared threading modes).
         for g in now.counters.iter().filter(|c| gauge(c) && c.value != 0) {
             warns.push(format!("{}: {} ns", g.label, g.value));
         }
     }
-    // IPC back pressure does not increment the sender flow-control counter.
-    for stream in streams(now) {
-        if stream.channel.starts_with(IPC_PREFIX)
-            && stream.headroom_pct == Some(0.0)
-            && let Some(behind @ 1..) = stream.slowest_backlog
-        {
-            warns.push(format!(
-                "IPC stream {} session {}: publisher at its limit, slowest subscriber {behind} bytes behind",
-                stream.stream_id, stream.session_id
-            ));
-        }
-    }
-    warns.extend(version_guard(now, built));
-    warns.extend(now.notes.iter().cloned());
     let verdict = if !alarms.is_empty() {
         Verdict::Alarm
     } else if !warns.is_empty() {

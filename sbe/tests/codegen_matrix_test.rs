@@ -112,6 +112,12 @@ const SHAPES: &[(&str, &str, &str)] = &[
     // Extension field defaults: the consts ride the Schema unit / group
     // decoders, but the DTO cell is still the wire type.
     ("x_def", "i64", "Option<i64>"),
+    // Types newer than the field: absent below their own version at every cell.
+    ("e_newer", "Option<NewSide>", "Option<NewSide>"),
+    ("set_newer", "Option<NewOpts>", "Option<NewOpts>"),
+    ("c_newer", "Option<NewPair>", "Option<NewPair>"),
+    // `length="1"` is a scalar, so it keeps its null.
+    ("s_len_one", "Option<i16>", "Option<i16>"),
 ];
 
 const VERSIONS: &[u16] = &[0, 1];
@@ -439,6 +445,33 @@ const VARIANTS: &[Variant] = &[
                 .with_bool_domain_type(true)
         },
         module_suffix: "",
+        expect_src: &[],
+    },
+    // `None` in the domain type itself, inside the `Option` of a later version.
+    Variant {
+        name: "domain_objects_source_traits_optional_decimal",
+        domain_impls: true,
+        build: |c| {
+            c.with_domain_objects(DomainVarData::Strings)
+                .with_source_traits(true)
+                .with_try_hook(echo_hook)
+                .with_domain_type(
+                    ConversionSelector::named_type("OptMoney"),
+                    "Option<rust_decimal::Decimal>",
+                )
+        },
+        module_suffix: r#"
+            type Opt = Option<rust_decimal::Decimal>;
+            fn _opt_msg(d: &FlatDecoder<'_>) -> (Result<Opt, &'static str>, Result<Option<Opt>, &'static str>) {
+                (d.c_null_dom_v0(), d.c_null_dom_v1())
+            }
+            fn _opt_row(d: &NestedRowsEntryDecoder<'_>) -> (Result<Opt, &'static str>, Result<Option<Opt>, &'static str>) {
+                (d.c_null_dom_v0(), d.c_null_dom_v1())
+            }
+            fn _opt_cell(d: &NestedRowsCellsEntryDecoder<'_>) -> (Result<Opt, &'static str>, Result<Option<Opt>, &'static str>) {
+                (d.c_null_dom_v0(), d.c_null_dom_v1())
+            }
+        "#,
         expect_src: &[],
     },
     Variant {

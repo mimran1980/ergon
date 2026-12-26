@@ -63,6 +63,29 @@ fn loading_xml(types: &str, messages: &str) -> String {
     )
 }
 
+/// `sbe-inspect SCHEMA FILE` is the first thing most people type; the file is
+/// read as a schema, so the refusal has to say where the bytes go.
+#[test]
+fn a_data_file_given_as_an_argument_is_pointed_to_standard_input() -> TestResult {
+    let hint = "sbe-inspect SCHEMA < FILE";
+    let hex = loading_dir("data-argument")?.join("car.hex");
+    std::fs::write(&hex, "29000100010001 00\n")?;
+    let bin = repo().join("sbe/inspect/tests/book/car.bin");
+    for data in [bin.as_os_str(), hex.as_os_str()] {
+        let out = cli(&[car_xml().as_os_str(), data], b"")?;
+        let err = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains(hint), "{err}");
+    }
+    // A schema that is wrong is only that.
+    let wrong = repo().join("sbe/tests/fixtures/schemas/invalid-type-ref.xml");
+    let out = cli(&[wrong.as_os_str()], b"")?;
+    let err = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(!err.contains(hint), "{err}");
+    Ok(())
+}
+
 #[test]
 fn schema_loading_duplicate_field_preserves_following_offset() -> TestResult {
     let path = loading_dir("field")?.join("schema.xml");
@@ -784,6 +807,33 @@ fn a_message_whose_decode_skips_bytes_passes_through_unchanged() -> TestResult {
         )?;
         assert_eq!(out.status.code(), Some(1), "version {version}");
     }
+    Ok(())
+}
+
+/// Raw bytes in a pipe do not say why: one line on standard error does, for
+/// binary input and for a payload in a log line.
+#[test]
+fn messages_newer_than_the_schema_are_named_once_on_standard_error() -> TestResult {
+    let xml = car_xml();
+    let newer = car_with_longer_block(2, b"new field")?;
+    let car = car_sample()?.bytes;
+    let capture = [lp(&newer), lp(&car), lp(&newer)].concat();
+    let log = format!("rx {}\nrx {}\n", hex(&newer), hex(&car));
+    for (input, count) in [
+        (capture.as_slice(), "2 messages"),
+        (log.as_bytes(), "1 message "),
+    ] {
+        let out = cli(&[xml.as_os_str()], input)?;
+        let err = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(
+            err.contains(count) && err.contains("wire version 2"),
+            "{err}"
+        );
+    }
+    let out = cli(&[xml.as_os_str()], &lp(&car))?;
+    assert_eq!(String::from_utf8(out.stderr)?, "");
     Ok(())
 }
 
@@ -1971,6 +2021,17 @@ fn the_filter_chapter_transcripts() -> TestResult {
 }
 
 #[test]
+fn version_prints_the_name_and_the_version() -> TestResult {
+    let want = concat!("sbe-inspect ", env!("CARGO_PKG_VERSION"), "\n");
+    for flag in ["-V", "--version"] {
+        let out = cli(&[os(flag)], b"")?;
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{flag}");
+    }
+    Ok(())
+}
+
+#[test]
 fn bad_arguments_exit_2_with_the_usage() -> TestResult {
     let xml = car_xml();
     for args in [
@@ -2020,5 +2081,68 @@ fn a_reader_that_closes_the_pipe_is_not_an_error() -> TestResult {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    Ok(())
+}
+
+/// A captured frame says where it was from: the `json` output carries the
+/// Aeron header's ids, of the first fragment for a reassembled message, and
+/// no `frame` where there is no header.
+#[test]
+fn json_names_the_stream_and_session_of_an_aeron_frame() -> TestResult {
+    let car = car_sample()?.bytes;
+    let xml = car_xml();
+    let mut term = aeron_frame(BEGIN | END, 1, 0, &car);
+    let second = term.len();
+    term.extend(aeron_frame(BEGIN, 1, second, &car[..32]));
+    let third = term.len();
+    term.extend(aeron_frame(END, 1, third, &car[32..]));
+    let args = [xml.as_os_str(), os("--format"), os("json"), os("--strict")];
+    let out = cli(&args, &term)?;
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout)?;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for (line, term_offset) in lines.iter().zip([0, second]) {
+        let want = format!(
+            "{{\"frame\":{{\"session_id\":7,\"stream_id\":1001,\"term_id\":0,\
+             \"term_offset\":{term_offset}}},\"type\":\"message\","
+        );
+        assert!(line.starts_with(&want), "{line}");
+    }
+    let single = cli(&args, &car)?;
+    assert!(String::from_utf8(single.stdout)?.starts_with("{\"type\":\"message\","));
+    Ok(())
+}
+
+/// The text replaces the hex of a frame in a log line, so it carries the ids
+/// that only the frame's header has, in each record.
+#[test]
+fn json_names_the_stream_and_session_of_a_frame_in_a_log_line() -> TestResult {
+    let car = car_sample()?.bytes;
+    let xml = car_xml();
+    let mut term = aeron_frame(BEGIN | END, 1, 0, &car);
+    let second = term.len();
+    term.extend(aeron_frame(BEGIN | END, 1, second, &car));
+    let hex = hex(&term);
+    let mut args = vec![xml.as_os_str(), os("--input"), os("lines")];
+    args.extend([os("--format"), os("json"), os("--strict")]);
+    for framing in [&["--framing", "aeron-frame"][..], &[]] {
+        let mut args = args.clone();
+        args.extend(framing.iter().map(|s| os(s)));
+        let out = cli(&args, format!("got {hex} ok\n").as_bytes())?;
+        assert_eq!(out.status.code(), Some(0), "{framing:?}");
+        let text = String::from_utf8(out.stdout)?;
+        assert!(
+            text.starts_with("got {") && text.ends_with("} ok\n"),
+            "{text}"
+        );
+        for (record, term_offset) in [0, second].into_iter().enumerate() {
+            let want = format!(
+                "{{\"frame\":{{\"session_id\":7,\"stream_id\":1001,\"term_id\":0,\
+                 \"term_offset\":{term_offset}}},\"framing\":\"aeron-frame\",\"record\":{record},"
+            );
+            assert!(text.contains(&want), "{framing:?}: {want} not in {text}");
+        }
+    }
     Ok(())
 }

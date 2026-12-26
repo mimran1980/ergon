@@ -59,8 +59,8 @@ pub struct SessionBuilder {
     pub(crate) client_name: Option<CString>,
     /// Error handler installed only when this builder creates the client.
     pub(crate) error_handler: Option<ErrorHandler>,
-    /// Idle strategy for the sync-connect retry loop (Java
-    /// `Context.idleStrategy`). `None` spins briefly then sleeps 1µs.
+    /// Idle strategy of the blocking connect (Java `Context.idleStrategy`).
+    /// `None` is [`crate::default_idle`].
     pub(crate) idle: Option<Arc<Mutex<dyn IdleStrategy + Send + Sync>>>,
 }
 
@@ -275,9 +275,8 @@ impl SessionBuilder {
         self
     }
 
-    /// Sets the idle strategy for the connect retry loop (Java
-    /// `Context.idleStrategy`), replacing the default spin-then-1µs backoff in
-    /// the synchronous handshake.
+    /// Sets the idle strategy that [`Self::connect`] waits with (Java
+    /// `Context.idleStrategy`), in place of [`crate::default_idle`].
     pub fn idle_strategy(mut self, strategy: impl IdleStrategy + Send + Sync + 'static) -> Self {
         self.idle = Some(Arc::new(Mutex::new(strategy)));
         self
@@ -319,7 +318,8 @@ impl SessionBuilder {
         self.egress_c.as_deref()
     }
 
-    /// Connects synchronously, like [`crate::AeronCluster::connect`].
+    /// Connects and waits for the result: see [`crate::AeronCluster::connect`],
+    /// also for where to call it.
     ///
     /// # Errors
     ///
@@ -328,7 +328,8 @@ impl SessionBuilder {
         crate::AeronCluster::connect(&self, aeron_dir)
     }
 
-    /// Starts a poll-driven connect. It is an Aeron state machine, not a Tokio future.
+    /// Starts a poll-driven connect. It is an Aeron state machine, not a Tokio
+    /// future. [`crate::AeronCluster::connect`] shows it inside a loop.
     pub fn connect_async(self, aeron_dir: impl Into<String>) -> crate::AsyncClusterConnect {
         crate::AeronCluster::connect_async(self, aeron_dir)
     }

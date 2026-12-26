@@ -84,7 +84,8 @@ prints the retained path when it exits.
 
 | What | Limit |
 |---|---|
-| Scan per record region | 2 MiB |
+| Counters copied | the 8,192 slots a read scans (4 MiB) |
+| Errors and losses copied | 2 MiB each |
 | Capture | 60 s deadline, at most 24 execs |
 | `tar` fallback | a combined size over 8 MiB requires `--yes`, 64 MiB is the absolute limit |
 | Log term data | up to 4 MiB |
@@ -208,7 +209,9 @@ refuses `--write`, `driver terminate`, `--embedded`, `--control` (and
 | the name of the node addressed holds one | for that node only |
 | the host of the context's API server holds one | for every node; the host only, never printed |
 | `ERGO_AERON_SAFE=1` in your environment | `0` or unset does not turn a match off |
+| `ERGO_AERON_PROD=REASON` in your environment | for every node; empty does nothing |
 | the context or its API server cannot be read, or `kubectl` uses another context than the one judged | always, whatever the pattern list says; includes in-cluster credentials with no current context |
+| `ERGO_AERON_PROD_PATTERNS` is not valid UTF-8 | always: a list that cannot be read cannot rule production out |
 
 - `ERGO_AERON_PROD_PATTERNS` is a comma- or newline-separated list of
   substrings, matched ignoring case and surrounding space. The default is
@@ -220,14 +223,14 @@ refuses `--write`, `driver terminate`, `--embedded`, `--control` (and
   mode too. That is deliberate; give your own list if it is wrong for you.
 - Passive reads stay on, `messages` included.
 - It says `SAFE MODE (context NAME): why` on stderr, in red on a terminal when a
-  name matched (not with `NO_COLOR`); `overview` and the picker also show the
-  production rows in red.
+  name matched or you set `ERGO_AERON_PROD` (not with `NO_COLOR`); `overview` and the
+  picker also show the production rows in red.
 - Every `kubectl` call names the context that was judged (`--context=NAME`),
   so switching context elsewhere does not move a picker that is already open.
   The API server's address is read again at each refresh and before a driver is
   opened, so an address changed under the same context name is judged too.
-- When a name matched, or the context cannot be read, it also passes
-  `ERGO_AERON_PROD=why`, so that `ergo-aeron-tools` can tell production from a run
+- When a name matched, the context cannot be read or you set `ERGO_AERON_PROD`, it also
+  passes `ERGO_AERON_PROD=why`, so that `ergo-aeron-tools` can tell production from a run
   with only `ERGO_AERON_SAFE=1`.
 - The plugin refuses arguments. What is done inside the terminal UI is for
   `ergo-aeron-tools` itself to refuse, which is what `ERGO_AERON_SAFE=1` tells it.
@@ -302,9 +305,8 @@ to read them:
 | `027` | its group | `supplementalGroups: [DRIVER_GID]` |
 | `077` | no | `runAsUser: DRIVER_UID` |
 
-A viewer that cannot read them is **not** told `Permission denied`: it says
-`cannot read the Aeron driver ... Timed out waiting for CnC file`, the same as
-for a directory with no driver. Compare `ls -ln` of the driver's directory
+A viewer that cannot read them exits 2 with `cannot read the Aeron driver ...
+Permission denied`. Compare `ls -ln` of the driver's directory
 (`kubectl exec` into the driver pod) with the viewer's `id`. Running as the driver's
 own uid makes the files writable by ownership, and the read-only mount still
 refuses every write (`Read-only file system`).
@@ -383,8 +385,7 @@ capabilities:
 - Namespaces enforcing Pod Security `baseline` or `restricted` refuse
   `SYS_PTRACE`, which the default profile adds even with `--custom`; the
   command above passes both levels.
-- Refused reads show as `cannot read the Aeron driver`, not
-  `Permission denied`.
+- Refused reads show as `cannot read the Aeron driver ...`, with exit 2.
 - The mount here is **not** read-only: as the driver's uid or root, the
   container can write the driver's files.
 

@@ -1095,17 +1095,6 @@ pub fn find_lag(lags: &[Lag], archive_id: Option<i64>, recording_id: i64) -> Opt
     })
 }
 
-/// The archive id a Recordings status line names (`archive <id> on ...`).
-#[must_use]
-pub fn status_archive_id(status: &str) -> Option<i64> {
-    status
-        .strip_prefix("archive ")?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
-
 /// The stream of `streams` that a recording position counter's label names,
 /// and how many of them it could name: more than one means the tool cannot
 /// tell which one the recording records.
@@ -1142,6 +1131,17 @@ fn names_channel(label_channel: &str, channel: &str, cut: bool) -> bool {
 /// position on the same driver, by the channel its label names.
 #[must_use]
 pub fn lags(s: &Snapshot) -> Vec<Lag> {
+    lags_to(s, |r| r.hwm)
+}
+
+/// [`lags`] behind what each recording could have read: an image's receiver
+/// position, which stops at a gap until the lost packet arrives. Its high-water
+/// mark does not, and nothing past the gap can be recorded yet.
+pub(crate) fn readable_lags(s: &Snapshot) -> Vec<Lag> {
+    lags_to(s, |r| r.position)
+}
+
+fn lags_to(s: &Snapshot, received: impl Fn(crate::streams::Receiver) -> Option<i64>) -> Vec<Lag> {
     let streams = streams(s);
     let mut out: Vec<Lag> = s
         .counters
@@ -1171,7 +1171,7 @@ pub fn lags(s: &Snapshot) -> Vec<Lag> {
             let source = stream.and_then(|st| {
                 st.publisher
                     .and_then(|p| p.position)
-                    .or_else(|| st.receiver.and_then(|r| r.hwm))
+                    .or_else(|| st.receiver.and_then(&received))
             });
             Some(Lag {
                 archive_id: label.archive_id,
@@ -1344,8 +1344,46 @@ pub fn recordings_table<'a>(list: impl IntoIterator<Item = &'a Descriptor>) -> T
     }
 }
 
+/// An archive tab's status line, with what a front end decides by, so that it
+/// never reads the words.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// The archive the control session is connected to; `None` while it is
+    /// not.
+    pub archive_id: Option<i64>,
+    /// The line shown.
+    pub text: String,
+}
+
+impl Status {
+    /// The line of a session connected to archive `archive_id`.
+    #[must_use]
+    pub fn connected(archive_id: i64, text: impl Into<String>) -> Self {
+        Self {
+            archive_id: Some(archive_id),
+            text: text.into(),
+        }
+    }
+}
+
+/// A line with no session behind it.
+impl From<String> for Status {
+    fn from(text: String) -> Self {
+        Self {
+            archive_id: None,
+            text,
+        }
+    }
+}
+
+impl From<&str> for Status {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
 /// What an [`ArchiveFeed`] reads: an archive tab's rows and status line.
-pub type TabRead = (Tab, Table, String);
+pub type TabRead = (Tab, Table, Status);
 
 /// An archive tab refresh and any partial-data notes from its scans.
 pub type TabUpdate = (TabRead, Vec<String>);
@@ -1414,7 +1452,10 @@ impl ArchiveFeed {
                     );
                     before = read.disk.filter(|_| read.disk_complete);
                     if tx
-                        .send(((Tab::ArchiveDir, read.table, read.status), read.partial))
+                        .send((
+                            (Tab::ArchiveDir, read.table, read.status.into()),
+                            read.partial,
+                        ))
                         .is_err()
                     {
                         return;
@@ -1520,7 +1561,7 @@ fn online_reader(
             Err(e) => {
                 if stop.load(Ordering::Relaxed)
                     || matches!(
-                        tx.try_send(((Tab::Recordings, empty(), e.to_string()), Vec::new())),
+                        tx.try_send(((Tab::Recordings, empty(), e.to_string().into()), Vec::new())),
                         Err(std::sync::mpsc::TrySendError::Disconnected(_))
                     )
                 {
@@ -1546,15 +1587,16 @@ fn online_reader(
                         .note()
                         .or(output_cut)
                         .map_or_else(String::new, |n| format!(" ({n})"));
+                    let id = session.archive_id();
                     let status = format!(
-                        "archive {} on {shown} stream {}: {} recordings{note} (listing uses read requests; this tool is a client of the driver it goes through)",
-                        session.archive_id(),
+                        "archive {id} on {shown} stream {}: {} recordings{note} (listing uses read requests; this tool is a client of the driver it goes through)",
                         control.stream_id,
                         listing.len()
                     );
-                    ((Tab::Recordings, table, clean(&status)), false)
+                    let status = Status::connected(id, clean(&status));
+                    ((Tab::Recordings, table, status), false)
                 }
-                Err(e) => ((Tab::Recordings, empty(), e.to_string()), true),
+                Err(e) => ((Tab::Recordings, empty(), e.to_string().into()), true),
             };
             if matches!(
                 tx.try_send((read, Vec::new())),

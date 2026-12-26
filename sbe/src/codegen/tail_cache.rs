@@ -58,6 +58,34 @@ pub(crate) fn read_prefix(
     }
 }
 
+/// `header`: a group's dimension header at `at`, read where it lies. The caller
+/// proves it is within `buf`. A `[u8; 6]` copy would make the compiler load the
+/// header as one 48-bit number and shift the block length and the count out of it.
+///
+/// `wire_stride` is whether a loop then steps by the block length read here. A 4- or
+/// 8-byte header is copied for it: that is one load, and LLVM interleaves such a loop
+/// only when the stride is not itself a load.
+pub(crate) fn read_dimensions(
+    dimension: &syn::Ident,
+    size: usize,
+    wire_stride: bool,
+    buf: &proc_macro2::TokenStream,
+    at: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    if wire_stride && matches!(size, 4 | 8) {
+        let size = syn::LitInt::new(&size.to_string(), proc_macro2::Span::call_site());
+        return quote::quote! {
+            // SAFETY: the caller proved `at + size <= buf.len()`.
+            let header = #dimension(unsafe { read_bytes_unchecked::<#size>(#buf, #at) });
+        };
+    }
+    quote::quote! {
+        // SAFETY: the caller proved `at + size <= buf.len()`, and a composite is a
+        // `repr(transparent)` byte array: any bytes are valid and its alignment is 1.
+        let header: &#dimension = unsafe { &*#buf.as_ptr().add(#at).cast::<#dimension>() };
+    }
+}
+
 /// Emit the per-tail walkers and `tail_offset_*` accessors for an owner with
 /// `groups` then `var_data`, in whichever mode the config selected.
 #[expect(
@@ -154,6 +182,13 @@ pub(crate) fn emit_tail_offsets(
                 Ok(offset)
             }
         };
+        let header = read_dimensions(
+            &dn_ident,
+            dim_size,
+            g.has_fixed_stride() && !super::group_decoder::numbers_only(g),
+            &quote::quote! { self.buf },
+            &quote::quote! { start },
+        );
         walk_fns.extend(quote::quote! {
             #[inline]
             fn #walk_ident<const CHECK_MAX: bool>(&self, start: usize) -> Result<usize, sbe_rt::DecodeError> {
@@ -166,8 +201,7 @@ pub(crate) fn emit_tail_offsets(
                         available: self.buf.len().saturating_sub(start),
                     });
                 }
-                let bytes: [u8; #dim_size_lit] = read_bytes::<#dim_size_lit>(self.buf, start);
-                let header = #dn_ident(bytes);
+                #header
                 // Same short-block rule as the group constructors. `verify`
                 // reaches nested groups through this walk, and a wire
                 // block length of 0 with a positive count would otherwise

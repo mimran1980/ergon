@@ -349,7 +349,8 @@ fn a_failed_session_leaves_the_counters_on_screen_with_its_reason() {
     assert!(s.messages.contains("timed out"), "{}", s.messages);
     assert!(s.messages.contains("c: another channel"), "{}", s.messages);
     // A session that reads, even nothing, shows the session's listing.
-    m.take_archive(Tab::Recordings, empty, "archive 42 on aeron:ipc".into());
+    let answered = ergo_aeron_tools::archive::Status::connected(42, "archive 42 on aeron:ipc");
+    m.take_archive(Tab::Recordings, empty, answered);
     assert_eq!(m.screen().table.rows.len(), 0);
 }
 

@@ -45,6 +45,7 @@ ergo_sbe::sbe_mod!(pub versioned_l3 = "versioned_l3_bench");
 ergo_sbe::sbe_mod!(pub l2_depth = "l2_depth_bench");
 ergo_sbe::sbe_mod!(pub trades = "trades_bench");
 ergo_sbe::sbe_mod!(pub book_ticker = "book_ticker_bench");
+ergo_sbe::sbe_mod!(pub order_update = "order_update_bench");
 // Shared dense/sparse/empty L3 book plus one encoder per acting version.
 pub mod versioned_l3_fixture;
 // NewOrder with source traits (fixed() against encode_from), and the same

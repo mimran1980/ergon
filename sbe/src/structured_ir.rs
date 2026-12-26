@@ -59,76 +59,68 @@ pub(crate) fn partition_tokens(tokens: &[Token]) -> SchemaElements {
     }
 }
 
-/// Shared bool detection: name convention OR semanticType="Boolean".
-/// Used by codegen to emit `_bool()` accessors. Must match the predicate
-/// in generate_enum. It does not look at values; [`is_bool_value_enum`],
-/// which backs `with_bool_domain_type`, does.
-pub(crate) fn is_bool_enum(elements: &SchemaElements, enum_name: &str) -> bool {
-    enum_name == "BooleanType"
-        || elements.enums.iter().any(|e| {
-            e[0].name == enum_name && e[0].encoding.semantic_type.as_deref() == Some("Boolean")
-        })
+/// The two values of an enum that is a `bool`, by schema name.
+pub(crate) struct BoolEnum<'a> {
+    pub(crate) no: &'a str,
+    pub(crate) yes: &'a str,
+    /// The schema says boolean. Otherwise only the value names do: enough for
+    /// extra `bool` accessors, not for a DTO to drop the enum and its `NullVal`.
+    pub(crate) declared: bool,
+    /// The two are its only values, so a `bool` loses none.
+    pub(crate) exhaustive: bool,
 }
 
-/// Extended detection: name, semanticType, OR exactly two valid values
-/// forming a recognisable true/false pair with discriminants 0 and 1.
-/// Used by `with_bool_domain_type()` to auto-register `bool` converters
-/// for schemas that don't use the canonical `BooleanType` naming.
-///
-/// Only the canonical `{0, 1}` representation is supported by auto-detection.
-/// Other boolean encodings (e.g. `Yes=5, No=3`) should use explicit
-/// `with_conversion` instead.
-pub(crate) fn is_bool_value_enum(elements: &SchemaElements, enum_name: &str) -> bool {
-    if is_bool_enum(elements, enum_name) {
-        return true;
-    }
-    elements.enums.iter().any(|e| {
-        if e[0].name != enum_name {
-            return false;
-        }
-        let value_tokens: Vec<&crate::ir::Token> = e
-            .iter()
-            .filter(|t| t.signal == crate::ir::Signal::Encoding)
-            .collect();
-        if value_tokens.len() != 2 {
-            return false;
-        }
-        let names: Vec<&str> = value_tokens.iter().map(|t| t.name.as_str()).collect();
-        if !is_boolean_value_pair(names[0], names[1]) {
-            return false;
-        }
-        // Only auto-detect when discriminants are exactly 0 and 1.
-        // Arbitrary values (e.g. Yes=5, No=3) require explicit with_conversion.
-        // Enum discriminant values are stored in encoding.constant_value (as strings).
-        let has_disc_0 = value_tokens
-            .iter()
-            .any(|t| t.encoding.constant_value.as_deref() == Some("0"));
-        let has_disc_1 = value_tokens
-            .iter()
-            .any(|t| t.encoding.constant_value.as_deref() == Some("1"));
-        has_disc_0 && has_disc_1
+/// The one rule for "this enum is a `bool`": it is named `BooleanType`, or has
+/// `semanticType="Boolean"`, or has exactly two values named as a yes/no pair;
+/// and one value is 0 (`false`) and one is 1 (`true`). With `Yes` as 0 it is not:
+/// every value would read wrong.
+pub(crate) fn bool_enum(tokens: &[Token]) -> Option<BoolEnum<'_>> {
+    let values: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| t.signal == Signal::Encoding && t.encoding.constant_value.is_some())
+        .collect();
+    let valued = |n: u8| {
+        let written = |t: &Token| t.encoding.constant_value.as_ref()?.parse::<u8>().ok();
+        let token = values.iter().find(|t| written(t) == Some(n))?;
+        Some(token.name.as_str())
+    };
+    let (no, yes) = (valued(0)?, valued(1)?);
+    let declared = tokens[0].name == "BooleanType"
+        || tokens[0].encoding.semantic_type.as_deref() == Some("Boolean");
+    let exhaustive = values.len() == 2;
+    let yes_no_pair = exhaustive && is_truthy_name(yes) && is_falsy_name(no);
+    let swapped = is_truthy_name(no) || is_falsy_name(yes);
+    (yes_no_pair || (declared && !swapped)).then_some(BoolEnum {
+        no,
+        yes,
+        declared,
+        exhaustive,
     })
 }
 
-/// Heuristic: do the two enum value names form a true/false pair?
-pub(crate) const fn is_boolean_value_pair(a: &str, b: &str) -> bool {
-    (is_truthy_name(a) && is_falsy_name(b)) || (is_truthy_name(b) && is_falsy_name(a))
+impl SchemaElements {
+    pub(crate) fn bool_enum(&self, name: &str) -> Option<BoolEnum<'_>> {
+        bool_enum(self.enums.iter().find(|e| e[0].name == name)?)
+    }
+
+    /// Whether a DTO field of the enum with this schema name is a `bool`
+    /// without a mapping that asks for it.
+    pub(crate) fn declares_bool(&self, name: &str) -> bool {
+        self.bool_enum(name)
+            .is_some_and(|b| b.declared && b.exhaustive)
+    }
 }
 
-/// Whether a schema spelling reads as "yes" (`true`/`yes`/`y`/`t`).
-/// Also feeds the extension omit-null flag's `bool` const.
-pub(crate) const fn is_truthy_name(s: &str) -> bool {
-    s.eq_ignore_ascii_case("true")
-        || s.eq_ignore_ascii_case("yes")
-        || s.eq_ignore_ascii_case("y")
-        || s.eq_ignore_ascii_case("t")
+fn is_truthy_name(s: &str) -> bool {
+    ["true", "t", "yes", "y", "on"]
+        .iter()
+        .any(|yes| s.eq_ignore_ascii_case(yes))
 }
 
-const fn is_falsy_name(s: &str) -> bool {
-    s.eq_ignore_ascii_case("false")
-        || s.eq_ignore_ascii_case("no")
-        || s.eq_ignore_ascii_case("n")
-        || s.eq_ignore_ascii_case("f")
+fn is_falsy_name(s: &str) -> bool {
+    ["false", "f", "no", "n", "off"]
+        .iter()
+        .any(|no| s.eq_ignore_ascii_case(no))
 }
 
 #[derive(Clone)]
@@ -1057,6 +1049,7 @@ pub(crate) struct OwnerTailGroup {
     /// Schema `sinceVersion`. Below this acting version the group occupies
     /// zero bytes and is immediately complete (empty, no dimension header).
     pub(crate) since_version: u16,
+    pub(crate) deprecated: Option<u16>,
 }
 
 /// One tail var-data component of an owner, resolved for codegen.
@@ -1071,6 +1064,7 @@ pub(crate) struct OwnerTailVarData {
     /// Schema `sinceVersion`. Below this acting version the field returns an
     /// empty slice without advancing.
     pub(crate) since_version: u16,
+    pub(crate) deprecated: Option<u16>,
 }
 
 #[cfg(test)]
@@ -1204,26 +1198,37 @@ mod tests {
 
     #[test]
     fn bool_enum_detection_covers_names_semantics_and_value_pairs() {
-        let ordinary = enum_elements("Enabled", None, &[("Yes", 0), ("No", 1)]);
-        assert!(is_bool_value_enum(&ordinary, "Enabled"));
-        assert!(!is_bool_value_enum(&ordinary, "Other"));
+        let ordinary = enum_elements("Enabled", None, &[("Yes", 1), ("No", 0)]);
+        assert!(ordinary.bool_enum("Enabled").is_some());
+        assert!(!ordinary.declares_bool("Enabled"));
+        assert!(ordinary.bool_enum("Other").is_none());
 
-        let reversed = enum_elements("Active", None, &[("false", 1), ("TRUE", 0)]);
-        assert!(is_bool_value_enum(&reversed, "Active"));
+        // A name that contradicts its value: as a `bool` it would read wrong.
+        for semantic_type in [None, Some("Boolean")] {
+            for values in [&[("Yes", 0), ("No", 1)], &[("false", 1), ("On", 0)]] {
+                let reversed = enum_elements("Active", semantic_type, values);
+                assert!(reversed.bool_enum("Active").is_none(), "{values:?}");
+            }
+        }
 
         let non_boolean = enum_elements("Side", None, &[("Buy", 0), ("Sell", 1)]);
-        assert!(!is_bool_value_enum(&non_boolean, "Side"));
+        assert!(non_boolean.bool_enum("Side").is_none());
 
-        // Auto-detection requires discriminants 0/1; arbitrary values are rejected.
-        let non_canonical_disc = enum_elements("Choice", None, &[("Yes", 5), ("No", 3)]);
-        assert!(!is_bool_value_enum(&non_canonical_disc, "Choice"));
+        for semantic_type in [None, Some("Boolean")] {
+            let other_values = enum_elements("Choice", semantic_type, &[("Yes", 5), ("No", 3)]);
+            assert!(other_values.bool_enum("Choice").is_none());
+        }
 
         let semantic = enum_elements("Flag", Some("Boolean"), &[("Off", 0), ("On", 1)]);
-        assert!(is_bool_enum(&semantic, "Flag"));
-        assert!(is_bool_value_enum(&semantic, "Flag"));
+        assert!(semantic.declares_bool("Flag"));
+        assert!(
+            semantic
+                .bool_enum("Flag")
+                .is_some_and(|b| b.no == "Off" && b.yes == "On")
+        );
 
         let canonical = enum_elements("BooleanType", None, &[("Zero", 0), ("One", 1)]);
-        assert!(is_bool_enum(&canonical, "BooleanType"));
+        assert!(canonical.declares_bool("BooleanType"));
     }
 
     fn dimension_elements(members: &[(&str, usize, PrimitiveType)], size: usize) -> SchemaElements {

@@ -34,6 +34,10 @@ pub struct Snapshot {
     pub losses: Vec<LossEntry>,
     /// Parts of the read that failed while the rest worked, one line each.
     pub notes: Vec<String>,
+    /// The read stopped before the last counter, so `counters` is only a
+    /// prefix; a note says why.
+    #[serde(skip)]
+    pub counters_cut: bool,
     /// What each counter's record holds beyond [`Counter`]: key bytes,
     /// registration id and owner id, by counter id. The links between
     /// counters ([`crate::links`]) read it. Never serialised, so no output
@@ -278,6 +282,7 @@ pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
             );
         })
         .map_err(open)?;
+    let counters_cut = counter_note.is_some();
     notes.extend(counter_note);
     driver.aeron_version = counters
         .iter()
@@ -292,6 +297,7 @@ pub fn read(dir: &Path, now_ms: i64) -> Result<Snapshot, Error> {
         errors,
         losses,
         notes,
+        counters_cut,
         details,
     })
 }
@@ -370,6 +376,9 @@ pub(crate) fn losses(dir: &Path) -> Option<Vec<LossEntry>> {
 pub(crate) struct Delta {
     pub(crate) taken_ms: i64,
     pub(crate) values: std::collections::HashMap<i32, i64>,
+    /// Where each recording that had more of its stream to read had got to, by
+    /// its position counter's id.
+    pub(crate) behind: std::collections::HashMap<i32, i64>,
 }
 
 impl From<&Snapshot> for Delta {
@@ -377,6 +386,11 @@ impl From<&Snapshot> for Delta {
         Self {
             taken_ms: snapshot.taken_ms,
             values: snapshot.counters.iter().map(|c| (c.id, c.value)).collect(),
+            behind: crate::archive::readable_lags(snapshot)
+                .iter()
+                .filter(|l| l.lag > Some(0))
+                .map(|l| (l.counter_id, l.recorded))
+                .collect(),
         }
     }
 }

@@ -37,9 +37,6 @@ Ship 1.0.0 of `ergo-sbe` only when all of the following hold:
    has reported wire + latency results against their own schema, or an
    equivalent published case study in the repo.
 
-Until then the disclaimer stays, but it points here instead of reading
-as a permanent warning.
-
 ## ergo-aeron-cluster (separate clock)
 
 Cluster 1.0 is not tied to sbe 1.0. Additional criteria (illustrative):
@@ -53,9 +50,9 @@ Cluster may remain `0.x` after sbe 1.0.
 
 ## What 1.0 is not
 
-- Not “feature complete for every SBE edge case in every venue schema”
-- Not a promise that your schema’s latency matches the car/L3 benches
-- Not a freeze of *optional* config knobs’ defaults without changelog
+- Not every SBE edge case in every venue schema
+- Not a promise that your schema is as fast as the benchmarked ones
+- Not a freeze of the config defaults: a change goes in the changelog
 
 ## Tracking
 

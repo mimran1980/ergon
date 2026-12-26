@@ -1013,10 +1013,87 @@ fn version_absent_groups_and_var_data() -> Result<(), Box<dyn std::error::Error>
         let after_extra = after_figures.into_extra_figures()?.finish()?;
         let (note, after_note) = after_extra.into_note()?;
         assert_eq!(note, b"hi");
+        assert!(after_note.extra_note_slice()?.is_empty());
         let (extra_note, done) = after_note.into_extra_note()?;
         assert!(extra_note.is_empty());
         assert_eq!(done.encoded_length_with_header(), encoded.len());
     "#,
+    );
+    Ok(())
+}
+
+/// `<field>_slice()` of a `<data>` the frame's version lacks is empty at every
+/// location, whatever bytes follow: the next entry's, or the next message's.
+#[test]
+fn a_version_absent_slice_never_reads_what_follows() -> Result<(), Box<dyn std::error::Error>> {
+    let src = common::generate_inline(
+        r#"<messageSchema package="t" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint8"/>
+      <type name="numInGroup" primitiveType="uint8"/>
+    </composite>
+    <composite name="varDataEncoding">
+      <type name="length" primitiveType="uint8"/>
+      <type name="varData" primitiveType="uint8" length="0"/>
+    </composite>
+  </types>
+  <message name="Msg" id="1">
+    <field name="seq" id="1" type="uint8"/>
+    <group name="rows" id="2">
+      <field name="a" id="3" type="uint8"/>
+      <group name="cells" id="4">
+        <field name="b" id="5" type="uint8"/>
+        <data name="cellNote" id="6" type="varDataEncoding" sinceVersion="1"/>
+      </group>
+      <data name="rowNote" id="7" type="varDataEncoding" sinceVersion="1"/>
+    </group>
+    <data name="note" id="8" type="varDataEncoding" sinceVersion="1"/>
+  </message>
+  <message name="Bare" id="2">
+    <field name="seq" id="1" type="uint8"/>
+    <data name="note" id="2" type="varDataEncoding" sinceVersion="1"/>
+  </message>
+</messageSchema>"#,
+        ergo_sbe::GenerationConfig::new("absent_slices"),
+    )?;
+    compile_and_run(
+        "absent_slices",
+        &src,
+        r#"
+        // Two version 0 rows of two cells each, then bytes of another message.
+        let frame = [
+            1u8, 0, 1, 0, 1, 0, 0, 0, 9,
+            1, 2,
+            2, 1, 2, 1, 1,
+            2, 1, 2, 1, 1,
+            1, 0, 1, 0, 1, 0, 0, 0,
+        ];
+        let after = MsgDecoder::try_decode(&frame, 0)?.into_rows(|row| {
+            let after = row.into_cells(|cell| {
+                assert!(cell.cell_note_slice()?.is_empty());
+                cell.into_cell_note().map(|(_, done)| done)
+            })?;
+            assert!(after.row_note_slice()?.is_empty());
+            after.into_row_note().map(|(_, done)| done)
+        })?;
+        assert!(after.note_slice()?.is_empty());
+        // The first tail of a message, and a frame that ends with its block.
+        let bare = [1u8, 0, 2, 0, 1, 0, 0, 0, 9, 1, 0];
+        for end in [9, 11] {
+            let dec = BareDecoder::try_decode(&bare[..end], 0)?;
+            assert!(dec.note_slice()?.is_empty());
+        }
+        // At version 1 it reads the field.
+        let full = [1u8, 0, 2, 0, 1, 0, 1, 0, 9, 2, b'h', b'i'];
+        assert_eq!(BareDecoder::try_decode(&full, 0)?.note_slice()?, b"hi");
+        "#,
     );
     Ok(())
 }

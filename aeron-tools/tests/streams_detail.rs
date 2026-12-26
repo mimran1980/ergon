@@ -1443,6 +1443,19 @@ fn an_archive_subscriber_does_not_make_an_application_publication_a_control_requ
     assert_eq!(column(&m.screen().table), ["10", "30", "1001", "1002"]);
 }
 
+/// A read that did not reach every counter identifies no Archive stream,
+/// however its note is worded.
+#[test]
+fn a_cut_counter_read_hides_no_archive_stream() {
+    let mut s = archive_mix();
+    s.counters_cut = true;
+    s.notes.push("the scan stopped early".into());
+    let mut m = Monitor::new(BUILT).with_archive_controls(ArchiveStreams::Hide, Vec::new());
+    m.update(s);
+    on(&mut m, Tab::Streams);
+    assert_eq!(column(&m.screen().table), ALL);
+}
+
 #[test]
 fn a_heartbeat_written_during_the_read_still_identifies_archive_streams() -> TestResult {
     let mut s = archive_mix();

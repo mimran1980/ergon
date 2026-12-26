@@ -70,6 +70,7 @@ pub(crate) mod nullification;
 #[allow(unused)]
 pub(crate) mod runtime;
 mod schema_dispatch;
+mod schema_warnings;
 pub(crate) mod validate;
 pub(crate) use runtime::*;
 #[allow(unused)]
@@ -207,6 +208,26 @@ pub enum GenerateError {
     },
 }
 
+/// The header composites, by generated name, that matter to one module.
+struct SelectedHeaders {
+    /// Those that get peek helpers where they are declared.
+    peeked: HashSet<String>,
+    /// The header of the shared module this one imports.
+    imported: Option<String>,
+}
+
+impl SelectedHeaders {
+    fn of<'s>(schemas: impl IntoIterator<Item = &'s Schema>) -> Self {
+        let names = schemas
+            .into_iter()
+            .map(|s| to_pascal_case(&s.ir.header_type));
+        Self {
+            peeked: names.collect(),
+            imported: None,
+        }
+    }
+}
+
 /// Append `ts` to generated source, one item per line; nothing when empty.
 fn push_tokens(src: &mut String, ts: &proc_macro2::TokenStream) {
     if !ts.is_empty() {
@@ -312,8 +333,10 @@ impl GeneratedModuleSet {
         self
     }
 
-    /// Non-fatal warnings (e.g. shared types with `sinceVersion > 0`).
-    /// Surface via `cargo:warning=` from `build.rs`.
+    /// What generated but may give wrong numbers, one line each with the place in
+    /// the schema: an optional composite that cannot be null, a new field in
+    /// front of an older one, or a shared type with `sinceVersion > 0` members.
+    /// Surface via `cargo::warning=` from `build.rs`.
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -449,20 +472,6 @@ impl Generator {
         validate_selectors(&self.config, &[&elements], "schema")
     }
 
-    /// Validate conversions against the token union of all schemas in a
-    /// multi-schema generation. A selector is valid when at least one schema
-    /// in the union has what it names: a [`crate::ConversionSelector::NamedType`]
-    /// declared in only one schema's types, or a field path in only one
-    /// schema's messages.
-    fn validate_conversions_union(
-        &self,
-        union: &[(&Schema, crate::structured_ir::SchemaElements)],
-    ) -> Result<(), GenerateError> {
-        let elements: Vec<&crate::structured_ir::SchemaElements> =
-            union.iter().map(|(_, e)| e).collect();
-        validate_selectors(&self.config, &elements, "any schema")
-    }
-
     /// Validate user-supplied paths that will be parsed by syn later. Catches
     /// typos at config-validation time rather than as panics in codegen.
     fn validate_paths(&self) -> Result<(), GenerateError> {
@@ -573,10 +582,14 @@ impl Generator {
         }
         let elements = partition_tokens(&schema.ir.tokens);
         let occupied = occupied_type_names(&elements);
-        let multi = elements.messages.len() > 1;
-        for tokens in &elements.messages {
-            let msg = parse_message_structure(tokens, &elements);
-            for name in source_trait_names(&msg, multi) {
+        let messages: Vec<MessageStructure> = elements
+            .messages
+            .iter()
+            .map(|tokens| parse_message_structure(tokens, &elements))
+            .collect();
+        let multi = names::groups_carry_message_name(&messages);
+        for msg in &messages {
+            for name in source_trait_names(msg, multi) {
                 if occupied.contains(&name) {
                     return Err(GenerateError::InvalidConfiguration {
                         option: "source_traits".into(),
@@ -603,38 +616,21 @@ impl Generator {
         })
     }
 
-    /// The wire types of the built-in jiff impls of one trait scope (a module,
-    /// or the shared module), once that scope is sound. It holds one impl per
-    /// (Rust type, wire type), so a pair is built in or yours, never both: yours
-    /// would clash with the built-in, and left out, the built-in would serve
-    /// your field, ignoring its `timeUnit`.
+    /// The built-in impls the module of `schema` can use. `scope` is the schema
+    /// alone, or every schema of a shared module. There is one impl per (Rust type,
+    /// wire type), so a pair that is both built in and yours is refused: the two
+    /// would clash, or the built-in would serve your field and ignore its `timeUnit`.
     fn trait_scope(
         &self,
-        elements: &[&SchemaElements],
+        schema: &SchemaElements,
+        scope: &[&SchemaElements],
         domain_types: &[(crate::ConversionSelector, String)],
-    ) -> Result<Vec<PrimitiveType>, GenerateError> {
+    ) -> Result<Vec<BuiltInImpl>, GenerateError> {
         let manual = &self.config.manual_impl_selectors;
-        let fields = selector_fields(elements);
-        let wires = builtin_timestamp_wires(&fields, domain_types, manual);
-        let bools = generated_bool_enums(domain_types, manual);
-        let decimals: Vec<&str> = generated_decimal_composites(domain_types, manual).collect();
-        // The field's (Rust type, wire type), if a built-in impl here covers it.
-        // Enums and composites keep the schema's spelling: the advice names them.
+        let fields = selector_fields(&[schema]);
+        let impls = built_in_impls(schema, scope, domain_types, |sel| !manual.contains(sel));
         let built_in = |f: &MessageField| {
-            let ty = find_domain_type(f, domain_types)?;
-            let wire = match (ty, &f.field_type) {
-                ("jiff::Timestamp", FieldType::Primitive(wire, None)) if wires.contains(wire) => {
-                    rust_type(*wire)
-                }
-                ("bool", FieldType::Enum { name, .. }) if bools.contains(name) => name.as_str(),
-                ("rust_decimal::Decimal", FieldType::Composite { name, .. })
-                    if decimals.contains(&name.as_str()) =>
-                {
-                    name.as_str()
-                }
-                _ => return None,
-            };
-            Some((ty, wire.to_string()))
+            built_in_for(f, domain_types, &impls).map(|i| (i.ty.path(), &i.wire))
         };
         let is_yours = |f: &MessageField| {
             find_domain_selector(f, domain_types).is_some_and(|sel| manual.contains(sel))
@@ -645,14 +641,19 @@ impl Generator {
             else {
                 continue;
             };
-            let user = fields
+            // Another schema's type of the same name is another type.
+            let users = match wire {
+                WireType::Scalar(_) => selector_fields(scope),
+                WireType::Named(_) => fields.clone(),
+            };
+            let user = users
                 .iter()
-                .find(|f| !is_yours(f) && built_in(f).is_some_and(|p| p == (ty, wire.clone())));
-            // A timestamp's built-in goes with the mapping that asked for it; a
-            // `bool` or `Decimal` one goes with the schema type, however mapped.
+                .find(|f| !is_yours(f) && built_in(f) == Some((ty, wire)));
+            // A scalar's built-in goes with the mapping that asked for it; that of
+            // a type the schema names goes with the type, however mapped.
             let theirs = user.and_then(|f| find_domain_selector(f, domain_types));
-            let way_out = match (&field.field_type, theirs) {
-                (FieldType::Primitive(..), Some(theirs)) => {
+            let way_out = match (wire, theirs) {
+                (WireType::Scalar(_), Some(theirs)) => {
                     format!("use `with_manual_domain_type` for `{theirs:?}` too")
                 }
                 _ => format!(
@@ -662,9 +663,14 @@ impl Generator {
             };
             let used_by = match user {
                 Some(f) => format!("`{}`", f.path),
-                None if ty == "bool" => "`with_bool_domain_type`".into(),
                 // A mapping by name brings its impl into every module with the type.
-                None => format!("`named_type(\"{wire}\")`"),
+                None if self.config.domain_types.iter().any(|(s, _)| {
+                    matches!(s, crate::ConversionSelector::NamedType(n) if *n == wire.to_string())
+                }) =>
+                {
+                    format!("`named_type(\"{wire}\")`")
+                }
+                None => "`with_bool_domain_type`".into(),
             };
             return Err(GenerateError::InvalidConversion {
                 selector: format!("{sel:?}"),
@@ -676,26 +682,24 @@ impl Generator {
                 ),
             });
         }
-        Ok(wires)
+        Ok(impls)
     }
 
-    #[allow(missing_docs)]
+    /// The configured domain types, plus those `with_bool_domain_type` finds in
+    /// `schema`: another schema may write an enum of the same name another way.
     fn effective_domain_types(
         &self,
-        schemas: &[(&Schema, &str)],
+        schema: &SchemaElements,
     ) -> Vec<(crate::ConversionSelector, String)> {
         let mut types = self.config.domain_types.clone();
         if self.config.auto_bool_domain {
-            for (schema, _) in schemas {
-                let elements = partition_tokens(&schema.ir.tokens);
-                for e in &elements.enums {
-                    let name = &e[0].name;
-                    if crate::structured_ir::is_bool_value_enum(&elements, name) {
-                        let sel = crate::ConversionSelector::named_type(name);
-                        if !types.iter().any(|(s, _)| s == &sel) {
-                            types.push((sel, "bool".into()));
-                        }
-                    }
+            for e in &schema.enums {
+                if !crate::structured_ir::bool_enum(e).is_some_and(|b| b.exhaustive) {
+                    continue;
+                }
+                let sel = crate::ConversionSelector::named_type(&e[0].name);
+                if !types.iter().any(|(s, _)| s == &sel) {
+                    types.push((sel, BuiltInType::Bool.path().into()));
                 }
             }
         }
@@ -708,24 +712,28 @@ impl Generator {
     ///
     /// [`GenerateError`] if conversion selectors match nothing or collide.
     pub fn generate(&self, schema: &Schema) -> Result<GeneratedModuleSet, GenerateError> {
-        let effective = self.effective_domain_types(&[(schema, "")]);
+        let elements = partition_tokens(&schema.ir.tokens);
+        let effective = self.effective_domain_types(&elements);
         self.with_config_scope(|| {
             self.validate_header_values(schema)?;
-            validate_type_mappings(&self.config, &[&partition_tokens(&schema.ir.tokens)])?;
+            validate_type_mappings(&self.config, &[&elements])?;
             self.validate_conversions(schema)?;
             self.validate_paths()?;
             self.validate_encode_version(schema)?;
             self.validate_source_traits(schema)?;
             self.validate_validate_names(schema)?;
             let mut modules = GeneratedModuleSet::default();
-            let timestamp_wires =
-                self.trait_scope(&[&partition_tokens(&schema.ir.tokens)], &effective)?;
+            modules
+                .warnings
+                .extend(schema_warnings::schema_warnings(&elements));
+            let built_ins = self.trait_scope(&elements, &[&elements], &effective)?;
             let src = self.gen_schema(
                 schema,
                 &HashSet::new(),
+                &SelectedHeaders::of([schema]),
                 false,
                 true,
-                &timestamp_wires,
+                built_ins,
                 &effective,
             )?;
             modules.push(GeneratedModule {
@@ -752,7 +760,6 @@ impl Generator {
         &self,
         schemas: &[(&Schema, &str)],
     ) -> Result<GeneratedModuleSet, GenerateError> {
-        let effective = self.effective_domain_types(schemas);
         self.with_config_scope(|| {
             self.validate_paths()?;
             for (schema, _) in schemas {
@@ -761,7 +768,7 @@ impl Generator {
                 self.validate_validate_names(schema)?;
             }
             Ok(self
-                .generate_multi_inner(schemas, &effective)?
+                .generate_multi_inner(schemas)?
                 .with_sources(schemas.iter().map(|(schema, _)| *schema)))
         })
     }
@@ -802,7 +809,6 @@ impl Generator {
     fn generate_multi_inner(
         &self,
         schemas: &[(&Schema, &str)],
-        domain_types: &[(crate::ConversionSelector, String)],
     ) -> Result<GeneratedModuleSet, GenerateError> {
         let mut modules = GeneratedModuleSet::default();
         let mut shared_types: HashSet<String> = HashSet::new();
@@ -924,26 +930,13 @@ impl Generator {
         // Validate conversions against the union of all schemas' types, not
         // each schema individually. A NamedType selector may only exist in
         // one schema's type declarations (valid), and the union covers all.
-        // A shared module's conversion traits serve every schema, so its trait
-        // scope is the union too.
-        let shared_wires;
-        {
-            let mut union_elements: Vec<(&Schema, crate::structured_ir::SchemaElements)> =
-                Vec::with_capacity(schemas.len());
-            for (schema, _) in schemas.iter() {
-                union_elements.push((schema, partition_tokens(&schema.ir.tokens)));
-            }
-            let elements: Vec<&crate::structured_ir::SchemaElements> =
-                union_elements.iter().map(|(_, e)| e).collect();
-            validate_type_mappings(&self.config, &elements)?;
-            self.validate_conversions_union(&union_elements)?;
-            shared_wires = self
-                .config
-                .shared_module
-                .as_ref()
-                .map(|_| self.trait_scope(&elements, domain_types))
-                .transpose()?;
-        }
+        let partitioned: Vec<SchemaElements> = schemas
+            .iter()
+            .map(|(schema, _)| partition_tokens(&schema.ir.tokens))
+            .collect();
+        let union: Vec<&SchemaElements> = partitioned.iter().collect();
+        validate_type_mappings(&self.config, &union)?;
+        validate_selectors(&self.config, &union, "any schema")?;
 
         for (i, (schema, module_name)) in schemas.iter().enumerate() {
             self.validate_header_values(schema)?;
@@ -979,17 +972,36 @@ impl Generator {
             } else {
                 &empty_set
             };
-            let timestamp_wires = match &shared_wires {
-                Some(wires) => wires.clone(),
-                None => self.trait_scope(&[&partition_tokens(&schema.ir.tokens)], domain_types)?,
+            // A shared module's conversion traits serve every schema.
+            let own = union[i];
+            modules
+                .warnings
+                .extend(schema_warnings::schema_warnings(own));
+            let scope = if self.config.shared_module.is_some() {
+                &union[..]
+            } else {
+                &union[i..=i]
             };
+            let domain_types = self.effective_domain_types(own);
+            let built_ins = self.trait_scope(own, scope, &domain_types)?;
+            // The module that declares a header holds its helpers, whichever
+            // schemas of the set select it.
+            let mut headers = if i == 0 && self.config.shared_module.is_some() {
+                SelectedHeaders::of(schemas.iter().map(|(s, _)| *s))
+            } else {
+                SelectedHeaders::of([*schema])
+            };
+            if is_importing {
+                headers.imported = Some(to_pascal_case(&schemas[0].0.ir.header_type));
+            }
             let src = self.gen_schema(
                 schema,
                 skip_set,
+                &headers,
                 is_importing,
                 emit_sbe_rt,
-                &timestamp_wires,
-                domain_types,
+                built_ins,
+                &domain_types,
             )?;
             modules.push(GeneratedModule {
                 path: format!("{}.rs", module_name),
@@ -1240,9 +1252,10 @@ impl Generator {
         &self,
         schema: &Schema,
         shared: &HashSet<String>,
+        headers: &SelectedHeaders,
         is_importing: bool,
         emit_sbe_rt: bool,
-        timestamp_wires: &[PrimitiveType],
+        built_ins: Vec<BuiltInImpl>,
         domain_types: &[(crate::ConversionSelector, String)],
     ) -> Result<String, GenerateError> {
         let ir = &schema.ir;
@@ -1308,7 +1321,7 @@ impl Generator {
         let gen_ctx = crate::codegen::runtime::GenerationContext {
             sealed_path: syn::parse_str(&sealed_path)
                 .expect("sealing module path must be a valid Rust path"),
-            generated_bools: generated_bool_enums(domain_types, &self.config.manual_impl_selectors),
+            built_ins,
         };
 
         // A generated `sbe_rt` is one runtime, whole: `EntryInfo`, `Ordered` and
@@ -1408,7 +1421,11 @@ impl Generator {
                 continue;
             }
             let comp_byte_order = ir.byte_order;
-            generate_composite(&mut src, composite_tokens, comp_byte_order);
+            let role = HeaderRole {
+                own: composite_tokens[0].name == ir.header_type,
+                peeked: headers.peeked.contains(&type_name),
+            };
+            generate_composite(&mut src, composite_tokens, comp_byte_order, role);
             if self.config.extension_consts {
                 // A member's own marks live on its BeginField wrapper.
                 let members: Vec<_> =
@@ -1453,8 +1470,40 @@ impl Generator {
             }
         }
 
+        // `MessageHeader` and its length are this schema's header here, whatever
+        // the imported module means by them. A type the schema declares under
+        // that name keeps it, and so does an imported one, another header, that
+        // a type or message of this module has as a member.
         let header_pascal = to_pascal_case(&ir.header_type);
-        if header_pascal != "MessageHeader" && !shared.contains(&header_pascal) {
+        let imports_header = headers.imported.as_ref() == Some(&header_pascal);
+        if shared.contains(&header_pascal) && !imports_header {
+            let header = elements
+                .composites
+                .iter()
+                .find(|c| c[0].name == ir.header_type);
+            let size = header.and_then(|c| c[0].encoding.offset).unwrap_or(0);
+            push_tokens(
+                &mut src,
+                &crate::codegen::runtime::header_length_const(size),
+            );
+        }
+        let message_header = "MessageHeader".to_string();
+        let is_declared_here = occupied_type_names(&elements).contains(&message_header)
+            && !shared.contains(&message_header);
+        let imports_alias = imports_header && !shared.contains(&message_header);
+        let own_composites = elements
+            .composites
+            .iter()
+            .filter(|c| !shared.contains(&to_pascal_case(&c[0].name)));
+        let is_member = elements.messages.iter().chain(own_composites).any(|item| {
+            item.iter().any(|t| {
+                t.signal == crate::ir::Signal::BeginComposite
+                    && to_pascal_case(&t.name) == message_header
+            })
+        });
+        let has_alias =
+            header_pascal != message_header && !is_declared_here && !imports_alias && !is_member;
+        if has_alias {
             write!(src, "pub type MessageHeader = {};\n\n", header_pascal).unwrap();
         }
 
@@ -1476,8 +1525,8 @@ impl Generator {
         let mut schema_markers = occupied_type_names(&elements);
         let mut message_markers: Vec<(String, String)> = Vec::new();
         let mut holders = Vec::with_capacity(messages.len());
+        let multi = names::groups_carry_message_name(&messages);
         for msg in &messages {
-            let multi = messages.len() > 1;
             let (decoder_ts, marker) = generate_message_decoder(
                 msg,
                 &elements,
@@ -1507,18 +1556,13 @@ impl Generator {
             // here because its domain getters are decoder accessors the hook
             // table reads; emitted after the encoder as before.
             let converter_src = (!conv_sels.is_empty()).then(|| {
-                let manual_impl_snippets = generate_manual_impl_snippets(
-                    &elements,
-                    domain_types,
-                    &self.config.manual_impl_selectors,
-                );
                 generate_converter_impls(
                     msg,
+                    &elements,
                     &conv_sels,
                     domain_types,
-                    &manual_impl_snippets,
                     &self.config.manual_impl_selectors,
-                    &gen_ctx.generated_bools,
+                    &gen_ctx.built_ins,
                     multi,
                     &self.config.null_as_option,
                     self.config.all_enums_as_option,
@@ -1599,24 +1643,24 @@ impl Generator {
             }
         }
 
-        // Only the module that owns `sbe_rt` emits these. The built-in impls
-        // target well-known types (`bool`, `rust_decimal`, `jiff`), and a
-        // shared-module consumer re-emitting `impl TryFromSbe<BooleanType> for
-        // bool` against the imported `BooleanType` collides with the owner's
-        // identical impl ("conflicting implementation"). Every non-shared
-        // module owns its own `sbe_rt`, so this still fires for each of them.
-        if self.config.has_conversions() && emit_sbe_rt {
-            let impl_blocks = generate_conversion_impl_blocks(
-                &elements,
-                timestamp_wires,
-                domain_types,
-                &self.config.manual_impl_selectors,
-            );
-            src.push_str(&impl_blocks);
+        // Each impl once, or it conflicts: a schema type's in the module that
+        // defines the type, a scalar's in the one that owns the traits. A
+        // shared-module consumer imports the others.
+        for built_in in &gen_ctx.built_ins {
+            let emits = match &built_in.wire {
+                WireType::Scalar(_) => emit_sbe_rt,
+                WireType::Named(name) => {
+                    let mut types = elements.enums.iter().chain(&elements.composites);
+                    types.any(|t| t[0].name == *name) && !shared.contains(&to_pascal_case(name))
+                }
+            };
+            if emits {
+                src.push_str(&built_in.tokens.to_string());
+            }
         }
         src.push_str(&jiff_alias_guards(
             &selector_fields(&[&elements]),
-            timestamp_wires,
+            &gen_ctx.built_ins,
             domain_types,
         ));
 
@@ -1778,7 +1822,11 @@ impl Generator {
             file.items.extend(holder.items);
             module_types.insert(name);
         }
-        let imported: HashSet<String> = own_types.intersection(shared).cloned().collect();
+        let mut imported: HashSet<String> = own_types.intersection(shared).cloned().collect();
+        if has_alias {
+            // It hides an imported type that nothing here names.
+            imported.remove(&message_header);
+        }
         names::check(&file.items, &imported)?;
         extension_consts::check_duplicate_assoc_items(&file.items, hook_items())?;
         HookBatch::expand(batches, &mut file.items);
@@ -2036,23 +2084,6 @@ fn annotate_item(item: &mut syn::Item) {
     }
 }
 
-/// The wire types the built-in jiff conversion serves among `fields`, `uint64`
-/// first: one impl pair each.
-fn builtin_timestamp_wires(
-    fields: &[MessageField],
-    domain_types: &[(crate::ConversionSelector, String)],
-    manual_selectors: &[crate::ConversionSelector],
-) -> Vec<PrimitiveType> {
-    [PrimitiveType::UInt64, PrimitiveType::Int64]
-        .into_iter()
-        .filter(|wire| {
-            fields
-                .iter()
-                .any(|f| builtin_timestamp_wire(f, domain_types, manual_selectors) == Some(*wire))
-        })
-        .collect()
-}
-
 /// Every message and group field in `elements`, groups flattened, in schema
 /// order. Selectors resolve against exactly these fields.
 fn selector_fields(elements: &[&SchemaElements]) -> Vec<MessageField> {
@@ -2305,23 +2336,19 @@ fn validate_selectors(
             });
         }
     }
-    // The built-in jiff conversion reads a `UTCTimestamp`. Any other 64-bit
-    // integer mapped to it would get accessors whose impl nobody writes.
-    for field in &fields {
-        if field.semantic_type.as_deref() != Some("UTCTimestamp")
-            && builtin_timestamp_wire(field, &config.domain_types, &config.manual_impl_selectors)
-                .is_some()
-            && let Some(sel) = find_domain_selector(field, &config.domain_types)
-        {
-            return Err(GenerateError::InvalidConversion {
-                selector: format!("{sel:?}"),
-                reason: format!(
-                    "field `{}` has no `semanticType=\"UTCTimestamp\"`, so `jiff::Timestamp` has \
-                     no built-in conversion for it: add the semanticType in the schema, or map \
-                     it to a type of your own and write that type's `TryFromSbe` / `TryToSbe`",
-                    field.path
-                ),
-            });
+    for schema in elements {
+        for field in &selector_fields(&[schema]) {
+            if let Some((sel, rust_type)) = best_match(field, &config.domain_types)
+                && !config.manual_impl_selectors.contains(sel)
+                && let Some(built_in) = BuiltInType::from_path(rust_type)
+            {
+                built_in.check(field, schema).map_err(|reason| {
+                    GenerateError::InvalidConversion {
+                        selector: format!("{sel:?}"),
+                        reason,
+                    }
+                })?;
+            }
         }
     }
     // 0.1.46 rescaled a coarse `UTCTimestamp` to nanoseconds for every chrono
@@ -2619,8 +2646,10 @@ mod tests {
             .ok_or("missing generated module")?
             .source;
 
+        // Every field is required, so the group's own check proves its end and
+        // no getter tests the block again.
         assert!(
-            source.contains("9 > self.acting_block_length"),
+            source.contains("let mut m = 9;"),
             "u32[2] at offset 1 must require all nine entry bytes"
         );
         assert!(
@@ -2632,12 +2661,12 @@ mod tests {
             "the unrolled array decode must use the complete byte range"
         );
         assert!(
-            source.contains("|| 10 > self.acting_block_length"),
-            "the versioned enum at offset nine must require its complete tenth byte"
+            source.contains("if acting_version >= 1 {\n            m = 12;"),
+            "version 1 must require the last byte of its three fields"
         );
         assert!(
-            source.contains("|| 11 > self.acting_block_length"),
-            "the versioned set at offset ten must require its complete eleventh byte"
+            !source.contains("> self.acting_block_length"),
+            "a getter tests a block length that the group already proved"
         );
         assert!(
             source.contains("pub fn enabled_bool(&self) -> Result<Option<bool>,")

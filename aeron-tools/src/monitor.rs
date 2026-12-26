@@ -13,7 +13,7 @@ use ergo_sbe_inspect::Catalogue;
 use serde::Serialize;
 
 use crate::actions::Report;
-use crate::archive::{Control, DEFAULT_CONTROL_STREAM};
+use crate::archive::{Control, DEFAULT_CONTROL_STREAM, Status};
 use crate::clients::ClassifiedStreams;
 use crate::filter::{ListFilter, MARK_LIMIT, char_spans};
 use crate::health::{Built, Health, judge_delta};
@@ -568,7 +568,7 @@ pub struct Monitor {
     /// `--archive-dir`) was given (spec 9).
     archive_tabs: Vec<Tab>,
     /// Each archive tab's rows and status line, as the front end last read them.
-    archive: HashMap<Tab, (Table, String)>,
+    archive: HashMap<Tab, (Table, Status)>,
     archive_dir_partial: Vec<String>,
     /// Why the last jump to a linked entity went nowhere, or a control
     /// channel was refused; shown in the status line until the next action.
@@ -804,7 +804,7 @@ impl Monitor {
             && self
                 .archive
                 .get(&Tab::Recordings)
-                .is_none_or(|(_, s)| crate::archive::status_archive_id(s).is_none())
+                .is_none_or(|(_, s)| s.archive_id.is_none())
     }
 
     /// The [`Action::Connect`] key: nothing unless the counters show an
@@ -865,9 +865,7 @@ impl Monitor {
     fn client_state(&self) -> ClientState {
         match self.archive.get(&Tab::Recordings) {
             None => ClientState::Connecting,
-            Some((_, s)) if crate::archive::status_archive_id(s).is_some() => {
-                ClientState::Connected
-            }
+            Some((_, s)) if s.archive_id.is_some() => ClientState::Connected,
             Some(_) => ClientState::Failing,
         }
     }
@@ -1054,7 +1052,8 @@ impl Monitor {
         let ids = self.seen();
         if let Some((_, failed)) = self.archive.get(&Tab::Recordings) {
             return format!(
-                "{failed}  (c: another channel, or Enter on an empty one detaches; the rows are the driver's counters)"
+                "{}  (c: another channel, or Enter on an empty one detaches; the rows are the driver's counters)",
+                failed.text
             );
         }
         if let Some(c) = self.asked() {
@@ -1177,7 +1176,7 @@ impl Monitor {
     /// Recordings without the lag column, which comes from the driver's
     /// counters here) and its status line. The selection stays on the same
     /// recording; while paused nothing changes.
-    pub fn take_archive(&mut self, tab: Tab, table: Table, status: String) {
+    pub fn take_archive(&mut self, tab: Tab, table: Table, status: Status) {
         self.take_archive_with_notes(((tab, table, status), Vec::new()));
     }
 
@@ -2458,7 +2457,7 @@ impl Monitor {
         let archive_id = self
             .archive
             .get(&tab)
-            .and_then(|(_, status)| crate::archive::status_archive_id(status));
+            .and_then(|(_, status)| status.archive_id);
         let mut t = self
             .archive
             .get(&tab)
@@ -2625,7 +2624,7 @@ impl Monitor {
             tab => self
                 .archive
                 .get(&tab)
-                .map(|(_, s)| s.clone())
+                .map(|(_, s)| s.text.clone())
                 .unwrap_or_default(),
         }
     }

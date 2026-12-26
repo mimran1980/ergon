@@ -1,31 +1,22 @@
 # Code-generation hooks
 
-> **Niche feature.** Hooks are aimed at users who need to attach extra `impl`
-> blocks to generated code: serde, custom validation, company-internal traits.
-> Most workflows don't need them; skip this section unless you recognise your
-> use case.
->
-> Hooks append tokens after each generated item; they cannot add a
-> `#[derive(...)]` to the item itself (that attribute would have to precede the
-> `struct`/`enum`). Emit the trait `impl` directly instead; that is what a
-> derive would expand to anyway.
->
-> Hooks emit Rust in the codec module. Use the generated types through their
-> public API.
+A hook adds your own `impl` blocks to generated types: serde, validation, an
+in-house trait. Most schemas need none.
 
-Hooks let you append arbitrary Rust tokens after each generated item (enum, set,
-composite, message decoder/encoder, group entry decoder, domain struct). The
-closure receives an
+It is a closure in `build.rs`, called after each generated item (enum, set,
+composite, message decoder and encoder, group entry decoder, domain struct). It
+returns Rust to put after that item, so it can add an `impl` but not a
+`#[derive(..)]`: write out the `impl` a derive would make. The closure receives an
 [`ItemContext`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ItemContext.html)
 with structured field/variant/choice metadata, plus a `schema` reference for
 full IR access.
 
-**Example**: add serde Serialize + Deserialize to every enum and set:
+The example adds serde to every enum and set. `build.rs` needs `quote` and
+`proc-macro2` in `[build-dependencies]`, and the crate needs `serde`:
 
 ```rust,ignore
 // build.rs
 use ergo_sbe::{GenerationConfig, ItemContext};
-use quote::quote;
 
 fn serde_hook(ctx: &ItemContext) -> Vec<proc_macro2::TokenStream> {
     match ctx {
@@ -110,8 +101,8 @@ generated item (so they extend it with `impl`s, not with derives).
 | `MessageEncoder` | after the encoder | `name`, `fields` |
 | `DomainStruct` | after each DTO, message and entry | `name`, `fields` |
 
-Type names are the generated ones: the message prefix in a multi-message
-schema and the parent-group prefix of a nested group are already applied.
+Type names are the generated ones: a group's message prefix (with several messages,
+or to avoid the message's own names) and parent-group prefix are already applied.
 Decoder contexts list fixed fields (constants included, `presence ==
 "constant"`), then groups, then var-data. Each [`FieldInfo`](https://docs.rs/ergo-sbe/latest/ergo_sbe/struct.FieldInfo.html)
 carries:

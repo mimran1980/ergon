@@ -11,7 +11,9 @@ use std::borrow::Cow;
 /// challenge cannot be answered and the cluster rejects the session.
 pub trait CredentialsSupplier: Send + Sync {
     /// The credentials for the `SessionConnectRequest`, or `None` for none
-    /// (as [`NullCredentialsSupplier`] does).
+    /// (as [`NullCredentialsSupplier`] does). A connect asks when it has a
+    /// request to send, so once the ingress is connected, and again after a
+    /// REDIRECT. The time taken counts against the message timeout.
     fn encoded_credentials(&self) -> Option<Cow<'_, [u8]>>;
 
     /// The credentials answering an authentication challenge, or `None` if

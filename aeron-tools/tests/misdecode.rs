@@ -63,7 +63,7 @@ fn a_foreign_message_with_a_known_template_id_is_unknown_not_a_session_event() -
         let bytes = market_data(9, split);
         assert!((84..=90).contains(&bytes.len()), "{} bytes", bytes.len());
         let d = messages::decode(Some(&cluster), captured(bytes), 1);
-        assert_eq!(d.class, "Unknown", "split {split}: {}", d.line);
+        assert_eq!(d.class.as_str(), "Unknown", "split {split}: {}", d.line);
         assert_eq!(d.name, "?", "split {split}");
         assert!(!d.line.contains("SessionEvent"), "{}", d.line);
         assert!(!d.line.contains("TemplateOnly"), "{}", d.line);
@@ -104,7 +104,7 @@ fn a_message_with_bytes_left_over_is_unknown_even_with_the_right_ids() -> TestRe
     // Schema id 111, template 2: a SessionEvent header, but the strings after
     // the length leave bytes the decoder does not use.
     let d = messages::decode(Some(&cluster), captured(market_data(111, true)), 1);
-    assert_eq!(d.class, "Unknown", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Unknown", "{}", d.line);
     assert!(
         d.line
             .starts_with("unknown message (schema id 111 template 2, 85 bytes"),
@@ -123,7 +123,7 @@ fn a_message_with_bytes_left_over_is_unknown_even_with_the_right_ids() -> TestRe
 fn a_message_whose_ids_match_and_that_uses_every_byte_is_still_decoded() -> TestResult {
     let cluster = cluster()?;
     let d = messages::decode(Some(&cluster), captured(market_data(111, false)), 1);
-    assert_eq!(d.class, "Exact", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Exact", "{}", d.line);
     assert_eq!(d.name, "SessionEvent");
     let preview = messages::preview(Some(&cluster), &d).join("\n");
     assert!(preview.contains("schema id 111"), "{preview}");
@@ -139,10 +139,10 @@ fn the_built_in_schemas_follow_the_same_rule() -> TestResult {
     };
     // Wrong schema id: never named from the Aeron schemas.
     let d = messages::decode(schemas, captured(market_data(9, false)), 1);
-    assert_eq!(d.class, "Unknown", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Unknown", "{}", d.line);
     // Right ids with bytes left over: not decoded either.
     let d = messages::decode(schemas, captured(market_data(111, true)), 1);
-    assert_eq!(d.class, "Unknown", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Unknown", "{}", d.line);
     assert!(
         d.line.starts_with("unknown message (schema id 111"),
         "{}",
@@ -176,7 +176,7 @@ fn a_newer_writers_message_with_data_appended_is_still_named() -> TestResult {
     // is still the one the header names.
     let bytes = at_version(market_data(111, true), newer);
     let user_only = messages::decode(Some(&user), captured(bytes.clone()), 1);
-    assert_eq!(user_only.class, "Exact", "{}", user_only.line);
+    assert_eq!(user_only.class.as_str(), "Exact", "{}", user_only.line);
     assert_eq!(user_only.name, "SessionEvent");
     assert!(
         user_only.line.contains("bytes after the fields version"),
@@ -208,7 +208,7 @@ fn a_newer_writers_message_with_data_appended_is_still_named() -> TestResult {
             captured(at_version(market_data(111, true), version)),
             1,
         );
-        assert_eq!(d.class, "Unknown", "version {version}: {}", d.line);
+        assert_eq!(d.class.as_str(), "Unknown", "version {version}: {}", d.line);
     }
     Ok(())
 }
@@ -229,7 +229,7 @@ fn a_header_version_far_above_the_schema_only_tolerates_the_leftover_bytes() -> 
         captured(at_version(market_data(111, true), top)),
         1,
     );
-    assert_eq!(d.class, "Exact", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Exact", "{}", d.line);
     // 7 bytes follow the one string the loaded version reads: the count is
     // those bytes, whatever the version says.
     let want = format!("7 bytes after the fields version {loaded} knows (the writer's is {top})");
@@ -248,7 +248,7 @@ fn a_header_version_far_above_the_schema_only_tolerates_the_leftover_bytes() -> 
     two.truncate(78);
     two.extend_from_slice(&market_data(111, false));
     let d = messages::decode(Some(&user), captured(at_version(two, top)), 1);
-    assert_eq!(d.class, "Exact", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Exact", "{}", d.line);
     assert!(d.line.contains(" | Exact SessionEvent {"), "{}", d.line);
     assert!(
         d.line.contains("85 bytes after the fields version"),
@@ -267,21 +267,21 @@ fn a_header_version_far_above_the_schema_only_tolerates_the_leftover_bytes() -> 
     let mut large = at_version(market_data(111, true), top);
     large.resize(20 << 10, 0);
     let d = messages::decode(Some(&user), captured(large), 1);
-    assert_eq!(d.class, "Exact", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Exact", "{}", d.line);
     assert!(d.line.contains("Unknown(16306)"), "{}", d.line);
     assert!(d.line.len() < 40 << 10, "{} bytes of line", d.line.len());
     // A message cut short is not a decode at any version.
     let whole = market_data(111, true);
     let cut = at_version(whole[..58].to_vec(), top);
     let d = messages::decode(Some(&user), captured(cut), 1);
-    assert_eq!(d.class, "Unknown", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Unknown", "{}", d.line);
     // Nor is one whose schema id is not loaded.
     let d = messages::decode(
         Some(&user),
         captured(at_version(market_data(9, true), top)),
         1,
     );
-    assert_eq!(d.class, "Unknown", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Unknown", "{}", d.line);
     Ok(())
 }
 
@@ -295,7 +295,7 @@ fn a_large_message_is_named_alike_by_its_row_and_its_preview() -> TestResult {
     let mut bytes = market_data(111, true);
     bytes.resize(20 << 10, 0);
     let d = messages::decode(Some(&cluster), captured(bytes), 1);
-    assert_eq!(d.class, "Exact", "{}", d.line);
+    assert_eq!(d.class.as_str(), "Exact", "{}", d.line);
     let preview = messages::preview(Some(&cluster), &d).join("\n");
     assert!(preview.contains("named by schema id 111"), "{preview}");
     assert!(!preview.contains("GUESS ONLY"), "{preview}");

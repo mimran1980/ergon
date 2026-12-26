@@ -192,6 +192,94 @@ fn same_method_on_two_stages_still_compiles() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A lone message with a group of its own name.
+const ORDER_IN_ORDER: &str = r#"<message name="Order" id="1">
+    <field name="seq" id="1" type="uint32"/>
+    <group name="order" id="2" dimensionType="groupSizeEncoding">
+      <field name="px" id="3" type="int64"/>
+      <data name="note" id="4" type="bytesData"/>
+    </group>
+  </message>"#;
+
+/// A lone message named like the path of its nested group.
+const ORDER_LEG: &str = r#"<message name="OrderLeg" id="1">
+    <field name="seq" id="1" type="uint32"/>
+    <group name="order" id="2" dimensionType="groupSizeEncoding">
+      <field name="px" id="3" type="int64"/>
+      <group name="leg" id="4" dimensionType="groupSizeEncoding">
+        <field name="qty" id="5" type="int64"/>
+      </group>
+    </group>
+  </message>"#;
+
+/// A lone message named like the entry of its group.
+const QUOTE_ENTRY: &str = r#"<message name="QuoteEntry" id="1">
+    <field name="seq" id="1" type="uint32"/>
+    <group name="quote" id="2" dimensionType="groupSizeEncoding">
+      <field name="px" id="3" type="int64"/>
+    </group>
+  </message>"#;
+
+/// A group whose types would take the names of its message's types carries the
+/// message's name in front, as every group does beside a second message.
+#[test]
+fn group_named_like_its_message_round_trips() -> Result<(), Box<dyn Error>> {
+    compile_and_run_modules(
+        "names_group_like_message",
+        &[
+            ("same", &generate("same", &schema_xml("", ORDER_IN_ORDER))?),
+            ("nested", &generate("nested", &schema_xml("", ORDER_LEG))?),
+            ("entry", &generate("entry", &schema_xml("", QUOTE_ENTRY))?),
+        ],
+        r#"
+        let mut buf = [0u8; 128];
+        {
+            use same::*;
+            let n = OrderEncoder::wrap_and_apply_header(&mut buf, 0)
+                .fixed(&OrderFixedFields { seq: 1 })
+                .order(1, |g| {
+                    g.add(|mut e: OrderOrderEntryEncoder<'_>| {
+                        e.px(5);
+                        e.note(b"n")
+                    })
+                })?
+                .encoded_length_with_header();
+            let d = OrderDecoder::try_decode(&buf[..n], 0)?;
+            let mut orders: OrderOrderDecoder<'_, _> = d.order()?;
+            let e = orders.next().ok_or("no entry")??;
+            assert_eq!((d.seq(), e.px(), e.note()?), (1, 5, &b"n"[..]));
+        }
+        {
+            use nested::*;
+            let n = OrderLegEncoder::wrap_and_apply_header(&mut buf, 0)
+                .fixed(&OrderLegFixedFields { seq: 2 })
+                .order(1, |g| {
+                    g.add(|mut e| {
+                        e.px(6);
+                        e.leg(1, |l| l.add_struct(&OrderLegOrderLegEntry { qty: 7 }))
+                    })
+                })?
+                .encoded_length_with_header();
+            let d = OrderLegDecoder::try_decode(&buf[..n], 0)?;
+            let e = d.order()?.next().ok_or("no entry")??;
+            let leg = e.leg()?.next().ok_or("no leg")?;
+            assert_eq!((d.seq(), e.px(), leg.qty()), (2, 6, 7));
+        }
+        {
+            use entry::*;
+            let n = QuoteEntryEncoder::wrap_and_apply_header(&mut buf, 0)
+                .fixed(&QuoteEntryFixedFields { seq: 3 })
+                .quote_from([QuoteEntryQuoteEntry { px: 8 }])?
+                .encoded_length_with_header();
+            let d = QuoteEntryDecoder::try_decode(&buf[..n], 0)?;
+            let e = d.quote()?.next().ok_or("no entry")?;
+            assert_eq!((d.seq(), e.px()), (3, 8));
+        }
+        "#,
+    );
+    Ok(())
+}
+
 /// What a row of [`adversarial_name_table`] must do.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Expect {
@@ -402,6 +490,21 @@ fn table_rows(sized: Expect) -> Vec<(String, String, Expect)> {
         (
             "group_count_names".into(),
             schema_xml("", &fields("group", &["gCount", "count", "next"])),
+            Compiles,
+        ),
+        (
+            "group_like_message".into(),
+            schema_xml("", ORDER_IN_ORDER),
+            Compiles,
+        ),
+        (
+            "nested_group_like_message".into(),
+            schema_xml("", ORDER_LEG),
+            Compiles,
+        ),
+        (
+            "group_entry_like_message".into(),
+            schema_xml("", QUOTE_ENTRY),
             Compiles,
         ),
     ];

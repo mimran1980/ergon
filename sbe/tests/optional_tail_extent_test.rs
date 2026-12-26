@@ -14,8 +14,8 @@
 use std::error::Error;
 
 mod common;
-use common::{Paths, compile_and_run, generate_domain_with};
-use ergo_sbe::{ConversionSelector, DomainVarData};
+use common::{Paths, compile_and_run, generate_domain_with, generate_inline};
+use ergo_sbe::{ConversionSelector, DomainVarData, GenerationConfig};
 
 /// Generates the fixture as module `optional_tail_<level>` and runs `body`
 /// after the shared constants, helpers and checks in [`PRELUDE`].
@@ -271,4 +271,88 @@ fn nested_entry_optional_tail_fields_read_absent_past_a_short_block() -> Result<
         report!();
     "###,
     )
+}
+
+/// Bare `wrap` takes the block length and the version from outside the frame and
+/// accepts a block shorter than the version's required fields: only `try_wrap`
+/// refuses it. Optional fields, arrays and `sinceVersion` fields past that block
+/// are absent, or they would read the group behind it as their own bytes.
+#[test]
+fn wrap_reads_nothing_past_a_block_shorter_than_its_version() -> Result<(), Box<dyn Error>> {
+    let source = generate_inline(
+        r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="cut" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <composite name="Pair">
+      <type name="lo" primitiveType="uint16"/>
+      <type name="hi" primitiveType="uint16"/>
+    </composite>
+    <type name="Numbers" primitiveType="uint16" length="4"/>
+    <type name="Code" primitiveType="char" length="4" characterEncoding="US-ASCII"/>
+    <enum name="Side" encodingType="uint8"><validValue name="Buy">1</validValue></enum>
+    <set name="Marks" encodingType="uint8"><choice name="a">0</choice></set>
+  </types>
+  <sbe:message name="Cut" id="1">
+    <field name="id" id="1" type="uint32"/>
+    <field name="note" id="11" type="uint32" presence="optional"/>
+    <field name="numbers" id="2" type="Numbers"/>
+    <field name="code" id="3" type="Code"/>
+    <field name="qty" id="4" type="uint32" sinceVersion="1"/>
+    <field name="side" id="5" type="Side" sinceVersion="1"/>
+    <field name="marks" id="6" type="Marks" sinceVersion="1"/>
+    <field name="pair" id="7" type="Pair" sinceVersion="1"/>
+    <field name="late" id="8" type="Numbers" sinceVersion="1"/>
+    <group name="rows" id="9" dimensionType="groupSizeEncoding">
+      <field name="x" id="10" type="uint16"/>
+    </group>
+  </sbe:message>
+</sbe:messageSchema>"#,
+        GenerationConfig::new("cut_block"),
+    )?;
+    compile_and_run(
+        "cut_block",
+        &source,
+        r#"
+        // 0x01 bytes everywhere: the bytes past the block are a valid value of every field.
+        let mut buf = [1u8; 64];
+        let one = [0x0101u16; 4];
+        for version in [0u16, 1] {
+            for block in 4..=38usize {
+                let has = |since: u16, end: usize| version >= since && end <= block;
+                let d = CutDecoder::wrap(&buf, 0, block, version);
+                let at = format!("version {version}, block {block}");
+                assert_eq!(d.id(), 0x0101_0101, "{at}");
+                // Optional, and it ends before a required field.
+                assert_eq!(d.note(), has(0, 8).then_some(0x0101_0101), "note, {at}");
+                assert_eq!(d.numbers(), if has(0, 16) { one } else { [0; 4] }, "numbers, {at}");
+                assert_eq!(d.code(), if has(0, 20) { [1; 4] } else { [0; 4] }, "code, {at}");
+                assert_eq!(d.code_as_str()?, if has(0, 20) { "\u{1}\u{1}\u{1}\u{1}" } else { "" }, "code_as_str, {at}");
+                assert_eq!(d.qty(), has(1, 24).then_some(0x0101_0101), "qty, {at}");
+                assert_eq!(d.side(), has(1, 25).then_some(Side::Buy), "side, {at}");
+                assert_eq!(d.raw_side(), has(1, 25).then_some(1), "raw_side, {at}");
+                assert_eq!(d.marks().map(|m| m.0), has(1, 26).then_some(1), "marks, {at}");
+                assert_eq!(d.pair().map(|p| p.hi()), has(1, 30).then_some(0x0101), "pair, {at}");
+                assert_eq!(d.pair_value().map(|p| p.0), has(1, 30).then_some([1; 4]), "pair_value, {at}");
+                assert_eq!(d.late(), if has(1, 38) { one } else { [u16::MAX; 4] }, "late, {at}");
+            }
+        }
+        // A frame of the older version, as its writer sends it: 20 bytes, then the group.
+        buf[..8].copy_from_slice(&[20, 0, 1, 0, 1, 0, 0, 0]);
+        let d = CutDecoder::try_decode(&buf, 0)?;
+        assert_eq!((d.numbers(), d.qty(), d.late()), (one, None, [u16::MAX; 4]));
+        // The same block under the newer version's number is refused.
+        buf[6] = 1;
+        assert!(CutDecoder::try_decode(&buf, 0).is_err());
+    "#,
+    );
+    Ok(())
 }

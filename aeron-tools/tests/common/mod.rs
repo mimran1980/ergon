@@ -175,6 +175,7 @@ pub fn healthy(taken_ms: i64) -> Snapshot {
         errors: Vec::new(),
         losses: Vec::new(),
         notes: Vec::new(),
+        counters_cut: false,
         details: std::collections::BTreeMap::new(),
     }
 }

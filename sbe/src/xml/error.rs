@@ -2,8 +2,13 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use roxmltree::Node;
+
+use crate::ir::Token;
+
+use super::document::{SchemaDoc, opening_tag, place};
 
 /// Why an `xi:include` failed.
 #[derive(Debug, thiserror::Error)]
@@ -24,9 +29,29 @@ pub enum IncludeCause {
         #[source]
         source: std::io::Error,
     },
-    /// No candidate path existed.
+    /// No file at the path the include names.
     #[error("include file not found")]
     NotFound,
+    /// Inline XML names an include by a relative path, which has no folder to
+    /// start from.
+    #[error(
+        "inline XML has no folder to look in; \
+         parse the file with `SchemaSource::file`, or use an absolute href"
+    )]
+    NoFolder,
+}
+
+/// ` (file:line:column)` when the place is known: a log line has no snippet.
+fn at(source: &miette::NamedSource<String>, span: Option<&miette::SourceSpan>) -> String {
+    span.map_or_else(String::new, |s| format!(" ({})", place(source, s.offset())))
+}
+
+/// The path of a missing include; the other causes name theirs.
+fn looked_for(attempted: &[PathBuf], cause: &IncludeCause) -> String {
+    match (attempted, cause) {
+        ([path], IncludeCause::NotFound) => format!(", looked for {}", path.display()),
+        _ => String::new(),
+    }
 }
 
 fn cycle_display(chain: &[PathBuf]) -> String {
@@ -43,7 +68,7 @@ fn cycle_display(chain: &[PathBuf]) -> String {
 #[non_exhaustive]
 pub enum ParseError {
     /// The XML document itself was malformed.
-    #[error("malformed XML: {message}")]
+    #[error("malformed XML: {message}{}", at(source_code, span.as_ref()))]
     #[diagnostic(code(ergo_sbe::schema_parse::malformed_xml))]
     MalformedXml {
         /// What went wrong.
@@ -56,7 +81,7 @@ pub enum ParseError {
         span: Option<miette::SourceSpan>,
     },
     /// A required attribute or element was missing.
-    #[error("missing {what}")]
+    #[error("missing {what}{}", at(source_code, span.as_ref()))]
     #[diagnostic(code(ergo_sbe::schema_parse::missing))]
     Missing {
         /// What was missing (element/attribute context).
@@ -69,7 +94,7 @@ pub enum ParseError {
         span: Option<miette::SourceSpan>,
     },
     /// An attribute value was invalid.
-    #[error("invalid {what}: {value}")]
+    #[error("invalid {what}: {value}{}", at(source_code, span.as_ref()))]
     #[diagnostic(code(ergo_sbe::schema_parse::invalid))]
     Invalid {
         /// What was invalid.
@@ -84,7 +109,7 @@ pub enum ParseError {
         span: Option<miette::SourceSpan>,
     },
     /// A schema resolution or validation error occurred.
-    #[error("resolution error: {error}")]
+    #[error("resolution error: {error}{}", at(source_code, span.as_ref()))]
     #[diagnostic(code(ergo_sbe::schema_parse::resolve))]
     Resolve {
         /// The source document, for span rendering.
@@ -111,12 +136,17 @@ pub enum ParseError {
         source: std::io::Error,
     },
     /// An include (`xi:include`) resolution error occurred.
-    #[error("include error for '{href}': {cause}")]
+    #[error(
+        "include error for '{href}': {cause}{}{}",
+        looked_for(attempted, cause),
+        at(source_code, span.as_ref())
+    )]
     #[diagnostic(code(ergo_sbe::schema_parse::include))]
     Include {
         /// The `href` attribute from the include element.
         href: String,
-        /// Candidate paths that were tried, in order.
+        /// The path that was looked for: `href` next to the file that names
+        /// it. Empty for [`IncludeCause::NoFolder`].
         attempted: Vec<PathBuf>,
         /// Machine-readable failure kind.
         #[source]
@@ -131,14 +161,6 @@ pub enum ParseError {
 }
 
 impl ParseError {
-    pub(crate) fn malformed_xml(name: &str, message: impl Into<String>, xml: &str) -> Self {
-        Self::MalformedXml {
-            message: message.into(),
-            source_code: named_source(name, xml),
-            span: None,
-        }
-    }
-
     pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io {
             path: path.into(),
@@ -147,11 +169,17 @@ impl ParseError {
     }
 
     /// Lift an internal [`Fault`] into a span-bearing [`ParseError`], attaching
-    /// the parsed source so `miette` can render the highlight.
-    pub(crate) fn from_fault(name: &str, fault: Fault, input: &str) -> Self {
-        let source_code = named_source(name, input);
+    /// the text of its document, else of `root`, for the highlight.
+    pub(crate) fn from_fault(root: &SchemaDoc, fault: Fault) -> Self {
+        let source_code = fault.document.as_ref().unwrap_or(&root.source);
+        let source_code = miette::NamedSource::clone(source_code);
         let span = fault.span.map(miette::SourceSpan::from);
         match fault.kind {
+            FaultKind::MalformedXml { message } => Self::MalformedXml {
+                message,
+                source_code,
+                span,
+            },
             FaultKind::Missing { what } => Self::Missing {
                 what,
                 source_code,
@@ -193,13 +221,6 @@ impl From<crate::resolve::ResolveError> for ParseError {
     }
 }
 
-/// Build a [`miette::NamedSource`] under the source's real name, which
-/// callers take from [`WarnState`]: the file path, or `"<xml>"` for inline
-/// input.
-pub(crate) fn named_source(name: &str, xml: &str) -> miette::NamedSource<String> {
-    miette::NamedSource::new(name, xml.to_owned())
-}
-
 /// Internal error without the source text, converted to [`ParseError`] at the
 /// boundary where that text is known, so the recursive helpers never clone
 /// the source.
@@ -207,10 +228,16 @@ pub(crate) fn named_source(name: &str, xml: &str) -> miette::NamedSource<String>
 pub(crate) struct Fault {
     pub(crate) kind: FaultKind,
     pub(crate) span: Option<Range<usize>>,
+    /// The document `span` points into, set where the walk leaves it
+    /// ([`Fault::in_document`]); `None` for the root document.
+    pub(crate) document: Option<Arc<miette::NamedSource<String>>>,
 }
 
 #[derive(Debug)]
 pub(crate) enum FaultKind {
+    MalformedXml {
+        message: String,
+    },
     Missing {
         what: String,
     },
@@ -226,17 +253,31 @@ pub(crate) enum FaultKind {
 }
 
 impl Fault {
-    pub(crate) fn missing(node: Node<'_, '_>, what: impl Into<String>) -> Self {
+    const fn new(kind: FaultKind, span: Option<Range<usize>>) -> Self {
         Self {
-            kind: FaultKind::Missing { what: what.into() },
-            span: Some(node.range()),
+            kind,
+            span,
+            document: None,
         }
     }
-    pub(crate) fn missing_no_node(what: impl Into<String>) -> Self {
-        Self {
-            kind: FaultKind::Missing { what: what.into() },
-            span: None,
+
+    /// What to mark for a fault in `node`: not the elements inside it, because a
+    /// report prints every line it marks.
+    fn mark(node: Node<'_, '_>) -> Range<usize> {
+        if node.first_element_child().is_some() {
+            opening_tag(node)
+        } else {
+            node.range()
         }
+    }
+
+    pub(crate) fn missing(node: Node<'_, '_>, what: impl Into<String>) -> Self {
+        let kind = FaultKind::Missing { what: what.into() };
+        Self::new(kind, Some(Self::mark(node)))
+    }
+
+    pub(crate) fn missing_no_node(what: impl Into<String>) -> Self {
+        Self::new(FaultKind::Missing { what: what.into() }, None)
     }
 
     pub(crate) fn invalid(
@@ -245,12 +286,17 @@ impl Fault {
         value: impl Into<String>,
     ) -> Self {
         Self {
-            kind: FaultKind::Invalid {
-                what: what.into(),
-                value: value.into(),
-            },
-            span: Some(node.range()),
+            span: Some(Self::mark(node)),
+            ..Self::invalid_no_node(what, value)
         }
+    }
+
+    pub(crate) fn invalid_no_node(what: impl Into<String>, value: impl Into<String>) -> Self {
+        let kind = FaultKind::Invalid {
+            what: what.into(),
+            value: value.into(),
+        };
+        Self::new(kind, None)
     }
 
     pub(crate) fn include(
@@ -258,13 +304,44 @@ impl Fault {
         attempted: Vec<PathBuf>,
         cause: IncludeCause,
     ) -> Self {
-        Self {
-            kind: FaultKind::Include {
-                href: href.into(),
-                attempted,
-                cause,
-            },
-            span: None,
+        let kind = FaultKind::Include {
+            href: href.into(),
+            attempted,
+            cause,
+        };
+        Self::new(kind, None)
+    }
+
+    /// `text` is not XML; the parser gives a line and a column in characters.
+    pub(crate) fn malformed(text: &str, error: &roxmltree::Error) -> Self {
+        let pos = error.pos();
+        let line_start: usize = text
+            .split_inclusive('\n')
+            .take(pos.row.saturating_sub(1) as usize)
+            .map(str::len)
+            .sum();
+        let line = &text[line_start..];
+        let column = line
+            .char_indices()
+            .nth(pos.col.saturating_sub(1) as usize)
+            .map_or(line.len(), |(i, _)| i);
+        let at = line_start + column;
+        let message = error.to_string();
+        Self::new(FaultKind::MalformedXml { message }, Some(at..at))
+    }
+
+    /// Say which document the fault is in, unless an inner one already did.
+    pub(crate) fn in_document(mut self, doc: &SchemaDoc) -> Self {
+        self.document.get_or_insert_with(|| Arc::clone(&doc.source));
+        self
+    }
+
+    /// Point at a type that was read before, in whichever document.
+    pub(crate) fn at(mut self, token: &Token) -> Self {
+        if let Some(place) = &token.span {
+            self.span = Some(place.range.clone());
+            self.document = Some(Arc::clone(&place.document));
         }
+        self
     }
 }

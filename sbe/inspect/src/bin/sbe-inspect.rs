@@ -3,10 +3,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ergo_sbe_inspect::filter::{self, DEFAULT_MAX_BUFFER, Format, Input, Options};
+use ergo_sbe_inspect::filter::{self, DEFAULT_MAX_BUFFER, Format, Input, Options, Outcome};
 use ergo_sbe_inspect::{Catalogue, CatalogueBuilder, CatalogueError, Framing};
 
 const USAGE: &str = "\
@@ -38,11 +39,14 @@ options:
   --offline                     read schema URLs from the cache only (http
                                 feature)
   -h, --help                    print this text
+  -V, --version                 print the version
 
 exit status: 0 done, even when nothing decoded; 1 with --strict when some input
 was not recognised; 2 bad arguments, a schema that does not load, or an I/O
 error.
 ";
+
+const VERSION: &str = concat!("sbe-inspect ", env!("CARGO_PKG_VERSION"), "\n");
 
 /// The parsed command line.
 struct Args {
@@ -67,10 +71,10 @@ struct SchemaOptions {
 
 fn main() -> ExitCode {
     let args = match parse(std::env::args_os().skip(1)) {
-        Ok(Some(args)) => args,
-        Ok(None) => {
-            // `--help`; a closed stdout is not worth an error.
-            let _ = io::stdout().write_all(USAGE.as_bytes());
+        Ok(ControlFlow::Continue(args)) => args,
+        Ok(ControlFlow::Break(text)) => {
+            // A closed stdout is not worth an error.
+            let _ = io::stdout().write_all(text.as_bytes());
             return ExitCode::SUCCESS;
         }
         Err(message) => {
@@ -83,6 +87,9 @@ fn main() -> ExitCode {
         Ok(catalogue) => catalogue,
         Err(e) => {
             warn(&explain(&e));
+            if args.sources.iter().any(|s| is_data(s)) {
+                warn("message bytes are read from standard input: sbe-inspect SCHEMA < FILE");
+            }
             return ExitCode::from(2);
         }
     };
@@ -105,12 +112,23 @@ fn main() -> ExitCode {
         terminal,
         max_buffer: args.max_buffer,
     };
-    match filter::run(
+    let run = filter::run(
         &catalogue,
         &options,
         io::stdin().lock(),
         io::stdout().lock(),
-    ) {
+    );
+    if let Ok(Outcome { undescribed: u, .. }) = &run
+        && u.messages > 0
+    {
+        warn(&format!(
+            "{} message{} came out unchanged, holding bytes the schema does not describe (wire version {}): is a newer schema missing?",
+            u.messages,
+            if u.messages == 1 { "" } else { "s" },
+            u.wire_version
+        ));
+    }
+    match run {
         Ok(outcome) if args.strict && outcome.unrecognised > 0 => {
             let what = match outcome.input {
                 Input::Lines => "lines with nothing decoded",
@@ -147,8 +165,10 @@ fn warn(message: &str) {
     let _ = writeln!(io::stderr(), "sbe-inspect: {escaped}");
 }
 
-/// `Ok(None)` asks for the usage text.
-fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
+/// `Break` holds a text to print in place of a run.
+fn parse(
+    mut it: impl Iterator<Item = OsString>,
+) -> Result<ControlFlow<&'static str, Args>, String> {
     let mut args = Args {
         sources: Vec::new(),
         schema: SchemaOptions::default(),
@@ -176,7 +196,8 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Option<Args>, String>
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
         match flag {
-            "-h" | "--help" => return Ok(None),
+            "-h" | "--help" => return Ok(ControlFlow::Break(USAGE)),
+            "-V" | "--version" => return Ok(ControlFlow::Break(VERSION)),
             "--format" => {
                 args.format = Some(match value()?.as_str() {
                     "pretty" => Format::Pretty,
@@ -232,12 +253,29 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Option<Args>, String>
             return Err("no schema given".into());
         }
     }
-    Ok(Some(args))
+    Ok(ControlFlow::Continue(args))
 }
 
 /// A source that names a URL rather than a file.
 fn url_of(source: &OsStr) -> Option<&str> {
     source.to_str().filter(|s| s.contains("://"))
+}
+
+/// A regular file whose first character is not XML's `<`: message bytes given
+/// where a schema goes.
+fn is_data(source: &OsStr) -> bool {
+    use std::io::Read as _;
+    let mut start = Vec::new();
+    std::fs::metadata(source).is_ok_and(|m| m.is_file())
+        && std::fs::File::open(source)
+            .and_then(|f| f.take(64).read_to_end(&mut start))
+            .is_ok()
+        && start
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(&start)
+            .trim_ascii_start()
+            .first()
+            .is_some_and(|&b| b != b'<')
 }
 
 fn load(args: &Args) -> Result<Catalogue, CatalogueError> {

@@ -13,7 +13,7 @@ use crate::structured_ir::{
 
 use super::conversion_helpers::{DECODER_RESERVED, acting_accessors, owner_accessor_names};
 use super::ordered_lane::{OrderedFixedFields, generate_ordered_lane};
-use super::runtime::{to_pascal_case, to_snake_case};
+use super::runtime::{deprecated_attr_tokens, to_pascal_case, to_snake_case};
 
 /// Absent tails occupy no bytes and contain no entries at older wire versions.
 ///
@@ -143,11 +143,13 @@ pub(crate) fn generate_owner_consuming_stages(
         let slice_ident = syn::Ident::new(&format!("{}_slice", vd.accessor_snake), span);
         let len_ident = quote::format_ident!("{}_len", vd.accessor_snake);
         let absent_len = absent_tail_length(vd.since_version, &own_acting_version());
+        let deprecated = deprecated_attr_tokens(vd.deprecated);
         // Initial owners also have random-access lengths; subsequent stages
         // expose only the next tail, using the same wire-order offset.
         let stage_len = (i > 0).then(|| {
             quote::quote! {
                 /// Byte length without advancing this decoder stage.
+                #deprecated
                 #[inline]
                 pub fn #len_ident(&self) -> Result<usize, sbe_rt::DecodeError> {
                     #absent_len
@@ -202,11 +204,16 @@ pub(crate) fn generate_owner_consuming_stages(
         // The message-level cache lives on the opt-in memoized lane, not here.
         let slice_cached_tail = proc_macro2::TokenStream::new();
         let max_lit = super::runtime::var_data_max_lit(vd.max_length);
+        let since_lit = syn::LitInt::new(&vd.since_version.to_string(), span);
+        // The bytes at `offset` belong to whatever follows this owner.
+        let absent_slice = (vd.since_version > 0).then(|| {
+            quote::quote! {
+                if self.acting_version < #since_lit {
+                    return Ok(&[]);
+                }
+            }
+        });
         let absent_vardata = if vd.since_version > 0 {
-            let since_lit = syn::LitInt::new(
-                &vd.since_version.to_string(),
-                proc_macro2::Span::call_site(),
-            );
             quote::quote! {
                 if self.acting_version < #since_lit {
                     let next = #next_stage {
@@ -298,9 +305,11 @@ pub(crate) fn generate_owner_consuming_stages(
                 }
 
                 #slice_doc_tokens
+                #deprecated
                 #[inline]
                 pub fn #slice_ident(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
                     #slice_cached_tail
+                    #absent_slice
                     let offset = #se;
                     if #prefix_out_of_bounds {
                         sbe_rt::cold();
@@ -562,9 +571,11 @@ pub(crate) fn generate_owner_consuming_stages(
         } else {
             quote::quote! { #wrap_attached? }
         };
+        let deprecated = deprecated_attr_tokens(tg.deprecated);
         let stage_count = (i > 0).then(|| {
             quote::quote! {
                 /// Wire-declared entry count without advancing this decoder stage.
+                #deprecated
                 #[inline]
                 pub fn #count_method(&self) -> Result<usize, sbe_rt::DecodeError> {
                     let group_start = #se;
@@ -1043,6 +1054,7 @@ pub(crate) fn generate_decoder_consuming_stages(
             entries_have_tails: g.has_dynamic_entries(),
             first_prefix_size: first_prefix_size(g, elements),
             since_version: g.since_version,
+            deprecated: g.deprecated,
         })
         .collect();
     let vardata: Vec<OwnerTailVarData> = msg
@@ -1059,6 +1071,7 @@ pub(crate) fn generate_decoder_consuming_stages(
                 name: vd.name.clone(),
                 character_encoding: vd.character_encoding.clone(),
                 since_version: vd.since_version,
+                deprecated: vd.deprecated,
             }
         })
         .collect();
@@ -1134,6 +1147,7 @@ pub(crate) fn generate_entry_consuming_stages(
                 first_prefix_size: first_prefix_size(ng, elements),
                 entry_decoder_ident: format!("{ng_pascal}EntryDecoder"),
                 since_version: ng.since_version,
+                deprecated: ng.deprecated,
             }
         })
         .collect();
@@ -1151,6 +1165,7 @@ pub(crate) fn generate_entry_consuming_stages(
                 name: vd.name.clone(),
                 character_encoding: vd.character_encoding.clone(),
                 since_version: vd.since_version,
+                deprecated: vd.deprecated,
             }
         })
         .collect();

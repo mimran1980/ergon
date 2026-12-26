@@ -64,7 +64,7 @@
 //! | T23 | [`t23_aeron_hugepage_env`] | md |
 //! | T24 | [`t24_dpdk_nic_pair`] | io (on DPDK), md (on a DPDK port) |
 //! | T25 | [`t25_frequency`] | a node check (the CPU frequency governor) |
-//! | T26 | [`t26_family_layout`] | a caller that declares its instance family (`c7i`, `c7a`, `c8g`, `c9g`) |
+//! | T26 | [`t26_family_layout`] | a caller that declares its instance family (`c7i`, `m8g`) |
 //! | T27 | [`t27_ephemeral_overlap`] | a caller whose app listens on ports that may fall in `net.ipv4.ip_local_port_range` |
 //! | T28 | [`t28_socket_buffers`] | md |
 //! | T29 | [`t29_udp_rcvbuf_errors`] (info) | io, md, rt |

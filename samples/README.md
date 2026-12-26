@@ -12,9 +12,9 @@ implementations: they move with experimental APIs on purpose.
 | **2a** | [`l3-book/`](l3-book/) | Nested/ragged books; `with_domain_type` only; build-dep only (`#[path]` into `src/generated/`) |
 | 2b | [`exchange-example/`](exchange-example/) | Multi-schema; `with_conversion` only; IPC and app `TryFromSbe` |
 | **3** | [`sbe-codegen-examples/`](sbe-codegen-examples/) | Generator as a library (no `build.rs`) |
-| Later | [`cluster-tutorial/`](cluster-tutorial/) | Connect, offer, poll, keep-alive, close |
+| Later | [`cluster-tutorial/`](cluster-tutorial/) | Connect, send, poll, keep-alive, close; the loop follows a new leader |
 | Later | [`cluster-ha-orderbook/`](cluster-ha-orderbook/) | Claim-based Cluster publishing of full L2 snapshots; epoch/sequence recovery across failover |
-| Later | [`cluster-rfq/`](cluster-rfq/) | RFQ / auction codecs over Cluster |
+| Later | [`cluster-rfq/`](cluster-rfq/) | RFQ and auction clients that check the service's answers |
 
 ```sh
 # 1: always start here
@@ -168,10 +168,10 @@ library at runtime.
 | [`sbe-feature-tour/`](sbe-feature-tour/) | Build only | Teaching and feature map: EncodedLength, stages, DTO, AnyMessage, all three conversion styles | None |
 | [`l3-book/`](l3-book/) | Build only | Nested/ragged L3 books; `with_domain_type` only | None for local tests |
 | [`exchange-example/`](exchange-example/) | Build only | Multi-schema, `with_conversion` only, Aeron IPC | Network only for live exchange paths |
-| [`cluster-rfq/`](cluster-rfq/) | Build only | RFQ / auction protocol codecs and cluster examples | Java harness for live examples |
-| [`cluster-ha-orderbook/`](cluster-ha-orderbook/) | Build only (may still depend on cluster) | Claim-based Cluster publishing of full L2 snapshots (no deltas); book stops serving on session loss until a valid recovery snapshot | Java harness only for leader-kill coverage |
+| [`cluster-rfq/`](cluster-rfq/) | Build only | RFQ and auction clients that check the service's answers | Java harness; `rfq_roundtrip` needs the Aeron Cookbook's RFQ cluster |
+| [`cluster-ha-orderbook/`](cluster-ha-orderbook/) | Build only (may still depend on cluster) | Claim-based Cluster publishing of full L2 snapshots (no deltas); book stops serving on session loss until a valid recovery snapshot | Java harness only for the leader-kill and refusal tests |
 | [`sbe-codegen-examples/`](sbe-codegen-examples/) | Runtime only | Generator API as a library (no `build.rs`) | None |
-| [`cluster-tutorial/`](cluster-tutorial/) | Neither (uses `ergo-aeron-cluster`) | Connect, offer, poll, keep-alive, close walkthrough | JDK 25 (17+) and built Aeron artifacts |
+| [`cluster-tutorial/`](cluster-tutorial/) | Neither (uses `ergo-aeron-cluster`) | Connect, send, poll, keep-alive, close walkthrough; the loop follows a new leader | JDK 25 (17+) and built Aeron artifacts |
 
 ### `exchange-example/`: the venue's extension marks, SBE back to JSON
 
@@ -294,6 +294,9 @@ Java-backed samples require:
 ```sh
 just fetch-aeron-jars
 cargo run --manifest-path samples/cluster-tutorial/Cargo.toml
+cargo test --manifest-path samples/cluster-tutorial/Cargo.toml
+cargo run --manifest-path samples/cluster-rfq/Cargo.toml --features test-harness --example auction_client
+cargo run --manifest-path samples/cluster-rfq/Cargo.toml --features test-harness --example rfq_client
 ```
 
 ## Conversion: which sample uses what

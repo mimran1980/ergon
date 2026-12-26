@@ -1,96 +1,172 @@
 # Encode and decode
 
-There are two styles:
+This page writes and reads one message with the usual parts: numbers, an enum,
+flags, a price that can be absent, a group and a text.
 
-`fixed()` takes a struct that fills every field at once; a missing field is a compile error:
+## The schema
+
+In the crate from [Getting started](../getting-started.md), save it as
+`schemas/messages.xml` in place of the first one, and add your own messages to it:
+
+```xml
+{{#include ../../../examples/first-schema.xml}}
+```
+
+In a message the fields come first, then the groups, then the text. The first
+three composites are how SBE writes headers, groups and text: copy them as they are.
+
+The code below goes under `use messages::*;` in `src/main.rs`, in place of the old
+`main`.
+
+## Encode
+
+`fixed()` takes a struct that fills every fixed field at once. Then the groups
+and text follow, in schema order. Any other order does not compile:
 
 ```rust,no_run
-{{#include ../../../../samples/sbe-feature-tour/src/lib.rs:demo_fixed_heartbeat}}
+fn write_trade(buf: &mut [u8]) -> Result<usize, sbe_rt::EncodeError> {
+    let mut flags = TradeFlags::default();
+    flags.auction(true);
+    let len = TradeEncoder::try_wrap_and_apply_header(buf, 0)?
+        .fixed(&TradeFixedFields {
+            trade_id: 42,
+            price: Decimal::new(12345, -2), // 123.45
+            stop_price: None,
+            side: Side::Buy,
+            flags,
+        })
+        .fills(2, |fills| {
+            fills.add(|fill| { fill.order_id(7).qty(10); Ok(()) })?;
+            fills.add(|fill| { fill.order_id(8).qty(5); Ok(()) })
+        })?
+        .symbol_as_str("BTCUSDT")?
+        .encoded_length_with_header();
+    Ok(len)
+}
 ```
-*(This code comes from the `sbe-feature-tour` sample crate.)*
 
-`{Msg}FixedFields` has no `Default`. Every required scalar must appear in
-the struct literal (optional fields use `Option` only when schema
-`presence="optional"`). That is intentional: zero-filling required IDs hides
-bugs. For large messages, build the literal next to the encode call in wire
-order.
+The group count comes first, because the group header holds it. When you do not
+know it, use [`fills_unknown_size`](../recipes.md#quick-reference). Size the
+buffer first: here `TradeEncoder::compute_length_with_header(2, 7)`, for two
+fills and seven bytes of text ([Buffer sizing](../core-concepts/buffer-sizing.md)).
 
-On a fixed-only message (no groups or var-data), `as_bytes_with_header`,
-`as_body_bytes`, `encoded_length*`, and `into_remaining_mut` exist only after
-`fixed(&FixedFields)`. Calling them on the value returned by `wrap*` is a type
-error, which stops a reused buffer from publishing leftover body bytes
-or packing the next message over a stale body.
+`{Msg}FixedFields` has no `Default`, so a field you forget is a compile error,
+not a zero on the wire.
 
-**Individual setters** stay on the unfixed encoder after `wrap*` and also on
-`raw_fixed()` (body-relative offsets). Prefer `fixed(&FixedFields)` when you
-have every field; use `raw_fixed()` when you want a dedicated writer:
+## Decode
 
 ```rust,no_run
-{{#include ../../../examples/heartbeat-encode.rs:raw_fixed}}
+fn read_trade(frame: &[u8]) -> Result<(), sbe_rt::DecodeError> {
+    let trade = TradeDecoder::try_decode(frame, 0)?; // the ids, the header and the fixed block
+    let (price, stop) = (trade.price(), trade.stop_price());
+    println!("trade {}: {}e{}", trade.trade_id(), price.mantissa(), price.exponent());
+    if let Some(mantissa) = stop.mantissa() {        // `None`: no stop price
+        println!("stop {mantissa}e{}", stop.exponent());
+    }
+    if trade.side() == Side::Buy && trade.flags().is_auction() {
+        println!("bought in the auction");
+    }
+    for fill in trade.fills()? {                     // the group's length, before its first entry
+        println!("order {}: {}", fill.order_id(), fill.qty());
+    }
+    println!("{}", trade.symbol_as_str()?);          // its length, and that it is valid text
+    Ok(())
+}
 ```
-*(From `book/examples/heartbeat-encode.rs`, compiled against the feature-tour codec.)*
 
-`raw_fixed()` writes into the buffer you already sized. It does not mark
-the message complete: omitted required setters leave stale bytes, and
-`as_bytes_with_header` / `encoded_length*` / `into_remaining_mut` stay locked.
-It takes the encoder with it, so there is no `fixed()` to call afterwards: set
-every required field and slice `&buf[..ENCODED_LENGTH]` yourself. For the
-complete-message views or for tails, use `fixed(&FixedFields)` instead.
+```rust,no_run
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = [0u8; 256];
+    let len = write_trade(&mut buf)?;
+    read_trade(&buf[..len])?;
+    Ok(())
+}
+```
+
+```text
+$ cargo run
+trade 42: 12345e-2
+bought in the auction
+order 7: 10
+order 8: 5
+BTCUSDT
+```
+
+The comments say what each call checks. The decoder is a view: it reads each
+field from `frame` when you ask, and copies nothing. A flag is set with
+`<choice>(true)` and read with `is_<choice>()`.
+
+A group whose entries hold text or groups of their own yields a `Result` per entry,
+so start its loop body with `let level = level?;`. Entries of a fixed size, like
+`fills` here, are plain values.
+
+These getters work in any order, and each one walks past the groups before it. To
+read a whole message in one pass, use the [staged decoder](method-chaining.md#decoding).
+When several message types share a stream,
+[`AnyMessage`](../feature-tour/multi-template.md) picks the decoder from the header.
+
+To use `rust_decimal::Decimal`, `bool` or a timestamp type in place of the wire
+types: [with_conversion vs with_domain_type](../configuration/conversion-vs-domain.md).
+When the schema needs a new field: [Change a schema](change-schema.md).
+
+## Setting fields one at a time
+
+The unfixed encoder that `wrap*` returns also has a setter per field.
+`raw_fixed()` gives you a writer with only those setters:
+
+```rust,no_run
+fn set_one_at_a_time(buf: &mut [u8]) -> Result<(), sbe_rt::EncodeError> {
+    let mut trade = TradeEncoder::try_wrap_and_apply_header(buf, 0)?;
+    trade.apply_nulls(); // no stop price
+    let mut trade = trade.raw_fixed();
+    trade.trade_id(42).price(Decimal::new(12345, -2));
+    trade.side(Side::Buy).flags(TradeFlags::default());
+    Ok(())
+}
+```
+
+Prefer `fixed()`. Nothing checks that you called every setter, so a field you
+leave out keeps whatever the buffer held. For the same reason
+`as_bytes_with_header`, `as_body_bytes`, `encoded_length*` and
+`into_remaining_mut` exist only after `fixed()`, and `raw_fixed()` never gets
+there.
 
 ## Optional fields and `apply_nulls`
 
-`try_wrap_and_apply_header` / `wrap_and_apply_header` write the message header
-only. They do not fill optional fixed fields with schema null sentinels
-(sbe-tool parity). Unwritten optional bytes retain whatever was already in the
-buffer (often zero, sometimes stale).
+An optional field is an `Option<T>` in the `FixedFields` struct, as `stop_price` is
+above. `None` writes the schema's null value, for fixed arrays too.
 
-`fixed()` closes that gap. Optional fields are `Option<T>` in the
-generated `FixedFields` struct, and `fixed()` writes the schema null wire image
-for every `None`, including fixed arrays and nested optional composite
-members. Since `fixed()` is the only route to a message's tails *and* to
-fixed-only complete byte views, the ordinary path never leaves a stale
-optional behind:
+**A composite has no null of its own.** One of its members must be optional, as in
+`OptionalDecimal`. With the plain `Decimal`, `None` is written as zeros and reads back
+as a price of 0, and the build warns about the field.
 
-```rust,ignore
-// `price` is optional; None writes the schema null image, not stale bytes.
-// (Illustrative: use your schema's message name and optional field.)
-let len = OrderEncoder::wrap_and_apply_header(&mut buf, 0)
-    .fixed(&OrderFixedFields { symbol: *b"IBM     ", price: None })
-    .encoded_length_with_header();
-```
+`try_wrap_and_apply_header` and `wrap_and_apply_header` write the message header
+only, as sbe-tool's do. So if you set fields one at a time, call `apply_nulls()`
+first: it writes the null value of every optional field. It is generated only for
+a message that has one, and replaces sbe-tool's `nullify_optional_fields()`.
 
-`apply_nulls()` remains on the unfixed encoder after `wrap*`, for the case
-where you set individual optional fields yourself and no `FixedFields` value
-describes which optionals are unset. It is generated only for messages that
-declare at least one optional field, and it is the counterpart to sbe-tool's
-`nullify_optional_fields()`.
+**A group entry needs no call.** `add()`, `add_checked()` and `start_entry()` null
+the entry's optional fields before your setters run, so a reused buffer cannot
+leak the previous entry's value. An optional set gets no flags, because a set has
+no null.
 
-**Group entries need no call at all.** Every `add()`, `add_checked()` and
-`start_entry()` writes the null image for the entry's optional fields before
-your setters run, so a reused buffer cannot leak a previous entry's value. It
-is the image `fixed()` writes for a `None`, for every shape: scalars and enums
-take their null value, a fixed array takes the element null in every slot, and
-an optional composite is zeroed and its optional members nulled. A set has no
-null, so an optional set gets no flags.
+More: [Why NullVal instead of Option](../design-notes/nullval.md).
 
-See [Why NullVal Instead of Option](../design-notes/nullval.md) and, when
-porting, [Coming from sbe-tool](from-sbe-tool.md#optional-fields-nullify_optional_fields-and-apply_nulls).
+## Fixed-width text
 
-Fixed-width `char` fields become `[u8; N]`. Pass a shorter
-`&str` via the `_str` setter, which pads with NULs. On decode, `copy_*`
-copies the raw bytes into your buffer. `vehicle_code()` returns the array, and
-`vehicle_code_as_str()` the text without its padding:
+A `char` array field is a `[u8; N]`. On encode, the `_str` setter takes a shorter
+`&str` and pads it with NULs. On decode there are three getters:
+
+| Call | Gives |
+|---|---|
+| `vehicle_code()` | the array |
+| `vehicle_code_as_str()` | the text without its padding |
+| `copy_vehicle_code(&mut dst)` | the raw bytes in your buffer |
 
 ```rust,no_run
 {{#include ../../../examples/fixed-char-arrays.rs:char_arrays}}
 ```
-*(From `book/examples/fixed-char-arrays.rs`, compiled against the feature-tour codec.)*
+*(`Car` is a message of the feature tour's schema.)*
 
-The Car encoder's fixed fields include `vehicle_code: [u8; 6]` (schema `char` array)
-and `some_numbers: [u32; 4]`. See the [feature tour](../feature-tour.md) for the
-complete Car example with groups and var-data.
-
-For a runnable map of the features, start with
-[sbe-feature-tour](https://github.com/mimran1980/ergon/tree/main/samples/sbe-feature-tour)
-(`cargo run --manifest-path samples/sbe-feature-tour/Cargo.toml`).  
-More recipes: [Recipes](../recipes.md).
+Every feature on one runnable message:
+[SBE feature tour](../../samples/sbe-feature-tour.md).

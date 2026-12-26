@@ -1,13 +1,8 @@
-# Buffer Sizing
+# Buffer sizing
 
-This page is the only copy of the sizing rule table. The
-[samples guide](../../samples/buffer-sizing.md) links here.
-
-Aeron `try_claim` (and similar slots) needs the encoded size before you
-write. Guessing with `vec![0u8; 4096]` and copying later defeats that model.
-
-Describe the shape (group counts, nested groups, var-data lengths) and get an
-**exact** size from the generated API:
+The generated code tells you a message's exact length before you write it. An Aeron
+`try_claim` needs that, and a buffer of your own need not be guessed. Give it the
+shape, the group counts and text lengths:
 
 | Message shape | Generated sizing | Prefer |
 |---------------|------------------|--------|

@@ -1,17 +1,30 @@
 # Cluster tutorial
 
-End-to-end walkthrough: launch a test cluster, connect a session, offer
-messages, poll events, send keep-alives, and close. The best starting point
-for the ergo-aeron-cluster client lifecycle.
-
-Source: [`samples/cluster-tutorial/src/main.rs`](https://github.com/mimran1980/ergon/blob/main/samples/cluster-tutorial/src/main.rs)
-
-See also: [Cluster client overview](../cluster/overview.md)
+Start here for the cluster client. The sample starts a one-node test cluster,
+connects a session, sends three messages, checks that each comes back, and
+closes the session. From a checkout of the repository, with a JDK 17 or newer (CI
+uses 25) and [`just`](https://just.systems):
 
 ```sh
 just fetch-aeron-jars
 cargo run --manifest-path samples/cluster-tutorial/Cargo.toml
 ```
 
-Requires a JDK 25 (17 or newer) and the Aeron release jars; see
+What to read:
+
+- [`src/main.rs`](https://github.com/mimran1980/ergon/blob/main/samples/cluster-tutorial/src/main.rs):
+  connect, send, close.
+- [`src/lib.rs`](https://github.com/mimran1980/ergon/blob/main/samples/cluster-tutorial/src/lib.rs):
+  the client loop, `exchange`. It offers a refused message again until a
+  deadline. After a leader change you choose what happens to a message with no
+  answer: send it again, or stop because its outcome is unknown. A message sent
+  again may reach the service twice, so it needs an id the service checks.
+- [`tests/leader_change.rs`](https://github.com/mimran1980/ergon/blob/main/samples/cluster-tutorial/tests/leader_change.rs):
+  the leader of a three-node cluster takes a message and dies without an answer.
+  The same loop gets its answers from the next leader, or stops, as told.
+
+The loop is printed, with the rules behind it, in
+[Egress listeners](../cluster/egress-listeners.md#the-loop).
+
+`cargo test` with the same manifest runs the leader change. Which Java to use:
 [Java for Archive and Cluster](../deploy/java.md).

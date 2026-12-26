@@ -631,7 +631,11 @@ mod budget_tests {
                     count: 1,
                     first_ms: 0,
                     last_ms: 0,
-                    message: "excluded".repeat(500),
+                    // One name more than a row's context holds.
+                    message: (0..=budget::ENRICHMENT)
+                        .map(|i| format!("aeron:ipc?alias=a{i}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
                 },
                 crate::snapshot::ErrorEntry {
                     count: 1,
@@ -654,6 +658,8 @@ mod budget_tests {
         );
         assert_eq!(table.rows.len(), 1);
         assert!(!cut);
+        let all = Wanted::default();
+        assert!(bounded_table(Tab::Errors, &snapshot, None, None, &all).1);
     }
 }
 
@@ -667,12 +673,12 @@ pub(crate) struct Output<'a> {
     archive_mode: ArchiveStreams,
     loss_index: HashMap<(i32, i32, String), usize>,
     pub(crate) partial: std::cell::Cell<bool>,
-    /// How many characters a cell keeps, and whether a longer one counts as
-    /// partial data. The command line clips at [`budget::DISPLAY_WIDTH`] and
-    /// says so; the screen keeps what a counter label or a channel can hold
-    /// (an Aeron label is at most 380 bytes), and clipping there is not a cut.
+    /// How many characters a cell keeps, and whether a longer one was cut. The
+    /// command line clips at [`budget::DISPLAY_WIDTH`] and says so; the screen
+    /// keeps what a counter label or a channel can hold (an Aeron label is at
+    /// most 380 bytes). No row is missing, so neither is partial data.
     width: usize,
-    clip_is_partial: bool,
+    pub(crate) clipped: std::cell::Cell<bool>,
 }
 
 /// The characters of a cell the screen keeps.
@@ -735,7 +741,7 @@ impl<'a> Output<'a> {
             loss_index,
             partial: std::cell::Cell::new(false),
             width: budget::DISPLAY_WIDTH,
-            clip_is_partial: true,
+            clipped: std::cell::Cell::new(false),
         }
     }
 
@@ -754,7 +760,6 @@ impl<'a> Output<'a> {
     /// Cells as the screen shows them.
     const fn for_screen(mut self) -> Self {
         self.width = SCREEN_WIDTH;
-        self.clip_is_partial = false;
         self
     }
 
@@ -762,21 +767,17 @@ impl<'a> Output<'a> {
         let mut chars = text.chars();
         let mut out: String = chars.by_ref().take(self.width).map(printable).collect();
         if chars.next().is_some() {
-            if self.clip_is_partial {
-                self.partial.set(true);
-            }
+            self.clipped.set(true);
             out.pop();
             out.push('…');
         }
         out
     }
 
-    fn context_prefix<'b>(&self, text: &'b str) -> &'b str {
-        let end = text.floor_char_boundary(budget::DISPLAY_WIDTH * budget::ENRICHMENT);
-        if end < text.len() {
-            self.partial.set(true);
-        }
-        &text[..end]
+    /// The part of `text` searched for names. A Java stack trace is longer: its
+    /// row is whole all the same, so this is no partial data.
+    fn context_prefix(text: &str) -> &str {
+        &text[..text.floor_char_boundary(budget::DISPLAY_WIDTH * budget::ENRICHMENT)]
     }
 
     fn error_context(&self, text: &str) -> String {
@@ -824,7 +825,7 @@ impl<'a> Output<'a> {
     }
 
     fn loss_context(&self, l: &LossEntry) -> (Option<String>, Vec<i64>, Option<i64>) {
-        let channel = self.context_prefix(&l.channel);
+        let channel = Self::context_prefix(&l.channel);
         let stream = (channel.len() == l.channel.len())
             .then(|| {
                 (
@@ -920,7 +921,7 @@ impl<'a> Output<'a> {
                         ]
                     })),
                     Tab::Errors => Box::new(self.now.errors.iter().map(|e| {
-                        let prefix = self.context_prefix(&e.message);
+                        let prefix = Self::context_prefix(&e.message);
                         vec![
                             e.count.to_string(),
                             utc(e.first_ms),
@@ -1083,7 +1084,7 @@ impl Output<'_> {
             ),
             Tab::Streams => Box::new(self.ordered_streams().map(|(st, _)| self.stream_json(st))),
             Tab::Errors => Box::new(self.now.errors.iter().map(|e| {
-                let context = self.error_context(self.context_prefix(&e.message));
+                let context = self.error_context(Self::context_prefix(&e.message));
                 with(
                     json!(e),
                     json!({ "context": (!context.is_empty()).then_some(context) }),

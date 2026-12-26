@@ -78,6 +78,7 @@ edition = "2021"
 
 [dependencies]
 ergo-aeron-cluster = {{ path = "{}" }}
+ergo-aeron = "0.1"
 "#,
                 krate.name(),
                 cluster_dir.display(),

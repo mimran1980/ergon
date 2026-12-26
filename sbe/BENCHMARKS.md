@@ -377,6 +377,7 @@ bad `BENCH_AB_SALT_SIZES` exit 2.
 | `cargo bench -p ergo-sbe-benchmarks --bench encode_bench -- new_order` | `NewOrder` through `fixed()` + `asset` against `encode_from`; bytes checked equal first |
 | `cargo bench -p ergo-sbe-benchmarks --bench decode_bench -- new_order` | mapped `Side` / `Decimal9` accessors against the wire enum, `raw_side()` and the mantissas; values checked equal first |
 | `just bench-cold` | schema parse, codegen and artifact size |
+| `sbe/benchmarks/compare/compare.sh count` or `time` | ergo-sbe, sbe-tool (Rust, C++, Java), zerocopy and hand-written code on four real message shapes: [results](../book/src/sbe/design-notes/generated-speed.md) |
 
 Only `just bench` and `just bench-cluster` stamp a run id. No diagnostic
 result is recorded in this repository.

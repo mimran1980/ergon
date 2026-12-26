@@ -46,7 +46,7 @@ fn fixed_text_helpers_yield_to_schema_fields_at_every_depth()
     </sbe:message>
 </sbe:messageSchema>"#;
     let mut ir = ergo_sbe::parse(ergo_sbe::SchemaSource::xml(xml))?;
-    ergo_sbe::resolve_schema(&mut ir, Some(xml))?;
+    ergo_sbe::resolve_schema(&mut ir)?;
     let (modules, _) = Generator::new(GenerationConfig::new("collision"))
         .generate(&Schema::from_ir(ir))?
         .into_parts();
@@ -106,7 +106,7 @@ fn a_group_char_field_reads_and_writes_text() -> Result<(), Box<dyn std::error::
     </sbe:message>
 </sbe:messageSchema>"#;
     let mut ir = ergo_sbe::parse(ergo_sbe::SchemaSource::xml(xml))?;
-    ergo_sbe::resolve_schema(&mut ir, Some(xml))?;
+    ergo_sbe::resolve_schema(&mut ir)?;
     let schema = Schema::from_ir(ir);
     let (modules, _) = Generator::new(GenerationConfig::new("grp_txt"))
         .generate(&schema)?

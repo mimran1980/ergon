@@ -7,17 +7,17 @@ use roxmltree::{Document, Node};
 
 use crate::ir::{Ir, Signal};
 
-use super::error::{Fault, ParseError, named_source};
+use super::document::SchemaDoc;
+use super::error::{Fault, ParseError};
 use super::registry::TypeRegistry;
 use super::schema::{IncludeWalk, check_nesting_depth, parse_schema};
-use super::warn::WarnState;
 
 /// Where a schema comes from, plus the two parse options.
 ///
 /// | Constructor / option | Effect |
 /// |---|---|
-/// | [`SchemaSource::file`] (or `From<&Path>` / `From<PathBuf>`) | Read a file; `xi:include` resolves relative to it; [`Ir::sources`] lists the file and every include |
-/// | [`SchemaSource::xml`] | Inline XML text (e.g. `include_str!`); [`Ir::sources`] lists no file of its own |
+/// | [`SchemaSource::file`] (or `From<&Path>` / `From<PathBuf>`) | Read a file; an `xi:include` is looked for only in the folder of the file that names it; [`Ir::sources`] lists the file and every include |
+/// | [`SchemaSource::xml`] | Inline XML text (e.g. `include_str!`), where an `xi:include` needs an absolute path; [`Ir::sources`] lists only its includes |
 /// | [`with_shared`](Self::with_shared) | Resolve type references against an already-parsed schema, and copy its types (not its messages) into the result |
 /// | [`with_xsd_validation`](Self::with_xsd_validation) | Run [`crate::validate_against_sbe_xsd`] on the root document first |
 ///
@@ -171,18 +171,21 @@ pub fn parse<'a>(source: impl Into<SchemaSource<'a>>) -> Result<Ir, ParseError> 
         .map_or_else(TypeRegistry::new, TypeRegistry::from_parsed_schema);
     let mut ir = match &source.input {
         Input::Xml(xml) => {
+            let doc = SchemaDoc::root("<xml>", *xml);
             if source.xsd {
-                xsd_check("<xml>", xml)?;
+                xsd_check(&doc)?;
             }
-            let warn_state = WarnState::new("<xml>".into());
-            parse_with_context(
-                xml,
+            let mut dependencies = Vec::new();
+            let mut ir = parse_with_context(
+                &doc,
                 None,
                 &mut IncludeWalk::new(),
                 registry,
-                &warn_state,
-                &mut Vec::new(),
-            )?
+                &mut dependencies,
+            )?;
+            dependencies.sort();
+            ir.sources = dependencies;
+            ir
         }
         Input::File(path) => parse_path(path, registry, source.xsd)?,
         Input::LocalXml {
@@ -190,17 +193,16 @@ pub fn parse<'a>(source: impl Into<SchemaSource<'a>>) -> Result<Ir, ParseError> 
             root,
             includes,
         } => {
-            let name = root.display().to_string();
+            let doc = SchemaDoc::root(&root.display().to_string(), *xml);
             if source.xsd {
-                xsd_check(&name, xml)?;
+                xsd_check(&doc)?;
             }
             let mut dependencies = vec![root.to_path_buf()];
             let mut ir = parse_with_context(
-                xml,
+                &doc,
                 root.parent(),
                 &mut IncludeWalk::preloaded(root, includes),
                 registry,
-                &WarnState::new(name),
                 &mut dependencies,
             )?;
             ir.sources = dependencies;
@@ -214,19 +216,18 @@ pub fn parse<'a>(source: impl Into<SchemaSource<'a>>) -> Result<Ir, ParseError> 
 }
 
 #[allow(clippy::result_large_err)]
-fn xsd_check(name: &str, xml: &str) -> Result<(), ParseError> {
-    match crate::xsd::validate_against_sbe_xsd(xml) {
-        Ok(()) => Ok(()),
-        Err(e @ crate::xsd::XsdValidationError::MalformedXml(_)) => {
-            Err(ParseError::malformed_xml(name, e.to_string(), xml))
-        }
-        Err(e) => Err(ParseError::Invalid {
-            what: "SBE schema".into(),
-            value: e.to_string(),
-            source_code: named_source(name, xml),
-            span: None,
-        }),
-    }
+fn xsd_check(doc: &SchemaDoc) -> Result<(), ParseError> {
+    // The parse that follows reports XML that is not well-formed.
+    let Ok(xml) = Document::parse(doc.text()) else {
+        return Ok(());
+    };
+    crate::xsd::validate_document(&xml).map_err(|refusal| {
+        let fault = Fault {
+            span: Some(refusal.at),
+            ..Fault::invalid_no_node("SBE schema", refusal.error.to_string())
+        };
+        ParseError::from_fault(doc, fault)
+    })
 }
 
 /// Prepend `shared`'s type tokens (everything outside its messages) and
@@ -253,11 +254,10 @@ fn merge_shared(consumer: &mut Ir, shared: &Ir) {
 
 #[allow(clippy::result_large_err)]
 fn parse_path(path: &Path, initial_registry: TypeRegistry, xsd: bool) -> Result<Ir, ParseError> {
-    let name = path.display().to_string();
-    let warn_state = WarnState::new(name.clone());
     let xml = std::fs::read_to_string(path).map_err(|e| ParseError::io(path, e))?;
+    let doc = SchemaDoc::root(&path.display().to_string(), xml);
     if xsd {
-        xsd_check(&name, &xml)?;
+        xsd_check(&doc)?;
     }
     let base_dir = path.parent();
     let mut dependencies = Vec::new();
@@ -267,11 +267,10 @@ fn parse_path(path: &Path, initial_registry: TypeRegistry, xsd: bool) -> Result<
     dependencies.push(root.clone());
     let mut walk = IncludeWalk::with_root(root);
     let mut ir = parse_with_context(
-        &xml,
+        &doc,
         base_dir,
         &mut walk,
         initial_registry,
-        &warn_state,
         &mut dependencies,
     )?;
     ir.sources = stabilize_dependencies(path, dependencies);
@@ -300,52 +299,26 @@ fn stabilize_dependencies(root: &Path, dependencies: Vec<PathBuf>) -> Vec<PathBu
 /// Internal: parse with optional base directory for include resolution and
 /// an initial type registry (seeded from a shared schema, or empty).
 pub(crate) fn parse_with_context(
-    xml: &str,
+    doc: &SchemaDoc,
     base_dir: Option<&Path>,
     walk: &mut IncludeWalk<'_>,
     initial_registry: TypeRegistry,
-    warn_state: &WarnState,
     dependencies: &mut Vec<PathBuf>,
 ) -> Result<Ir, ParseError> {
-    let doc = match Document::parse(xml) {
-        Ok(d) => d,
-        Err(e) => {
-            return Err(ParseError::malformed_xml(
-                &warn_state.name,
-                e.to_string(),
-                xml,
-            ));
+    let read = || {
+        let xml = Document::parse(doc.text()).map_err(|e| Fault::malformed(doc.text(), &e))?;
+        let root = xml
+            .root()
+            .children()
+            .find(Node::is_element)
+            .ok_or_else(|| Fault::missing_no_node("root <messageSchema> element"))?;
+        if root.tag_name().name() != "messageSchema" {
+            return Err(Fault::missing(root, "root <messageSchema> element"));
         }
+        check_nesting_depth(root)?;
+        parse_schema(root, base_dir, walk, initial_registry, doc, dependencies)
     };
-    let input = doc.input_text();
-    let root = doc
-        .root()
-        .children()
-        .find(Node::is_element)
-        .ok_or_else(|| Fault::missing_no_node("root <messageSchema> element"));
-    let root = match root {
-        Ok(n) => n,
-        Err(fault) => return Err(ParseError::from_fault(&warn_state.name, fault, input)),
-    };
-    if root.tag_name().name() != "messageSchema" {
-        return Err(ParseError::from_fault(
-            &warn_state.name,
-            Fault::missing(root, "root <messageSchema> element"),
-            input,
-        ));
-    }
-    if let Err(fault) = check_nesting_depth(root) {
-        return Err(ParseError::from_fault(&warn_state.name, fault, input));
-    }
-    let mut ir = parse_schema(
-        root,
-        base_dir,
-        walk,
-        initial_registry,
-        warn_state,
-        dependencies,
-    )
-    .map_err(|fault| ParseError::from_fault(&warn_state.name, fault, input))?;
-    crate::resolve::resolve_schema(&mut ir, Some(input))?;
+    let mut ir = read().map_err(|fault| ParseError::from_fault(doc, fault))?;
+    crate::resolve::resolve_schema(&mut ir)?;
     Ok(ir)
 }

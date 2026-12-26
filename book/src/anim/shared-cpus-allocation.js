@@ -1,29 +1,29 @@
 // NRI shared CPUs: how helper threads get a CPU without touching the exclusive ones.
 //
 // Sources:
-//   k8s/nri-shared-cpus/internal/assign/assign.go:41   Need: 1 up to 1000 m, else (m + 999) / 1000
-//   k8s/nri-shared-cpus/internal/assign/assign.go:50   Split: m / n each, the lowest m % n CPUs get one more
-//   k8s/nri-shared-cpus/internal/assign/assign.go:67   Load: sum of Split over every holder
-//   k8s/nri-shared-cpus/internal/assign/assign.go:86   Choose: sticky set if same size and still shared,
+//   k8s/nri-shared-cpus/internal/assign/assign.go   Need: 1 up to 1000 m, else (m + 999) / 1000
+//   k8s/nri-shared-cpus/internal/assign/assign.go   Split: m / n each, the lowest m % n CPUs get one more
+//   k8s/nri-shared-cpus/internal/assign/assign.go   Load: sum of Split over every holder
+//   k8s/nri-shared-cpus/internal/assign/assign.go   Choose: sticky set if same size and still shared,
 //                                                      else sort by load, ties to the lower CPU, take k
-//   k8s/nri-shared-cpus/internal/assign/assign.go:106  Hold: byID[id] and sticky[key]
-//   k8s/nri-shared-cpus/internal/assign/assign.go:112  Release: deletes byID only, sticky stays
-//   k8s/nri-shared-cpus/internal/assign/assign.go:119  ForgetPod: deletes the pod's sticky sets
-//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go:330  CreateContainer: Choose then Hold under p.mu
-//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go:340  cpuset = exclusive union chosen shared
-//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go:363  createRuntime hook gets the chosen set
-//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go:812  StopContainer / RemoveContainer: release
-//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go:835  RemovePodSandbox: ForgetPod
-//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go:668  Synchronize: new table from live containers only,
+//   k8s/nri-shared-cpus/internal/assign/assign.go  Hold: byID[id] and sticky[key]
+//   k8s/nri-shared-cpus/internal/assign/assign.go  Release: deletes byID only, sticky stays
+//   k8s/nri-shared-cpus/internal/assign/assign.go  ForgetPod: deletes the pod's sticky sets
+//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go  CreateContainer: Choose then Hold under p.mu
+//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go  cpuset = exclusive union chosen shared
+//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go  createRuntime hook gets the chosen set
+//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go  StopContainer / RemoveContainer: release
+//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go  RemovePodSandbox: ForgetPod
+//   k8s/nri-shared-cpus/internal/nriplugin/plugin.go  Synchronize: new table from live containers only,
 //                                                         so a plugin restart also drops a stopped container's set
-//   k8s/nri-shared-cpus/internal/hook/hook.go:165      Run: partition, then timer slack, then pin; runs on the
+//   k8s/nri-shared-cpus/internal/hook/hook.go      Run: partition, then timer slack, then pin; runs on the
 //                                                      container's init before exec, so app threads do not exist yet
-//   k8s/nri-shared-cpus/internal/hook/hook.go:843      SetTimerSlack: one task scan, one write per tid, one read-back
-//   k8s/nri-shared-cpus/internal/hook/hook.go:896      PinProcess: MaxPasses = 5 passes; each pass re-pins every
+//   k8s/nri-shared-cpus/internal/hook/hook.go      SetTimerSlack: one task scan, one write per tid, one read-back
+//   k8s/nri-shared-cpus/internal/hook/hook.go      PinProcess: MaxPasses = 5 passes; each pass re-pins every
 //                                                      live tid (newTIDs counts all of them, so the early break
 //                                                      only fires when every thread has gone), then one getaffinity
-//   k8s/nri-shared-cpus/examples/pin.c:34              pin_isolated(i): index i of ERGON_ISOLATED_CPUS
-//   book/src/deploy/shared-cpus.md:205-213             timer slack: kernel default 50 µs, the hook's 1 ns
+//   k8s/nri-shared-cpus/examples/pin.c              pin_isolated(i): index i of ERGON_ISOLATED_CPUS
+//   book/src/deploy/shared-cpus.md             timer slack: kernel default 50 µs, the hook's 1 ns
 // The 8-CPU node, the pods and their millicpus are illustrative; the selection
 // follows assign.go exactly. Costs are operation counts from the code, not
 // timings. The panel shows the two slack settings, not measured latencies.
@@ -313,7 +313,7 @@ Anim.register('shared-cpus-allocation', (stage, api) => {
     {
       ms: 9000, call: 'Why it wins here, and when it loses', excl: EXCL_BC, load: L_BC, sticky: 'B→{1,2}  C→{1}', panel: 2,
       sub: 'Wins: isolated loop CPUs, helpers on shared ones. Loses: M is no cap.',
-      cost: 'counts are from the code, not timings; latency figures are the page\'s EKS run.',
+      cost: 'counts are from the code, not timings; 0.99 of a core is the page\'s scaling run.',
       caption: 'The loop keeps whole isolated CPUs while helpers share the housekeeping ones, and 1 ns slack takes the kernel\'s 50 µs default off every sleep. It loses on fairness: M is no cap (100 m used 0.99 of a core).',
     },
   ];

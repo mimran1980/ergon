@@ -9,21 +9,12 @@ pod cannot set it. **Pod** works from the pod spec or the app.
 
 Terms: [deployment glossary](overview.md#glossary).
 
-This chapter is the list. It is not an image and it is not a second chart.
-The shared-CPU grant is [Shared CPUs](shared-cpus.md): public image
-`ghcr.io/mimran1980/ergon-shared-cpus:0.1.7` and chart
-`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7`
-(EKS AL2023 hot pods need `kubeletConfigDir`:
-[EKS install](shared-cpus.md#use-the-public-chart)).
-The refusal of an exec probe on a pod labelled `ergon.io/latency: hot` is
-the admission policy in [Latency Pods](latency-pods.md). Hugepages, the
-isolated cpuset partition, io_uring seccomp and the NIC PHC are opt-in
-grants in that same image. The chart writes `seccomp` and `ptp` as
-`"off"`. The kind sample
-`k8s/nri-shared-cpus/examples/try` installs the public chart, prints the
-shared-CPU grant on an unlabelled pod, and shows the two hot-pod refusals:
-the plugin's (no `isolcpus` on kind) and the admission policy's. Last run on
-kind against chart 0.1.6 (2026-12-01). It does not measure the rows below.
+| To | Go to |
+|---|---|
+| apply these settings to a node | [the copy-paste blocks](#copy-paste), then [Hosts](hosts.md) for each host setting |
+| run helper threads off the loop's CPU | [Shared CPUs](shared-cpus.md), a chart to install |
+| refuse exec probes, or grant hugepages, `io_uring` or the NIC's clock | [Latency pods](latency-pods.md) |
+| check the result | [Check it](#check-it) |
 
 ## Settings
 

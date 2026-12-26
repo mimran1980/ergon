@@ -296,7 +296,7 @@ fn a_recording_link_jumps_to_the_recordings_tab_when_there_is_one() -> TestResul
             numeric,
             rows: vec![row("1"), row("3"), row("4")],
         },
-        "archive 42".into(),
+        ergo_aeron_tools::archive::Status::connected(42, "archive 42"),
     );
     m.apply(Action::Open);
     // Links: the recording first.

@@ -22,6 +22,9 @@ use crate::tap::{le_i32, le_i64, open_regular};
 /// waits for one.
 pub const NOT_READY: &str = "Timed out waiting for CnC file to become available after 0ms";
 
+/// What is said of a directory with no `cnc.dat`, most often a wrong one.
+const NO_DRIVER: &str = "it has no cnc.dat: no driver has run in this directory, or the driver deleted its files when it stopped";
+
 /// Bytes before the first buffer.
 const HEADER: u64 = 128;
 /// The header fields read: version, five lengths, liveness timeout, start
@@ -34,7 +37,7 @@ pub const RECORD_BYTES: usize = 512;
 const RECORD: u64 = RECORD_BYTES as u64;
 const BLOCK_RECORDS: usize = 64;
 /// The most counter slots one passive sample examines.
-const COUNTER_SCAN_SLOTS: u64 = 8192;
+pub const COUNTER_SCAN_SLOTS: u64 = 8192;
 const KEY_AT: usize = 16;
 const KEY_LEN: usize = 112;
 const LABEL_LENGTH_AT: usize = 128;
@@ -114,7 +117,7 @@ impl Cnc {
         let path = dir.join("cnc.dat");
         let file = match open_regular(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NOT_READY.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NO_DRIVER.into()),
             Err(e) => {
                 return Err(format!(
                     "CnC file could not be read: {}: {e}",

@@ -3,8 +3,8 @@
 SBE timestamps are usually `uint64` or `int64` fields with
 `semanticType="UTCTimestamp"`. Their `timeUnit` says what the integer counts
 (`second`, `millisecond`, `microsecond` or `nanosecond`; nanoseconds when
-absent). ergo-sbe can give those fields a `jiff::Timestamp` accessor. Add jiff
-to the crate that uses the codec:
+absent). ergo-sbe can give those fields a `jiff::Timestamp` accessor, and refuses any
+other spelling, such as `microseconds`. Add jiff to the crate that uses the codec:
 
 ```toml
 [dependencies]
@@ -67,7 +67,7 @@ What the accessors refuse:
   error on read and on write, whatever the `timeUnit`: `uint64` covers 1970 to
   2554, `int64` 1677 to 2262.
 
-Under `DomainImpl::Manual` your impl receives the field's own unit.
+Under `with_manual_domain_type` your impl receives the field's own unit.
 
 A module has one `TryFromSbe<u64>` impl for `jiff::Timestamp`, built in or
 yours, and one for `i64`. So while any `uint64` field uses the built-in, no
@@ -120,20 +120,20 @@ A schema that names its timestamps with an alias instead of a
 selected the same way through `ConversionSelector::named_type("Timestamp")`:
 every field declared `type="Timestamp"` gets the domain accessors, and the raw
 `*_wire` accessor stays. The built-in conversion still wants
-`semanticType="UTCTimestamp"`, on the type or the field. Without it,
-`with_domain_type(.., "jiff::Timestamp")` on a 64-bit integer is a generation
-error: add the attribute, or map the field to a type of your own. Write the type as
-`jiff::Timestamp`. A re-export under another path does not compile on such a field, or on one
-with a coarser `timeUnit`, because ergo-sbe cannot see that it is the same type.
+`semanticType="UTCTimestamp"`, on the type or the field. Without it, or on a composite or
+a narrower integer, `with_domain_type(.., "jiff::Timestamp")` is a generation error that
+says what to do instead. Write the type as `jiff::Timestamp`. A re-export under another path
+does not compile on a field with a coarser `timeUnit` or without the `semanticType`, because
+ergo-sbe cannot see that it is the same type.
 
-## Mixed precisions, one app type: `DomainImpl::Manual`
+## Mixed precisions, one app type: `with_manual_domain_type`
 
 The built-in conversion covers a `uint64` or `int64` `UTCTimestamp` field.
 Anything else needs your own impls. A common case: three fields at three wire
 precisions, each wrapped in its own composite, all read as `jiff::Timestamp`, so
 downstream code never branches on precision. None of the three is a bare 64-bit
 integer, so none gets a generated impl. That is the case
-[`DomainImpl::Manual`](../configuration/conversion-vs-domain.md#option-b-manual-impl-concrete-signatures-your-own-conversion-logic)
+[`with_manual_domain_type`](../configuration/conversion-vs-domain.md#option-b-manual-impl-concrete-signatures-your-own-conversion-logic)
 is for: concrete domain accessor signatures from ergo-sbe, conversion body from you.
 
 Distinguish the three precisions with single-element composites (a distinct

@@ -261,14 +261,17 @@ pub(super) static DOCS: [Doc; 189] = [
         .w("Flat while the stream advances, or a lag to the stream that keeps growing: the recorder is not keeping up or has stopped.")
         .s("The related list gives the recorded stream, the recording and the lag; then check the archive's recorder max write time, its error count and the free space on the archive volume (Archive dir tab)."),
     arc(101, "ARCHIVE_ERROR_COUNT", "archive errors", Kind::Errors, K::Archive, "The type id of the counter used for keeping track of the number of errors that have occurred.")
+        .flat()
         .s("The archive logs its errors in its own error log (mark file), not the driver's: read it with the archive's tooling, newest first; the key's archive id says which archive."),
     arc(102, "ARCHIVE_CONTROL_SESSIONS", "archive control sessions", Kind::Gauge, K::Archive, "The count of concurrent control sessions.")
         .n("The number of archive clients you expect to be connected.")
         .s("List the clients with the 'control-session' counters of the same archive id."),
     arc(103, "ARCHIVE_MAX_CYCLE_TIME", "archive max cycle time", Kind::Max, K::Archive, "The max duty cycle time of an archive agent.")
+        .gauge()
         .n("Far below the archive's cycle threshold."),
-    arc(104, "ARCHIVE_CYCLE_TIME_THRESHOLD_EXCEEDED", "archive cycle threshold exceeded", Kind::Exceeded, K::Archive, "The count of cycle time threshold exceeded of an archive agent."),
+    arc(104, "ARCHIVE_CYCLE_TIME_THRESHOLD_EXCEEDED", "archive cycle threshold exceeded", Kind::Exceeded, K::Archive, "The count of cycle time threshold exceeded of an archive agent.").flat(),
     arc(105, "ARCHIVE_RECORDER_MAX_WRITE_TIME", "recorder max write time", Kind::Max, K::Archive, "The max time it took the recorder to write a block of data to the storage.")
+        .gauge()
         .m("The longest a single write of a block of data to the archive's storage took.")
         .n("Small and steady for the storage in use.")
         .w("A spike: the storage was slow or stalled, so recording can fall behind (rec-pos lag).")

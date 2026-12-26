@@ -1,12 +1,117 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.48] — 2026-12-26
+
+An entry under Changed can need a change in your code: 0.x promises no compatibility.
+
+### Added
+
+- `ergo-sbe`
+  - Build warnings for a schema that is valid but gives wrong values
+  - `Option<rust_decimal::Decimal>` as a built-in domain type, for an optional price
+    - The composite's mantissa must be `presence="optional"`
+  - `<field>_bool` getters in groups, and setters everywhere, for yes/no enums
+  - `add_struct` for group entries that end in strings
+  - `peek_header` and its siblings on the header your schema selects, whatever its name
+    - `LongHeader::peek_header` if the schema also has a `MessageHeader` type of its own
+  - `?` on a built-in setter works in a function that returns `EncodeError`
+- `ergo-aeron-cluster`: `AeronCluster::keep_alive_if_due_at(now)` takes your loop's time
+- `ergo-aeron-tools health`: a warning when a recording stands still behind its stream
+- `ergo-aeron-tools health --format json`: the driver's `dir`, `pid` and `heartbeat_age_ms`
+- `sbe-inspect`: `--version`, and the Aeron session, stream and term in `--format json`
+
+### Changed
+
+- `ergo-sbe`: what a field reads as
+  - A number array that an older message lacks reads as nulls, not zeros
+  - A field is an `Option` when its type is newer than the message or group that holds it
+    - Not for a type shared from another schema, which counts its own versions
+  - A type with `length="1"` is one value: `i16`, not `[i16; 1]`; a required `char` stays `[u8; 1]`
+  - `SCHEMA_SHA256` can change for an unchanged schema, from these two rules
+  - A yes/no enum is a `bool` only with no = 0 and yes = 1; `Off` and `On` now count
+    - With `Yes` = 0, match the variants: `as_bool` and `<field>_bool` are gone
+    - `with_bool_domain_type` turns `Off` and `On` fields into `bool` in getters, setters and DTOs
+    - An enum with a third value stays an enum there, `BooleanType` included
+  - `<field>_bool()` of a later version is an error for an undeclared value
+    - With `with_null_as_option` it was `Ok(None)`
+- `ergo-sbe`: what it now refuses
+  - `with_domain_type` on a field that the built-in type cannot convert
+    - Use `with_manual_domain_type` and your own impls
+  - `jiff::Timestamp` on an unknown `timeUnit`, such as `microseconds` for `microsecond`
+  - An `<include>` that is not found from the folder of the file that names it
+  - A relative `<include>` in inline XML
+    - Use `SchemaSource::file`, `SchemaSource::local_xml` or an absolute path
+  - A wrong `valueRef` on a constant number type
+- `ergo-sbe`: API
+  - Your own impls for `Option<Decimal>` now clash: map it with `with_manual_domain_type`
+  - Cargo watches the absolute includes of `SchemaSource::xml`, and then not your root XML
+    - If `build.rs` reads that file, print `cargo::rerun-if-changed` for it
+  - Regenerate all modules that share one `with_external_sbe_rt` together
+  - `with_deprecated_attrs` marks more getters, so `deny(warnings)` can fail
+    - A plain `include!` needs `#[allow(deprecated)]` on its module; `sbe_mod!` has it
+  - `EncodeError::GroupCountOverflow` has a `group` field; DTOs return it for a list too long
+  - Remove your own `From<&'static str> for EncodeError`: it is built in
+  - `Encoding` has `offset_computed`, and `Token::span` is a `TokenSpan`
+  - `resolve_schema` takes only the `Ir`; `DomainImpl` and `ItemKind` are gone
+- `ergo-sbe`: fewer instructions for optional fields, number groups and most `add` calls
+  - On Graviton `add` takes more from 20 entries a group: 228, not 214, at 20 a side
+  - [Measurements, with what got slower](book/src/sbe/design-notes/generated-speed.md)
+- `ergo-aeron-cluster`
+  - A connect with no answer in time is always `Timeout`, with the new `skipped_members`
+    - To connect again, match `Timeout { .. }`, not `ConnectFailed`
+    - `connect_async` too: phase `"connect"`, and `after_ms` is the timeout you set
+  - A failed add is `Aeron` with context `"sub"` or `"pub"`, not `ReconnectFailed`
+    - A member that cannot be added is skipped while another is left
+  - `connect` waits with `default_idle()` unless you set `idle_strategy`
+  - The timeout of `connect_async` starts once the media driver is up
+- `ergo-aeron-tools`
+  - `messages`, `log --stream` and `recording-lag` exit 1 when the driver is gone
+  - `messages --counts --format json` writes numbers, and `per s` is `null`
+  - `--stream N` goes after the command; before it, it is refused
+- `ergo_aeron_tools` library
+  - `health::watch` replaces `WATCHED_SYSTEM` and `WATCHED_ARCHIVE_TYPES`
+  - `messages::Class` and `archive::Status` replace strings; `status_archive_id` is gone
+  - `embedded::retry_later` and `Viewer::rejoin_failing` take `AeronCError`, not text
+  - New fields `Snapshot::counters_cut` and `counter_docs::Doc::watch`
+- `sbe-inspect` warns on stderr when a message holds bytes its schema does not describe
+  - `filter::Outcome` has a new field `undescribed`
+- The DPDK NIC pair uses ergon names in `ergon-tune` T24 and `ergon-shared-cpus` 0.1.8
+  - `RUSTERON_DPDK_SENDER_*` is now `ERGON_DPDK_SENDER_*`, with no alias
+  - `rusteron.io/dpdk-ena-pair` is now `ergon.io/dpdk-ena-pair`
+  - Your DPDK device plugin must advertise that resource and set `ERGON_DPDK_SENDER_*`
+  - Upgrade the chart, the image and that plugin together
+- `ergon-tune --shared-stops` says how many stops are not the kernel's own work
+
+### Fixed
+
+- `ergo-sbe`: wrong values
+  - `<field>_slice()` is empty, not the next bytes, when the frame is older than the field
+  - `Decimal` returns an error for a price it cannot hold (it panicked) or that is the null
+  - A DTO refuses non-ASCII text in a US-ASCII field
+  - The example impl for a manual `jiff::Timestamp` counts in the field's `timeUnit`
+    - Check an impl you pasted for a field that is not in nanoseconds
+- `ergo-sbe`: valid schemas that were refused or did not compile
+  - An enum or set above its `<type>`; a `BooleanType` such as `Y` and `N`
+  - A group with the name of the only message; a message or group name that ends in `Entry`
+  - A constant whose type declares a `length`; one type name in two schemas
+- `ergo-sbe`: errors name the file, line and column, and give the conversion's own reason
+- `ergo-aeron-cluster`: connecting again right after a lost session could fail for good
+- `ergo-aeron-cluster`: credentials are asked for once the ingress is connected, not before
+- `ergo-aeron-tools`
+  - Safe mode reads a production list split by lines; `kubectl aeron` obeys `ERGO_AERON_PROD`
+  - `health` reports the native resource agent's proxy failures
+  - `recordings --count N` and `k8s` say when there is more than they show
+  - `--session -5` works, and a shortened text is no longer called partial data
+  - A wrong `--aeron-dir` says that no driver has run there
+- `sbe-inspect` and `ergo-aeron-tools`: schema folders work in Kubernetes ConfigMap mounts
+- `ergon-tune --family` checks the EC2 instance type: `c8g` on a `c9g` or `c8gn` host warns
+  - With `--require` it exits 1
 
 ## [0.1.47] — 2026-12-24
 
 ### Added
 
-- `ergo-sbe` ([what changed and what to do](book/src/sbe/whats-new.md))
+- `ergo-sbe`
   - `<group>_from(iter)` writes a group; `<var_data>_from(source)` writes var-data
   - `<Message>Message` encodes a whole message held as one value
   - `Enum::try_from_raw`, `<Composite>Decoder::try_wrap` and `DecodedFrame::as_bytes`
@@ -31,15 +136,23 @@
   - A 64-bit field mapped to `jiff::Timestamp` needs `semanticType="UTCTimestamp"`
   - `jiff::Timestamp`, `bool` and `Decimal` conversions are built in or yours, never both
 - **Breaking:** unchecked calls (`unsafe`) trust you more
-  - `decode_unchecked` returns the decoder, not a `Result`: drop the `?` and check the header
+  - `decode_unchecked` returns the decoder, not a `Result`: drop the `?`
+  - It checks no header field: prove the frame with `try_decode` and `verify` first
   - `wrap_unchecked` and `wrap_and_apply_header_unchecked` need room for fixed-size groups
   - Their encoder is a separate type, so a `CarEncoder<'_>` helper no longer takes it
+  - Make the helper generic over `const CHECKED: bool`, or use a checked constructor
+  - Its fixed-size groups need exactly their count: fewer writes a malformed frame
 - **Breaking:** encoding is stricter
   - Inline enums and sets honour `offset` in composites: wire bytes move, upgrade both ends
   - `presence="optional"` on an `<enum>` makes its fields `Option`; `"required"` keeps them
   - Such groups lose `bulk_decode`; enum mappings need `with_null_as_option`
   - `Encoding` gains `own_presence`; an unknown `presence` on `<enum>` is a parse error
   - DTOs return `EncodeError::MissingRequiredField`; composite `new` takes `Option`
+  - A DTO writes any other missing required enum as `NullVal`: check after an old-version read
+  - A `None` set was all flags on, and a field made optional was left unwritten when unset
+  - A peer still on 0.1.46 keeps the old bytes
+  - `bulk_decode` turns off a set choice newer than the frame's version
+  - `UTCTimestamp` setters accept times up to 2554; they refused them after 2262
   - Fixed-size groups check room up front; a failed `add` or `add_checked` ends the group
   - `maxValue` on `numInGroup` is enforced (`GroupCountOverflow`, `GroupFull`)
   - `*_bool` setters write the full width; they and group `wrap` are no longer `const`

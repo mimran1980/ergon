@@ -24,7 +24,12 @@ venue schema.”
   `send_fixed` compare the header with `HEADER_TEMPLATE`, whose counts are 0, so
   send such a frame with `sbe_rt::send_frame` and the header you expect.
 - Version-aware presence (`sinceVersion`) and optional null sentinels follow the
-  schema. A set choice with `sinceVersion` greater than 0 reads false from a
+  schema. A field is as new as its type: it takes the larger of the two
+  versions, as in sbe-tool. When the message or group is as new as an enum, set
+  or composite, the field keeps its own version, because every frame has it.
+- A type with `length="1"` is one value, not an array, as in sbe-tool. A
+  required `char` is the exception: its getter returns `[u8; 1]`.
+- A set choice with `sinceVersion` greater than 0 reads false from a
   message or group field when the acting version is lower. The buffer keeps
   the bit, and a group entry's `raw_<field>()` returns that wire word. A set
   member of a composite is read as the wire word, as sbe-tool's Java codec
@@ -32,6 +37,8 @@ venue schema.”
 
 ## Null values and float literals
 
+- `nullValue`, `minValue`, `maxValue` and `length` count on a type only. On a
+  `<field>` they have no effect, as in sbe-tool, and ergon prints a warning.
 - An enum's null is its own `nullValue`, else its `encodingType` typedef's,
   else the primitive default (sbe-tool's `EnumType` precedence).
 - A composite member is optional when its enum, or the enum's `encodingType`
@@ -46,11 +53,16 @@ venue schema.”
   composite of those values (in `Some` when the field has a `sinceVersion`). A
   present composite with the same values has the same bytes. If the reader must
   tell them apart, reserve that combination for absence: for example, an
-  optional member that is never null in a present composite.
+  optional member that is never null in a present composite. The build warns about
+  an optional field whose composite has no optional member at all.
 - A message or group field with no `presence` of its own takes its `<enum>`'s
   own `presence`, not the `encodingType` typedef's, as in sbe-tool. A field of
   a `<set>` or `<composite>` that is `presence="optional"` stays required;
   sbe-tool marks it optional, and its Rust codec is the same either way.
+- A number array that the frame does not have, such as one an older message lacks,
+  reads as the null of its type in each element, as in sbe-tool. A `char` array, or
+  one with a `characterEncoding`, is text and reads as empty; sbe-tool gives a
+  `uint8` one its null there too.
 - An optional float or double is `None` when it holds the schema null: any NaN
   for a NaN null, otherwise `==` the null value, as sbe-tool's Rust decoder
   compares.

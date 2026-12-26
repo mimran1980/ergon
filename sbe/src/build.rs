@@ -409,9 +409,10 @@ fn restore_backed_up(backed_up: &[(PathBuf, PathBuf)]) -> Result<(), BuildError>
 /// Declare a module that includes generated SBE codecs from `OUT_DIR`.
 ///
 /// The module allows the lints generated code trips (naming, unused items,
-/// clippy). It holds only the generated code: the decoders read without
-/// bounds checks and rely on their fields being private to that module, so
-/// never include the file into a module that also holds hand-written code.
+/// its own deprecated getters, clippy), the same ones in each form. It holds
+/// only the generated code: the decoders read without bounds checks and rely
+/// on their fields being private to that module, so never include the file
+/// into a module that also holds hand-written code.
 ///
 /// | Call | Module | Includes |
 /// |---|---|---|
@@ -422,86 +423,33 @@ fn restore_backed_up(backed_up: &[(PathBuf, PathBuf)]) -> Result<(), BuildError>
 /// See [`samples/sbe-feature-tour/src/lib.rs`](https://github.com/mimran1980/ergon/blob/main/samples/sbe-feature-tour/src/lib.rs).
 #[macro_export]
 macro_rules! sbe_mod {
-    ($name:ident) => {
-        mod $name {
-            #![allow(
-                dead_code,
-                unused_imports,
-                unused_variables,
-                unused_mut,
-                unused_assignments,
-                unused_must_use,
-                unused_comparisons,
-                non_camel_case_types,
-                non_snake_case,
-                unexpected_cfgs,
-                unused_unsafe,
-                clippy::all,
-                clippy::pedantic,
-                clippy::nursery,
-                clippy::unwrap_used,
-                clippy::expect_used,
-                clippy::panic
-            )]
-            include!(concat!(env!("OUT_DIR"), "/", stringify!($name), ".rs"));
-        }
-    };
     ($vis:vis $name:ident) => {
-        $vis mod $name {
-            #![allow(
-                dead_code,
-                unused_imports,
-                unused_variables,
-                unused_mut,
-                unused_assignments,
-                unused_must_use,
-                unused_comparisons,
-                unused_unsafe,
-                non_camel_case_types,
-                non_snake_case,
-                unexpected_cfgs,
-                clippy::all,
-                clippy::pedantic,
-                clippy::nursery,
-                clippy::unwrap_used,
-                clippy::expect_used,
-                clippy::panic
-            )]
-            include!(concat!(env!("OUT_DIR"), "/", stringify!($name), ".rs"));
-        }
-    };
-    ($name:ident = $file:literal) => {
-        mod $name {
-            #![allow(
-                dead_code,
-                unused_imports,
-                unused_variables,
-                unused_mut,
-                unused_assignments,
-                unused_must_use,
-                unused_comparisons,
-                non_camel_case_types,
-                non_snake_case,
-                unexpected_cfgs,
-                clippy::all
-            )]
-            include!(concat!(env!("OUT_DIR"), "/", $file, ".rs"));
-        }
+        $crate::sbe_mod!(@include $vis $name, stringify!($name));
     };
     ($vis:vis $name:ident = $file:literal) => {
+        $crate::sbe_mod!(@include $vis $name, $file);
+    };
+    (@include $vis:vis $name:ident, $file:expr) => {
         $vis mod $name {
             #![allow(
                 dead_code,
+                deprecated,
                 unused_imports,
                 unused_variables,
                 unused_mut,
                 unused_assignments,
                 unused_must_use,
                 unused_comparisons,
+                unused_unsafe,
                 non_camel_case_types,
                 non_snake_case,
                 unexpected_cfgs,
-                clippy::all
+                clippy::all,
+                clippy::pedantic,
+                clippy::nursery,
+                clippy::unwrap_used,
+                clippy::expect_used,
+                clippy::panic
             )]
             include!(concat!(env!("OUT_DIR"), "/", $file, ".rs"));
         }

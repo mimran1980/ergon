@@ -8,9 +8,13 @@ Write a whole group from an iterator, or a whole message from one value.
 |---|---|
 | Already a slice of entry structs | `bulk_add(&entries)` |
 | Built from your own types, count known | `add` or `add_struct` in a loop: the cheapest here |
+| Entries that end in strings | `add_struct`: the entry struct borrows each string, and one test covers the entry |
 | An iterator that knows its length | `<group>_from(iter)` |
 | A whole message as one value | `<Message>Message { .. }.encode(buf)` |
 | Count not known until the end | `<group>_unknown_size(f)` |
+
+An entry struct holds an optional field as its raw value: for "absent", write the type's
+null value, such as `i64::MIN`. `<Message>FixedFields` takes `None` there.
 
 ## `<group>_from(iter)`
 

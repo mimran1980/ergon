@@ -1,20 +1,18 @@
 // One turn of the busy-spin loop: four bounded steps, then round again.
 //
 // Sources:
-//   book/src/deploy/busy-spin-loop.md:11  1. network I/O: receive, run the handlers, flush sends; read burst
-//   book/src/deploy/busy-spin-loop.md:12  2. Aeron in: subscription.poll_fragments(handler, FRAGMENT_LIMIT)
-//   book/src/deploy/busy-spin-loop.md:13  3. Aeron out: offer what the handlers queued; stop at the first retryable error
-//   book/src/deploy/busy-spin-loop.md:14  4. timers: one TSC read (quanta) and a compare
-//   book/src/deploy/busy-spin-loop.md:44-52  never in the loop: blocking calls, connect/TLS, allocation, host checks
-//   samples/cluster-rfq/examples/rfq_client.rs:82  poll_fragments(handler, limit) call shape (that loop is a
-//                                          handshake with sleeps, so it is cited for the call only)
-//   cluster/src/client.rs:881   offer: fast path try_claim, copy, commit (:903-:906), no heap; a refusal
+//   book/src/deploy/busy-spin-loop.md  1. network I/O: receive, run the handlers, flush sends; read burst
+//   book/src/deploy/busy-spin-loop.md  2. Aeron in: subscription.poll_fragments(handler, FRAGMENT_LIMIT)
+//   book/src/deploy/busy-spin-loop.md  3. Aeron out: offer what the handlers queued; stop at the first retryable error
+//   book/src/deploy/busy-spin-loop.md  4. timers: one TSC read (quanta) and a compare
+//   book/src/deploy/busy-spin-loop.md  never in the loop: blocking calls, connect/TLS, allocation, host checks
+//   cluster/src/client.rs   offer: fast path try_claim, copy, commit, no heap; a refusal
 //                               is returned to the caller, which keeps the message and retries
-//   cluster/src/error.rs:97     retryable: NotConnected, BackPressured, AdminAction
-//   cluster/src/client.rs:1177  poll(listener, fragment_limit): never blocks, call every turn
-//   (not cluster/src/client.rs:1028 keep_alive_if_due: it reads Instant::now() and its send
+//   cluster/src/error.rs     retryable: NotConnected, BackPressured, AdminAction
+//   cluster/src/client.rs  poll(listener, fragment_limit): never blocks, call every turn
+//   (not cluster/src/client.rs keep_alive_if_due_at: its send
 //    retries inline with spin_loop, so it is not shown as the timer step)
-// Recorded numbers: deploy/shared-cpus.md:7-11 (one Azure Cobalt VM, helpers off its CPU; max at the hypervisor floor).
+// Recorded numbers: book/src/deploy/shared-cpus.md (one Azure Cobalt VM, helpers off its CPU; max at the hypervisor floor).
 // Packet, fragment and tick counts are illustrative.
 // The animation shows ordering, not timings.
 Anim.register('busy-spin-turn', (stage, api) => {

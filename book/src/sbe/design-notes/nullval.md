@@ -6,10 +6,11 @@ defaults to the encoding type's null sentinel: the maximum value for unsigned
 types (e.g. `255` for `uint8`) and the minimum value for signed types (e.g.
 `-128` for `int8`).
 
-`nullValue` / `minValue` / `maxValue` on a type or field must fit the declared
-primitive width. `nullValue="256"` on `uint8` is a parse error, because it would
-otherwise collapse to `0` on the wire and make `Some(0)` indistinguishable from
-`None`. See [Error diagnostics](../getting-started/error-diagnostics.md).
+`nullValue` / `minValue` / `maxValue` on a type must fit the declared primitive
+width. `nullValue="256"` on `uint8` is a parse error, because it would otherwise
+collapse to `0` on the wire and make `Some(0)` indistinguishable from `None`. On
+a `<field>` they have no effect, as in sbe-tool, and ergon prints a warning:
+declare them on the field's type. See [Error diagnostics](../getting-started/error-diagnostics.md).
 
 An early design tried wrapping every enum field in `Option<EventCode>` at the
 field site:
@@ -31,8 +32,8 @@ This was rejected for three reasons:
    format.)
 
 2. **Generated code complexity.** Every field site that uses `Option<EventCode>`
-   needs value↔Option mapping in both accessor directions, inflating the
-   generated code for no wire-format gain.
+   needs a mapping in both accessor directions: more generated code, and the
+   same wire format.
 
 3. **Schema intent.** The schema declares a null sentinel as part of the enum's
    own value domain, not as a separate presence flag. A `NullVal` variant
@@ -45,7 +46,7 @@ cost is not measured here:
 ```rust,ignore
 // ergo-sbe generated (conceptual)
 pub enum EventCode {
-    NullVal = 255,  // or schema-declared nullValue
+    NullVal = 65535, // the uint16 default, or the schema's nullValue
     Ok = 200,
     Error = 400,
     Timeout = 408,
@@ -97,22 +98,24 @@ let config = GenerationConfig::new("msgs")
     .with_all_enums_as_option();
 ```
 
-Generated diff (individual setter):
+The getter changes:
 
 ```rust,ignore
-// Default (NullVal)                         // with_null_as_option
-pub fn code(&self) -> EventCode { … }   →   pub fn code(&self) -> Option<EventCode> { … }
+// Default
+pub fn code(&self) -> EventCode { … }
+// with_null_as_option
+pub fn code(&self) -> Option<EventCode> { … }
 ```
 
 The `as_option()` method is also generated on every enum for manual use:
-`event_code.as_option()` → `Option<EventCode>`.
+`event_code.as_option()` returns `Option<EventCode>`.
 
 ## Null-aware accessors on BooleanType
 
-For `BooleanType` fields, ergon emits a `{field}_bool()` accessor alongside the
-standard enum getter. One name at every shape and location, the same name as
-the `{field}_bool(v)` encoder setter; it returns `Result` because the decode
-is fallible:
+A boolean enum is named `BooleanType`, has `semanticType="Boolean"`, or has just two
+values named as a yes/no pair. Its value 0 must mean false and its value 1 true, so an
+enum with `Yes` = 0 is not one. A DTO field of a boolean with a third value stays the enum.
+The fields of a boolean also have a fallible `{field}_bool()` getter and a `{field}_bool(v)` setter:
 
 ```rust,ignore
 // Standard getter: returns the enum variant (raw wire discriminant).
@@ -127,11 +130,6 @@ pub fn available_bool(&self) -> Result<bool, DecodeError> { … }
 // `with_null_as_option` or `with_all_enums_as_option`):
 pub fn added_later_bool(&self) -> Result<Option<bool>, DecodeError> { … }
 ```
-
-For enums and other types, the `NullVal` variant remains the default.
-`with_null_as_option` (above) is the opt-in `Option<T>` mapping; the
-wire encoding is identical either way.
-
 
 ## Generated enum mappings
 

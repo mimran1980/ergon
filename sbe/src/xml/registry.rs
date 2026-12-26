@@ -1,28 +1,32 @@
 //! Type registry and named-type → token expansion.
 
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::collections::{HashMap, HashSet};
 
 use roxmltree::Node;
 
 use super::attr::GrammarAttr;
+use super::document::SchemaDoc;
+use super::error::Fault;
 
-use crate::ir::{Encoding, Ir, Presence, PrimitiveType, Signal, Token};
+use crate::ir::{Encoding, Ir, Presence, PrimitiveType, Signal, Token, TokenSpan};
+use crate::schema_attrs::near_names;
 
 pub(crate) struct TypeRegistry {
     pub(crate) registry: HashMap<String, Vec<Token>>,
     pub(crate) encodings: HashMap<String, Encoding>,
-    /// Composites waiting for a type a later `<types>` block or include
-    /// declares; expanded once every block has been read.
-    pub(crate) pending_composites: Vec<PendingComposite>,
+    /// The names in `registry` that came from another, already parsed schema.
+    pub(crate) shared: HashSet<String>,
+    /// Types waiting for one that a later `<types>` block or include declares;
+    /// read once every block has been seen.
+    pub(crate) pending: Vec<PendingType>,
 }
 
-/// A `<composite>` that names a type not registered yet. sbe-tool looks a
-/// `<ref>` up across the whole (XIncluded) document, so the composite waits
-/// for the rest of the schema. The node is found again by its start offset
-/// in its own document's text.
-pub(crate) struct PendingComposite {
-    pub(crate) text: Rc<str>,
+/// A child of `<types>` that names a type not registered yet. sbe-tool looks a
+/// name up across the whole (XIncluded) document, so this one waits for the
+/// rest of the schema. The node is found again by its start offset in its own
+/// document's text.
+pub(crate) struct PendingType {
+    pub(crate) doc: SchemaDoc,
     pub(crate) start: usize,
 }
 
@@ -68,7 +72,8 @@ impl TypeRegistry {
         Self {
             registry: HashMap::new(),
             encodings,
-            pending_composites: Vec::new(),
+            shared: HashSet::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -96,7 +101,44 @@ impl TypeRegistry {
                 .insert(ir.tokens[i].name.clone(), ir.tokens[i..=end_idx].to_vec());
             i = end_idx + 1;
         }
+        registry.shared = registry.registry.keys().cloned().collect();
         registry
+    }
+
+    /// SBE needs a composite `name` with `members` for `node`, and the schema has
+    /// none. `attribute` on `node` names another one.
+    pub(crate) fn missing_composite(
+        &self,
+        node: Node<'_, '_>,
+        name: &str,
+        members: &str,
+        attribute: &str,
+    ) -> Fault {
+        let is_composite = |tokens: &Vec<Token>| {
+            tokens
+                .first()
+                .is_some_and(|t| t.signal == Signal::BeginComposite)
+        };
+        let composites = self.registry.iter().filter(|(_, t)| is_composite(t));
+        let near = near_names(name, composites.map(|(name, _)| name.as_str()));
+        let hint = near
+            .first()
+            .map_or_else(String::new, |near| format!(" (did you mean `{near}`?)"));
+        let taken = self.encodings.contains_key(name);
+        let add = if taken {
+            "replace the `<type>` of that name by"
+        } else {
+            "add"
+        };
+        Fault::invalid(
+            node,
+            "schema",
+            format!(
+                "it has no composite {name}: expected a defined composite; {add} `<composite \
+                 name=\"{name}\">` with {members} in `<types>`, or name yours with \
+                 `{attribute}`{hint}"
+            ),
+        )
     }
 }
 
@@ -297,11 +339,12 @@ pub(crate) fn resolve_type_to_tokens(
     id: Option<u16>,
     registry: &TypeRegistry,
     since_version: u16,
-    span: Option<std::ops::Range<usize>>,
+    span: Option<TokenSpan>,
     description: Option<String>,
 ) -> Option<Vec<Token>> {
     if let Some(encoding) = registry.encodings.get(type_name) {
         let mut field_enc = encoding.clone();
+        // A stated version replaces the type's: sbe-tool does so for a `<ref>`.
         if since_version > 0 {
             field_enc.since_version = since_version;
         }

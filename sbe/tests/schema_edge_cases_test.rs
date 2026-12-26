@@ -612,7 +612,7 @@ fn versioned_group_non_scalar_fields_do_not_read_past_older_entry_blocks()
         assert_eq!(rows[0].base(), 7);
         assert_eq!(rows[1].base(), 9);
         for row in rows {
-            assert_eq!(row.later_array(), [0, 0]);
+            assert_eq!(row.later_array(), [u16::MAX; 2]);
             assert!(row.later_composite().is_none());
             assert_eq!(row.later_composite_value(), None);
             assert_eq!(row.raw_later_composite(), None);

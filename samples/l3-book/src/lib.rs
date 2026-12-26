@@ -20,7 +20,6 @@
 )]
 #[path = "generated/l3_codec.rs"]
 mod l3_codec;
-use l3_codec::Decimal as SbeDecimal;
 pub use l3_codec::*;
 
 /// One price level as callers supply it: `(price, size, orders)` where each
@@ -145,23 +144,12 @@ pub fn encode_book(
         .bids(bids.len() as u16, |g| {
             for (price, size, orders) in bids {
                 g.add(|mut e| {
-                    e.price(*price)
-                        .map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
-                            field: "price",
-                            reason: "conversion",
-                        })?;
-                    e.size(*size)
-                        .map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
-                            field: "size",
-                            reason: "conversion",
-                        })?;
+                    e.price(*price)?.size(*size)?;
                     e.orders(orders.len() as u16, |og| {
                         for (oid, qty) in *orders {
-                            let raw_qty =
-                                SbeDecimal::new(qty.mantissa() as i64, -(qty.scale() as i8));
                             og.add_struct(&L3BookBidsOrdersEntry {
                                 order_id: *oid,
-                                quantity: raw_qty,
+                                quantity: qty.try_to_sbe()?, // the struct takes the wire type
                             })?;
                         }
                         Ok(())
@@ -173,23 +161,12 @@ pub fn encode_book(
         .asks(asks.len() as u16, |g| {
             for (price, size, orders) in asks {
                 g.add(|mut e| {
-                    e.price(*price)
-                        .map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
-                            field: "price",
-                            reason: "conversion",
-                        })?;
-                    e.size(*size)
-                        .map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
-                            field: "size",
-                            reason: "conversion",
-                        })?;
+                    e.price(*price)?.size(*size)?;
                     e.orders(orders.len() as u16, |og| {
                         for (oid, qty) in *orders {
-                            let raw_qty =
-                                SbeDecimal::new(qty.mantissa() as i64, -(qty.scale() as i8));
                             og.add_struct(&L3BookAsksOrdersEntry {
                                 order_id: *oid,
-                                quantity: raw_qty,
+                                quantity: qty.try_to_sbe()?,
                             })?;
                         }
                         Ok(())
@@ -219,25 +196,11 @@ pub fn encode_vardata_book(
         .bids(bids.len() as u16, |g| {
             for (price, size, orders) in bids {
                 g.add(|mut e| {
-                    e.price(*price)
-                        .map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
-                            field: "price",
-                            reason: "conversion",
-                        })?;
-                    e.size(*size)
-                        .map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
-                            field: "size",
-                            reason: "conversion",
-                        })?;
+                    e.price(*price)?.size(*size)?;
                     e.orders(orders.len() as u16, |og| {
                         for (qty, oid) in *orders {
                             og.add(|mut o| {
-                                o.quantity(*qty).map_err(|_| {
-                                    sbe_rt::EncodeError::DomainConversionFailed {
-                                        field: "quantity",
-                                        reason: "conversion",
-                                    }
-                                })?;
+                                o.quantity(*qty)?;
                                 o.order_id(oid)
                             })?;
                         }
@@ -250,25 +213,11 @@ pub fn encode_vardata_book(
         .asks(asks.len() as u16, |g| {
             for (price, size, orders) in asks {
                 g.add(|mut e| {
-                    e.price(*price)
-                        .map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
-                            field: "price",
-                            reason: "conversion",
-                        })?;
-                    e.size(*size)
-                        .map_err(|_| sbe_rt::EncodeError::DomainConversionFailed {
-                            field: "size",
-                            reason: "conversion",
-                        })?;
+                    e.price(*price)?.size(*size)?;
                     e.orders(orders.len() as u16, |og| {
                         for (qty, oid) in *orders {
                             og.add(|mut o| {
-                                o.quantity(*qty).map_err(|_| {
-                                    sbe_rt::EncodeError::DomainConversionFailed {
-                                        field: "quantity",
-                                        reason: "conversion",
-                                    }
-                                })?;
+                                o.quantity(*qty)?;
                                 o.order_id(oid)
                             })?;
                         }

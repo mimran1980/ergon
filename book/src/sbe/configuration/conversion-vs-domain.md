@@ -1,12 +1,12 @@
 # with_conversion vs with_domain_type
 
-This is the only full comparison of `with_conversion` and `with_domain_type`.
-An owned DTO (`with_domain_objects`) is a different switch:
-[Domain objects](../feature-tour/domain-objects.md),
-[Domain DTOs](../recipes/domain-dtos.md),
-[Flyweight vs whole struct](../core-concepts/flyweight-vs-struct.md).
+Both let a generated field take and return your own Rust type, such as
+`rust_decimal::Decimal` for a wire `Decimal`. If one Rust type will do for each wire
+type, use `with_domain_type`. If different callers want different types, use
+`with_conversion`. Do not call both for the same selector.
 
-Do not call both for the same selector: a domain type already enables conversion.
+An owned copy of a whole message is something else:
+[Domain objects](../feature-tour/domain-objects.md).
 
 | | A: `with_conversion` | B: `with_domain_type` |
 |--|---------------------------|---------------------------|
@@ -49,7 +49,7 @@ A selector that cannot apply fails generation instead of being skipped:
 | a domain-type selector whose every field a higher-precedence selector takes | `InvalidConversion`: "every field it matches takes a higher-precedence selector" |
 | two extension domain selectors tie on one field with different types | `InvalidConversion`: "ambiguous extension selectors for field …" |
 | `with_null_as_option` on anything but `named_type(<enum>)` | `InvalidConfiguration` |
-| `with_domain_type(.., "jiff::Timestamp")` on a 64-bit integer that is no `UTCTimestamp` | `InvalidConversion`: "field `M.f` has no `semanticType="UTCTimestamp"`, …" |
+| `with_domain_type` to a [built-in type](#option-b-one-fixed-app-type) on a field that type does not convert, such as a `uint32` timestamp or one with an unknown `timeUnit` | `InvalidConversion`: "field `M.f` is a `u32`, and `jiff::Timestamp` has a built-in conversion only for …", and what to use instead |
 | a manual and a built-in conversion to one type over one wire type | `InvalidConversion`: "field `M.f` has your own `T` impl, …" |
 
 When the schema has names close to an unknown one, the reason ends
@@ -104,8 +104,29 @@ stores `[u8; N]` / `Option<i64>`.
 *(Same source file, `book/examples/conversion-config.rs`.)*
 
 Under `with_domain_type` the accessors are concrete: `price(value)?` writes and
-`price()?` reads, with no `price_from` or `price_as` for that field.
+`price()?` reads, with no `price_from` or `price_as` for that field. For these types
+the conversion is built in:
 
+| Rust type | Wire type |
+|---|---|
+| `bool` | an enum with the value 0 for no and 1 for yes |
+| `rust_decimal::Decimal` | a composite of an `int64` mantissa and an `int8` exponent |
+| `Option<rust_decimal::Decimal>` | the same with an optional mantissa, for [a price that can be absent](../recipes/app-types-composites.md#a-price-that-can-be-absent) |
+| `jiff::Timestamp` | a `uint64` or `int64` field with `semanticType="UTCTimestamp"` |
+
+**`fixed()` takes the wire types.** Convert each value with `try_to_sbe()?`, and a
+`bool` with `.into()`. A time is the exception: `try_to_sbe` counts nanoseconds,
+whatever the field's `timeUnit`. Give `fixed()` the number in the field's own unit, or
+call the setter after it, `enc.sent_at(time)?`, which counts in that unit.
+
+```rust,no_run
+{{#include ../../../examples/conversion-app-code.rs:domain_type_fixed}}
+```
+
+A setter's `?` works in a function that returns `sbe_rt::EncodeError`, also inside a
+group: `levels.add(|e| { e.price(price)?; Ok(()) })`. The error is
+`EncodeError::Conversion`, with the reason. It does so for your own impls too when
+their error is a `&'static str`.
 
 Both styles on different fields:
 
@@ -117,9 +138,8 @@ Both styles on different fields:
 ### Option B, manual impl: concrete signatures, your own conversion logic
 
 `with_domain_type(selector, path)` is the common case: ergo-sbe also generates
-the `TryFromSbe`/`TryToSbe` impl for `bool` / `rust_decimal::Decimal` /
-`jiff::Timestamp`. If you need different conversion behaviour for one of
-those exact three types (a custom rounding rule, stricter validation,
+the `TryFromSbe`/`TryToSbe` impl for the built-in types. If you need different
+conversion behaviour for one of those (a custom rounding rule, stricter validation,
 different null handling), call additive [`with_manual_domain_type`](https://docs.rs/ergo-sbe/latest/ergo_sbe/struct.GenerationConfig.html#method.with_manual_domain_type)
 instead: same generated `price(...)?` / `price()?` signatures, but you
 write the impl:
@@ -133,9 +153,8 @@ write the impl:
 ```
 *(From `domain_type_manual_impl_uses_callers_own_impl` in
 `sbe/tests/baseline_test.rs`, a real generated-and-compiled test. Any
-`rust_type` string that *isn't* one of the three built-ins never gets an
-auto-generated impl regardless of `DomainImpl`; the setting only matters for
-opting those three in or out.)*
+`rust_type` string that *isn't* one of the built-ins never gets an
+auto-generated impl, whichever of the two calls you use.)*
 
 A module (or shared module) has one impl per type and wire type, so a built-in
 field and a manual field of the same pair, such as two `uint64` timestamps,
@@ -151,16 +170,19 @@ error[E0277]: `rust_decimal::Decimal` has no `TryFromSbe<Decimal>` impl
   |
   | missing `impl TryFromSbe<Decimal> for rust_decimal::Decimal`
   |
-  = note: if this field uses DomainImpl::Manual, the generated domain
-          accessor's doc comment has a ready-to-paste starting point
+  = note: write this impl in your crate: ergo-sbe has one only for a
+          built-in type given to with_domain_type
+  = note: for a built-in type given to with_manual_domain_type, the field
+          accessor's doc comment has an impl to paste
 ```
 
-Second, for the three built-ins that pointer is real on a message's own
+Second, for the built-ins that pointer is real on a message's own
 fields: the generated `price` method's doc comment (visible on hover, or in
-`cargo doc`) carries the *exact* impl `DomainImpl::Generated` would have
-written; copy it out and adjust. It is there when you select `bool` or
-`Decimal` with `named_type`, and `jiff::Timestamp` with
-`semantic_type("UTCTimestamp")`. A field inside a group has no such comment. `sbe/tests/baseline_test.rs`'s
+`cargo doc`) carries the impl `with_domain_type` would have written; copy it
+out and adjust. It is there for each field that the built-in conversion could
+serve, whichever selector you used. A timestamp's counts in the field's own
+`timeUnit`, because your impl gets the raw wire value. A field inside a group has
+no such comment. `sbe/tests/baseline_test.rs`'s
 `domain_type_manual_impl_doc_comment_has_generated_snippet` asserts this
 snippet is present in the generated source.
 

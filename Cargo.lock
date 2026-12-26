@@ -292,9 +292,9 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "bytes"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cast"
@@ -373,9 +373,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa8876b300ab35ba921adea3dfd70157a46249b33f95c9084ae5709785478946"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -383,9 +383,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -395,9 +395,9 @@ dependencies = [
 
 [[package]]
 name = "clap_derive"
-version = "4.6.7"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9c751b79415d4e559e3d1fcf128e09e720eb673a06d26cf6f392d37d75b66e0"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -656,9 +656,9 @@ dependencies = [
 
 [[package]]
 name = "ctrlc"
-version = "3.5.2"
+version = "3.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0b1fab2ae45819af2d0731d60f2afe17227ebb1a1538a236da84c93e9a60162"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
 dependencies = [
  "dispatch2",
  "nix 0.31.3",
@@ -810,9 +810,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "ergo-aeron"
-version = "0.1.1+aeron.1.54.4"
+version = "0.1.2+aeron.1.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb496f62ab388aa4899eaf0e2b37b93b272b635ef3f2f8a7f6e699e471c207f2"
+checksum = "b3b6a89a70560db264aedb7f44371e4cb174a1a3a99ab7a9b6c5e42e10ad66c1"
 dependencies = [
  "ergo-aeron-sys",
  "log",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-cluster"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "criterion",
  "ergo-aeron",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-cluster-test-harness"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "ergo-aeron",
  "ergo-aeron-cluster",
@@ -842,15 +842,15 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-src"
-version = "0.1.1+aeron.1.54.4"
+version = "0.1.2+aeron.1.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "881005b694398034adc7198919c090fe7b657afbb3c220f00b7abe3fe085ac3e"
+checksum = "a4bcd07b506deaf0473e6f26a070d630e67945611bd0744d601235e3a700f926"
 
 [[package]]
 name = "ergo-aeron-sys"
-version = "0.1.1+aeron.1.54.4"
+version = "0.1.2+aeron.1.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0414cde9c537796120de7369627bb4eb4208cb5f2639ba88b47cc03156ba320"
+checksum = "5304188848157811231cd9361b3771540fe0727c60a50f1555bd447b87b13f22"
 dependencies = [
  "cc",
  "cmake",
@@ -864,37 +864,37 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-sys-aarch64-apple-darwin"
-version = "0.1.1+aeron.1.54.4"
+version = "0.1.2+aeron.1.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ee132641d16b2bafaa9f318268baa9a59008adc67ba66c60ee64b2960c303c3"
+checksum = "7fc5b8f7803d655a1a5790db473d5b81eb8f0351494d9804278fab8011d519b0"
 
 [[package]]
 name = "ergo-aeron-sys-aarch64-unknown-linux-gnu"
-version = "0.1.1+aeron.1.54.4"
+version = "0.1.2+aeron.1.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "415cff3c07c0a2291e03887dbe85b2c401b2c42a379f90c221e5075b9c407aba"
+checksum = "83306f8e571a761f03e171ffb6a362b7fd31cf0cf5bbb53a6c9c32d4ad7abb3b"
 
 [[package]]
 name = "ergo-aeron-sys-x86_64-pc-windows-msvc"
-version = "0.1.1+aeron.1.54.4"
+version = "0.1.2+aeron.1.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4798987ea98e56b24408a7f3a30d5713eda3b567c84de08d6c413a70eafa0b84"
+checksum = "34e0f9e4ef78363eb080599795983b75f2fb9124194e44346194d5f29723d469"
 
 [[package]]
 name = "ergo-aeron-sys-x86_64-unknown-linux-gnu"
-version = "0.1.1+aeron.1.54.4"
+version = "0.1.2+aeron.1.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86d3e3f19ec0363682eeabbd99fa987da49df2c27e3aea7cf82405a9852202c5"
+checksum = "6a79677ab23cb343634d0cd6c2c9195241eb7e3aa1cd4fcfb4ca9181af148349"
 
 [[package]]
 name = "ergo-aeron-sys-x86_64-unknown-linux-musl"
-version = "0.1.1+aeron.1.54.4"
+version = "0.1.2+aeron.1.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "140fc9838d9a8db64357b13bc63fec0101ad9edcb07637e9b53ac25868147fc2"
+checksum = "1c345942c82cc448d84332f1a017aa37e35cdcf2747330e333fe950c0719adc7"
 
 [[package]]
 name = "ergo-aeron-tools"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "clap",
  "ctrlc",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-cpus"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "rustix",
  "thiserror 2.0.21",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "bytes",
  "compact_str 0.10.0",
@@ -934,7 +934,7 @@ dependencies = [
  "quote",
  "roxmltree",
  "serial_test",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "smol_str",
  "syn 3.0.10",
  "thiserror 2.0.21",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-benchmarks"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "bytes",
  "compact_str 0.10.0",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-inspect"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "ergo-sbe",
  "ergo-sbe-inspect-oracle",
@@ -976,14 +976,14 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-inspect-oracle"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "ergo-sbe",
 ]
 
 [[package]]
 name = "ergon-tune"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "rustix",
 ]
@@ -2451,9 +2451,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -2463,9 +2463,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.18"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -2474,15 +2474,15 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "roxmltree"
-version = "0.21.2"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]
@@ -2721,9 +2721,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -3177,9 +3177,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "trybuild"
-version = "1.0.122"
+version = "1.0.128"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62db9c92d704393fbf2132041720cc80b689f2d3f28521015c2ac866223c11b8"
+checksum = "0bd7cc68bc02c186badf1590aeb00882eb8349d397f952517ffb4d2273d38db1"
 dependencies = [
  "glob",
  "serde",
@@ -3245,9 +3245,9 @@ checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
 
 [[package]]
 name = "ureq"
-version = "3.5.2"
+version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
+checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
 dependencies = [
  "base64 0.23.1",
  "der",
@@ -3261,9 +3261,9 @@ dependencies = [
 
 [[package]]
 name = "ureq-proto"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "622dce33c252115466d83f63e9744a18f12b4406aae51a01c15ad8fcf1185eb3"
+checksum = "cab9375d563e483ef4fa1268fbd7c0fefc0e39598920872e1e7eff4f05210b57"
 dependencies = [
  "base64 0.23.1",
  "http",

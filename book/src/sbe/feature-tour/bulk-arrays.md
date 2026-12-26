@@ -24,7 +24,3 @@ The nested `acceleration` group is eligible: each row is `mph` + `seconds` only:
 outer groups are not eligible either. Only a leaf group whose entries are
 a pure fixed block gets `bulk_add`.
 
-Constants and `MetaAttribute` expose schema metadata on every generated type
-(`HeartbeatDecoder::sequence_meta_attribute(MetaAttribute::Presence)` and
-friends). See the generated module after `cargo build` of the feature-tour
-sample.

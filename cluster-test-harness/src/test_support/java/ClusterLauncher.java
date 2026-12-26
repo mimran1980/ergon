@@ -64,7 +64,7 @@ public class ClusterLauncher {
     }
 
     public static class Echo implements ClusteredService {
-        private Cluster cluster;
+        Cluster cluster;
         public void onStart(Cluster c, Image s) { this.cluster = c; }
         public void onSessionOpen(ClientSession s, long ts) {}
         public void onSessionClose(ClientSession s, long ts, CloseReason r) {}
@@ -76,6 +76,23 @@ public class ClusterLauncher {
         public void onRoleChange(Cluster.Role r) {}
         public void onTerminate(Cluster c) {}
         public void onNewLeadershipTermEvent(long t, long lp, long ts, long tb, int lm, int ls, TimeUnit tu, int av) {}
+    }
+
+    /**
+     * Echoes, except that the leader dies on the first "halt the leader"
+     * instead of answering it. Every node counts that message, so the next
+     * leader echoes a second one.
+     */
+    public static class HaltingEcho extends Echo {
+        private boolean halted;
+        public void onSessionMessage(ClientSession s, long ts, DirectBuffer b, int off, int len, Header h) {
+            if (!halted && b.getStringWithoutLengthAscii(off, len).equals("halt the leader")) {
+                halted = true;
+                if (cluster.role() == Cluster.Role.LEADER) Runtime.getRuntime().halt(1);
+                return;
+            }
+            super.onSessionMessage(s, ts, b, off, len, h);
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -91,6 +108,7 @@ public class ClusterLauncher {
         // "auth" runs the echo service behind TestAuthenticator.
         // "admin-allow" authorises every admin request (AuthorisationService.ALLOW_ALL);
         // the default authorisation service refuses them as UNAUTHORISED_ACCESS.
+        // "halting" runs HaltingEcho.
         // The media driver directory is always recreated: a leftover cnc.dat
         // from a killed process triggers ActiveDriverException.
         boolean keep = false;
@@ -102,6 +120,8 @@ public class ClusterLauncher {
                 keep = true;
             } else if (args[i].equals("auction")) {
                 service = new BasicAuctionClusteredService();
+            } else if (args[i].equals("halting")) {
+                service = new HaltingEcho();
             } else if (args[i].equals("auth")) {
                 auth = true;
             } else if (args[i].equals("admin-allow")) {

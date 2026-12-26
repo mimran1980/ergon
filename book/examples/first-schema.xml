@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="market" id="1" version="0" byteOrder="littleEndian">
+  <types>
+    <!-- In front of every message. -->
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <!-- In front of every group. -->
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <!-- Text: its length, then its bytes. -->
+    <composite name="varStringEncoding">
+      <type name="length" primitiveType="uint16"/>
+      <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
+    </composite>
+    <!-- mantissa * 10^exponent: 123.45 is 12345 and -2. -->
+    <composite name="Decimal">
+      <type name="mantissa" primitiveType="int64"/>
+      <type name="exponent" primitiveType="int8"/>
+    </composite>
+    <!-- For a price that can be absent: its mantissa is optional. -->
+    <composite name="OptionalDecimal">
+      <type name="mantissa" primitiveType="int64" presence="optional"/>
+      <type name="exponent" primitiveType="int8"/>
+    </composite>
+    <enum name="Side" encodingType="uint8">
+      <validValue name="Buy">1</validValue>
+      <validValue name="Sell">2</validValue>
+    </enum>
+    <set name="TradeFlags" encodingType="uint8">
+      <choice name="auction">0</choice>
+      <choice name="offBook">1</choice>
+    </set>
+  </types>
+
+  <sbe:message name="Trade" id="1">
+    <field name="tradeId" id="1" type="uint64"/>
+    <field name="price" id="2" type="Decimal"/>
+    <field name="stopPrice" id="3" type="OptionalDecimal" presence="optional"/>
+    <field name="side" id="4" type="Side"/>
+    <field name="flags" id="5" type="TradeFlags"/>
+    <group name="fills" id="6" dimensionType="groupSizeEncoding">
+      <field name="orderId" id="7" type="uint64"/>
+      <field name="qty" id="8" type="uint32"/>
+    </group>
+    <data name="symbol" id="9" type="varStringEncoding"/>
+  </sbe:message>
+</sbe:messageSchema>

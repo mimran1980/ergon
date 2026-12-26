@@ -374,9 +374,19 @@ impl<'a> Window<'a> {
         }
     }
 
+    /// The most of this file region a capture copies. Counters get every slot
+    /// a read scans: a shorter copy would end in empty slots and read as
+    /// complete.
+    const fn limit(&self) -> u64 {
+        match self.kind {
+            Kind::Counters => crate::cnc::COUNTER_SCAN_SLOTS * crate::cnc::RECORD_BYTES as u64,
+            Kind::Errors | Kind::Loss => SCAN_LIMIT,
+        }
+    }
+
     fn next(&self) -> Option<Range<'a>> {
         let got = self.data.len() as u64;
-        let remaining = self.range.len.min(SCAN_LIMIT).saturating_sub(got);
+        let remaining = self.range.len.min(self.limit()).saturating_sub(got);
         (!self.scan.done && remaining > 0).then(|| {
             Range::new(
                 self.range.path,
@@ -396,10 +406,11 @@ impl<'a> Window<'a> {
     }
 
     fn write(&self, file: &File, notes: &mut Vec<String>) -> Result<(), String> {
-        if !self.scan.done && self.range.len > SCAN_LIMIT {
+        if !self.scan.done && self.range.len > self.limit() {
             notes.push(format!(
-                "{:?}: stopped scanning after {SCAN_LIMIT} bytes; remaining records are omitted",
-                self.kind
+                "{:?}: stopped scanning after {} bytes; remaining records are omitted",
+                self.kind,
+                self.limit()
             ));
         }
         put(file, self.range.at, &self.data[..self.scan.used])

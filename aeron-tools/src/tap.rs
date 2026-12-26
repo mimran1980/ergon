@@ -919,6 +919,12 @@ impl Tap {
         &self.label
     }
 
+    /// When the driver tapped started: another start time is another driver.
+    #[cfg(feature = "cli")]
+    pub(crate) const fn driver_start_ms(&self) -> i64 {
+        self.start_ms
+    }
+
     /// The stream id and session id tapped.
     #[must_use]
     pub const fn ids(&self) -> (i32, i32) {

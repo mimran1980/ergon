@@ -166,22 +166,46 @@ fn report(who: &str, seen: &Shared, taken: Result<(u64, u64), ReadError>) -> Fin
             format!("mostly about every {}.{} ms", tenths / 10, tenths % 10)
         },
     );
-    let below = "If they come from below the guest (hypervisor, firmware or hardware), no process \
-                 inside it can remove them: compare on bare metal, or accept them";
+    let below = "from below the kernel (hypervisor, firmware or hardware), and no setting in it \
+                 removes them, nohz_full included. On a virtual machine compare on bare metal of \
+                 the same family, or accept them";
     let interrupts = match taken {
-        // Every stop could be one of the guest's own interrupts.
-        Ok((a, b)) if a.min(b) >= seen.count as u64 => format!(
-            "The CPUs took {a} and {b} interrupts meanwhile (/proc/interrupts), enough in number \
-             to be these stops, so the guest itself may cause them (its timer tick, for one, can \
-             fire on every CPU at once). Fix T1's findings (nohz_full) and probe CPUs that take \
-             few interrupts"
+        // A kernel takes a CPU from a spinning thread only by an interrupt, and a shared stop
+        // needs one on each CPU. Fewer than MIN_SHARED on either side are too few to judge.
+        Ok((a, b)) => {
+            let explained = a.min(b);
+            let rest = (seen.count as u64).saturating_sub(explained);
+            let ticking = explained >= MIN_SHARED as u64;
+            if ticking && rest < MIN_SHARED as u64 {
+                let these = if rest == 0 {
+                    "these stops".to_owned()
+                } else {
+                    format!("all but {rest} of these stops")
+                };
+                format!(
+                    "The CPUs took {a} and {b} interrupts meanwhile (/proc/interrupts), enough in \
+                     number to be {these}, so the guest itself may cause them (its timer tick, \
+                     for one, can fire on every CPU at once). Fix T1's findings (nohz_full) and \
+                     probe CPUs that take few interrupts"
+                )
+            } else {
+                let others = if ticking {
+                    ". The others may be the guest's own interrupts (its timer tick, for one): \
+                     fix T1's findings (nohz_full), then probe again"
+                } else {
+                    ""
+                };
+                format!(
+                    "The CPUs took only {a} and {b} interrupts meanwhile (/proc/interrupts), so \
+                     at least {rest} of the stops are not the kernel's own work, and not its \
+                     timer tick. They come {below}{others}"
+                )
+            }
+        }
+        Err(e) => format!(
+            "The CPUs' interrupt counts could not be read ({e}), so the kernel's own tick is not \
+             ruled out. If it is not that, they come {below}"
         ),
-        Ok((a, b)) => format!(
-            "The CPUs took {a} and {b} interrupts meanwhile (/proc/interrupts): fewer than the \
-             stops on at least one, so interrupts the guest counted are not all of them. The \
-             cause is not shown. {below}"
-        ),
-        Err(e) => format!("The CPUs' interrupt counts could not be read ({e}). {below}"),
     };
     Finding::found(
         ID,
@@ -352,12 +376,12 @@ fn never_yields(policy: Option<SchedPolicy>, rt_runtime_us: Option<i64>) -> bool
 ///
 /// Two threads spin, one on each, for a second, and note each gap over 1 µs.
 /// When at least ten gaps overlap, and more than half of each CPU's, they are
-/// reported with their spacing and length, and whether the interrupts the
-/// guest counted meanwhile could be them. It names no cause. Information. With
-/// fewer than two such CPUs, for a tree, when a thread started late, got less
-/// than 90% of its CPU or could not run at all, when the caller is a real-time
-/// thread with RT throttling off, or when ten or more gaps overlap but most on
-/// one CPU are its own, the result is unknown.
+/// reported with their spacing and length, and with how many of them the
+/// interrupts taken meanwhile cannot explain: those are not the kernel's own
+/// work. Information. With fewer than two such CPUs, for a tree, when a thread
+/// started late, got less than 90% of its CPU or could not run at all, when the
+/// caller is a real-time thread with RT throttling off, or when ten or more gaps
+/// overlap but most on one CPU are its own, the result is unknown.
 ///
 /// **It takes CPU time**: call it before the loops start, never beside them.
 /// It returns within a few seconds.
@@ -658,8 +682,8 @@ mod tests {
         assert_eq!(HostCheckPolicy::Require.refusal(&[f]), None);
     }
 
-    /// The finding says what was seen and never names a cause; when the
-    /// guest's own interrupts could be the stops, it says so instead.
+    /// A guest stops a spinning thread only by an interrupt, so the shared
+    /// stops beyond the interrupts of the CPU that took fewer are not its own.
     #[test]
     fn the_message_follows_the_interrupt_counts() {
         let seen = compare(&every_4_ms(0), &every_4_ms(200));
@@ -669,15 +693,35 @@ mod tests {
             "250 times",
             "mostly about every 4.0 ms",
             "2.8 µs",
-            "fewer than the stops",
-            "they come from below",
+            "at least 248 of the stops are not the kernel's own",
+            "not its timer tick",
+            "nohz_full",
             "bare metal",
         ] {
             assert!(below.message.contains(part), "{part}: {below}");
         }
+        // One CPU ticks and the other does not: the quieter one decides.
+        let one_ticks = report("CPU 2 and CPU 3", &seen, Ok((1_000, 6)));
+        assert!(one_ticks.message.contains("at least 244"), "{one_ticks}");
         let own = report("CPU 2 and CPU 3", &seen, Ok((260, 251)));
         assert!(own.message.contains("Fix T1"), "{own}");
         assert!(!own.message.contains("bare metal"), "{own}");
+    }
+
+    /// A ticking guest with other stops as well is told both, and a handful
+    /// the interrupts cannot explain does not outweigh the rest.
+    #[test]
+    fn a_ticking_guest_is_still_told_to_fix_its_tick() {
+        let seen = compare(&every_4_ms(0), &every_4_ms(200));
+        let mixed = report("CPU 2 and CPU 3", &seen, Ok((200, 210)));
+        for part in ["at least 50 of the stops", "bare metal", "fix T1"] {
+            assert!(mixed.message.contains(part), "{part}: {mixed}");
+        }
+        let nearly_all = report("CPU 2 and CPU 3", &seen, Ok((247, 260)));
+        for part in ["all but 3 of these stops", "Fix T1"] {
+            assert!(nearly_all.message.contains(part), "{part}: {nearly_all}");
+        }
+        assert!(!nearly_all.message.contains("bare metal"), "{nearly_all}");
     }
 
     #[test]

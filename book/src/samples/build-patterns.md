@@ -1,14 +1,13 @@
 # Build patterns
 
-Generated codecs ship their own embedded `sbe_rt` module. Linking the app
-does not require `ergo-sbe` unless you use its macros or call the generator
-library at runtime.
+Which dependency section `ergo-sbe` goes in, and how the generated file reaches your
+crate. Start with the first row:
 
 | Pattern | `build-dependencies` | `dependencies` | Typical use |
 |---------|----------------------|----------------|-------------|
-| Build only (samples default) | `ergo-sbe` | none | `generate(..)?.write_to("src/generated")` writes `src/generated/` (gitignored, unpublished), included with `#[path = "generated/….rs"]` |
-| OUT_DIR only | `ergo-sbe` | none | `generate(..)?.write_to_out_dir()` + `include!(concat!(env!("OUT_DIR"), …))`; the product shape without macros |
-| Build + runtime (product default) | `ergo-sbe` | `ergo-sbe` | `generate(..)?.write_to_out_dir()` + `sbe_mod!` (expands to that `include!`); this is what `cluster/build.rs` and the introduction do |
+| `OUT_DIR` | `ergo-sbe` | none | Products: `generate(..)?.write_to_out_dir()`, then `include!(concat!(env!("OUT_DIR"), …))` ([Getting started](../sbe/getting-started.md)) |
+| `src/generated/` | `ergo-sbe` | none | Every sample: `generate(..)?.write_to("src/generated")`, then `#[path = "generated/….rs"]`. Your editor can open the file |
+| `OUT_DIR` with the macro | `ergo-sbe` | `ergo-sbe` | `ergo-aeron-cluster`: as the first row, with `sbe_mod!` for the `include!` |
 | Runtime only | none | `ergo-sbe` | Call `generate`, or `parse` + `Generator`, as a library (no `build.rs`) |
 
 ### Seeing generated code (without committing it)

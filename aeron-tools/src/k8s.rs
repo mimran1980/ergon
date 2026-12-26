@@ -672,14 +672,11 @@ fn on_read_only_mount(mounts: &[Mount], path: &str) -> bool {
 }
 
 fn production_name(names: [&str; 3]) -> bool {
-    let patterns = std::env::var(crate::safe::PATTERNS_VAR).unwrap_or_else(|_| "prod".into());
-    names.into_iter().any(|name| {
-        let name = name.to_lowercase();
-        patterns
-            .split([',', '\n'])
-            .map(str::trim)
-            .any(|pattern| !pattern.is_empty() && name.contains(&pattern.to_lowercase()))
-    })
+    let list = std::env::var_os(crate::safe::PATTERNS_VAR);
+    !matches!(
+        crate::safe::production_match(list.as_deref(), names.map(|name| ((), name))),
+        Ok(None)
+    )
 }
 
 fn select_container<'a>(
@@ -1017,7 +1014,9 @@ mod tests {
         fn new(scenario: &'static str) -> Self {
             let driver = 8192 + 768;
             let clients = 4096;
-            let metadata = 1024 * 1024;
+            // "crowded" has more counters in use than a read scans.
+            let crowded = scenario == "crowded";
+            let metadata = if crowded { 5 } else { 1 } * 1024 * 1024;
             let values = metadata / 4;
             let errors = 512 * 1024;
             let mut cnc = vec![0; 128 + driver + clients + metadata + values + errors];
@@ -1037,6 +1036,11 @@ mod tests {
             cnc[record..record + 4].copy_from_slice(&1_i32.to_le_bytes());
             let value = 128 + driver + clients + metadata + 128;
             cnc[value..value + 8].copy_from_slice(&42_i64.to_le_bytes());
+            if crowded {
+                for slot in cnc[record - 512..record - 512 + metadata].chunks_mut(512) {
+                    slot[..4].copy_from_slice(&1_i32.to_le_bytes());
+                }
+            }
             Self {
                 calls: RefCell::default(),
                 timeouts: RefCell::default(),
@@ -1474,6 +1478,19 @@ mod tests {
         Ok(())
     }
 
+    /// A driver with more counters than a read scans is a cut read on its copy
+    /// too: a copy of fewer would look complete, and streams could be hidden on
+    /// half the counters.
+    #[test]
+    fn k8s_a_cut_counter_read_says_so_on_the_copy() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new()?;
+        let path = capture(&Fake::new("crowded"), &scratch.0, false, &mut |_| {})?;
+        let snapshot = crate::read(&path, 1500)?;
+        assert!(snapshot.counters_cut, "{:?}", snapshot.notes);
+        assert_eq!(snapshot.counters.len(), 8192);
+        Ok(())
+    }
+
     #[test]
     fn k8s_explains_missing_tools_and_driver() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = Scratch::new()?;
@@ -1552,7 +1569,7 @@ mod tests {
             1500,
         );
         let decoded = monitor.messages().ring.front().ok_or("message missing")?;
-        assert_eq!(decoded.class, "Unknown");
+        assert_eq!(decoded.class.as_str(), "Unknown");
         assert!(
             decoded.line.contains("unknown message (schema id 4242)"),
             "{}",

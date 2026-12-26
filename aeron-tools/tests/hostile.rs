@@ -441,6 +441,202 @@ fn a_watch_that_sees_the_driver_go_prints_that_sample_and_ends_with_exit_1() -> 
     Ok(())
 }
 
+/// A copy of a driver that carries [`STREAM`] with two messages, its log
+/// file included, and the copy's `cnc.dat` bytes.
+fn stream_copy(name: &str, heartbeat: i64) -> Result<(String, Cnc), Box<dyn std::error::Error>> {
+    let fx = Fixture::start(name)?;
+    let (_ctx, aeron) = fx.client()?;
+    let uri = std::ffi::CString::new(STREAM_CHANNEL)?;
+    let wait = Duration::from_secs(5);
+    let _subscriber = aeron.add_subscription(&uri, STREAM, wait)?;
+    let publication = aeron.add_publication(&uri, STREAM, wait)?;
+    let until = Instant::now() + wait;
+    for text in [b"first ", b"second"] {
+        while publication.offer(text).is_err() {
+            assert!(Instant::now() < until, "offer");
+        }
+    }
+    fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12 && c.value >= 128))?;
+    let mut cnc = Cnc::of(&fx)?;
+    let dir = dead_copy(&fx, &mut cnc, heartbeat, &format!("{name}-copy"))?;
+    let logs = Path::new(&dir).join("publications");
+    std::fs::create_dir_all(&logs)?;
+    for log in std::fs::read_dir(fx.dir.join("publications"))? {
+        let log = log?;
+        std::fs::copy(log.path(), logs.join(log.file_name()))?;
+    }
+    Ok((dir, cnc))
+}
+
+/// The status `child` ends with within five seconds; killed and an error if
+/// it runs on.
+fn ends_within_5s(
+    child: &mut std::process::Child,
+) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() > until {
+            child.kill()?;
+            child.wait()?;
+            return Err("still running after 5 s".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn stream_commands_say_a_gone_driver_and_still_print_what_it_left() -> TestResult {
+    let stream = STREAM.to_string();
+    for heartbeat in [common::driver::now_ms() - 13_000, -1] {
+        let (dir, _) = stream_copy("gone-stream", heartbeat)?;
+        for (args, printed) in [
+            (vec!["messages", "--stream", &stream], 2),
+            (vec!["messages", "--stream", &stream, "--follow"], 2),
+            // The metadata, the two frames and the end marker of each term.
+            (vec!["log", "--stream", &stream], 6),
+            (vec!["recording-lag"], 0),
+        ] {
+            let mut run = common::spawn_drained(
+                common::ergo_aeron_tools()
+                    .args(["--no-history", "--format", "json", "--aeron-dir", &dir])
+                    .args(&args),
+            )?;
+            let status = ends_within_5s(&mut run.child).map_err(|e| format!("{args:?}: {e}"))?;
+            let out = run.output(status)?;
+            let err = String::from_utf8(out.stderr)?;
+            assert_eq!(status.code(), Some(1), "{args:?}: {err}");
+            assert_eq!(err.matches("driver gone").count(), 1, "{args:?}: {err}");
+            let rows = String::from_utf8(out.stdout)?;
+            assert_eq!(rows.lines().count(), printed, "{args:?}: {rows}");
+        }
+    }
+    Ok(())
+}
+
+/// A Java driver logs whole stack traces. The row is there, so nothing says
+/// that data is missing.
+#[test]
+fn an_error_with_a_long_text_is_a_whole_row_not_partial_data() -> TestResult {
+    let fx = Fixture::start("long-error")?;
+    let mut cnc = Cnc::of(&fx)?;
+    let text = format!("{ERROR_TEXT}{}", "\n\tat io.aeron.Some.method".repeat(200));
+    cnc.error_entry(3, (1_000, 2_000), text.as_bytes())?;
+    cnc.put(cnc.heartbeat(), &common::driver::now_ms().to_le_bytes());
+    let dir = cnc.save(&fx, "long-error-copy")?;
+    for (format, lines) in [("table", 2), ("json", 1)] {
+        let out = run(&["errors", "--aeron-dir", &dir, "--format", format])?;
+        let err = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        assert!(!err.contains("partial data"), "{format}: {err}");
+        let rows = String::from_utf8(out.stdout)?;
+        assert_eq!(rows.lines().count(), lines, "{format}: {rows}");
+        assert!(rows.contains(ERROR_TEXT), "{format}: {rows}");
+    }
+    Ok(())
+}
+
+#[test]
+fn messages_follow_ends_with_exit_1_when_the_driver_goes() -> TestResult {
+    let (dir, cnc) = stream_copy("gone-follow", common::driver::now_ms())?;
+    let mut child = common::ergo_aeron_tools()
+        .args(["--no-history", "--format", "json", "--aeron-dir", &dir])
+        .args(["messages", "--stream", &STREAM.to_string(), "--follow"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let said = common::drain(child.stderr.take().ok_or("no stderr")?);
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    let mut first = String::new();
+    stdout.read_line(&mut first)?;
+    let first: serde_json::Value = serde_json::from_str(&first)?;
+    assert_eq!(first["stream_id"], STREAM);
+    let rest = common::drain(stdout);
+    // The driver closes, in the copy the child reads; its files stay.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(Path::new(&dir).join("cnc.dat"))?;
+    file.write_all_at(&(-1_i64).to_le_bytes(), u64::try_from(cnc.heartbeat())?)?;
+    let status = ends_within_5s(&mut child)?;
+    let said = String::from_utf8(said.join().map_err(|_| "stderr thread")??)?;
+    let rest = String::from_utf8(rest.join().map_err(|_| "stdout thread")??)?;
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert_eq!(said.matches("driver gone").count(), 1, "{said}");
+    assert_eq!(rest.lines().count(), 1, "{rest}");
+    Ok(())
+}
+
+/// A driver that restarts while the follow is not looking, held up by a slow pipe
+/// say, leaves a live heartbeat in the directory: another driver's.
+#[test]
+fn messages_follow_ends_with_exit_1_when_another_driver_has_started() -> TestResult {
+    let (dir, _) = stream_copy("follow-restarted", common::driver::now_ms())?;
+    let mut child = common::ergo_aeron_tools()
+        .args(["--no-history", "--format", "json", "--aeron-dir", &dir])
+        .args(["messages", "--stream", &STREAM.to_string(), "--follow"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let said = common::drain(child.stderr.take().ok_or("no stderr")?);
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    stdout.read_line(&mut String::new())?;
+    let _rest = common::drain(stdout);
+    // The start time, in the copy the child reads; the heartbeat stays fresh.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(Path::new(&dir).join("cnc.dat"))?;
+    file.write_all_at(&common::driver::now_ms().to_le_bytes(), 32)?;
+    let status = ends_within_5s(&mut child)?;
+    let said = String::from_utf8(said.join().map_err(|_| "stderr thread")??)?;
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert_eq!(said.matches("driver gone").count(), 1, "{said}");
+    Ok(())
+}
+
+/// A driver that shuts down frees the stream before it clears its heartbeat, and
+/// may then delete its files.
+#[test]
+fn messages_follow_ends_with_exit_1_when_the_driver_shuts_down() -> TestResult {
+    for (name, deletes_files) in [("follow-kept", false), ("follow-deleted", true)] {
+        let fx = Fixture::start_with(name, |ctx| {
+            ctx.set_dir_delete_on_shutdown(deletes_files)?;
+            Ok(())
+        })?;
+        let dir = fx.dir.clone();
+        let (_ctx, aeron) = fx.client()?;
+        let uri = std::ffi::CString::new(STREAM_CHANNEL)?;
+        let wait = Duration::from_secs(5);
+        let _subscriber = aeron.add_subscription(&uri, STREAM, wait)?;
+        let publication = aeron.add_publication(&uri, STREAM, wait)?;
+        let until = Instant::now() + wait;
+        while publication.offer(b"first").is_err() {
+            assert!(Instant::now() < until, "offer");
+        }
+        let mut child = common::ergo_aeron_tools()
+            .args(["--no-history", "--format", "json", "--aeron-dir"])
+            .arg(&dir)
+            .args(["messages", "--stream", &STREAM.to_string(), "--follow"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let said = common::drain(child.stderr.take().ok_or("no stderr")?);
+        let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        stdout.read_line(&mut String::new())?;
+        drop(fx);
+        let status = ends_within_5s(&mut child)?;
+        let said = String::from_utf8(said.join().map_err(|_| "stderr thread")??)?;
+        assert_eq!(status.code(), Some(1), "{name}: {said}");
+        assert_eq!(said.matches("driver gone").count(), 1, "{name}: {said}");
+        assert_eq!(dir.exists(), !deletes_files, "{name}");
+        if !deletes_files {
+            std::fs::remove_dir_all(&dir)?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_driver_that_closed_cleanly_is_a_gone_driver_not_an_unreadable_one() -> TestResult {
     let fx = Fixture::start("hostile-closed")?;

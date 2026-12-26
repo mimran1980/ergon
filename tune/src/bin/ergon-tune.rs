@@ -13,7 +13,7 @@
 //! - `--nic`: a data NIC, a kernel interface (`ens6`) or a DPDK port's PCI
 //!   address (`0000:00:06.0`); adds T2, T6 and T20, and for an interface T31
 //!   (which runs `ethtool -S`) and T32; the first one is K8's. Repeatable.
-//! - `--family`: the instance family (`c7i`, `c7a`, `c8g`, `c9g`); adds T26.
+//! - `--family`: the instance family (`c7i`, `m8g`); adds T26.
 //! - `--tcp`: the app sends latency-sensitive TCP. T21 and T33 warn when
 //!   their settings are enabled. Without this flag, they report info.
 //!   Under `--root`, both are unknown because the tree's `/proc/sys/net`

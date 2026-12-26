@@ -1,12 +1,13 @@
 # Multi-message framing
 
-Ergon supports two framing approaches for adjacent messages, and an `AnyMessage`
-dispatch enum for multi-message streams where the next type isn't known until
-runtime.
+Several SBE messages can follow one another in one buffer. This page shows how to
+write them, find where the next one starts, and pick its type when you do not know
+it in advance.
 
-Normal Cluster applications use `AeronCluster` and its egress listeners. The
-protocol-codec examples below illustrate framing through the repository's
-`cluster_codec_types` test/benchmark seam, which is not a stable consumer API.
+You do not need this for an ordinary cluster client: `AeronCluster` hands your
+[egress listener](egress-listeners.md) one payload at a time. The examples use the
+cluster's own protocol messages, from the hidden `cluster_codec_types` module, which
+is not a stable API. The same calls exist on every codec `ergo-sbe` generates.
 
 <div class="ergon-anim" data-anim="multi-message-framing" data-title="Back-to-back messages: each decode tells you where the next starts"></div>
 
@@ -30,8 +31,8 @@ generated code, not timings.
 
 ### 1. Back-to-back with encoded length
 
-Pre-compute each message's exact size, lay them out at known offsets, and
-validate after encoding. Safest when you know all messages ahead of time.
+Compute each message's size, then encode each at its own offset. Use it when you
+know all the messages before you start.
 
 ```rust,ignore
 // Size every message from its own payload length.
@@ -60,9 +61,9 @@ let wire = &buf[..len_a + len_b];
 
 ### 2. Stream / `remaining()` slot
 
-Write sequentially; use `remaining()` to find where the next message starts.
-Idiomatic for Aeron cluster sessions where a `SessionMessageHeader` is
-immediately followed by application payload.
+Encode the next message into what the first left free. It works when the first
+message has fixed fields only, such as the `SessionMessageHeader` in front of every
+cluster payload.
 
 ```rust,ignore
 use ergo_aeron_cluster::cluster_codec_types::*;

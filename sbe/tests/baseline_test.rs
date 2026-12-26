@@ -499,6 +499,22 @@ fn generate_custom_header_type_schema() -> Result<(), Box<dyn std::error::Error>
         src.contains("pub type MessageHeader = Foo"),
         "custom header type alias"
     );
+    // Shared framing code reads any schema's header through `MessageHeader`.
+    compile_and_run(
+        "custom_hdr",
+        &src,
+        r#"
+        let mut buf = [0u8; 64];
+        AlternativeRealityEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&AlternativeRealityFixedFields { x: 7 });
+        let schema_id = MessageHeader::peek_header(&buf).map(|h| h.schema_id);
+        assert_eq!(schema_id, Some(2));
+        assert_eq!(MessageHeader::peek_template_id(&buf), Some(1));
+        assert_eq!(MessageHeader::peek_for_schema(&buf, 2), Some(1));
+        assert_eq!(MessageHeader::peek_for_schema(&buf, 3), None);
+        assert_eq!(MessageHeader::peek_header(&buf[..MESSAGE_HEADER_ENCODED_LENGTH - 1]), None);
+        "#,
+    );
     Ok(())
 }
 
@@ -3177,8 +3193,8 @@ fn group_entry_domain_mapped_set_formats_with_debug() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// `DomainImpl::Manual` gets the same concrete `price(...)?` /
-/// `price()?` signatures as `DomainImpl::Generated`, but ergo-sbe does
+/// `with_manual_domain_type` gets the same concrete `price(...)?` /
+/// `price()?` signatures as `with_domain_type`, but ergo-sbe does
 /// not generate the `TryFromSbe`/`TryToSbe` impl for the built-in
 /// `rust_decimal` mapping; the caller supplies its own (deliberately
 /// different from the built-in: scaled by an extra factor of 10) to prove
@@ -3238,9 +3254,9 @@ fn domain_type_manual_impl_uses_callers_own_impl() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// A `DomainImpl::Manual` field on one of the three built-in type paths
+/// A `with_manual_domain_type` field on one of the three built-in type paths
 /// (here `rust_decimal::Decimal`) gets a doc comment on its generated
-/// domain accessor containing the exact impl `DomainImpl::Generated` would
+/// domain accessor containing the exact impl `with_domain_type` would
 /// have written, ready to paste (see
 /// `conversion_traits.rs::generate_manual_impl_snippets`). A non-built-in
 /// `rust_type` gets no snippet: there is no generated-impl template to
@@ -3261,7 +3277,7 @@ fn domain_type_manual_impl_doc_comment_has_generated_snippet()
     assert_source_ok(
         &src,
         &[
-            "DomainImpl::Manual",
+            "with_manual_domain_type",
             "impl TryFromSbe<Decimal> for rust_decimal::Decimal",
             "impl TryToSbe<Decimal> for rust_decimal::Decimal",
         ],
@@ -3269,7 +3285,27 @@ fn domain_type_manual_impl_doc_comment_has_generated_snippet()
     Ok(())
 }
 
-/// `DomainImpl::Manual` without a caller-supplied impl fails closed with a
+/// The notes for a missing conversion name the call in the user's own build
+/// script, not a type they cannot reach.
+#[test]
+fn manual_conversion_notes_name_the_call_the_user_made() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/decimal-converter-schema.xml"
+    ));
+    let (_schema, src) = generate_domain_with(&path, "manual_impl_notes", |c| {
+        c.with_manual_domain_type(
+            ergo_sbe::ConversionSelector::named_type("Decimal"),
+            "rust_decimal::Decimal",
+        )
+    });
+    assert!(!src.contains("DomainImpl"), "names a private type");
+    // Both traits' compile errors, and the accessors' doc comments.
+    assert!(src.matches("with_manual_domain_type").count() > 2);
+    Ok(())
+}
+
+/// `with_manual_domain_type` without a caller-supplied impl fails closed with a
 /// named diagnostic (`#[diagnostic::on_unimplemented]`), not the default
 /// "the trait bound `i64: TryFromSbe<Decimal>` is not satisfied"; see
 /// `conversion_traits.rs::emit_conversion_traits`.
@@ -3293,13 +3329,13 @@ fn domain_type_manual_impl_missing_gives_named_diagnostic() -> Result<(), Box<dy
         &[
             "`i64` has no `TryFromSbe<Decimal>` impl",
             "`i64` has no `TryToSbe<Decimal>` impl",
-            "DomainImpl::Manual",
+            "with_manual_domain_type",
         ],
     );
     Ok(())
 }
 
-/// `DomainImpl::Manual` doc-comment snippets for the other two built-ins:
+/// `with_manual_domain_type` doc-comment snippets for the other two built-ins:
 /// `bool` (an enum-backed selector, not a composite one like Decimal) and
 /// `jiff::Timestamp` (a single global impl, not per-selector like
 /// Decimal). Companion to
@@ -3317,7 +3353,7 @@ fn domain_type_manual_impl_doc_comment_covers_bool_and_jiff()
     assert_source_ok(
         &src,
         &[
-            "DomainImpl::Manual",
+            "with_manual_domain_type",
             "impl TryFromSbe<BooleanType> for bool",
             "impl TryToSbe<BooleanType> for bool",
         ],
@@ -3336,7 +3372,7 @@ fn domain_type_manual_impl_doc_comment_covers_bool_and_jiff()
     assert_source_ok(
         &src,
         &[
-            "DomainImpl::Manual",
+            "with_manual_domain_type",
             "impl TryFromSbe<u64> for jiff::Timestamp",
             "impl TryToSbe<u64> for jiff::Timestamp",
         ],
@@ -4937,7 +4973,104 @@ fn manual_snippet_lists_only_its_selectors_wire_types() -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// Optional domain-typed fields under `DomainImpl::Manual`: the
+/// The impl in the doc comment of a manual `jiff::Timestamp` accessor, pasted
+/// as it is, reads and writes the field in its own `timeUnit`.
+#[test]
+fn a_pasted_manual_timestamp_impl_keeps_the_field_unit() -> Result<(), Box<dyn std::error::Error>> {
+    let fields = [
+        ("nanos", "uint64", ""),
+        ("micros", "int64", r#"timeUnit="microsecond""#),
+        ("millis", "uint64", r#"timeUnit="millisecond""#),
+        ("seconds", "int64", r#"timeUnit="second""#),
+    ];
+    for (name, wire, unit) in fields {
+        let module = format!("pasted_{name}");
+        let xml = timestamp_schema(
+            &module,
+            "",
+            &format!(
+                r#"<sbe:message name="Event" id="1">
+                     <field name="at" id="1" type="{wire}" semanticType="UTCTimestamp" {unit}/>
+                   </sbe:message>"#
+            ),
+        );
+        let src = generate_inline(
+            &xml,
+            ergo_sbe::GenerationConfig::new(&module).with_manual_domain_type(
+                ergo_sbe::ConversionSelector::semantic_type("UTCTimestamp"),
+                "jiff::Timestamp",
+            ),
+        )?;
+        let pasted = doc_code(&src, "EventDecoder", "at")?;
+        compile_and_run_with_deps(
+            &module,
+            &src,
+            &format!(
+                r#"
+                {pasted}
+                let per_second: {wire} = match "{name}" {{
+                    "nanos" => 1_000_000_000, "micros" => 1_000_000, "millis" => 1_000, _ => 1,
+                }};
+                let at: jiff::Timestamp = "2026-12-24T10:00:07Z".parse()?;
+                let mut buf = [0u8; 64];
+                let mut event = EventEncoder::wrap_and_apply_header(&mut buf, 0);
+                event.at(at)?;
+                // One nanosecond is finer than every unit but its own.
+                let finer = at + jiff::SignedDuration::from_nanos(1);
+                assert_eq!(event.at(finer).is_ok(), "{name}" == "nanos");
+                event.at(at)?;
+                let event = EventDecoder::try_decode(&buf, 0)?;
+                assert_eq!(event.at_wire(), at.as_second() as {wire} * per_second, "{name}");
+                assert_eq!(event.at()?, at, "{name}");
+                "#,
+                wire = if wire == "int64" { "i64" } else { "u64" },
+            ),
+            "jiff = \"1\"\n",
+        );
+    }
+    Ok(())
+}
+
+/// The code block in the doc comment of `{owner}::{method}`.
+fn doc_code(src: &str, owner: &str, method: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let doc: Vec<String> = syn::parse_file(src)?
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            syn::Item::Impl(block) => Some(block),
+            _ => None,
+        })
+        .filter(|block| {
+            matches!(&*block.self_ty, syn::Type::Path(p) if p.path.segments[0].ident == owner)
+        })
+        .flat_map(|block| block.items)
+        .find_map(|item| match item {
+            syn::ImplItem::Fn(f) if f.sig.ident == method => Some(f.attrs),
+            _ => None,
+        })
+        .ok_or("no such method")?
+        .iter()
+        .filter_map(|attr| match &attr.meta {
+            syn::Meta::NameValue(doc) if doc.path.is_ident("doc") => match &doc.value {
+                syn::Expr::Lit(lit) => match &lit.lit {
+                    syn::Lit::Str(line) => Some(line.value()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let doc = doc.join("\n");
+    let code = doc.split("```text").nth(1).ok_or("no code block")?;
+    Ok(code
+        .split("```")
+        .next()
+        .ok_or("open code block")?
+        .to_owned())
+}
+
+/// Optional domain-typed fields under `with_manual_domain_type`: the
 /// combination `optional_decimal_and_timestamp_domain_types_roundtrip`
 /// (generated impls, optional fields) and
 /// `domain_type_manual_impl_uses_callers_own_impl` (manual impls, required

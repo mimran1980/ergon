@@ -12,8 +12,8 @@ Fails when:
   failure, not a skip);
 * any file under book/src/anim names an external URL (animations work
   offline); the SVG namespace URI, which is never fetched, is allowed;
-* a module's leading comment has no `Sources:` line followed by at least one
-  `path:line` citation of the code it shows;
+* a module's leading comment has no `Sources:` line followed by the path of at
+  least one file it shows (check-book-diagrams.sh fails when that file changes);
 * the runtime sets `disabled` on a control (a disabled button that has focus
   drops it to <body>, so the next arrow key changes chapter; use aria-disabled);
 * the runtime (anim.js, anim.css) is missing or not registered in book.toml.
@@ -38,7 +38,7 @@ slug_attr = re.compile(r"""\bdata-anim\s*=\s*["']([^"']*)["']""")
 register = re.compile(r"""Anim\.register\(\s*['"]([^'"]+)['"]""")
 url = re.compile(r"""(?:https?:)?//[A-Za-z0-9.-]+\.[A-Za-z]{2,}[/\w.-]*|\burl\(\s*['"]?(?:https?:)?//""")
 ALLOWED_URLS = {"http://www.w3.org/2000/svg"}
-citation = re.compile(r"[\w./-]+\.\w+:\d+")
+citation = re.compile(r"[\w.-]+/[\w./-]+\.\w+")
 
 failures = []
 
@@ -106,7 +106,7 @@ for module in modules:
     lines = header(text)
     at = next((i for i, l in enumerate(lines) if l.startswith("Sources:")), None)
     if at is None or not any(citation.search(l) for l in lines[at:]):
-        fail(f"{module}: leading comment needs a 'Sources:' line with path:line citations")
+        fail(f"{module}: leading comment needs a 'Sources:' line with the files it shows")
 
 if anim.is_dir():
     for path in sorted(anim.rglob("*")):

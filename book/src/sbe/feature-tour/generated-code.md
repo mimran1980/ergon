@@ -1,6 +1,6 @@
 # What generated code looks like
 
-For a schema with one message (`Car`), `ergo-sbe` emits a single Rust module with:
+One schema gives one Rust module. These are the parts for a message `Car`.
 
 ## Decoder (flyweight over `&[u8]`)
 
@@ -178,13 +178,11 @@ meta.message_offset();                 // message start in buffer
 Do not use `meta.limit()` as the next-message offset in a multi-message
 buffer for Car-shaped schemas, because it truncates at the fixed block.
 
-### `acting_version` / `acting_block_length` (dual surface)
+### `acting_version` and `acting_block_length`
 
-These remain inherent on the message decoder for the hot path
-(`dec.acting_version()`, `dec.acting_block_length()`) and are also exposed on
-metadata (`dec.get_metadata().acting_version()`) for a uniform placement facet.
-Both paths return the same values. They are reserved method names: a schema
-field named `actingVersion` becomes `acting_version_field` on the decoder.
+The version and block length the frame's header states. Call them on the decoder
+or on its metadata: the values are the same. Both names are reserved, so a schema
+field named `actingVersion` becomes `acting_version_field()`.
 
 ## Exact buffer sizing
 
@@ -207,27 +205,19 @@ let len = CarEncoder::compute_length()
 
 ## Configuration controls output size
 
-Every aspect of generated output is configurable:
+Turn off what you do not use, for less generated code:
 
 ```rust,ignore
 GenerationConfig::new("msgs")
     .with_display_debug(false)   // omit Debug/Display impls
     .with_meta_attributes(false) // omit *_ENCODING_OFFSET etc.
-    .with_dispatch(false)        // omit AnyMessage/FrameCursor
-    .with_domain_objects(DomainVarData::Bytes) // owned DTOs
+    .with_dispatch(false);       // omit AnyMessage/FrameCursor
 ```
 
-A default single-message schema with these knobs off produces minimal output.
-
-`GenerationConfig::new` enables display/debug, metadata, and dispatch, and
-disables domain objects, deprecated attributes, blanket enum options, and
-automatic bool mapping. `GenerationProfile::Lean` turns off the three
-output-heavy conveniences (display/debug, metadata, dispatch). See the
-[canonical option table](../configuration/generation-config.md).
+`GenerationConfig::lean("msgs")` turns all three off. Every option and its
+default: [GenerationConfig options](../configuration/generation-config.md).
 
 ## Real example
 
-The [sbe-feature-tour sample](https://github.com/mimran1980/ergon/tree/main/samples/sbe-feature-tour)
-builds and exercises a real Car schema. Run `cargo test` inside that directory
-to see the generated API in action, or open `src/generated/feature_tour.rs`
-after `cargo build`.
+Build the [sbe-feature-tour sample](../../samples/sbe-feature-tour.md) and open
+its `src/generated/feature_tour.rs`.

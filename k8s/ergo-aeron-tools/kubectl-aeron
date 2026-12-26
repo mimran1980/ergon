@@ -28,8 +28,9 @@ overview never gives a node more than 60 of them, nor one read more than 10.
 
 Production safe mode (no write, --embedded, --control or replay) is on when the
 context name, the node's name or the API server's host holds one of
-ERGO_AERON_PROD_PATTERNS (comma separated, any case, default "prod", empty:
-no name matching), when ERGO_AERON_SAFE=1, or when the context cannot be read.
+ERGO_AERON_PROD_PATTERNS (commas or lines, any case, default "prod", empty:
+no name matching), when ERGO_AERON_SAFE=1, when ERGO_AERON_PROD gives a reason,
+or when the context or that list cannot be read.
 It prevents mistakes; it is not a security boundary.
 USAGE
     exit 2
@@ -75,11 +76,19 @@ pin() {
     kube=(kubectl --context="$ctx")
 }
 
+# A list that is not UTF-8 cannot rule production out, as in ergo-aeron-tools.
+list_readable() { printf %s "$patterns" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; }
+
 # An empty pattern list turns name matching off and nothing else: an
 # unreadable context or address is safe mode whatever the list says.
 judge() {
     local view used server host p
     safe_why=() named=0
+    list_readable || safe_why+=("ERGO_AERON_PROD_PATTERNS is not valid UTF-8")
+    if [ -n "${ERGO_AERON_PROD:-}" ]; then
+        safe_why+=("ERGO_AERON_PROD is set (${ERGO_AERON_PROD//[[:cntrl:]]/?})")
+        named=1
+    fi
     if [ -z "$pinned" ]; then
         safe_why+=("the context cannot be read")
     else

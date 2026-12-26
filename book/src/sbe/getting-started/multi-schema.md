@@ -8,9 +8,8 @@ composites, enums, sets). ergo-sbe supports two approaches:
 | `xi:include` (standard) | Schema files live together; official SBE portability matters | `<include href="common-types.xml"/>`; `parse(SchemaSource::file(..))` resolves includes relative to the file |
 | Shared `Ir` (programmatic) | Schemas are parsed from strings, generated, or live in separate repos | `SchemaSource::file(..).with_shared(&common)` seeds one parse from another's resolved types |
 
-The `<include>` path is what the SBE spec expects. The shared-`Ir` path is a
-convenience for tooling, build scripts, and any workflow where you already have
-the shared schema parsed in memory.
+`Ir` is the parsed schema. Use `<include>` when the files must also work with
+other SBE tools.
 
 A consumer parsed `with_shared` also carries the shared schema's composites,
 enums and sets (not its messages) and its source files, so it generates on its
@@ -96,23 +95,23 @@ The shared `Ir` path does not recover bare top-level `<type>` typedefs
 (those are inlined during parsing and dropped from the token stream). Reference
 them through a `<composite>` / `<enum>` / `<set>` in the shared schema instead.
 
-Consumer modules import the shared module for cross-schema type resolution:
+Include the modules side by side. The generated consumers import
+`super::common_types` themselves:
 
 ```rust,ignore
+#[allow(unused, clippy::all)]
 mod common_types { include!(concat!(env!("OUT_DIR"), "/common_types.rs")); }
-mod orders {
-    use super::common_types::*;       // shared types + header composite
-    include!(concat!(env!("OUT_DIR"), "/orders.rs"));
-}
-mod fills {
-    use super::common_types::*;
-    include!(concat!(env!("OUT_DIR"), "/fills.rs"));
-}
+#[allow(unused, clippy::all)]
+mod orders { include!(concat!(env!("OUT_DIR"), "/orders.rs")); }
+#[allow(unused, clippy::all)]
+mod fills { include!(concat!(env!("OUT_DIR"), "/fills.rs")); }
 ```
 
-`AnyMessage` is generated once per schema module. Template ids are not unique
-across schemas. Generate an opt-in `AnySchemaMessage` over every configured
-schema with `Generator::generate_schema_dispatch`:
+### One dispatcher over several schemas
+
+`AnyMessage` is generated once per schema module, and template ids are not unique
+across schemas. `Generator::generate_schema_dispatch` generates `AnySchemaMessage`,
+which reads the schema id first:
 
 ```rust,no_run
 use ergo_sbe::{GenerateError, GeneratedModule, GenerationConfig, Generator, Schema};
@@ -135,7 +134,6 @@ from the module, such as `Market` and `Trading`, and reads `schemaId` before
 Schema ids and module names must be unique. Headers must declare the same wire
 layout and byte order, with a required, encoded `schemaId`. Custom layouts and
 big-endian headers work; mixed layouts or byte orders are rejected as ambiguous.
-Single-schema generation and the ordinary codec hot paths are unchanged.
 
 Pass a slice bounded to one transport frame to `AnySchemaMessage::decode`.
 An unknown schema id returns `Other { schema_id, template_id, frame }`. An

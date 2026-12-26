@@ -1,20 +1,20 @@
 // HA order book: the LeadershipAwareBook never serves a stale price.
 //
 // Sources:
-//   samples/cluster-ha-orderbook/src/ha_book.rs:34   StaleReason: NotReady, SessionLost
-//   samples/cluster-ha-orderbook/src/ha_book.rs:43   RejectReason: SessionDown, StaleEpoch, OldSequence
-//   samples/cluster-ha-orderbook/src/ha_book.rs:96   stale_reason() is None while serving
-//   samples/cluster-ha-orderbook/src/ha_book.rs:108  live_image() is None unless serving; frozen_image() at :118 always
-//   samples/cluster-ha-orderbook/src/ha_book.rs:127  on_session_up: session up, min_epoch = max(min_epoch, epoch)
-//   samples/cluster-ha-orderbook/src/ha_book.rs:143  on_session_lost: session down, serving = false, image kept
-//   samples/cluster-ha-orderbook/src/ha_book.rs:150  apply: session up? epoch >= min_epoch? newer within the epoch?
-//   samples/cluster-ha-orderbook/src/ha_book.rs:177  Applied { missed }: a gap is counted, never refused
-//   samples/cluster-ha-orderbook/src/follower.rs:47  a loss is counted; :53 applied, rejected and missed
-//   samples/cluster-ha-orderbook/src/follower.rs:71  on_app_payload: the epoch comes from the message
-//   samples/cluster-ha-orderbook/tests/ha_offline_pipeline.rs:121  a gap applies the image and counts missed
-//   samples/cluster-ha-orderbook/tests/ha_offline_pipeline.rs:142  loss, late old-epoch images, recovery
-//   samples/cluster-ha-orderbook/tests/ha_kill_leader.rs:211       prices 5.00/5.01 before; :285 5.10/5.09/5.11 after
-//   samples/cluster-ha-orderbook/src/publish.rs:147  publish_snapshot: the leader sends whole L2 books
+//   samples/cluster-ha-orderbook/src/ha_book.rs  StaleReason: NotReady, SessionLost
+//   samples/cluster-ha-orderbook/src/ha_book.rs  RejectReason: SessionDown, StaleEpoch, OldSequence
+//   samples/cluster-ha-orderbook/src/ha_book.rs  stale_reason() is None while serving
+//   samples/cluster-ha-orderbook/src/ha_book.rs  live_image() is None unless serving; frozen_image() always
+//   samples/cluster-ha-orderbook/src/ha_book.rs  on_session_up: session up, min_epoch = max(min_epoch, epoch)
+//   samples/cluster-ha-orderbook/src/ha_book.rs  on_session_lost: session down, serving = false, image kept
+//   samples/cluster-ha-orderbook/src/ha_book.rs  apply: session up? epoch >= min_epoch? newer within the epoch?
+//   samples/cluster-ha-orderbook/src/ha_book.rs  Applied { missed }: a gap is counted, never refused
+//   samples/cluster-ha-orderbook/src/follower.rs  a loss is counted; applied, rejected and missed
+//   samples/cluster-ha-orderbook/src/follower.rs  on_app_payload: the epoch comes from the message
+//   samples/cluster-ha-orderbook/tests/ha_offline_pipeline.rs  a gap applies the image and counts missed
+//   samples/cluster-ha-orderbook/tests/ha_offline_pipeline.rs  loss, late old-epoch images, recovery
+//   samples/cluster-ha-orderbook/tests/ha_kill_leader.rs  prices 5.00/5.01 before; 5.10/5.09/5.11 after
+//   samples/cluster-ha-orderbook/src/publish.rs  publish_snapshot: the leader sends whole L2 books
 // Epochs, sequences and the levels of seq 11 and 14 are illustrative; every
 // outcome follows ha_book.rs. Costs are read from the code, not timings: the
 // book records no timings for this sample.
@@ -166,10 +166,10 @@ Anim.register('ha-book-never-stale', (stage, api) => {
     costText.textContent = s.cost;
   }
 
-  const A10 = { epoch: 1, seq: 10, bids: [[500, 1]], asks: [[501, 2]] }; // ha_kill_leader.rs:211
+  const A10 = { epoch: 1, seq: 10, bids: [[500, 1]], asks: [[501, 2]] }; // ha_kill_leader.rs
   const A11 = { epoch: 1, seq: 11, bids: [[500, 1], [499, 4]], asks: [[501, 2]] };
   const A14 = { epoch: 1, seq: 14, bids: [[500, 2], [499, 4]], asks: [[501, 2], [502, 6]] };
-  const B1 = { epoch: 2, seq: 1, bids: [[510, 3], [509, 4]], asks: [[511, 5]] }; // ha_kill_leader.rs:285
+  const B1 = { epoch: 2, seq: 1, bids: [[510, 3], [509, 4]], asks: [[511, 5]] }; // ha_kill_leader.rs
   const EMPTY = { epoch: null, seq: null, bids: [], asks: [] };
   const APPLY = 'Two to four compares; the new image moves in, the old one is freed.';
   const states = [

@@ -7,9 +7,9 @@ description: >-
 type: application
 # EKS was verified with 0.1.2 and not re-run since. Latency was measured once,
 # not for this version (BENCHMARKS.md).
-version: 0.1.7
+version: 0.1.8
 # Default image tag. Chart and image move together.
-appVersion: "0.1.7"
+appVersion: "0.1.8"
 home: https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus
 sources:
   - https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus

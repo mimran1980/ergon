@@ -396,12 +396,7 @@ impl<'a> Names<'a> {
         controls: &[ArchiveControl],
     ) -> ArchiveMarks {
         let mut marks = ArchiveMarks::default();
-        if self
-            .s
-            .notes
-            .iter()
-            .any(|note| note.starts_with("partial data: counter"))
-        {
+        if self.s.counters_cut {
             return marks;
         }
         let evidence = ArchiveEvidence::new(self);

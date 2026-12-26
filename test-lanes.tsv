@@ -23,6 +23,8 @@ cpus/src/*.rs	pr	cargo test -p ergo-cpus --lib -- --test-threads=1 && cargo test
 cpus/tests/*.rs	pr	cargo test -p ergo-cpus --tests -- --test-threads=1
 samples/exchange-example/src/*.rs	samples	cd samples/exchange-example && cargo test
 samples/exchange-example/tests/*.rs	samples	cd samples/exchange-example && cargo test
+samples/cluster-tutorial/src/*.rs	java-harness	cd samples/cluster-tutorial && cargo test
+samples/cluster-tutorial/tests/*.rs	java-harness	cd samples/cluster-tutorial && cargo test
 samples/cluster-ha-orderbook/src/*.rs	samples	cd samples/cluster-ha-orderbook && cargo test --features test-harness
 samples/cluster-ha-orderbook/tests/*.rs	samples	cd samples/cluster-ha-orderbook && cargo test --features test-harness
 samples/l3-book/tests/*.rs	samples	cd samples/l3-book && cargo test

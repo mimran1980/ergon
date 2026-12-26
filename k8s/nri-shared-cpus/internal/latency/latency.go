@@ -497,12 +497,12 @@ func CheckCpuPartitionValue(v string) error {
 	return nil
 }
 
-// The trio the ENA device plugin injects with rusteron.io/dpdk-ena-pair.
+// The trio the ENA device plugin injects with ergon.io/dpdk-ena-pair.
 // DpdkEnaPair reads these three and never fills any of them in.
 const (
-	senderPCI     = "RUSTERON_DPDK_SENDER_PCI"
-	senderCIDR    = "RUSTERON_DPDK_SENDER_IPV4_CIDR"
-	senderGateway = "RUSTERON_DPDK_SENDER_GATEWAY"
+	senderPCI     = "ERGON_DPDK_SENDER_PCI"
+	senderCIDR    = "ERGON_DPDK_SENDER_IPV4_CIDR"
+	senderGateway = "ERGON_DPDK_SENDER_GATEWAY"
 )
 
 // DpdkEnaPair is the env the plugin exports for
@@ -514,7 +514,7 @@ const (
 // The plugin copies only: it never scans sysfs, never calls dpdk-devbind
 // and never fills a value from the node's default route (that is the
 // management NIC), so it sets no AERON_DIR, no pre-touch and no
-// RUSTERON_DPDK_HUGE_DIR.
+// ERGON_DPDK_HUGE_DIR.
 func DpdkEnaPair(ask string, env map[string]string) ([]KV, error) {
 	if ask != "ena-pair" {
 		return nil, grantErr("dpdk", "dpdk.ergon.io: %q is not supported; the only value is \"ena-pair\"", ask)
@@ -531,7 +531,7 @@ func DpdkEnaPair(ask string, env map[string]string) ([]KV, error) {
 	}
 	if len(missing) > 0 {
 		return nil, grantErr("dpdk",
-			"dpdk.ergon.io: ena-pair copies the NIC pair the ENA device plugin granted this container, but %s is missing or empty; the plugin never guesses a value. Fix: give the pod the rusteron.io/dpdk-ena-pair resource",
+			"dpdk.ergon.io: ena-pair copies the NIC pair the ENA device plugin granted this container, but %s is missing or empty; the plugin never guesses a value. Fix: give the pod the ergon.io/dpdk-ena-pair resource",
 			strings.Join(missing, ", "))
 	}
 	addr, prefix, hasSlash := strings.Cut(cidr, "/")

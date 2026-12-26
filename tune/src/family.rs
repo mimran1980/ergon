@@ -11,7 +11,7 @@ use crate::cpu::{busy_on, sqpoll_with_loop};
 use crate::cpuset::CpuSet;
 use crate::finding::{Finding, HotSet, Severity};
 use crate::host::{Host, ReadError};
-use crate::platform::{Platform, Vendor};
+use crate::platform::{Cloud, Platform, Vendor};
 
 const T26_EVIDENCE: &str = "AWS instance-type families (ThreadsPerCore, one thread per core \
      on c7a and Graviton); kernel ABI/testing/sysfs-devices-system-cpu (thread_siblings_list); \
@@ -116,15 +116,17 @@ fn map_fix(declared: &str, threads: Threads, per_core: &CpuSet) -> String {
     )
 }
 
-/// T26: the host's CPU layout matches the declared instance family, and
-/// the pinning map `map` fits that layout.
+/// T26: the host is of the declared instance family, and the pinning map
+/// `map` fits its CPU layout.
 ///
-/// `family` is the instance family the caller declares (`c7i`, `c7a`,
-/// `c8g`, `c9g`), with or without a size (`c7i.2xlarge`). A vendor or
-/// thread-count mismatch, a map CPU that is not online, or a map that puts
-/// two busy threads on SMT siblings warns (so `require` refuses): a wrong
-/// map measures slow instead of failing. An unreadable vendor or layout, or
-/// a family outside the table, is unknown, which also stops `require` (it
+/// `family` is the instance family the caller declares (`c7i`, `m8g`), with
+/// or without a size (`c7i.2xlarge`). On EC2 it is compared with the host's
+/// instance type; for `c7i`, `c7a`, `c8g` and `c9g` the CPU vendor and
+/// threads per core are checked too. A mismatch, a map CPU that is not
+/// online, or a map that puts two busy threads on SMT siblings warns (so
+/// `require` refuses): a wrong map measures slow instead of failing. An
+/// unreadable vendor or layout, or a family outside those four that is not
+/// the host's instance type, is unknown, which also stops `require` (it
 /// proves a property of this map).
 #[must_use]
 #[allow(clippy::too_many_lines)] // one finding path per mismatch kind
@@ -132,19 +134,26 @@ pub fn t26_family_layout(host: &Host, family: &str, map: &HotSet) -> Vec<Finding
     let id = "T26";
     let sev = Severity::Warn;
     let declared = family_of(family.trim());
-    let Some((want_vendor, want_threads)) = family_spec(&declared.to_ascii_lowercase()) else {
+    let platform = Platform::detect(host);
+    // On EC2 the product name is the instance type.
+    let own = platform
+        .product
+        .as_deref()
+        .filter(|_| platform.cloud == Cloud::Aws);
+    let is_own = own.map(|p| family_of(p).eq_ignore_ascii_case(declared));
+    let spec = family_spec(&declared.to_ascii_lowercase());
+    if spec.is_none() && is_own != Some(true) {
         return vec![Finding::unknown(
             id,
             sev,
             T26_EVIDENCE,
             format!(
-                "cannot check the layout: declared family {declared} is not one of c7i, c7a, \
-                 c8g, c9g"
+                "cannot check the layout: declared family {declared} is not this host's \
+                 instance type, nor one of c7i, c7a, c8g, c9g"
             ),
             "family not in the layout table",
         )];
-    };
-    let platform = Platform::detect(host);
+    }
     if platform.vendor == Vendor::Unknown {
         return vec![Finding::unknown(
             id,
@@ -154,7 +163,9 @@ pub fn t26_family_layout(host: &Host, family: &str, map: &HotSet) -> Vec<Finding
             "no GenuineIntel, AuthenticAMD or Arm CPU implementer in /proc/cpuinfo",
         )];
     }
-    if platform.vendor != want_vendor {
+    if let Some((want_vendor, want_threads)) = spec
+        && platform.vendor != want_vendor
+    {
         return vec![mismatch(format!(
             "declared family {declared} ({}) but this host's CPU is {}. {}",
             want_vendor.as_str(),
@@ -178,24 +189,44 @@ pub fn t26_family_layout(host: &Host, family: &str, map: &HotSet) -> Vec<Finding
         }
     };
     let mut out = Vec::new();
-    match want_threads {
-        Threads::One if tpc > 1 => {
+    if let Some((_, want_threads)) = spec {
+        match want_threads {
+            Threads::One if tpc > 1 => {
+                out.push(mismatch(format!(
+                    "declared family {declared} (one thread per core) but this host has {tpc} \
+                     threads per core: a pinning map for {declared} counts those siblings as \
+                     separate cores and measures slow. {}",
+                    host_fix(declared, want_threads)
+                )));
+            }
+            Threads::OneOrTwo if tpc > 2 => {
+                out.push(mismatch(format!(
+                    "declared family {declared} but this host has {tpc} threads per core (at \
+                     most 2). {}",
+                    host_fix(declared, want_threads)
+                )));
+            }
+            _ => {}
+        }
+        if out.is_empty()
+            && is_own == Some(false)
+            && let Some(product) = own
+        {
             out.push(mismatch(format!(
-                "declared family {declared} (one thread per core) but this host has {tpc} \
-                 threads per core: a pinning map for {declared} counts those siblings as \
-                 separate cores and measures slow. {}",
+                "declared family {declared} but this host is {product}: what was built or \
+                 measured for one does not carry over to the other. {}",
                 host_fix(declared, want_threads)
             )));
         }
-        Threads::OneOrTwo if tpc > 2 => {
-            out.push(mismatch(format!(
-                "declared family {declared} but this host has {tpc} threads per core (at most \
-                 2). {}",
-                host_fix(declared, want_threads)
-            )));
-        }
-        _ => {}
     }
+    let threads = spec.map_or(
+        if tpc > 1 {
+            Threads::OneOrTwo
+        } else {
+            Threads::One
+        },
+        |(_, threads)| threads,
+    );
     let offline: Vec<String> = map
         .iter()
         .filter(|h| !online.contains(h.cpu))
@@ -206,7 +237,7 @@ pub fn t26_family_layout(host: &Host, family: &str, map: &HotSet) -> Vec<Finding
             "pinning map for {declared} names {} not online on this host (online CPUs \
              ({online})): a map built for another core count. {}",
             offline.join(", "),
-            map_fix(declared, want_threads, &per_core)
+            map_fix(declared, threads, &per_core)
         )));
     }
     match sibling_pairs(host, map) {
@@ -215,7 +246,7 @@ pub fn t26_family_layout(host: &Host, family: &str, map: &HotSet) -> Vec<Finding
                 "pinning map for {declared} treats SMT siblings as separate cores ({}): \
                  they share one core's execution units, so the map measures slow. {}",
                 pairs.join("; "),
-                map_fix(declared, want_threads, &per_core)
+                map_fix(declared, threads, &per_core)
             )));
         }
         Ok(_) => {}

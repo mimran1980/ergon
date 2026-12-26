@@ -105,7 +105,12 @@ fn archive_and_cluster_messages_are_named_with_no_schema_given() -> TestResult {
         ),
     ] {
         let d = read(only(&builtin), bytes);
-        assert_eq!((d.class, d.name.as_str()), ("Exact", name), "{}", d.line);
+        assert_eq!(
+            (d.class.as_str(), d.name.as_str()),
+            ("Exact", name),
+            "{}",
+            d.line
+        );
         // The reading says which schema named it.
         assert!(
             d.line.starts_with(&format!("[built-in {package}] ")),
@@ -148,7 +153,12 @@ fn a_cut_off_message_with_an_aeron_header_is_not_named_by_the_built_in_schema() 
     short.extend(longs(&[1]));
     for bytes in [header, short] {
         let d = read(only(&builtin), bytes);
-        assert_eq!((d.class, d.name.as_str()), ("Unknown", "?"), "{}", d.line);
+        assert_eq!(
+            (d.class.as_str(), d.name.as_str()),
+            ("Unknown", "?"),
+            "{}",
+            d.line
+        );
         assert!(!d.line.contains("built-in"), "{}", d.line);
     }
     Ok(())
@@ -214,7 +224,12 @@ fn a_cluster_session_headers_payload_is_read_with_the_users_schema() -> TestResu
         builtin: Some(&builtin),
     };
     let d = read(schemas, bytes.clone());
-    assert_eq!((d.class, d.name.as_str()), ("Exact", "Car"), "{}", d.line);
+    assert_eq!(
+        (d.class.as_str(), d.name.as_str()),
+        ("Exact", "Car"),
+        "{}",
+        d.line
+    );
     for want in [
         "SessionMessageHeader",
         "clusterSessionId: 99",

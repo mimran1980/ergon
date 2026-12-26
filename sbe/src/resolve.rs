@@ -7,7 +7,7 @@
 //! null/min/max for primitives, sequential offsets, block lengths for
 //! composites/messages (groups/var-data live in the tail).
 
-use crate::ir::{Ir, PrimitiveType, Signal, Token};
+use crate::ir::{Ir, Presence, PrimitiveType, Signal, Token};
 
 /// Errors raised during schema resolution/validation.
 ///
@@ -161,7 +161,7 @@ impl ResolveError {
                 first_label,
                 second_label,
                 ..
-            } => (first_label.take(), second_label.take()),
+            } => (second_label.take(), first_label.take()),
             ResolveError::UnknownType { span, .. }
             | ResolveError::InvalidOffset { span, .. }
             | ResolveError::EmptyComposite { span, .. }
@@ -172,33 +172,39 @@ impl ResolveError {
     }
 }
 
+/// The document that declares `token`, for the snippet of an error about it.
+fn document_of(token: &Token) -> Option<miette::NamedSource<String>> {
+    let span = token.span.as_ref()?;
+    Some(miette::NamedSource::clone(&span.document))
+}
+
+/// Where in [`document_of`] the schema declares `token`.
+fn span_of(token: &Token) -> Option<miette::SourceSpan> {
+    Some(token.span.as_ref()?.range.clone().into())
+}
+
 /// Resolve offsets, block lengths, and default null/min/max on `ir` in place.
 ///
-/// Already invoked by [`crate::parse`]. Pass `source` for miette snippets on
-/// [`ResolveError`].
+/// Already invoked by [`crate::parse`].
 ///
 /// # Errors
 ///
 /// Duplicate template ids, unknown types, bad offsets, empty composites,
 /// or `sinceVersion` beyond schema version.
-pub fn resolve_schema(ir: &mut Ir, source: Option<&str>) -> Result<(), ResolveError> {
-    let src = source.map(|s| miette::NamedSource::new("schema.xml", s.to_owned()));
-
+pub fn resolve_schema(ir: &mut Ir) -> Result<(), ResolveError> {
     {
-        let mut seen_ids: std::collections::HashMap<u16, (&str, Option<std::ops::Range<usize>>)> =
-            std::collections::HashMap::new();
+        let mut seen_ids: std::collections::HashMap<u16, &Token> = std::collections::HashMap::new();
         for token in &ir.tokens {
             if token.signal == Signal::BeginMessage {
                 if let Some(id) = token.id {
-                    if let Some((_prev_name, prev_span)) =
-                        seen_ids.insert(id, (&token.name, token.span.clone()))
-                    {
+                    if let Some(first) = seen_ids.insert(id, token) {
+                        // Messages come from the root document only.
                         return Err(ResolveError::DuplicateTemplateId {
                             id,
                             name: token.name.clone(),
-                            source_code: src.clone(),
-                            first_label: prev_span.map(miette::SourceSpan::from),
-                            second_label: token.span.clone().map(miette::SourceSpan::from),
+                            source_code: document_of(token),
+                            first_label: span_of(first),
+                            second_label: span_of(token),
                         });
                     }
                 }
@@ -213,14 +219,22 @@ pub fn resolve_schema(ir: &mut Ir, source: Option<&str>) -> Result<(), ResolveEr
                 version: sv,
                 schema_version: ir.version,
                 name: token.name.clone(),
-                source_code: src.clone(),
-                span: token.span.clone().map(miette::SourceSpan::from),
+                source_code: document_of(token),
+                span: span_of(token),
             });
         }
     }
 
     for token in &mut ir.tokens {
         if let Some(prim) = token.encoding.primitive_type {
+            // One value is a scalar, as in sbe-tool: an array has no null.
+            // shortcut: a required `char` keeps its `[u8; 1]`, which loses
+            // nothing; drop the test with the next change of its getter type.
+            if token.encoding.length == Some(1)
+                && (prim != PrimitiveType::Char || token.encoding.presence == Presence::Optional)
+            {
+                token.encoding.length = None;
+            }
             if token.encoding.null_value.is_none() {
                 token.encoding.null_value = default_null(prim);
             }
@@ -239,13 +253,13 @@ pub fn resolve_schema(ir: &mut Ir, source: Option<&str>) -> Result<(), ResolveEr
             Signal::BeginComposite => {
                 let end_idx =
                     find_matching_end(&ir.tokens, i, Signal::BeginComposite, Signal::EndComposite);
-                resolve_composite_offsets(&mut ir.tokens[i..=end_idx], &src)?;
+                resolve_composite_offsets(&mut ir.tokens[i..=end_idx])?;
                 i = end_idx + 1;
             }
             Signal::BeginMessage => {
                 let end_idx =
                     find_matching_end(&ir.tokens, i, Signal::BeginMessage, Signal::EndMessage);
-                resolve_message_offsets(&mut ir.tokens[i..=end_idx], &src)?;
+                resolve_message_offsets(&mut ir.tokens[i..=end_idx])?;
                 i = end_idx + 1;
             }
             _ => {
@@ -284,21 +298,20 @@ fn member_end(
     i: usize,
     offset: usize,
     size: usize,
-    src: &Option<miette::NamedSource<String>>,
 ) -> Result<usize, ResolveError> {
     offset
         .checked_add(size)
         .filter(|end| *end <= MAX_SCHEMA_INT)
         .ok_or_else(|| ResolveError::LayoutTooLarge {
             field: tokens[i].name.clone(),
-            source_code: src.clone(),
-            span: tokens[i].span.clone().map(miette::SourceSpan::from),
+            source_code: document_of(&tokens[i]),
+            span: span_of(&tokens[i]),
         })
 }
 
 /// Fixed size of the token at `start` and the index after it. Sizes
 /// saturate; [`member_end`] rejects a saturated layout.
-fn get_token_block_size(tokens: &[Token], start: usize) -> (usize, usize) {
+pub(crate) fn get_token_block_size(tokens: &[Token], start: usize) -> (usize, usize) {
     match tokens[start].signal {
         Signal::BeginField => {
             let end_idx = find_matching_end(tokens, start, Signal::BeginField, Signal::EndField);
@@ -374,10 +387,7 @@ fn get_token_block_size(tokens: &[Token], start: usize) -> (usize, usize) {
 }
 
 #[allow(clippy::only_used_in_recursion)]
-fn resolve_composite_offsets(
-    tokens: &mut [Token],
-    src: &Option<miette::NamedSource<String>>,
-) -> Result<(), ResolveError> {
+fn resolve_composite_offsets(tokens: &mut [Token]) -> Result<(), ResolveError> {
     let mut current_offset = 0;
     let mut i = 1; // skip BeginComposite
     let end_limit = tokens.len() - 1; // skip EndComposite
@@ -394,11 +404,12 @@ fn resolve_composite_offsets(
             return Err(ResolveError::InvalidOffset {
                 offset: resolved_offset,
                 field: tokens[i].name.clone(),
-                source_code: src.clone(),
-                span: tokens[i].span.clone().map(miette::SourceSpan::from),
+                source_code: document_of(&tokens[i]),
+                span: span_of(&tokens[i]),
             });
         }
 
+        tokens[i].encoding.offset_computed |= tokens[i].encoding.offset.is_none();
         tokens[i].encoding.offset = Some(resolved_offset);
 
         // Inlined nested composites (via `<ref type="Composite"/>` or
@@ -410,13 +421,13 @@ fn resolve_composite_offsets(
             if tokens[i + 1].signal == Signal::BeginComposite {
                 let nested_end =
                     find_matching_end(tokens, i + 1, Signal::BeginComposite, Signal::EndComposite);
-                resolve_composite_offsets(&mut tokens[i + 1..=nested_end], src)?;
+                resolve_composite_offsets(&mut tokens[i + 1..=nested_end])?;
             }
         }
 
         // For nested composite tokens, we need to cascade offsets relative to parent if needed,
         // but inside SBE all member offsets are absolute or sequential.
-        current_offset = member_end(tokens, i, resolved_offset, size, src)?;
+        current_offset = member_end(tokens, i, resolved_offset, size)?;
         i = next_i;
     }
 
@@ -425,10 +436,7 @@ fn resolve_composite_offsets(
     Ok(())
 }
 
-fn resolve_message_offsets(
-    tokens: &mut [Token],
-    src: &Option<miette::NamedSource<String>>,
-) -> Result<(), ResolveError> {
+fn resolve_message_offsets(tokens: &mut [Token]) -> Result<(), ResolveError> {
     let mut current_offset = 0;
     let mut i = 1; // skip BeginMessage
     let end_limit = tokens.len() - 1; // skip EndMessage
@@ -440,12 +448,12 @@ fn resolve_message_offsets(
             // Resolve nested group/var-data offsets starting at 0
             if tokens[i].signal == Signal::BeginGroup {
                 let end_idx = find_matching_end(tokens, i, Signal::BeginGroup, Signal::EndGroup);
-                resolve_group_offsets(&mut tokens[i..=end_idx], src)?;
+                resolve_group_offsets(&mut tokens[i..=end_idx])?;
                 i = end_idx + 1;
             } else {
                 let end_idx =
                     find_matching_end(tokens, i, Signal::BeginVarData, Signal::EndVarData);
-                resolve_vardata_offsets(&mut tokens[i..=end_idx], src)?;
+                resolve_vardata_offsets(&mut tokens[i..=end_idx])?;
                 i = end_idx + 1;
             }
             continue;
@@ -462,13 +470,15 @@ fn resolve_message_offsets(
             return Err(ResolveError::InvalidOffset {
                 offset: resolved_offset,
                 field: tokens[i].name.clone(),
-                source_code: src.clone(),
-                span: tokens[i].span.clone().map(miette::SourceSpan::from),
+                source_code: document_of(&tokens[i]),
+                span: span_of(&tokens[i]),
             });
         }
 
+        // Resolving again finds the offset and must not take it for declared.
+        tokens[i].encoding.offset_computed |= tokens[i].encoding.offset.is_none();
         tokens[i].encoding.offset = Some(resolved_offset);
-        current_offset = member_end(tokens, i, resolved_offset, size, src)?;
+        current_offset = member_end(tokens, i, resolved_offset, size)?;
         i = next_i;
     }
 
@@ -484,8 +494,8 @@ fn resolve_message_offsets(
             name: tokens[0].name.clone(),
             declared,
             required: current_offset,
-            source_code: src.clone(),
-            span: tokens[0].span.clone().map(miette::SourceSpan::from),
+            source_code: document_of(&tokens[0]),
+            span: span_of(&tokens[0]),
         });
     }
     let block_length = match declared {
@@ -496,17 +506,14 @@ fn resolve_message_offsets(
     Ok(())
 }
 
-fn resolve_group_offsets(
-    tokens: &mut [Token],
-    src: &Option<miette::NamedSource<String>>,
-) -> Result<(), ResolveError> {
+fn resolve_group_offsets(tokens: &mut [Token]) -> Result<(), ResolveError> {
     // A group has BeginGroup, followed by dimensionType composite tokens,
     // followed by group entry tokens, followed by EndGroup.
     // First, resolve the dimensionType composite offsets:
     let mut i = 1;
     if tokens[i].signal == Signal::BeginComposite {
         let dim_end = find_matching_end(tokens, i, Signal::BeginComposite, Signal::EndComposite);
-        resolve_composite_offsets(&mut tokens[i..=dim_end], src)?;
+        resolve_composite_offsets(&mut tokens[i..=dim_end])?;
         i = dim_end + 1;
     }
 
@@ -517,12 +524,12 @@ fn resolve_group_offsets(
         if tokens[i].signal == Signal::BeginGroup || tokens[i].signal == Signal::BeginVarData {
             if tokens[i].signal == Signal::BeginGroup {
                 let end_idx = find_matching_end(tokens, i, Signal::BeginGroup, Signal::EndGroup);
-                resolve_group_offsets(&mut tokens[i..=end_idx], src)?;
+                resolve_group_offsets(&mut tokens[i..=end_idx])?;
                 i = end_idx + 1;
             } else {
                 let end_idx =
                     find_matching_end(tokens, i, Signal::BeginVarData, Signal::EndVarData);
-                resolve_vardata_offsets(&mut tokens[i..=end_idx], src)?;
+                resolve_vardata_offsets(&mut tokens[i..=end_idx])?;
                 i = end_idx + 1;
             }
             continue;
@@ -538,12 +545,13 @@ fn resolve_group_offsets(
             return Err(ResolveError::InvalidOffset {
                 offset: resolved_offset,
                 field: tokens[i].name.clone(),
-                source_code: src.clone(),
-                span: tokens[i].span.clone().map(miette::SourceSpan::from),
+                source_code: document_of(&tokens[i]),
+                span: span_of(&tokens[i]),
             });
         }
+        tokens[i].encoding.offset_computed |= tokens[i].encoding.offset.is_none();
         tokens[i].encoding.offset = Some(resolved_offset);
-        current_offset = member_end(tokens, i, resolved_offset, size, src)?;
+        current_offset = member_end(tokens, i, resolved_offset, size)?;
         i = next_i;
     }
 
@@ -558,8 +566,8 @@ fn resolve_group_offsets(
             name: tokens[0].name.clone(),
             declared,
             required: current_offset,
-            source_code: src.clone(),
-            span: tokens[0].span.clone().map(miette::SourceSpan::from),
+            source_code: document_of(&tokens[0]),
+            span: span_of(&tokens[0]),
         });
     }
     let block_length = match declared {
@@ -570,16 +578,13 @@ fn resolve_group_offsets(
     Ok(())
 }
 
-fn resolve_vardata_offsets(
-    tokens: &mut [Token],
-    src: &Option<miette::NamedSource<String>>,
-) -> Result<(), ResolveError> {
+fn resolve_vardata_offsets(tokens: &mut [Token]) -> Result<(), ResolveError> {
     // A var-data field has BeginVarData, followed by type composite tokens,
     // followed by EndVarData.
     let i = 1;
     if tokens[i].signal == Signal::BeginComposite {
         let type_end = find_matching_end(tokens, i, Signal::BeginComposite, Signal::EndComposite);
-        resolve_composite_offsets(&mut tokens[i..=type_end], src)?;
+        resolve_composite_offsets(&mut tokens[i..=type_end])?;
     }
     Ok(())
 }
@@ -676,7 +681,7 @@ mod tests {
     fn since_version_beyond_schema_rejected() -> Result<(), Box<dyn std::error::Error>> {
         let mut ir = minimal_schema();
         ir.tokens[5].encoding.since_version = 5;
-        let result = resolve_schema(&mut ir, None);
+        let result = resolve_schema(&mut ir);
         assert!(matches!(
             result,
             Err(ResolveError::SinceVersionBeyondSchema { .. })
@@ -687,20 +692,20 @@ mod tests {
     #[test]
     fn resolve_schema_ok_on_valid_schema() -> Result<(), Box<dyn std::error::Error>> {
         let mut ir = minimal_schema();
-        assert!(resolve_schema(&mut ir, None).is_ok());
+        assert!(resolve_schema(&mut ir).is_ok());
 
         Ok(())
     }
 
     #[test]
-    fn resolve_schema_with_source_code() -> Result<(), Box<dyn std::error::Error>> {
+    fn resolve_schema_accepts_a_resolved_ir() -> Result<(), Box<dyn std::error::Error>> {
         let xml = r#"<?xml version="1.0"?>
 <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="t" id="1" version="0" byteOrder="littleEndian">
 <types><composite name="messageHeader"><type name="blockLength" primitiveType="uint16"/><type name="templateId" primitiveType="uint16"/><type name="schemaId" primitiveType="uint16"/><type name="version" primitiveType="uint16"/></composite></types>
 <sbe:message name="A" id="1"><field name="x" id="1" type="uint32"/></sbe:message>
 </sbe:messageSchema>"#;
         let mut ir = crate::parse(crate::SchemaSource::xml(xml)).unwrap();
-        assert!(resolve_schema(&mut ir, Some(xml)).is_ok());
+        assert!(resolve_schema(&mut ir).is_ok());
 
         Ok(())
     }
@@ -768,7 +773,7 @@ mod tests {
     #[test]
     fn composite_offsets_assigned_sequentially() -> Result<(), Box<dyn std::error::Error>> {
         let mut ir = minimal_schema();
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let hdr = ir
             .tokens
             .iter()
@@ -783,7 +788,7 @@ mod tests {
     #[test]
     fn message_offsets_assigned_correctly() -> Result<(), Box<dyn std::error::Error>> {
         let mut ir = minimal_schema();
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let msg = ir
             .tokens
             .iter()
@@ -805,7 +810,7 @@ mod tests {
 <sbe:message name="A" id="1"><field name="x" id="1" type="uint32" offset="0"/><field name="y" id="2" type="uint16" offset="4"/></sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let x = ir.tokens.iter().find(|t| t.name == "x").unwrap();
         assert_eq!(x.encoding.offset, Some(0));
         let y = ir.tokens.iter().find(|t| t.name == "y").unwrap();
@@ -831,7 +836,7 @@ mod tests {
 </sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let a = ir.tokens.iter().find(|t| t.name == "a").unwrap();
         assert_eq!(a.encoding.offset, Some(0));
         let b = ir.tokens.iter().find(|t| t.name == "b").unwrap();
@@ -854,7 +859,7 @@ mod tests {
 </sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let msg = ir
             .tokens
             .iter()
@@ -876,7 +881,7 @@ mod tests {
 <sbe:message name="A" id="1"><field name="c" id="1" type="Colour"/></sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let msg = ir
             .tokens
             .iter()
@@ -899,7 +904,7 @@ mod tests {
 <sbe:message name="A" id="1"><field name="f" id="1" type="Flags"/></sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let msg = ir
             .tokens
             .iter()
@@ -921,7 +926,7 @@ mod tests {
 <sbe:message name="A" id="1"><field name="x" id="1" type="uint32"/><field name="c" id="2" type="ConstVal"/></sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let msg = ir
             .tokens
             .iter()
@@ -943,7 +948,7 @@ mod tests {
 <sbe:message name="A" id="1"><field name="p" id="1" type="Point"/></sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let msg = ir
             .tokens
             .iter()
@@ -1076,7 +1081,7 @@ mod tests {
 <sbe:message name="A" id="1"><field name="nums" id="1" type="int32array4"/></sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let msg = ir
             .tokens
             .iter()
@@ -1106,7 +1111,7 @@ mod tests {
 </sbe:message>
 </sbe:messageSchema>"#)).unwrap();
         let mut ir = ir;
-        resolve_schema(&mut ir, None).unwrap();
+        resolve_schema(&mut ir).unwrap();
         let b = ir.tokens.iter().find(|t| t.name == "b").unwrap();
         assert_eq!(b.encoding.offset, Some(0));
 
@@ -1147,7 +1152,7 @@ mod tests {
             extensions: Default::default(),
         };
         // The message has no id, so there is nothing to conflict with.
-        assert!(resolve_schema(&mut ir, None).is_ok());
+        assert!(resolve_schema(&mut ir).is_ok());
 
         Ok(())
     }
@@ -1239,8 +1244,7 @@ mod tests {
                 extensions: Default::default(),
             },
         ];
-        let src: Option<miette::NamedSource<String>> = None;
-        let result = resolve_group_offsets(&mut tokens, &src);
+        let result = resolve_group_offsets(&mut tokens);
         assert!(result.is_ok());
         assert_eq!(tokens[1].encoding.offset, Some(0));
 
@@ -1269,8 +1273,7 @@ mod tests {
                 extensions: Default::default(),
             },
         ];
-        let src: Option<miette::NamedSource<String>> = None;
-        let result = resolve_vardata_offsets(&mut tokens, &src);
+        let result = resolve_vardata_offsets(&mut tokens);
         assert!(result.is_ok());
 
         Ok(())

@@ -337,7 +337,7 @@ fn a_recording_far_behind_its_stream_is_lagging_by_the_drivers_counters() -> Tes
     m.take_archive(
         Tab::Recordings,
         recordings(&[["7", "VALID", "-"], ["8", "VALID", "-"]]),
-        "archive 1 on aeron:ipc".into(),
+        ergo_aeron_tools::archive::Status::connected(1, "archive 1 on aeron:ipc"),
     );
     let at = TABS
         .iter()

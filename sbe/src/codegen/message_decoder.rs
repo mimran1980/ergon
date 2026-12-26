@@ -14,17 +14,17 @@ use crate::ir::{ByteOrder, Presence, PrimitiveType};
 use crate::structured_ir::*;
 
 use super::conversion_helpers::{
-    DECODER_RESERVED, FixedArrayTextKind, acting_accessors, enum_uses_null_as_option,
-    field_has_conversion_free, fixed_array_text_kind, named_accessor_ident, owner_accessor_names,
-    resolve_field_ident, tail_accessor_ident,
+    DECODER_RESERVED, FixedArrayTextKind, acting_accessors, bool_accessor_ident,
+    enum_uses_null_as_option, field_has_conversion_free, fixed_array_text_kind,
+    named_accessor_ident, owner_accessor_names, resolve_field_ident, tail_accessor_ident,
 };
 use super::decoder_display::generate_decoder_display;
 use super::domain_cluster::generate_domain_objects;
 use super::group_decoder::generate_group_decoder;
 use super::message_header_template::header_member_is_constant;
 use super::runtime::{
-    absent_composite_image, apply_set_choice_version_mask, block_length_guard, constant_value_expr,
-    deprecated_attr_tokens, doc_attr_tokens, emit_field_consts, float_null_check,
+    absent_composite_image, append_getters, apply_set_choice_version_mask, constant_value_expr,
+    doc_attr_tokens, emit_field_consts, float_null_check, message_absent_guard,
     schema_marker_ident, to_pascal_case, to_snake_case, versioned_bool_body,
 };
 use super::tail_stages::generate_decoder_consuming_stages;
@@ -296,14 +296,18 @@ pub(crate) fn generate_message_decoder(
                 });
             };
             let (available_body, past_end) = buf.len().overflowing_sub(body_offset);
-            let min_block = Self::min_block_length(acting_version);
-            if acting_block_length < min_block {
+            // This schema's whole block is enough at any version: a current frame
+            // passes one test, and only a shorter block asks what its version needs.
+            if acting_block_length < Self::BLOCK_LENGTH {
                 sbe_rt::cold();
-                return Err(sbe_rt::DecodeError::BufferTooShort {
-                    field: "blockLength",
-                    needed: min_block,
-                    available: acting_block_length,
-                });
+                let min_block = Self::min_block_length(acting_version);
+                if acting_block_length < min_block {
+                    return Err(sbe_rt::DecodeError::BufferTooShort {
+                        field: "blockLength",
+                        needed: min_block,
+                        available: acting_block_length,
+                    });
+                }
             }
             // acting_block_length >= min_block >= min_readable_fixed_extent,
             // so the declared block is the whole extent to prove in-bounds.
@@ -573,6 +577,7 @@ pub(crate) fn generate_message_decoder(
         &mu,
     ));
     for f in &msg.fields {
+        let earlier = std::mem::take(&mut impl_body);
         let fname_snake = to_snake_case(&f.name);
         let offset = f.offset;
         let since = f.since_version;
@@ -585,6 +590,7 @@ pub(crate) fn generate_message_decoder(
         // Placement utils live only on DecoderMetadata via get_metadata() —
         // see DECODER_RESERVED in conversion_helpers (inherent methods only).
         let fname_ident = resolve_field_ident(&fname_snake, &wire_name, DECODER_RESERVED);
+        let none_if_absent = message_absent_guard(f, &msg.fields, &quote::quote! { None });
 
         match &f.field_type {
             FieldType::Primitive(prim, length) => {
@@ -627,19 +633,12 @@ pub(crate) fn generate_message_decoder(
                     let len_val = *len;
                     let len_lit =
                         syn::LitInt::new(&len_val.to_string(), proc_macro2::Span::call_site());
-                    let _since_lit =
-                        syn::LitInt::new(&since.to_string(), proc_macro2::Span::call_site());
-                    let offset_end = offset + prim_size * len_val;
-                    let offset_end_lit =
-                        syn::LitInt::new(&offset_end.to_string(), proc_macro2::Span::call_site());
                     let total_size = prim_size * len_val;
                     let total_size_lit =
                         syn::LitInt::new(&total_size.to_string(), proc_macro2::Span::call_site());
                     // Runtime array accessor: non-const fn, bulk try_into + unrolled parsing
                     let offset_lit =
                         syn::LitInt::new(&offset.to_string(), proc_macro2::Span::call_site());
-                    let since_lit =
-                        syn::LitInt::new(&since.to_string(), proc_macro2::Span::call_site());
                     let ps_lit =
                         syn::LitInt::new(&prim_size.to_string(), proc_macro2::Span::call_site());
                     let fn_name_ident = syn::Ident::new(&f.name, proc_macro2::Span::call_site());
@@ -661,21 +660,10 @@ pub(crate) fn generate_message_decoder(
                     // structurally malformed buffer shorter than its declared
                     // block_length, in which case read_bytes panics — same as sbe-tool's
                     // try_into. This matches sbe-tool's `[T; N]` signature and perf.
-                    // Skip `acting_version < 0` (always false for u16); keep block-length guard.
-                    let version_guard = if since > 0 {
-                        quote::quote! {
-                            if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                return [0 as #r_type_ty; #len_lit];
-                            }
-                        }
-                    } else {
-                        quote::quote! {
-                            if #offset_end_lit > self.acting_block_length {
-                                return [0 as #r_type_ty; #len_lit];
-                            }
-                        }
-                    };
+                    let (absent, absent_doc) = super::runtime::absent_array(f, *prim, &len_lit);
+                    let version_guard = message_absent_guard(f, &msg.fields, &absent);
                     impl_body.extend(quote::quote! {
+                        #absent_doc
                         #mu
                         #[inline]
                         pub fn #fn_snake_ident(&self) -> [#r_type_ty; #len_lit] {
@@ -694,21 +682,8 @@ pub(crate) fn generate_message_decoder(
                     {
                         let field_lit = syn::LitStr::new(&f.name, proc_macro2::Span::call_site());
                         let ascii = matches!(kind, FixedArrayTextKind::Ascii);
-                        let absent = if since > 0 {
-                            quote::quote! {
-                                if self.acting_version < #since_lit
-                                    || #offset_end_lit > self.acting_block_length
-                                {
-                                    return Ok("");
-                                }
-                            }
-                        } else {
-                            quote::quote! {
-                                if #offset_end_lit > self.acting_block_length {
-                                    return Ok("");
-                                }
-                            }
-                        };
+                        let absent =
+                            message_absent_guard(f, &msg.fields, &quote::quote! { Ok("") });
                         impl_body.extend(quote::quote! {
                             /// This fixed text field with trailing NUL padding removed.
                             #[inline]
@@ -750,35 +725,14 @@ pub(crate) fn generate_message_decoder(
                             } else {
                                 format!("val == {null_val}_u64 as {r_type}")
                             };
-                        let _since_lit =
-                            syn::LitInt::new(&since.to_string(), proc_macro2::Span::call_site());
-                        let offset_end = offset + prim_size;
-                        let _offset_end_lit = syn::LitInt::new(
-                            &offset_end.to_string(),
-                            proc_macro2::Span::call_site(),
-                        );
                         if let Some(ref desc) = f.description {
                             impl_body.extend(doc_attr_tokens(desc));
                         }
-                        impl_body.extend(deprecated_attr_tokens(f.deprecated));
-                        let version_guard = if since > 0 {
-                            format!(
-                                "if self.acting_version < {since} || {offset_end} > self.acting_block_length {{\n\
-                                     return None;\n\
-                                 }}\n"
-                            )
-                        } else {
-                            format!(
-                                "if {offset_end} > self.acting_block_length {{\n\
-                                     return None;\n\
-                                 }}\n"
-                            )
-                        };
                         let accessor = format!(
                             "#[must_use = \"discarding this value is almost always a mistake\"]\n\
                              #[inline]\n\
                              pub fn {snake}(&self) -> Option<{rt}> {{\n\
-                                 {version_guard}\
+                                 {none_if_absent}\n\
                                  let val = {rt}::{order}(unsafe {{ read_bytes_unchecked::<{ps}>(self.buf, self.offset + {offset}) }});\n\
                                  if {null_check} {{\n\
                                      None\n\
@@ -788,7 +742,6 @@ pub(crate) fn generate_message_decoder(
                              }}\n",
                             snake = fname_ident,
                             rt = r_type,
-                            version_guard = version_guard,
                             offset = offset,
                             order = order_fn,
                             ps = prim_size,
@@ -797,24 +750,14 @@ pub(crate) fn generate_message_decoder(
                         impl_body
                             .extend(syn::parse_str::<proc_macro2::TokenStream>(&accessor).unwrap());
                     } else if since > 0 {
-                        let since_lit =
-                            syn::LitInt::new(&since.to_string(), proc_macro2::Span::call_site());
-                        let offset_end = offset + prim_size;
-                        let offset_end_lit = syn::LitInt::new(
-                            &offset_end.to_string(),
-                            proc_macro2::Span::call_site(),
-                        );
                         if let Some(ref desc) = f.description {
                             impl_body.extend(doc_attr_tokens(desc));
                         }
-                        impl_body.extend(deprecated_attr_tokens(f.deprecated));
                         impl_body.extend(quote::quote! {
                             #mu
                             #[inline]
                             pub fn #fname_ident(&self) -> Option<#r_type_ty> {
-                                if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                    return None;
-                                }
+                                #none_if_absent
                                 Some(#r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, self.offset + #offset_lit) }))
                             }
                         });
@@ -822,7 +765,6 @@ pub(crate) fn generate_message_decoder(
                         if let Some(ref desc) = f.description {
                             impl_body.extend(doc_attr_tokens(desc));
                         }
-                        impl_body.extend(deprecated_attr_tokens(f.deprecated));
                         // Required scalar primitives are the decode_scalar hot path.
                         // `always` is required for no-LTO parity with sbe-tool
                         // (2026-08-13: plain `#[inline]` regressed decode_scalar
@@ -866,31 +808,24 @@ pub(crate) fn generate_message_decoder(
                     comp_name,
                     "wrap_unchecked",
                 );
-                let flyweight_guard = block_length_guard(
+                let flyweight_guard = message_absent_guard(
                     f,
-                    offset + comp_size,
+                    &msg.fields,
                     &quote::quote! { unsafe { #target_decoder_name::#wrap_ctor(&#null_image, 0) } },
                 );
-                let value_guard = block_length_guard(
+                let value_guard = message_absent_guard(
                     f,
-                    offset + comp_size,
+                    &msg.fields,
                     &quote::quote! { #target_ident(#null_image) },
                 );
 
                 // Default: flyweight (zero-copy, reads directly from buffer)
                 if since > 0 {
-                    let since_lit =
-                        syn::LitInt::new(&since.to_string(), proc_macro2::Span::call_site());
-                    let offset_end = offset + comp_size;
-                    let offset_end_lit =
-                        syn::LitInt::new(&offset_end.to_string(), proc_macro2::Span::call_site());
                     impl_body.extend(quote::quote! {
                         #mu
                         #[inline]
                         pub fn #fname_ident(&self) -> Option<#target_decoder_name<'_>> {
-                            if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                return None;
-                            }
+                            #none_if_absent
                             Some(unsafe { #target_decoder_name::#wrap_ctor(self.buf, self.offset + #offset_lit) })
                         }
                     });
@@ -910,18 +845,11 @@ pub(crate) fn generate_message_decoder(
                     proc_macro2::Span::call_site(),
                 );
                 if since > 0 {
-                    let since_lit =
-                        syn::LitInt::new(&since.to_string(), proc_macro2::Span::call_site());
-                    let offset_end = offset + comp_size;
-                    let offset_end_lit =
-                        syn::LitInt::new(&offset_end.to_string(), proc_macro2::Span::call_site());
                     impl_body.extend(quote::quote! {
                         #mu
                         #[inline]
                         pub fn #as_struct_ident(&self) -> Option<#target_ident> {
-                            if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                return None;
-                            }
+                            #none_if_absent
                             Some(#target_ident(unsafe { read_bytes_unchecked::<#comp_size_lit>(self.buf, self.offset + #offset_lit) }))
                         }
                     });
@@ -942,6 +870,9 @@ pub(crate) fn generate_message_decoder(
                 name: enum_name,
                 encoding_type,
             } => {
+                let bool_getter = elements
+                    .bool_enum(enum_name)
+                    .and_then(|b| bool_accessor_ident(&b, &fname_snake, &taken_accessor_names));
                 let target_name = to_pascal_case(enum_name);
                 let target_ident = syn::Ident::new(&target_name, proc_macro2::Span::call_site());
                 let r_type = rust_type(*encoding_type);
@@ -968,11 +899,6 @@ pub(crate) fn generate_message_decoder(
                         });
                     }
                 } else if since > 0 {
-                    let since_lit =
-                        syn::LitInt::new(&since.to_string(), proc_macro2::Span::call_site());
-                    let offset_end = offset + prim_size;
-                    let offset_end_lit =
-                        syn::LitInt::new(&offset_end.to_string(), proc_macro2::Span::call_site());
                     let raw_ident = quote::format_ident!("raw_{}", fname_snake);
                     if enum_uses_null_as_option(enum_name, null_as_option, all_enums_as_option) {
                         impl_body.extend(quote::quote! {
@@ -981,9 +907,7 @@ pub(crate) fn generate_message_decoder(
                             #mu
                             #[inline]
                             pub fn #fname_ident(&self) -> Option<#target_ident> {
-                                if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                    return None;
-                                }
+                                #none_if_absent
                                 #target_ident::from_raw(#r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, self.offset + #offset_lit) })).as_option()
                             }
                             /// Raw wire discriminant — bypasses enum mapping.
@@ -991,9 +915,7 @@ pub(crate) fn generate_message_decoder(
                             #mu
                             #[inline]
                             pub fn #raw_ident(&self) -> Option<#r_type_ty> {
-                                if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                    return None;
-                                }
+                                #none_if_absent
                                 Some(#r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, self.offset + #offset_lit) }))
                             }
                         });
@@ -1002,9 +924,7 @@ pub(crate) fn generate_message_decoder(
                             #mu
                             #[inline]
                             pub fn #fname_ident(&self) -> Option<#target_ident> {
-                                if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                    return None;
-                                }
+                                #none_if_absent
                                 Some(#target_ident::from_raw(#r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, self.offset + #offset_lit) })))
                             }
                             /// Raw wire discriminant — bypasses enum mapping.
@@ -1012,26 +932,28 @@ pub(crate) fn generate_message_decoder(
                             #mu
                             #[inline]
                             pub fn #raw_ident(&self) -> Option<#r_type_ty> {
-                                if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                    return None;
-                                }
+                                #none_if_absent
                                 Some(#r_type_ty::#order_fn(unsafe { read_bytes_unchecked::<#prim_size_lit>(self.buf, self.offset + #offset_lit) }))
                             }
                         });
                     }
-                    if crate::structured_ir::is_bool_value_enum(elements, enum_name) {
+                    if let Some(fname_bool) = &bool_getter {
                         // One name for the boolean getter at every shape and
                         // location, matching the `{field}_bool` encoder setter
                         // as every other getter/setter pair does. Naming the
                         // two shapes differently is what once let the domain
                         // DTO call an accessor that did not exist.
-                        let fname_bool = quote::format_ident!("{}_bool", fname_snake);
                         let body = versioned_bool_body(
                             f,
                             &target_ident,
                             &fname_ident,
                             &raw_ident,
                             &quote::quote! { stringify!(#fname_ident) },
+                            enum_uses_null_as_option(
+                                enum_name,
+                                null_as_option,
+                                all_enums_as_option,
+                            ),
                         );
                         impl_body.extend(quote::quote! {
                             /// Returns `Some(true)` / `Some(false)` for valid
@@ -1045,9 +967,11 @@ pub(crate) fn generate_message_decoder(
                     }
                 } else {
                     let raw_ident = quote::format_ident!("raw_{}", fname_snake);
-                    let end = offset + prim_size;
-                    let raw_guard =
-                        block_length_guard(f, end, &quote::quote! { #target_ident::NullVal.raw() });
+                    let raw_guard = message_absent_guard(
+                        f,
+                        &msg.fields,
+                        &quote::quote! { #target_ident::NullVal.raw() },
+                    );
                     let raw_body = quote::quote! {
                         /// Raw wire discriminant — bypasses enum mapping.
                         /// Use to inspect unknown/forward enum values without losing the original byte.
@@ -1059,7 +983,7 @@ pub(crate) fn generate_message_decoder(
                         }
                     };
                     if enum_uses_null_as_option(enum_name, null_as_option, all_enums_as_option) {
-                        let guard = block_length_guard(f, end, &quote::quote! { None });
+                        let guard = message_absent_guard(f, &msg.fields, &quote::quote! { None });
                         impl_body.extend(quote::quote! {
                             /// Returns [`None`] when the wire discriminant equals
                             /// [`#target_ident::NullVal`]; [`Some`] otherwise.
@@ -1073,8 +997,11 @@ pub(crate) fn generate_message_decoder(
                         });
                         impl_body.extend(raw_body);
                     } else {
-                        let guard =
-                            block_length_guard(f, end, &quote::quote! { #target_ident::NullVal });
+                        let guard = message_absent_guard(
+                            f,
+                            &msg.fields,
+                            &quote::quote! { #target_ident::NullVal },
+                        );
                         impl_body.extend(quote::quote! {
                             #mu
                             #[inline]
@@ -1085,8 +1012,7 @@ pub(crate) fn generate_message_decoder(
                         });
                         impl_body.extend(raw_body);
                     }
-                    if crate::structured_ir::is_bool_value_enum(elements, enum_name) {
-                        let fname_bool = quote::format_ident!("{}_bool", fname_snake);
+                    if let Some(fname_bool) = &bool_getter {
                         // `null_as_option` makes the raw enum accessor return
                         // `Option<T>`, so `.as_bool()` cannot be called on it
                         // directly. The contract is unchanged — `NullVal` is
@@ -1155,27 +1081,18 @@ pub(crate) fn generate_message_decoder(
                     let word =
                         apply_set_choice_version_mask(elements, set_name, &r_type_ty, raw_word);
                     if since > 0 {
-                        let since_lit =
-                            syn::LitInt::new(&since.to_string(), proc_macro2::Span::call_site());
-                        let offset_end = offset + prim_size;
-                        let offset_end_lit = syn::LitInt::new(
-                            &offset_end.to_string(),
-                            proc_macro2::Span::call_site(),
-                        );
                         impl_body.extend(quote::quote! {
                             #mu
                             #[inline]
                             pub fn #fname_ident(&self) -> Option<#target_ident> {
-                                if self.acting_version < #since_lit || #offset_end_lit > self.acting_block_length {
-                                    return None;
-                                }
+                                #none_if_absent
                                 Some(#target_ident(#word))
                             }
                         });
                     } else {
-                        let guard = block_length_guard(
+                        let guard = message_absent_guard(
                             f,
-                            offset + prim_size,
+                            &msg.fields,
                             &quote::quote! { #target_ident(0) },
                         );
                         impl_body.extend(quote::quote! {
@@ -1190,6 +1107,7 @@ pub(crate) fn generate_message_decoder(
                 }
             }
         }
+        impl_body = append_getters(earlier, impl_body, f.deprecated);
         if enable_meta_attributes {
             impl_body.extend(emit_field_consts(f));
         }
@@ -1235,6 +1153,7 @@ pub(crate) fn generate_message_decoder(
 
     let mut g_idx = 0usize;
     for (gi, g) in msg.groups.iter().enumerate() {
+        let earlier = std::mem::take(&mut impl_body);
         let scoped = &group_unique_names[gi];
         let g_snake = to_snake_case(&g.name);
         let g_snake_ident = syn::Ident::new(&g_snake, proc_macro2::Span::call_site());
@@ -1286,11 +1205,13 @@ pub(crate) fn generate_message_decoder(
                 #g_decoder_ident::wrap(self.buf, offset, self.acting_version)
             }
         });
+        impl_body = append_getters(earlier, impl_body, g.deprecated);
         g_idx += 1;
     }
 
     let mut vd_idx = msg.groups.len();
     for vd in &msg.var_data {
+        let earlier = std::mem::take(&mut impl_body);
         let accessor = quote::format_ident!("{}", to_snake_case(&vd.name));
         let absent_len = super::tail_stages::absent_tail_length(
             vd.since_version,
@@ -1393,6 +1314,7 @@ pub(crate) fn generate_message_decoder(
         // has the raw `_slice` / `into_<field>` accessors and can interpret
         // the bytes as needed.
 
+        impl_body = append_getters(earlier, impl_body, vd.deprecated);
         vd_idx += 1;
     }
 
@@ -1920,12 +1842,11 @@ pub(crate) fn generate_message_decoder(
             msg,
             elements,
             &name,
-            &name,
             multi_message,
             byte_order,
             conversions,
             domain_types,
-            &gen_ctx.generated_bools,
+            &gen_ctx.built_ins,
             domain_var_data,
             hooks,
             schema,

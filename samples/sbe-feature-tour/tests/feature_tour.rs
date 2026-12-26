@@ -124,6 +124,21 @@ fn partial_read_routes_on_the_header() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+#[test]
+fn a_repeated_message_is_seen_once() -> Result<(), Box<dyn std::error::Error>> {
+    let car = sbe_feature_tour::demo_car_size_and_encode()?;
+    let mut last = 0;
+    assert!(!sbe_feature_tour::demo_seen_before(&car, &mut last)?);
+    assert_eq!(last, 1234);
+    assert!(sbe_feature_tour::demo_seen_before(&car, &mut last)?);
+    // Another message type is an error, never a repeat, and leaves `last` alone.
+    let note = sbe_feature_tour::demo_message_holder()?;
+    assert!(sbe_feature_tour::demo_seen_before(&note, &mut last).is_err());
+    assert!(sbe_feature_tour::demo_seen_before(&car[..20], &mut last).is_err());
+    assert_eq!(last, 1234);
+    Ok(())
+}
+
 /// `with_conversion(Decimal)` alone: generic `price_as` / `price_from`, not
 /// concrete `price() -> rust_decimal::Decimal` (that requires `with_domain_type`).
 #[test]

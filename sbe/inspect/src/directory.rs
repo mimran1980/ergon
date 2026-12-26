@@ -1,8 +1,9 @@
 //! Bounded, deterministic schema discovery and file reads.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::CatalogueError;
 
@@ -45,13 +46,11 @@ pub fn candidates(
                 ));
             }
             let entry = entry.map_err(|e| io(&parent, e))?;
-            // A projected volume keeps its physical generations under ..data
-            // and ..<timestamp>. Visit the visible file links once.
-            if entry.file_name().as_encoded_bytes().starts_with(b"..") {
+            if is_volume_copy(&entry.file_name()) {
                 continue;
             }
             let path = entry.path();
-            if entry.file_type().map_err(|e| io(&path, e))?.is_dir() {
+            if entry.file_type().map_err(|e| io(&path, e))?.is_dir() || shows_volume_folder(&path) {
                 if recursive {
                     if depth == MAX_DEPTH {
                         return Err(unsupported(
@@ -68,6 +67,22 @@ pub fn candidates(
     }
     files.sort();
     Ok(files)
+}
+
+/// A Kubernetes volume (a `ConfigMap` mount, say) keeps its files under
+/// `..data` and `..<timestamp>` and shows each through a visible link. A scan
+/// that enters those reads every file again.
+pub fn is_volume_copy(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"..")
+}
+
+/// A volume shows a subfolder (`items` paths) as a link into `..data`. It is
+/// the one folder link a scan enters: what it leads to stays inside the volume
+/// and is skipped under its own name, so nothing is read twice.
+fn shows_volume_folder(path: &Path) -> bool {
+    std::fs::read_link(path).is_ok_and(|to| {
+        matches!(to.components().next(), Some(Component::Normal(first)) if is_volume_copy(first))
+    }) && path.is_dir()
 }
 
 fn matches_name(path: &Path, pattern: Option<&str>) -> bool {

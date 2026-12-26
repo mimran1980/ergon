@@ -1,20 +1,21 @@
 # Inspect bytes with no codec
 
-`ergo-sbe-inspect` reads SBE bytes at run time. Load any number of schemas;
-give it bytes; it says which message of which schema the bytes most likely
-hold, how sure that is, and prints them. Nothing is generated or compiled: it
-walks the token IR that `ergo-sbe` parses, so any schema `ergo-sbe` accepts can
-be read.
+`ergo-sbe-inspect` reads SBE bytes at run time. Give it schemas and bytes. It says
+which message the bytes most likely hold and how sure that is, and prints them.
+Nothing is generated or compiled. It takes any schema `ergo-sbe` accepts.
 
-Use it to look at a recording, a capture or a log line without knowing in
-advance which schema, message or framing it uses. For a codec you compile in,
-the generated decoder's `Display` is faster ([Display and Debug](../sbe/recipes/display-debug.md)).
+Use it on a recording, a capture or a log line when you do not know which schema,
+message or framing it uses. If you have the generated codec, its `Display` is
+faster ([Display and Debug](../sbe/recipes/display-debug.md)).
 
-It is the crate `ergo-sbe-inspect`
-([`sbe/inspect`](https://github.com/mimran1980/ergon/tree/main/sbe/inspect)):
+| You want | Use |
+|---|---|
+| To look at a file or a pipe | [the `sbe-inspect` command](filter.md): download it, no Rust needed |
+| To read bytes from your own program | the library, below |
 
 ```toml
-ergo-sbe-inspect = { version = "0.1", default-features = false }  # the library
+[dependencies]
+ergo-sbe-inspect = { version = "0.1", default-features = false }
 ```
 
 | Feature | Default | Adds |
@@ -35,18 +36,22 @@ ergo-sbe-inspect = { version = "0.1", default-features = false }  # the library
 | Read bytes | `inspector.inspect(bytes)` returns a `Reading` | never: unknown bytes are a reading |
 | Print | `reading.compact()`, `.pretty()` or `.json()` (each `Display`) | never |
 
-All four, reading a capture file with a schema file or directory (the
-example is compiled with the crate; `cargo run -p ergo-sbe-inspect --example
-read_capture -- <schemas> <capture>`):
+All four, as a program that takes a schema file or directory and a capture file:
 
 ```rust
+{{#include ../../../sbe/inspect/examples/read_capture.rs:5:7}}
+
 {{#include ../../../sbe/inspect/examples/read_capture.rs:read}}
 ```
 
-On the car schema and the car capture the tests write, it prints the `pretty`
-output shown under [The three outputs](#the-three-outputs). The
-[crate documentation's example](https://github.com/mimran1980/ergon/blob/main/sbe/inspect/src/lib.rs)
-does the same on an inline schema and is compiled and run as a doctest.
+From a checkout of the repository, on a car message:
+
+```sh
+cargo run -p ergo-sbe-inspect --example read_capture -- \
+  sbe/tests/fixtures/schemas/car.xml sbe/inspect/tests/book/car.bin
+```
+
+It prints the `pretty` output under [The three outputs](#the-three-outputs).
 
 ## Loading schemas
 

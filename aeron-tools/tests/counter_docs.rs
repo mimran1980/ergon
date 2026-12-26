@@ -10,7 +10,7 @@ use common::TestResult;
 use ergo_aeron_tools::counter_docs::{
     AERON_VERSION, Class, NOT_STATED, doc, explain, system_doc, system_docs, type_docs,
 };
-use ergo_aeron_tools::{Built, Counter};
+use ergo_aeron_tools::{Built, Counter, Verdict, judge};
 
 /// `tests/counter-ids-aeron-1.54.4.txt`: the id constants of Aeron's
 /// `AeronCounters.java`, one `namespace id NAME` per line.
@@ -235,4 +235,26 @@ fn a_position_counter_says_where_to_look_next() {
         "{}",
         e.support
     );
+}
+
+/// A driver agent whose command queue overflows is never `OK`, whichever
+/// agent it is.
+#[test]
+fn every_proxy_fail_counter_is_watched() {
+    let proxies: Vec<_> = system_docs()
+        .iter()
+        .filter(|d| d.constant.ends_with("PROXY_FAILS"))
+        .collect();
+    assert_eq!(proxies.len(), 4, "{proxies:?}");
+    let ok: Vec<_> = proxies
+        .iter()
+        .filter(|d| {
+            let mut now = common::healthy(10_000);
+            common::set(&mut now, d.id, 1);
+            let mark = None::<&std::collections::HashMap<i32, i64>>;
+            judge(None, &now, mark, common::BUILT).verdict == Verdict::Ok
+        })
+        .map(|d| d.constant)
+        .collect();
+    assert_eq!(ok, Vec::<&str>::new(), "not watched");
 }

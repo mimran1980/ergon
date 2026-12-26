@@ -297,6 +297,15 @@ impl KeyLayout {
     }
 }
 
+/// How the health line reads a counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watch {
+    /// It should stay at zero: a value or a rise is reported.
+    Flat,
+    /// Its value is shown beside the verdict.
+    Gauge,
+}
+
 /// One counter id's entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Doc {
@@ -323,6 +332,8 @@ pub struct Doc {
     support: &'static str,
     /// The states a state counter's value stands for, as (value, name).
     pub values: &'static [(i64, &'static str)],
+    /// How the health line reads it; `None` when it does not.
+    pub watch: Option<Watch>,
 }
 
 impl Doc {
@@ -349,6 +360,21 @@ impl Doc {
             worrying: "",
             support: "",
             values: &[],
+            watch: None,
+        }
+    }
+
+    pub(crate) const fn flat(self) -> Self {
+        Self {
+            watch: Some(Watch::Flat),
+            ..self
+        }
+    }
+
+    pub(crate) const fn gauge(self) -> Self {
+        Self {
+            watch: Some(Watch::Gauge),
+            ..self
         }
     }
 

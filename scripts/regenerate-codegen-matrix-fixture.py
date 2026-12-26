@@ -51,6 +51,10 @@ SHAPES = [
     ("cEnumOpt",   "Fill",      'presence="optional"',        "optional composite holding enum-type-optional members"),
     ("xLink",      "uint64",    'ext:exponent="xLinkExp"',    "mantissa linked to its exponent field"),
     ("xDef",       "int64",     'ext:jsonDefaultValue="-1" ext:jsonOmitNull="true"', "field with extension defaults"),
+    ("eNewer",     "NewSide",   "",                            "enum with a sinceVersion of its own"),
+    ("setNewer",   "NewOpts",   "",                            "bitset with a sinceVersion of its own"),
+    ("cNewer",     "NewPair",   "",                            "composite with a sinceVersion of its own"),
+    ("sLenOne",    "OptLenOne", "",                            "optional scalar whose type says length 1"),
 ]
 
 # sinceVersion values under test.
@@ -191,6 +195,17 @@ HEADER = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
             <choice name="safe">1</choice>
         </set>
 
+        <enum name="NewSide" encodingType="uint8" sinceVersion="1">
+            <validValue name="Buy">0</validValue>
+        </enum>
+        <set name="NewOpts" encodingType="uint8" sinceVersion="1">
+            <choice name="fast">0</choice>
+        </set>
+        <composite name="NewPair" sinceVersion="1">
+            <type name="lo" primitiveType="uint32"/>
+        </composite>
+        <type name="OptLenOne" primitiveType="int16" length="1" presence="optional" nullValue="-1"/>
+
         <type name="Scaled" primitiveType="int64"/>
         <type name="OptScaled" primitiveType="int64" presence="optional"/>
         <type name="OptPlain" primitiveType="int32" presence="optional"/>
@@ -303,12 +318,13 @@ def main():
     parts.append("        </group>\n")
     parts.append("    </sbe:message>\n")
 
-    # Both iterator shapes and var-data at every decoder-owner depth.
+    # Both iterator shapes and var-data at every decoder-owner depth. Each kind
+    # has a deprecated member (with_deprecated_attrs marks its getters).
     def iterator_tails(depth, indent):
-        lines = [f'{indent}<group name="items" id="{1000 + depth * 10}" dimensionType="groupSizeEncoding">',
+        lines = [f'{indent}<group name="items" id="{1000 + depth * 10}" dimensionType="groupSizeEncoding" deprecated="2">',
                  f'{indent}    <field name="value" id="{1001 + depth * 10}" type="uint32"/>',
                  f'{indent}</group>',
-                 f'{indent}<group name="records" id="{1002 + depth * 10}" dimensionType="groupSizeEncoding">']
+                 f'{indent}<group name="records" id="{1002 + depth * 10}" dimensionType="groupSizeEncoding" deprecated="2">']
         if depth < 2:
             lines.extend(iterator_tails(depth + 1, indent + "    "))
         else:
@@ -320,7 +336,7 @@ def main():
                       f'{indent}<group name="futureRecords" id="{1102 + depth * 10}" dimensionType="groupSizeEncoding" sinceVersion="1">',
                       f'{indent}    <data name="payload" id="{1103 + depth * 10}" type="varStringEncoding"/>',
                       f'{indent}</group>',
-                      f'{indent}<data name="note" id="{1003 + depth * 10}" type="varStringEncoding"/>',
+                      f'{indent}<data name="note" id="{1003 + depth * 10}" type="varStringEncoding" deprecated="2"/>',
                       f'{indent}<data name="extra" id="{1004 + depth * 10}" type="varStringEncoding" sinceVersion="1"/>'])
         return lines
 

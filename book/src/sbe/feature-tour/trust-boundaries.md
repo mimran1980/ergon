@@ -11,15 +11,7 @@ walks the complete dynamic tail before bulk access:
 The commands that check these tiers against the schema and against sbe-tool are in
 [Does it agree with sbe-tool?](../../debugging.md#does-it-agree-with-sbe-tool).
 
-## Where the tiers are specified
-
-Checked `try_*`, trusted bare `wrap` / `decode`, and `unsafe *_unchecked`
-are specified once, with the encoder and decoder tables, in
-[Trust boundary](../core-concepts/trust-boundary.md). Prefer `try_decode`
-when every failure, including a short buffer, must be a `Result`. sbe-tool
-offsets: [Coming from sbe-tool](../getting-started/from-sbe-tool.md).
-
-The constructor is the trust checkpoint. After a safe constructor proves
-the header and the version-aware fixed extent, field accessors do not
-re-check that extent. Dynamic tails still check when they are read. Use
-`*_unchecked` only after an independent extent proof.
+The constructor is where the check happens. After it, the getters of fixed fields
+check nothing more, and each group or var-data field is checked when you read it. All
+three tiers, with a table for encoders and one for decoders:
+[Trust boundary](../core-concepts/trust-boundary.md).

@@ -83,6 +83,8 @@
 //! }
 //! ```
 //!
+//! [`AeronCluster::connect`] waits, and says how to connect inside a loop.
+//!
 //! The [book](https://mimran1980.github.io/ergon/cluster/overview.html) and
 //! [crate README](https://github.com/mimran1980/ergon/blob/main/cluster/README.md)
 //! have recipes, the maintained benches and the HA sample.
@@ -132,7 +134,7 @@ pub(crate) mod fragment;
 pub mod idle;
 /// Parses the egress events seen during connect (`SessionEvent`, `NewLeader`, redirects).
 mod poller;
-/// Connect-protocol constants shared by the blocking and polled handshakes.
+/// Connect-protocol constants and decisions, free of I/O.
 mod protocol;
 /// [`SessionState`] machine for connected / new-leader / closed.
 pub mod state;

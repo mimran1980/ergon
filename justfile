@@ -493,6 +493,10 @@ test: policy
     cd samples/cluster-tutorial && cargo fmt --check
     cd samples/cluster-tutorial && cargo clippy --all-targets -- -D warnings
     cd samples/cluster-tutorial && cargo run --quiet
+    cd samples/cluster-tutorial && cargo test
+    cd samples/cluster-rfq && cargo clippy --all-targets --features test-harness -- -D warnings
+    cd samples/cluster-rfq && cargo run --quiet --features test-harness --example rfq_client
+    cd samples/cluster-rfq && cargo run --quiet --features test-harness --example auction_client
     @echo "=== 7/7 benchmark compilation ==="
     cargo bench -p ergo-sbe-benchmarks --no-run
     cargo bench -p ergo-aeron-cluster --no-run

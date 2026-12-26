@@ -1,30 +1,19 @@
 # Coming from sbe-tool
 
-Side-by-side mapping for teams migrating from the official Simple Binary
-Encoding Rust generator (`sbe-tool`). Within the
-[published SBE profile](../design-notes/feature-matrix.md) and
-[`docs/SBE_COMPATIBILITY.md`](https://github.com/mimran1980/ergon/blob/main/docs/SBE_COMPATIBILITY.md),
-ergo-sbe aims for official-SBE wire fidelity with sbe-tool; the API shape
-is intentionally different. Do not read this as unqualified “binary
-compatible with every SBE feature.”
+How to port code from the official Rust generator, `sbe-tool`. The bytes are the
+same for the features in the
+[compatibility profile](https://github.com/mimran1980/ergon/blob/main/docs/SBE_COMPATIBILITY.md).
+The API is not.
 
-## The #1 trap: wrap offset
+## First trap: the wrap offset
 
 | | sbe-tool Rust | ergo-sbe |
 |---|---------------|----------|
 | `wrap` argument | Body offset (often `8` for a frame at 0) | Message start (often `0`) |
 | Where fields live | `body_offset + field_offset` | `message_offset + HEADER_LENGTH + field_offset` |
 
-```rust,ignore
-// Frame at buf[0..]:
-// sbe-tool:  enc.wrap(buf, 8)              // body starts at 8
-// ergo-sbe:  Enc::wrap(buf, 0)             // message starts at 0
-//            Enc::wrap_and_apply_header(buf, 0)
-```
-
-Passing sbe-tool’s `8` into ergo-sbe for a frame at zero mis-aligns every
-field. Generated rustdoc on `wrap` / `wrap_and_apply_header` / `decode`
-repeats this callout.
+Pass sbe-tool's `8` to ergo-sbe for a frame at 0 and every field is read 8 bytes
+too far on.
 
 <div class="ergon-anim" data-anim="single-cursor-vs-lanes" data-title="One limit cursor (sbe-tool) and ergo-sbe's split lanes"></div>
 
@@ -51,9 +40,7 @@ a message where it pays. Counts come from the generated source, not timings;
 measured ratios are on
 [Performance at a glance](../../project/performance.md#codec-cost).
 
-## Header modes (fair comparison table)
-
-Use the same logical work on both sides when comparing or porting:
+## Header modes
 
 | Mode | ergo-sbe | sbe-tool |
 |------|----------|----------|
@@ -61,47 +48,40 @@ Use the same logical work on both sides when comparing or porting:
 | Header + body | `wrap_and_apply_header(buf, 0)` + setters | `wrap(buf, 8)` then `header(0).parent()`, then setters |
 | **Header only** | `wrap_and_apply_header` alone | `wrap(buf, 8).header(0)` alone |
 
-- ergon `wrap` = message start; sbe-tool `wrap` = body offset.
-- sbe-tool `encoded_length()` is body only. ergon
-  `encoded_length_with_header()` includes the header. Never invent
-  `8 + encoded_length()` to “prove” a header was written if `.header(0)` was
-  not called on the sbe-tool arm.
+sbe-tool's `encoded_length()` counts the body only. ergo-sbe's
+`encoded_length_with_header()` counts the header too. To compare the two for speed,
+use one row of this table on both sides
+([Benchmark methodology](../benchmarks/methodology.md)).
 
-Full fairness rules for benchmarks: [Benchmarks methodology](../benchmarks/methodology.md).
-
-## Groups: `.parent()` hopscotch vs closures
+## Groups: closures, not `.parent()`
 
 | sbe-tool | ergo-sbe |
 |----------|----------|
 | Open group flyweight, fill entries, `.parent()` back | `enc.bids(n, \|bids\| { bids.add(\|e\| { … })?; Ok(()) })?` |
-| Nested groups fight the borrow checker | Nested closures end; chain continues in wire order |
+| `.parent()` once per level | Each closure ends, and the chain goes on in wire order |
 
 ```rust,no_run
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:encode_sample_car}}
 ```
 
-Compile-time order: you cannot call `asks` before `bids`, because the stage type
-has no `asks` method. See
-[Wire order via named stages](../core-concepts/wire-order-stages.md).
+Calls out of schema order do not compile
+([Wire order via named stages](../core-concepts/wire-order-stages.md)).
 
 ## Length APIs
 
 | Concept | sbe-tool | ergo-sbe |
 |---------|----------|----------|
 | Body length after encode | `encoded_length()` | body region only via stage `encoded_length` where exposed |
-| Header + body | compute yourself (`8 + …`) | `encoded_length_with_header()` / `as_bytes_with_header()` |
-| Pre-size buffer | often oversize scratch | Exact: const `Encoder::compute_length_with_header()` (stack `[0u8; N]`), `Encoder::try_compute_length_with_header(..)` for var-data and groups of fixed-size entries, or `Encoder::compute_length()` (the staged `*EncodedLength`) when group entries have their own groups or var-data |
+| Header + body | add 8 yourself | `encoded_length_with_header()` / `as_bytes_with_header()` |
+| Size the buffer first | your own sum | Exact: const `Encoder::compute_length_with_header()` (stack `[0u8; N]`), `Encoder::try_compute_length_with_header(..)` for var-data and groups of fixed-size entries, or `Encoder::compute_length()` (the staged `*EncodedLength`) when group entries have their own groups or var-data |
 
-Do not default to `vec![0u8; 4096]` or `Vec::with_capacity(MAX)` then
-truncate. See [Buffer sizing](../core-concepts/buffer-sizing.md) and
-[Exact sizing](../feature-tour/exact-sizing.md).
+More: [Buffer sizing](../core-concepts/buffer-sizing.md).
 
 ## Optional fields: `nullify_optional_fields()` and `apply_nulls()`
 
-Neither generator nullifies on wrap, so in sbe-tool an optional field you
-never set keeps whatever was already in the buffer unless you remember to
-call `nullify_optional_fields()`. The ergon equivalent is `apply_nulls()`,
-but the port is usually to delete the call rather than rename it:
+Neither generator writes nulls on wrap. ergo-sbe's equivalent of
+`nullify_optional_fields()` is `apply_nulls()`, but usually you can delete the
+call:
 
 | sbe-tool | ergo-sbe |
 |----------|----------|
@@ -109,56 +89,33 @@ but the port is usually to delete the call rather than rename it:
 | `nullify_optional_fields()` on a group entry encoder | nothing to call: every new entry starts as the schema null image for its optional fields |
 | Forgetting the call leaks stale bytes | `fixed()` is the only route to tails and to complete byte views, so the ordinary path cannot leak |
 
-Optional fields are `Option<T>` in the generated `*FixedFields` struct, and
-`fixed()` writes the schema null wire image for every `None`, including
-fixed arrays and nested optional composite members.
-
-`apply_nulls()` is still generated (message encoders with at least one
-optional field, on the unfixed stage after `wrap*`) for the case where you
-write individual optionals through `raw_fixed()` and have no `FixedFields`
-value describing which ones are unset.
-
-Group entries get the same null image without a call. `add()`,
-`add_checked()` and `start_entry()` write it for every optional field before
-your setters run, at any nesting depth, with the bytes `fixed()` writes for a
-`None`. Two differences from sbe-tool's `nullify_optional_fields()` to carry
-across:
+`apply_nulls()` is for setting fields one at a time, with no `FixedFields` value.
+Two differences from sbe-tool's `nullify_optional_fields()`:
 
 - An optional fixed array gets the element null in every slot. sbe-tool's
   nullify leaves optional arrays untouched.
 - Only optional fields are nulled. sbe-tool also nulls the optional members of
   a required composite; ergon leaves a required composite to your setter.
 
-See [Optional fields and `apply_nulls`](encode-decode.md#optional-fields-and-apply_nulls)
-and [Why NullVal instead of Option](../design-notes/nullval.md).
+More: [Optional fields and `apply_nulls`](encode-decode.md#optional-fields-and-apply_nulls).
 
 ## Decode entry
 
-ergo-sbe decoder `wrap` and `try_wrap` take the message start, including
-the header, while sbe-tool's `wrap` takes the body offset. Use `try_decode`
-when the header metadata is not already available:
+Decoders take the message start too, and `try_decode` reads the header for you:
 
 | Need | ergo-sbe |
 |------|----------|
 | Untrusted / network | `try_decode` / `try_wrap` / `try_from` return `Result` (all failures) |
 | Known-good buffer | bare `wrap` panics if short; bare `decode` is a hybrid (panics if short, `Err` on wrong template/schema) |
-| Proven-tight hot path | `unsafe wrap_unchecked`; `decode_unchecked` = no checks, returns the decoder (route on the header first) |
+| A frame already proved whole | `unsafe wrap_unchecked` and `decode_unchecked`, which check nothing |
 
-See [Trust Boundary](../core-concepts/trust-boundary.md).
+What each one checks: [Trust boundary](../core-concepts/trust-boundary.md).
 
 ## Decoding: lanes, not one cursor
 
-sbe-tool gives you a single `&mut` decoder carrying a `limit` cursor. Every
-group and var-data accessor reads at `limit` and advances it, so the order you
-call methods in *is* the wire walk. ergon splits that:
-
-- Sequential: `into_*` / `skip_*` (or `decoder.ordered()` for one callback per tail)
-- Random-access: `try_decode`, any order, `Sync`
-
-A group whose entries carry their own tails takes a visit closure; a
-fixed-stride group hands back an iterator.
-
-**Start here when porting:**
+sbe-tool has one `&mut` decoder with a `limit` cursor. Each group and var-data call
+reads at `limit` and moves it, so your calls must follow the wire order. ergo-sbe
+has a decoder for each way of reading:
 
 | Your sbe-tool code | Port to |
 |--------------------|---------|
@@ -192,49 +149,21 @@ let (manufacturer, car) = CarDecoder::try_decode(buf, 0)?
     .into_manufacturer()?;
 ```
 
-Note what disappears in the port: no `.parent()` hop, no `(offset, length)`
-coordinate pair threaded to a second `_slice()` call, and no `&mut` on a
-decoder you only wanted to read.
-
-Fixed-block messages (no groups, no var-data) get no `memoized()`
-or `ordered()`, and `AnyMessage` offers only `into_<name>()` for them. Every
-field is already random-access off the block.
-
-Full per-lane pros, cons, and cost table:
-[Decoder lanes](../feature-tour/decode-stages.md).
+What each way costs: [Decoder lanes](../feature-tour/decode-stages.md).
 
 ## Version handling
 
-Decoders are version-aware: tail offsets use the wire acting block
-length, not only the compiled block length. Optional / `sinceVersion` fields
-follow schema presence rules. Prefer explicit `try_*` entry points when
-reading mixed-version streams.
+Decoders find the first tail from the block length in the header, so they read
+frames from older and newer writers. A `sinceVersion` field is an `Option`: `None`
+when the writer's version did not have it.
 
-## What has no direct ergon equivalent (and why)
+## What has no direct equivalent
 
 | sbe-tool habit | ergo-sbe |
 |----------------|----------|
 | `.parent()` ownership hop | Encode: nested closures. Decode: consuming stages (a visit closure for dynamic groups, an iterator for fixed-stride ones) |
 | One `&mut` decoder with a `limit` cursor | Lanes: random-access `&Decoder`, staged `into_*`, optional `ordered()` / `.memoized()` ([decoder lanes](../feature-tour/decode-stages.md)) |
 | `_decoder()` returning `(offset, len)` for a second `_slice()` call | Var-data accessors return `&'a [u8]` / `&'a str` directly |
-| Generic `Encoder<State>` spelling | Named stage structs + `H: HeaderState` only for header mode ([type-state note](../design-notes/type-state.md)) |
 | `encoded_length()` as full-frame size | Use `*_with_header` when you need the frame |
 | `nullify_optional_fields()` on group and composite encoders | Every new group entry is written with its optional fields' null image; only the message encoder gets `apply_nulls()` ([above](#optional-fields-nullify_optional_fields-and-apply_nulls)) |
-| Always-on meta / Display noise | Opt-out size knobs: `with_display_debug(false)`, `with_meta_attributes(false)`, `with_dispatch(false)` |
-
-## Trust boundary
-
-`try_*` returns `Result` on short buffers (and identity mismatches). Bare
-`wrap` panics if short. Bare `decode` is a hybrid: panics if short, but
-still returns `Err` on wrong template/schema. `decode_unchecked` checks
-nothing and returns the decoder: the caller proves the extent and the identity.
-After a safe constructor succeeds, fixed-field accessors are branch-free. Full
-detail:
-[Trust Boundary](../core-concepts/trust-boundary.md).
-
-## Further reading
-
-- [Type-state and runtime cost](../design-notes/type-state.md)
-- [API freeze decisions](../design-notes/api-freeze.md)
-- [Feature matrix](../design-notes/feature-matrix.md)
-- Sample: [sbe-feature-tour](https://github.com/mimran1980/ergon/tree/main/samples/sbe-feature-tour)
+| Metadata and `Display` always generated | Turn them off for less code: `with_display_debug(false)`, `with_meta_attributes(false)`, `with_dispatch(false)` |

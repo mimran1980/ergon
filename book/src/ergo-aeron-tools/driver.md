@@ -381,15 +381,21 @@ The line under the status, and the `health` subcommand, give one verdict:
 | Verdict | When |
 |---|---|
 | `ALARM` | the heartbeat is older than the client liveness timeout (driver gone); the last read failed (on the screen: the `health` subcommand exits 2 with the reason and prints no verdict); or a watched counter rose between the last two reads |
-| `WARN` | an IPC publisher has zero headroom with a subscriber behind, a watched counter is non-zero since the driver started or since the mark, the driver's `CnC` version, Aeron version or number of system counters differs from the build, or part of a read failed |
+| `WARN` | an IPC publisher has zero headroom with a subscriber behind, a recording already behind its stream has not moved at a second read at least 500 ms later (one that waits at a lost packet is not behind), a watched counter is non-zero since the driver started or since the mark, the driver's `CnC` version, Aeron version or number of system counters differs from the build, or part of a read failed |
 | `OK` | none of these |
 
 Watched counters, which stay at zero on a healthy driver: sender flow-control
 limits (back-pressure events), unblocked publications and control commands,
 client liveness timeouts, invalid packets, driver errors (system counter 15),
 short sends, retransmit pool
-overflow, images rejected, error frames received, the three proxy fail
+overflow, images rejected, error frames received, the four proxy fail
 counts, the conductor, sender and receiver cycle-time threshold counts, and an
 archive's error count and cycle-time threshold count. When one is flagged, the
 reasons also list the non-zero maximum cycle times (conductor, sender,
-receiver, archive) and the archive recorder's maximum write time.
+receiver, archive) and the archive recorder's maximum write time, after
+everything else. An IPC publisher at its limit is the first warning.
+
+On a desktop or a busy shared machine the `work cycle exceeded threshold count`
+and `max cycle time` lines are normal: the driver's threads wait for a CPU like
+any other program. They count from the driver's start, so `WARN` stays until it
+restarts. On a host with CPUs kept for the driver they are a finding.

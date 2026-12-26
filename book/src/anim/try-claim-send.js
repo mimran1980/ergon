@@ -2,30 +2,30 @@
 // offer route it replaces.
 //
 // Sources:
-//   sbe/src/codegen/runtime.rs:577   Claim: frame_mut, commit, abort
-//   sbe/src/codegen/runtime.rs:633   AbortOnDrop: an early return or panic aborts the claim
-//   sbe/src/codegen/runtime.rs:654   send_frame: encode, length check, header check, commit
-//   sbe/src/codegen/runtime.rs:681   OfferClaim: new() zeroes the scratch buffer, commit calls offer
-//   sbe/src/codegen/message_encoder.rs:532  generated send: try_wrap_and_apply_header, then the closure
-//   sbe/src/codegen/encoded_length.rs:721   compute_length_with_header: the length from the inputs alone
-//   sbe/tests/claim_send_test.rs:174  a claim sized for another frame: LengthMismatch, aborted
-//   sbe/tests/claim_send_test.rs:179  an encoder error (Order's note, 65 > 64) comes back as Encode, aborted
-//   sbe/src/codegen/message_encoder.rs:1470  a var-data setter checks room before writing its prefix,
+//   sbe/src/codegen/runtime.rs   Claim: frame_mut, commit, abort
+//   sbe/src/codegen/runtime.rs   AbortOnDrop: an early return or panic aborts the claim
+//   sbe/src/codegen/runtime.rs   send_frame: encode, length check, header check, commit
+//   sbe/src/codegen/runtime.rs   OfferClaim: new() zeroes the scratch buffer, commit calls offer
+//   sbe/src/codegen/message_encoder.rs  generated send: try_wrap_and_apply_header, then the closure
+//   sbe/src/codegen/encoded_length.rs   compute_length_with_header: the length from the inputs alone
+//   sbe/tests/claim_send_test.rs  a claim sized for another frame: LengthMismatch, aborted
+//   sbe/tests/claim_send_test.rs  an encoder error (Order's note, 65 > 64) comes back as Encode, aborted
+//   sbe/src/codegen/message_encoder.rs  a var-data setter checks room before writing its prefix,
 //     so a 19-byte body in a 34-byte claim leaves header + noteId written: BufferTooShort 23 > 22
-//   book/examples/claim-send.rs:18    the Note example: body "rebalance at close", len + 1 mismatch
-//   samples/sbe-feature-tour/schemas/feature-tour.xml:127  Note: noteId uint32, body uint32-prefixed
-//   cluster/src/client.rs:9           try_claim writes the SessionMessageHeader into the claim
-//   cluster/src/client.rs:1490        try_claim: claims 32 + payload_len, header first, payload_mut after
-//   cluster/src/client.rs:1364        try_claim is one frame (MTU less header); offer fragments
-//   samples/cluster-ha-orderbook/src/publish.rs:144  sized nested encode into the claim
-//   samples/cluster-ha-orderbook/src/publish.rs:112  fill payload_mut, commit, or abort (:118) on encode error
-// Aeron's side (ergo-aeron wraps the Aeron C client, at the pinned Aeron release):
-//   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:323  claim: tail += align(len + 32, 32)
-//   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:40   header written with -frame_length
-//   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c:100  offer: memcpy after the header
-//   aeron/aeron-client/src/main/c/aeron_publication.c:861   commit: release store of +frame_length
-//   aeron/aeron-client/src/main/c/aeron_publication.c:874   abort: type PAD, +frame_length
-//   aeron/aeron-client/src/main/c/aeron_image.c:286         a reader stops at frame_length <= 0
+//   book/examples/claim-send.rs    the Note example: body "rebalance at close", len + 1 mismatch
+//   samples/sbe-feature-tour/schemas/feature-tour.xml  Note: noteId uint32, body uint32-prefixed
+//   cluster/src/client.rs           try_claim writes the SessionMessageHeader into the claim
+//   cluster/src/client.rs        try_claim: claims 32 + payload_len, header first, payload_mut after
+//   cluster/src/client.rs        try_claim is one frame (MTU less header); offer fragments
+//   samples/cluster-ha-orderbook/src/publish.rs  sized nested encode into the claim
+//   samples/cluster-ha-orderbook/src/publish.rs  fill payload_mut, commit, or abort on encode error
+// Aeron's side (ergo-aeron wraps the Aeron C client, at the release .upstream-pins names):
+//   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c  claim: tail += align(len + 32, 32)
+//   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c   header written with -frame_length
+//   aeron/aeron-client/src/main/c/aeron_exclusive_publication.c  offer: memcpy after the header
+//   aeron/aeron-client/src/main/c/aeron_publication.c   commit: release store of +frame_length
+//   aeron/aeron-client/src/main/c/aeron_publication.c   abort: type PAD, +frame_length
+//   aeron/aeron-client/src/main/c/aeron_image.c         a reader stops at frame_length <= 0
 // Sizes: Note frame 8 + 4 + 4 + 18 = 34 bytes; Aeron data header 32, frame
 // alignment 32; SessionMessageHeader 8 + 24 = 32. The log offsets and the
 // earlier frame are illustrative. Counts are bytes the code writes, not timings.

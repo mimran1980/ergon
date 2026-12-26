@@ -1,0 +1,29 @@
+# One table of codecs over the same frames: ergo-sbe, sbe-tool (Rust, C++, Java), zerocopy and hand-written code.
+# Its own workspace: it needs sbe-tool's generated crates, which ./compare.sh makes. Never published.
+[package]
+name = "sbe-compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+# Builds against an older generator, without the calls it lacks.
+base = []
+
+[dependencies]
+ergo-sbe = { path = "../.." }
+zerocopy = { version = "0.8", features = ["derive"] }
+spot = { path = "generated/tool/rust/spot" }
+fut = { path = "generated/tool/rust/fut" }
+ord = { path = "generated/tool/rust/ord" }
+fills = { path = "generated/tool/rust/fills" }
+
+[build-dependencies]
+ergo-sbe = { path = "../.." }
+
+[profile.release]
+lto = true
+codegen-units = 1
+debug = 1

@@ -26,6 +26,7 @@ options:
   --offline                     read schema URLs from the cache only (http
                                 feature)
   -h, --help                    print this text
+  -V, --version                 print the version
 
 exit status: 0 done, even when nothing decoded; 1 with --strict when some input
 was not recognised; 2 bad arguments, a schema that does not load, or an I/O

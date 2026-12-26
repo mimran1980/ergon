@@ -161,6 +161,55 @@ fn messages_still_reads_in_safe_mode() -> TestResult {
     Ok(())
 }
 
+/// Every way of writing the production list reads the same, for the host name
+/// and for `NODE_NAME`, and `ERGO_AERON_PROD` marks production whatever the
+/// list says. `kubectl aeron` is held to the same table.
+#[cfg(unix)]
+#[test]
+fn the_production_list_reads_as_the_table_says() -> TestResult {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    use ergo_aeron_tools::safe::{self, NODE_VAR, PATTERNS_VAR, PROD_VAR};
+
+    let bytes = |text: &str| {
+        let text = text.replace("\\n", "\n").replace("\\r", "\r");
+        let parts: Vec<&[u8]> = text.split("\\xff").map(str::as_bytes).collect();
+        OsString::from_vec(parts.join(&0xff))
+    };
+    let mut wrong = Vec::new();
+    for row in include_str!("fixtures/production-names.tsv")
+        .lines()
+        .filter(|row| !row.starts_with('#'))
+    {
+        let mut cells = row.split('\t');
+        let (Some(list), Some(name), Some(want)) = (cells.next(), cells.next(), cells.next())
+        else {
+            return Err(format!("not three columns: {row:?}").into());
+        };
+        let list = match list {
+            "-" => None,
+            "\"\"" => Some(OsString::new()),
+            text => Some(bytes(text)),
+        };
+        let mark = cells.next().map(|text| text.trim_matches('"'));
+        for (node, host) in [(None, name), (Some(name), "box")] {
+            let var = |var: &str| match var {
+                PATTERNS_VAR => list.clone(),
+                NODE_VAR => node.map(OsString::from),
+                PROD_VAR => mark.map(OsString::from),
+                _ => None,
+            };
+            let is = safe::detect(false, var, host).is_some_and(|s| s.production().is_some());
+            if is != (want == "yes") {
+                wrong.push(format!("{row:?} (NODE_NAME {node:?}): production is {is}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
 #[test]
 fn a_production_name_says_so_on_standard_error_only() -> TestResult {
     let fx = Fixture::start("safe-mode-prod")?;

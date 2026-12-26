@@ -1,34 +1,40 @@
 # Generate in build.rs
 
 One call parses the schema and generates the codec:
-**[`generate`](https://docs.rs/ergo-sbe/latest/ergo_sbe/fn.generate.html)**`(source, config)`.
+[`generate`](https://docs.rs/ergo-sbe/latest/ergo_sbe/fn.generate.html)`(source, config)`.
 Then write the result:
 
 | Write with | Output | Use when |
 |---|---|---|
-| `.write_to_out_dir()` | Cargo's `$OUT_DIR`; include with `ergo_sbe::sbe_mod!(name)` or `include!` | Products: nothing generated lands in the source tree |
-| `.write_to(dir)` | A directory you choose, e.g. a gitignored `src/generated/` | rust-analyzer go-to-definition into the generated code |
+| `.write_to_out_dir()` | Cargo's `$OUT_DIR`, included as in [Include generated code](include.md) | Products: nothing generated lands in the source tree |
+| `.write_to(dir)` | A directory you choose, such as a gitignored `src/generated/` | You want go-to-definition into the generated code |
 
 Both publish every module or none, print `cargo::rerun-if-changed` for the
-schema file and every resolved include, and print generation warnings as
-`cargo::warning`.
+schema file and every resolved include, and print
+[build warnings](error-diagnostics.md#build-warnings) as `cargo::warning`.
 
 | Source | Means |
 |---|---|
-| `SchemaSource::file(path)` (or a `&Path` or `PathBuf`) | Reads the file; `xi:include` resolves relative to it |
-| `SchemaSource::xml(text)` | Inline XML, for example from `include_str!`; nothing to watch, so add your own `rerun-if-changed` |
+| `SchemaSource::file(path)` (or a `&Path` or `PathBuf`) | Reads the file. An `xi:include` is looked for in the folder of the file that names it, and nowhere else |
+| `SchemaSource::xml(text)` | Inline XML, for example from `include_str!`. Only its includes are watched, so add your own `rerun-if-changed` for the XML. It has no folder, so an `xi:include` in it needs an absolute path |
 
 A bare `&str` does not compile as a source: say whether it is a path or XML.
 
-The feature-tour sample writes to `src/generated/`:
+Return `ergo_sbe::miette::Result<()>` from `main`, as in
+[Getting started](../getting-started.md#3-generate-the-codec), and a schema
+error prints the line that is wrong. With `Box<dyn std::error::Error>` it
+prints a raw `Debug` dump.
+
+The feature-tour sample writes to `src/generated/` and maps some wire types to
+Rust ones ([Configuration](../configuration.md)):
 
 ```rust,no_run
 {{#include ../../../../samples/sbe-feature-tour/build.rs:build_rs_example}}
 ```
 
 `generate` is
-[`parse`](https://docs.rs/ergo-sbe/latest/ergo_sbe/fn.parse.html) +
-`Schema::from_ir` +
+[`parse`](https://docs.rs/ergo-sbe/latest/ergo_sbe/fn.parse.html), then
+`Schema::from_ir`, then
 [`Generator::generate`](https://docs.rs/ergo-sbe/latest/ergo_sbe/struct.Generator.html).
-Call those directly to inspect the token IR or to generate several schemas
-that share types: see [Multi-Schema Patterns](multi-schema.md).
+Call those directly to inspect the token IR, or to generate several schemas
+that share types ([Multi-schema patterns](multi-schema.md)).

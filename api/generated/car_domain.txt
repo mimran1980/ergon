@@ -578,6 +578,7 @@ FuelFiguresDecoder::fn wrap (buf : & 'a [u8] , offset : usize , acting_version :
 FuelFiguresEncoder::const ENTRY_BLOCK_LENGTH: usize
 FuelFiguresEncoder::const GROUP_DIM_TEMPLATE: [u8 ; 4]
 FuelFiguresEncoder::const fn wrap (buf : & 'a mut [u8] , offset : usize , count : u16 ,) -> FuelFiguresEncoder < 'a , sbe_rt :: Detached >
+FuelFiguresEncoder::fn add_struct (& mut self , entry : & FuelFiguresEntry < '_ > ,) -> Result < () , sbe_rt :: EncodeError >
 FuelFiguresEntryDecoder::const ENTRY_BLOCK_LENGTH: usize
 FuelFiguresEntryDecoder::const MPG_ENCODING_LENGTH: usize
 FuelFiguresEntryDecoder::const MPG_ENCODING_OFFSET: usize
@@ -798,7 +799,7 @@ sbe_rt::enum EncodeError::DomainConversionFailed(field: & 'static str, reason: &
 sbe_rt::enum EncodeError::EncodedLengthOverflow
 sbe_rt::enum EncodeError::FixedArrayTooLong(field: & 'static str, max_length: usize, actual: usize)
 sbe_rt::enum EncodeError::GroupCountMismatch(declared: u32, actual: u32)
-sbe_rt::enum EncodeError::GroupCountOverflow(maximum: u32, actual: u32)
+sbe_rt::enum EncodeError::GroupCountOverflow(group: & 'static str, maximum: u32, actual: u32)
 sbe_rt::enum EncodeError::GroupFull(declared: u32, attempted: u32)
 sbe_rt::enum EncodeError::InvalidAscii(field: & 'static str)
 sbe_rt::enum EncodeError::MissingRequiredField(at: FieldPath)
@@ -883,6 +884,7 @@ struct DecodedFrame< 'a > { message: AnyMessage < 'a >, range: core :: ops :: Ra
 struct EngineDecoder< 'a > {  }
 struct FrameCursor< 'a > {  }
 struct FuelFiguresDecoder< 'a , C : sbe_rt :: GroupContext = sbe_rt :: Detached > {  }
+struct FuelFiguresEntry< 'a > { speed: u16, mpg: f32, usage_description: & 'a [u8] }
 struct FuelFiguresEntryComplete< 'a > {  }
 struct FuelFiguresEntryDecoder< 'a > {  }
 struct GroupSizeEncodingDecoder< 'a > {  }

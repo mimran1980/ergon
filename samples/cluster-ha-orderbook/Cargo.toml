@@ -40,3 +40,8 @@ path = "tests/ha_offline_pipeline.rs"
 name = "ha_kill_leader"
 path = "tests/ha_kill_leader.rs"
 required-features = ["test-harness"]
+
+[[test]]
+name = "ha_refused_for_good"
+path = "tests/ha_refused_for_good.rs"
+required-features = ["test-harness"]

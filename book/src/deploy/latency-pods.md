@@ -1,31 +1,23 @@
 # Latency pods
 
-Five things a normal Kubernetes pod cannot do, and what to use instead.
-They live in `k8s/nri-latency-pods` (node setup and the admission policy) and
-`k8s/nri-shared-cpus` (the NRI plugin). This page is the contract.
+Five things a latency-sensitive pod may need that Kubernetes does not give it. Each
+is opt-in, and none has a measured latency effect here.
 
-**In short:** five opt-in grants: a sized hugetlbfs for Aeron's directory,
-an isolated cpuset partition, an io_uring seccomp profile, an admission
-policy against exec probes and sidecars, and device grants (the NIC's PHC).
-Each is a mechanism; none has a measured latency effect. Real-time
-scheduling (`SCHED_FIFO`) is not built ([why](#deliberately-not-built)).
+| You need | Grant |
+|---|---|
+| Aeron's directory on 2 MiB pages | [a sized hugetlbfs](#1-the-app-owns-aeron_dir) |
+| No other task balanced onto the loop's CPU | [an isolated cpuset partition](#2-isolated-partition) |
+| `io_uring` | [a seccomp profile that allows it](#3-io_uring) |
+| No probe or sidecar on the loop's CPU | [an admission policy](#4-admission) |
+| The NIC's hardware clock | [a device grant](#5-devices) |
 
-Status: the grants ship in the public image
-`ghcr.io/mimran1980/ergon-shared-cpus:0.1.7`. Install it with the chart
-`oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7`
-([Shared CPUs](shared-cpus.md#use-the-public-chart)). On EKS AL2023 a pod
-labelled `ergon.io/latency: hot` needs `kubeletConfigDir`, which lets the
-plugin read nodeadm's kubelet drop-in; the EKS install line is on that page. This page's admission
-YAML and node units are not an image. The chart writes `seccomp.ioUring`
-and `ptp` as `"off"`.
-`k8s/nri-shared-cpus/examples/try` installs that chart and shows three
-things on kind: the shared-CPU grant on an unlabelled pod, the plugin
-refusing a hot pod (a kind node has no `isolcpus`), and this page's
-admission policy denying an exec probe. `just test-nri-published` runs it as
-part of `just release`; it last ran on kind against chart 0.1.6. It does not
-exercise hugepages, the cpuset partition, io_uring seccomp, or the PHC. The
-five-grant kind e2e (`test/e2e.sh`) builds the plugin from source. On EKS the plugin's install is verified
-([Shared CPUs](shared-cpus.md#limits-and-what-is-not-verified)); the grants' latency modes have not run there. No latency figure is measured.
+All but the admission policy come from the shared-CPU plugin, so install that first:
+[Use the public chart](shared-cpus.md#use-the-public-chart), whose step 4 applies the
+policy too. The chart refuses `io_uring` and the NIC clock until you
+[allow them](shared-cpus.md#allow-the-grants-you-need).
+
+What was run: all five on kind, with the plugin built from source. On EKS, the
+plugin's install only ([limits](shared-cpus.md#limits-and-what-is-not-verified)).
 
 ## The five
 
@@ -89,12 +81,13 @@ first touch of a page. Latency effect not measured here.
 
 **A DPDK NIC pair** (`dpdk.ergon.io/<ctr>: "ena-pair"`, off by default).
 It needs a NIC device plugin, not shipped here, that puts
-`RUSTERON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}` in the container's env;
+`ERGON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}` in the container's env;
 this opt-in copies them into the env keys listed in
 `k8s/nri-latency-pods/README.md`, among them `ERGON_DPDK_PCI`,
 `ERGON_DPDK_ADDR` and `ERGON_DPDK_GATEWAY`. An app that
 reads the pair itself does not need it. A missing, empty or
-unparsable value refuses the pod and names the key. Nothing here scans
+unparsable value refuses the pod and names the key. Images up to
+0.1.7 read the older names they print there. Nothing here scans
 sysfs, runs `dpdk-devbind`, reads the node's default route (that is the
 management NIC), or sets `AERON_DIR`.
 

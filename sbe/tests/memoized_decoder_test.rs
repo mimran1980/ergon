@@ -797,3 +797,58 @@ fn group_entry_var_data_rejects_over_max_after_encoded_length()
     );
     Ok(())
 }
+
+/// Real exchange schemas give a constant `char` type `length="1"`. The base
+/// decoder reads it as one value, so the memoized lane and the ordered fixed
+/// view return that type too, not a one-element array.
+#[test]
+fn a_constant_with_a_declared_length_has_one_type_in_every_lane()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = common::generate_inline(
+        r#"<messageSchema package="constlen" id="1" version="0" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="varStr">
+      <type name="length" primitiveType="uint8"/>
+      <type name="varData" primitiveType="uint8" length="0"/>
+    </composite>
+    <type name="IdSource" primitiveType="char" length="1" presence="constant">8</type>
+    <type name="AltSource" primitiveType="uint8" length="1" presence="constant">4</type>
+    <type name="Venue" primitiveType="char" length="4" presence="constant">XABC</type>
+  </types>
+  <message name="M" id="1">
+    <field name="x" id="1" type="uint32"/>
+    <field name="idSource" id="2" type="IdSource"/>
+    <field name="altSource" id="3" type="AltSource"/>
+    <field name="venue" id="4" type="Venue"/>
+    <data name="note" id="5" type="varStr"/>
+  </message>
+</messageSchema>"#,
+        ergo_sbe::GenerationConfig::new("constlen"),
+    )?;
+    compile_and_run(
+        "constlen",
+        &source,
+        r#"
+        let mut buf = [0u8; 32];
+        MEncoder::wrap_and_apply_header(&mut buf, 0).fixed(&MFixedFields { x: 1 }).note(b"ab")?;
+        let base = MDecoder::try_decode(&buf, 0)?;
+        let want = (base.id_source(), base.alt_source(), base.venue());
+        assert_eq!(want, (b'8', 4, "XABC"));
+        let mut seen = None;
+        MDecoder::try_decode(&buf, 0)?.ordered().fixed(|v| {
+            seen = Some((v.id_source(), v.alt_source(), v.venue()));
+            Ok::<_, sbe_rt::DecodeError>(())
+        })?;
+        assert_eq!(seen, Some(want));
+        let memo = MDecoder::try_decode(&buf, 0)?.memoized();
+        assert_eq!((memo.id_source(), memo.alt_source(), memo.venue()), want);
+        "#,
+    );
+    Ok(())
+}

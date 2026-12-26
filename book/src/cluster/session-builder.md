@@ -1,6 +1,6 @@
 # SessionBuilder
 
-`SessionBuilder` is the supported configuration entry point:
+Configure a session, connect, send and close:
 
 ```rust,ignore
 use std::sync::Arc;
@@ -21,37 +21,29 @@ fn main() -> Result<(), ergo_aeron_cluster::ClusterError> {
 }
 ```
 
-Connection remains poll-driven internally; the crate does not require Tokio or
-another async runtime. `AsyncClusterConnect` is a poll-driven Aeron state
-machine, not a Rust `Future`. When the application owns the poll loop, the
-shortest supported path calls `SessionBuilder`, `connect_async`, `default_idle`,
-`poll_connect_until_done` and `finish` in that order:
+| Setting | Is |
+|---|---|
+| `ingress_channel` | where the cluster's leader listens. Leader not known: [`ingress_endpoints`](#multi-member-ingress-ingress_endpoints) |
+| `egress_channel` | an address of this host that the cluster can reach: the answers come here |
+| `credentials` | only for a cluster that authenticates its clients |
+| the argument of `connect` | the directory of the media driver on this host |
 
-```rust,no_run
-use ergo_aeron_cluster::{default_idle, poll_connect_until_done, SessionBuilder};
+To read the answers and keep the session alive, poll it in a loop
+([Egress listeners](egress-listeners.md)).
 
-fn connect(aeron_dir: &str) -> Result<ergo_aeron_cluster::AeronCluster, ergo_aeron_cluster::ClusterError> {
-    let builder = SessionBuilder::default()
-        .ingress_channel("aeron:udp?endpoint=localhost:9010")?
-        .egress_channel("aeron:udp?endpoint=localhost:9020")?;
-    let mut connecting = builder.connect_async(aeron_dir);
-    let mut idle = default_idle();
-    poll_connect_until_done(&mut connecting, &mut idle)?;
-    connecting.finish()
-}
-```
+## Connect inside a loop
 
-Drive `poll` / `step` yourself when you need to inspect connect steps or plug
-in a custom idle strategy.
+{{#include ../../../cluster/README.md:connect-in-loop}}
 
-The first `AsyncClusterConnect::poll` can wait for the media driver while
-creating the Aeron client. It uses Aeron's async adds for the egress subscription
+`AsyncClusterConnect` uses Aeron's async adds for the egress subscription
 and the ingress publications, including any publication a REDIRECT asks for.
 After a `NewLeaderEvent`, the established client's `poll` also uses an async
 add. It adopts the connected publication before `message_timeout` expires
 only while the new leader's egress image is open.
 
-Check message sizes once, at start-up: `offer` takes payloads up to
+## Message sizes
+
+Check them once, at start-up: `offer` takes payloads up to
 `ingress_max_message_length()` and `try_claim` up to
 `ingress_max_payload_length()` (when smaller), each less
 `AeronCluster::SESSION_HEADER_LENGTH`. A REDIRECT or a new leader re-adds the
@@ -60,8 +52,8 @@ multicast channels stay as they are), so the limits hold across failover.
 
 ## Multi-member ingress: `ingress_endpoints`
 
-For first-connect against a cluster whose current leader isn't known ahead of
-time, use `ingress_endpoints` instead of (or alongside) `ingress_channel`:
+When you do not know which member leads, name them all. Use `ingress_endpoints`
+instead of `ingress_channel`, or beside it:
 
 ```rust,ignore
 let session = SessionBuilder::default()
@@ -69,11 +61,10 @@ let session = SessionBuilder::default()
     .egress_channel("aeron:udp?endpoint=localhost:9020")?;
 ```
 
-The grammar is `member_id=host:port` pairs separated by commas, with no `aeron:`
-prefix, member IDs need not be sorted or contiguous. The setter parses and
-validates eagerly: a missing `=`, non-numeric member ID, empty endpoint,
-empty map, or duplicate member ID fails immediately at the call site rather
-than at `validate()` or the first `poll()`.
+Write `member_id=host:port` pairs separated by commas, with no `aeron:` prefix.
+Member ids need not be sorted or contiguous. A missing `=`, a non-numeric id, an
+empty endpoint, an empty map or a duplicate id fails at this call, not at
+`validate()` or the first `poll()`.
 
 The fan-out sends one `SessionConnectRequest`, not one per member, as Java's
 client does: a second copy reaching the leader would leave a session behind.
@@ -81,10 +72,10 @@ client does: a second copy reaching the leader would leave a session behind.
 The fan-out skips a member whose publication cannot be added and connects
 through the others. The add's error ends the connect only once no member is
 left. A REDIRECT keeps only the leader's member, so a leader that cannot be
-added still ends the connect. Java's client skips such a member too, but adds it
-again after a "temporarily unavailable" error; this client does not. A connect
-that times out names the skipped members in `ClusterError::ConnectFailed`, on
-`connect_async` too, in place of its `ClusterError::Timeout`.
+added still ends the connect. A driver that is still closing an endpoint answers
+"temporarily unavailable": that member is not skipped but added again, until the
+connect times out. `ClusterError::Timeout` names the skipped members in
+`skipped_members`.
 
 <div class="ergon-anim" data-anim="fanout-connect" data-title="Multi-member ingress: connect to all, keep the leader's"></div>
 

@@ -123,9 +123,9 @@ ergo-aeron-tools --aeron-dir /dev/shm/aeron --control aeron:ipc recording 3
 `recordings` lists what the archive's catalogue holds (`--channel TEXT
 --stream N` filters, `--from` and `--count` page; at most 10000 per request)
 with the same columns as the offline listing below. When `--count` (1000 by
-default) leaves recordings out, a line on standard error says how many and
-which id to give `--from` for the next page (`or more` when the request itself
-was full). `recording ID` prints
+default) leaves recordings out, a line on standard error says so and which id to
+give `--from` for the next page. The archive is asked for one recording more
+than is shown, not for all it holds. `recording ID` prints
 one descriptor with its four positions: start, stop (`-` while recording),
 recording position (`-` when not recording) and the highest position
 recorded.

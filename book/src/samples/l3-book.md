@@ -1,6 +1,8 @@
 # L3 order book
 
-Deep nested / ragged L3 order-book sample for ergo-sbe. `publish = false`.
+An order book with every order in it (L3): bids and asks, each level with its own
+number of orders, then the symbol. It shows how to size, write and read nested
+groups.
 
 ## Conversion style: `with_domain_type` only
 
@@ -20,9 +22,6 @@ enc.price(rust_decimal::Decimal::new(100, 0))?;
 let p: rust_decimal::Decimal = dec.price()?;
 let ts: jiff::Timestamp = dec.exchange_timestamp()?;
 ```
-
-`with_domain_type` already enables conversion for that selector. Do not also
-call `with_conversion(Decimal)` here; it would not change the surface.
 
 | Need | Use |
 |------|-----|
@@ -53,16 +52,13 @@ one chained expression:
 ```
 
 Both functions end with `encoded_length_with_header()`, and the tests assert
-the two agree: a length that does not match the bytes written is a bug in the
-sizing API, not something to paper over with a larger buffer.
+the two agree.
 
 `symbol` declares `characterEncoding="ASCII"` in the schema, so the generated
 encoder carries a `symbol_as_str(&str)` setter alongside the raw
 `symbol(&[u8])` one. Every caller here always holds text, so `encode_book`
-takes `symbol: &str` and writes through `symbol_as_str`. The ASCII check
-runs before any byte is written rather than leaving it to the caller. Both
-setters write identical bytes for the same text; reach for the raw
-`symbol(&[u8])` setter only when the caller starts from bytes.
+takes `symbol: &str` and writes through `symbol_as_str`, which checks that it is
+ASCII before writing any byte. Both setters write the same bytes for the same text.
 
 ```rust,ignore
 let len = book_encoded_length(bids, asks, symbol)?;   // exact, header-inclusive
@@ -96,8 +92,8 @@ worth distinguishing: two sibling groups, each entry carrying a nested
 walking past every level.
 
 `tests/l3_tests.rs` encodes one ragged fixture and decodes it through the
-generated lanes, asserting they produce an identical snapshot. Note what the snapshot holds:
-the schema's domain types (`rust_decimal::Decimal`, `jiff::Timestamp`,
+generated lanes, asserting they produce an identical snapshot. The snapshot holds the
+schema's domain types (`rust_decimal::Decimal`, `jiff::Timestamp`,
 `bool`) because that is what `with_domain_type` generates, and a borrowed
 `&'a str` for `symbol`, since copying it would defeat the flyweight.
 
@@ -115,7 +111,7 @@ the schema's domain types (`rust_decimal::Decimal`, `jiff::Timestamp`,
 {{#include ../../../samples/l3-book/tests/l3_tests.rs:decode_random_access}}
 ```
 
-Note it reads `symbol` (the *last* tail) first, then goes back to the
+It reads `symbol` (the *last* tail) first, then goes back to the
 groups. Only a lane that resolves each tail independently can do that. The
 cost is that every dynamic-tail getter re-walks from the fixed block.
 
@@ -170,7 +166,7 @@ back a real `ExactSizeIterator` you can `break` out of and still reach the next
 tail by arithmetic. Pick the iterator when you want to stop early and continue
 at the next tail, or the ordered lane when you want callbacks throughout.
 
-It is a façade over the staged stages, so it keeps their single traversal and
+It calls the staged stages, so it keeps their single traversal and
 compile-time tail order. The message chain ends on `encoded_length_with_header()`,
 like encode. Dynamic
 groups fill `EntryInfo` from that walk; fixed-stride groups reuse the

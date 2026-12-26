@@ -33,19 +33,20 @@ The client handles these documented transitions:
 | `NewLeaderEvent` with a higher term | Bind to the egress image that delivered it and start the async ingress add. A poll adopts connected ingress only before `message_timeout` expires and while the egress image is open. If that image closes while ingress is pending, start a fresh `new_leader_timeout` wait. If the current wait expires, return `ClusterError::Disconnected` and close the session. |
 | `SessionEvent(CLOSED)` | An accepted close moves the session directly to `Closed` and clears pending ingress. A newer term can close before announcing itself. A close in the tracked term must match the tracked egress image when known. A higher-term announcement later in the same poll supersedes the close. |
 | Redirect during connect | Follow `leader_endpoints` to the new leader |
-| A member's publication cannot be added (`ingress_endpoints`) | Skip the member; Java does too, but adds again after a "temporarily unavailable" error. The add's error once no member is left, or when a REDIRECT names a leader that cannot be added; a connect that times out names the skipped members |
+| A member's publication cannot be added (`ingress_endpoints`) | Skip the member, as Java does. The add's error once no member is left, or when a REDIRECT names a leader that cannot be added; a connect that times out names the skipped members |
+| The driver is still closing an endpoint that an add needs ("temporarily unavailable"), or a command buffer is full | Add again until the connect or failover deadline |
 | Handshake event larger than one MTU | Reassembled before it is parsed, as Java's `EgressPoller` does |
 | New ingress publication (redirect or new leader) | Keep every unicast ingress channel setting but the endpoint, and re-add IPC and multicast channels unchanged, so the message limits do not change |
 | Auth challenge | Pass to `CredentialsSupplier`, send `ChallengeResponse` |
 | Auth rejection | `ClusterError::AuthRejected` with the cluster's detail, at once |
-| `SessionEvent(ERROR)` answering the connect (session limit, client version) | `ClusterError::ConnectFailed` with the cluster's detail, at once |
+| `SessionEvent(ERROR)` answering the connect (session limit, client version) | `ClusterError::ConnectFailed` with the cluster's detail, at once. Never a timeout |
 | Connect request | Sent once; a challenge response or a redirect sends a new one |
 | Handshake send refused `NOT_CONNECTED` | Retried until the connect deadline; Java throws at once |
 | `close()` | Goes directly to `Closed`. When both the session and its ingress are connected, attempts a `SessionCloseRequest` with up to three offers on retryable refusals. |
 | Snapshot admin request | Up to three claims under back pressure, then a retryable `ClusterError::Publication` |
 | Ingress publication reaches its maximum position while `Connected` | The refusal reports `MaxPositionExceeded` and puts the session in `PendingClose`. Polling advances it to `Closed`. |
 | Egress frame of another SBE schema | `EgressListener::on_extension_message`; skipped during connect |
-| Connect timeout | Blocking single-channel connect returns `ClusterError::Timeout` with phase `"connect"`. One `message_timeout` covers transport registration, handshake and redirects. Blocking fan-out connect returns `ClusterError::ConnectFailed`. Async connect returns `ClusterError::Timeout` with phase `"async_connect"`, or `ClusterError::ConnectFailed` if it skipped members whose publications could not be added. |
+| Connect timeout | `ClusterError::Timeout` with phase `"connect"`, from `connect` and `connect_async`, for one ingress channel or several endpoints. One `message_timeout` covers the transport adds, the handshake and redirects; it starts once the Aeron client has found its media driver. Another connect may succeed |
 | Listener panic | `ClusterError::ListenerPanicked` |
 | Malformed egress frame | `ClusterError::ProtocolError` |
 | Payload too large | `ClusterError::PayloadTooLarge` |
@@ -85,13 +86,11 @@ Aeron jar pins or fetch script, or the recipes it runs change;
 | `controlled_poll_egress` (`Abort`, `Break`, `Commit`, `Continue`, lifecycle events, listener panic recovery) | `client_parity.rs` |
 | Admin snapshot request answered on `on_admin_response`: `OK` when authorised, `UNAUTHORISEDACCESS` by default, `ERROR` for an unknown request type | `admin_snapshot.rs` |
 
-The harness lets the async connect timeout expire only after a member was
-skipped, which returns `ClusterError::ConnectFailed` (`client_parity.rs`). Unit
-tests in `cluster/src/` (run by `ci.yml`'s `test` job) cover challenge dispatch
+Unit tests in `cluster/src/` (run by `ci.yml`'s `test` job) cover challenge dispatch
 (`egress.rs`), the challenge response (`credentials.rs`, `client.rs`) and the
-new-leader timeout (`client.rs`, `test_new_leader_timeout_disconnects`). The
-`blocking_single_channel_connect_bounds_the_transport_add` test in `client.rs`
-checks that transport registration can return `ClusterError::Timeout`.
+new-leader timeout (`client.rs`, `test_new_leader_timeout_disconnects`). Tests in
+`client.rs` also check that every way to connect times out with the same error,
+and that connect and failover add again while the driver closes an endpoint.
 
 ## Limitations
 
@@ -104,10 +103,6 @@ checks that transport registration can return `ClusterError::Timeout`.
 - After leader loss the old ingress publication stays open until the new
   leader's replaces it or the client is dropped (Java closes it at once);
   offers are refused by state meanwhile.
-- A new-leader publication add that fails because a client or driver command
-  buffer is full is retried within `message_timeout`. Any other failure is
-  reported once and not retried (Java also retries a
-  `RESOURCE_TEMPORARILY_UNAVAILABLE` add).
 - `clientInfo` is `name=<client name> ergo-aeron-cluster <version>`, and the
   default client name is `cluster-client` (Java: `name=<name> version=<v>
   commit=<sha>`, default name empty).

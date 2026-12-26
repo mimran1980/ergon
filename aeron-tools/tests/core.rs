@@ -7,6 +7,7 @@ mod common;
 use std::collections::HashMap;
 
 use common::{BUILT, TestResult, VERSION, healthy, position, set, three_streams};
+use ergo_aeron_tools::archive::Status;
 use ergo_aeron_tools::health::BUILT_CNC_VERSION;
 use ergo_aeron_tools::{
     Action, Counter, ErrorEntry, Key, KeyMap, LossEntry, Monitor, Snapshot, Source, TABS, Tab,
@@ -330,7 +331,8 @@ fn an_archive_tab_takes_its_rows_keeps_its_selection_and_adds_the_lag() {
         .position(|t| t.tab == Tab::Recordings)
         .unwrap_or(0);
     m.apply(Action::SelectTab(at));
-    m.take_archive(Tab::Recordings, rows(&["3", "4"]), "archive 42".into());
+    let answered = || Status::connected(42, "archive 42");
+    m.take_archive(Tab::Recordings, rows(&["3", "4"]), answered());
     m.apply(Action::Down);
     let s = m.screen();
     assert_eq!(s.messages, "archive 42");
@@ -344,7 +346,7 @@ fn an_archive_tab_takes_its_rows_keeps_its_selection_and_adds_the_lag() {
     );
     assert_eq!(s.table.rows[0][lag.unwrap_or(0)], "-", "no counter: no lag");
     // A new read with a recording inserted before: the selection stays on 4.
-    m.take_archive(Tab::Recordings, rows(&["1", "3", "4"]), "archive 42".into());
+    m.take_archive(Tab::Recordings, rows(&["1", "3", "4"]), answered());
     let s = m.screen();
     assert_eq!(
         s.selected.map(|i| s.table.rows[i][0].clone()),
@@ -387,7 +389,7 @@ fn the_recordings_tab_shows_the_lag_of_its_own_archive_not_another_with_the_same
     m.take_archive(
         Tab::Recordings,
         rows,
-        "archive 42 on aeron:ipc stream 10: 1 recordings".into(),
+        Status::connected(42, "archive 42 on aeron:ipc stream 10: 1 recordings"),
     );
     let s = m.screen();
     let lag = s.table.columns.iter().position(|c| *c == "lag");
@@ -478,6 +480,26 @@ fn health_warns_when_an_ipc_publisher_hits_its_limit_with_a_subscriber_behind() 
     assert!(health.to_string().contains("IPC stream 2 session 12"));
     set(&mut now, 112, 1000);
     assert_eq!(judge(None, &now, no_mark(), BUILT).verdict, Verdict::Ok);
+}
+
+#[test]
+fn health_names_the_held_publisher_first_and_the_cycle_times_last() {
+    let mut now = three_streams();
+    set(&mut now, 110, 1000);
+    set(&mut now, 18, 4);
+    set(&mut now, 26, 1_500_000);
+    now.notes.push("a note".into());
+    let reasons = judge(None, &now, no_mark(), BUILT).reasons;
+    let starts = [
+        "IPC stream 2 session 12: publisher at its limit",
+        "Sender flow control limits",
+        "a note",
+        "Conductor max cycle time",
+    ];
+    assert_eq!(reasons.len(), starts.len(), "{reasons:?}");
+    for (reason, start) in reasons.iter().zip(starts) {
+        assert!(reason.starts_with(start), "{reasons:?}");
+    }
 }
 
 #[test]
@@ -952,5 +974,82 @@ fn an_error_prints_on_one_line_whatever_the_directory_or_aeron_says() {
             assert!(!text.chars().any(char::is_control), "{text:?}");
             assert!(text.contains("tmp"), "{text:?}");
         }
+    }
+}
+
+/// Stream 1001 published to 8192 with recording 4 at `recorded`.
+fn recording(taken_ms: i64, recorded: i64) -> Snapshot {
+    let mut s = healthy(taken_ms);
+    s.counters
+        .push(position(90, 12, 7, (55, 1001), "aeron:ipc", 8192));
+    s.counters.push(Counter {
+        id: 91,
+        type_id: 100,
+        value: recorded,
+        label: "rec-pos: 4 55 1001 aeron:ipc".into(),
+        stream: None,
+    });
+    s
+}
+
+#[test]
+fn health_warns_when_a_recording_stands_still_behind_its_stream() {
+    let now = recording(10_000, 6144);
+    let h = judge(Some(&recording(9_000, 6144)), &now, no_mark(), BUILT);
+    assert_eq!(h.verdict, Verdict::Warn, "{:?}", h.reasons);
+    assert_eq!(
+        h.reasons,
+        ["recording 4 of stream 1001 session 55: stood at 6144 for 1000 ms, 2048 bytes behind"]
+    );
+    for (before, now) in [
+        // Moving, though still behind.
+        (recording(9_000, 4096), recording(10_000, 6144)),
+        // Flat, with nothing left to record.
+        (recording(9_000, 8192), recording(10_000, 8192)),
+        // Reads too close together to say that it stands.
+        (recording(9_990, 6144), recording(10_000, 6144)),
+    ] {
+        let h = judge(Some(&before), &now, no_mark(), BUILT);
+        assert_eq!(h.verdict, Verdict::Ok, "{:?}", h.reasons);
+    }
+    // One read cannot say.
+    assert_eq!(judge(None, &now, no_mark(), BUILT).verdict, Verdict::Ok);
+}
+
+#[test]
+fn health_does_not_warn_on_a_burst_just_before_the_second_read() {
+    let mut before = recording(9_000, 6144);
+    set(&mut before, 90, 6144);
+    let h = judge(Some(&before), &recording(10_000, 6144), no_mark(), BUILT);
+    assert_eq!(h.verdict, Verdict::Ok, "{:?}", h.reasons);
+}
+
+/// Packet loss holds a recording at the gap, where it has nothing to read: the
+/// receiver has seen past the gap and its position has not.
+#[test]
+fn health_does_not_blame_a_recording_for_a_gap_in_the_stream() {
+    let received = |taken_ms: i64, contiguous: i64| {
+        let mut s = recording(taken_ms, 6144);
+        s.counters.retain(|c| c.id != 90);
+        let k = (55, 1001);
+        s.counters.extend([
+            position(92, 3, 7, k, "aeron:ipc", 8192),
+            position(93, 5, 7, k, "aeron:ipc", contiguous),
+        ]);
+        s
+    };
+    for (contiguous, reasons) in [
+        (6144, &[][..]),
+        (
+            7168,
+            &[
+                "recording 4 of stream 1001 session 55: stood at 6144 for 1000 ms, 1024 bytes behind",
+            ],
+        ),
+    ] {
+        let before = received(9_000, contiguous);
+        let now = received(10_000, contiguous);
+        let h = judge(Some(&before), &now, no_mark(), BUILT);
+        assert_eq!(h.reasons, reasons, "contiguous to {contiguous}");
     }
 }

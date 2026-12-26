@@ -52,6 +52,7 @@ use criterion::Criterion;
 use ergo_sbe_benchmarks::book_ticker as bt;
 use ergo_sbe_benchmarks::ergo_car as car;
 use ergo_sbe_benchmarks::l2_depth as l2;
+use ergo_sbe_benchmarks::order_update as ou;
 use ergo_sbe_benchmarks::orderbook as ob;
 use ergo_sbe_benchmarks::sbe_tool_ob::sbe_tool as tool;
 use ergo_sbe_benchmarks::trades as tr;
@@ -496,6 +497,28 @@ fn trades_add_text(buf: &mut [u8], s: &TextTradesSrc) -> usize {
         .encoded_length_with_header()
 }
 
+/// The same entries, each as one value: one buffer test an entry.
+#[inline(never)]
+fn trades_add_struct_text(buf: &mut [u8], s: &TextTradesSrc) -> usize {
+    tr::TradesEncoder::wrap_and_apply_header(buf, 0)
+        .fixed(&tr::TradesFixedFields { seq: s.seq })
+        .fills(TRADES as u16, |g| {
+            for (ts, price, qty, [id, buyer, seller]) in &s.trades {
+                g.add_struct(&tr::FillsEntry {
+                    ts: *ts,
+                    price: *price,
+                    qty: *qty,
+                    id,
+                    buyer_order_id: buyer,
+                    seller_order_id: seller,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .encoded_length_with_header()
+}
+
 /// Primitive-only group (price i64, qty i64, numOrders u32 = 20 bytes), 20 entries:
 /// the shape whose field writes are plain `to_le_bytes` slice copies, not composites.
 struct ObSrc {
@@ -557,6 +580,18 @@ ob_encode!(ob_add, ob_add_unchecked, |stage, s| stage.levels(
         Ok(())
     }
 ));
+// The count from the source, as an application has it: the compiler cannot tell that
+// the loop makes as many entries as the group declares.
+ob_encode!(ob_add_counted, ob_add_counted_unchecked, |stage, s| stage
+    .levels(s.entries.len() as u16, |g| {
+        for l in &s.entries {
+            g.add(|e| {
+                e.price(l.price).qty(l.qty).num_orders(l.num_orders);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }));
 ob_encode!(ob_add_struct, ob_add_struct_unchecked, |stage, s| stage
     .levels(LEVELS as u16, |g| {
         for e in &s.entries {
@@ -1656,6 +1691,122 @@ fn ticker_decode_handwritten(buf: &[u8]) -> u64 {
     )
 }
 
+// OrderUpdate: required fields, ten optional ones at the end of the block (two
+// from version 1) and two strings, the shape of an exchange's order updates.
+
+/// Block offsets and sizes of the optional fields, in wire order.
+const UPDATE_OPTIONAL: [(usize, usize); 10] = [
+    (42, 8),
+    (50, 8),
+    (58, 8),
+    (66, 8),
+    (74, 8),
+    (82, 8),
+    (90, 4),
+    (94, 8),
+    (102, 8),
+    (110, 4),
+];
+
+/// The frame written with plain slice writes, every other optional field null, and its sum.
+fn update_reference() -> (Vec<u8>, u64) {
+    let mut block = vec![0u8; 114];
+    let mut sum = 0u64;
+    for (i, v) in [9_000_001i64, 4_242, 6_500_012, 6_500_010, 3]
+        .into_iter()
+        .enumerate()
+    {
+        block[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        sum = sum.wrapping_add(v as u64);
+    }
+    block[40] = ou::Side::Sell as u8;
+    block[41] = ou::OrderStatus::PartiallyFilled as u8;
+    sum += 2;
+    for (i, (at, size)) in UPDATE_OPTIONAL.into_iter().enumerate() {
+        let v = if i % 2 == 0 {
+            700 + i as i64
+        } else {
+            i64::MIN >> (64 - 8 * size)
+        };
+        block[at..at + size].copy_from_slice(&v.to_le_bytes()[..size]);
+        sum += if i % 2 == 0 { v as u64 } else { 0 };
+    }
+    let mut b = Vec::new();
+    for h in [114u16, 1, 723, 1] {
+        b.extend_from_slice(&h.to_le_bytes());
+    }
+    b.extend_from_slice(&block);
+    for text in [TICKER_SYMBOL, b"x-ab12cd34ef56"] {
+        b.push(text.len() as u8);
+        b.extend_from_slice(text);
+        sum = mix(sum, text);
+    }
+    (b, sum)
+}
+
+/// Checked decode, then every field through its getter.
+#[inline(never)]
+fn update_getters(buf: &[u8]) -> u64 {
+    let d = ou::OrderUpdateDecoder::try_decode(buf, 0).unwrap();
+    let mut acc = [
+        d.update_id(),
+        d.order_id(),
+        d.price(),
+        d.last_price(),
+        d.last_qty(),
+        d.trade_id().unwrap_or(0),
+        d.stop_price().unwrap_or(0),
+        d.trailing_delta().unwrap_or(0),
+        d.trailing_time().unwrap_or(0),
+        d.iceberg_qty().unwrap_or(0),
+        d.strategy_id().unwrap_or(0),
+        i64::from(d.strategy_type().unwrap_or(0)),
+        d.counter_order_id().unwrap_or(0),
+        d.pegged_price().unwrap_or(0),
+        i64::from(d.peg_offset().unwrap_or(0)),
+    ]
+    .into_iter()
+    .fold(0u64, |a, v| a.wrapping_add(v as u64));
+    acc = acc
+        .wrapping_add(d.side() as u64)
+        .wrapping_add(d.status() as u64);
+    mix(mix(acc, d.symbol().unwrap()), d.client_order_id().unwrap())
+}
+
+/// The floor for `update/decode/getters`: one test for the block, enums as raw bytes.
+#[inline(never)]
+fn update_handwritten(buf: &[u8]) -> u64 {
+    let (b, mut tail) = buf.split_first_chunk::<122>().unwrap();
+    assert_eq!(b[0..8], [114, 0, 1, 0, 211, 2, 1, 0]);
+    let word = |at: usize| i64::from_le_bytes(b[8 + at..16 + at].try_into().unwrap());
+    let half = |at: usize| i32::from_le_bytes(b[8 + at..12 + at].try_into().unwrap());
+    let long = |at| Some(word(at)).filter(|v| *v != i64::MIN).unwrap_or(0) as u64;
+    let int = |at| Some(half(at)).filter(|v| *v != i32::MIN).unwrap_or(0) as u64;
+    let mut acc = (0..5).fold(0u64, |a, i| a.wrapping_add(word(i * 8) as u64));
+    for (at, size) in UPDATE_OPTIONAL {
+        acc = acc.wrapping_add(if size == 8 { long(at) } else { int(at) });
+    }
+    acc = acc
+        .wrapping_add(u64::from(b[48]))
+        .wrapping_add(u64::from(b[49]));
+    for _ in 0..2 {
+        let (len, rest) = tail.split_first().unwrap();
+        let (text, rest) = rest.split_at(usize::from(*len));
+        acc = mix(acc, text);
+        tail = rest;
+    }
+    acc
+}
+
+/// What a duplicate costs: the id of a frame, compared with the last one seen.
+#[inline(never)]
+fn update_seen(buf: &[u8]) -> u64 {
+    let id = ou::OrderUpdateDecoder::try_decode(buf, 0)
+        .unwrap()
+        .update_id();
+    u64::from(id <= black_box(9_000_001))
+}
+
 /// Shared-handler arm: each of the four handler results must equal `expected` before timing.
 fn shared_arm<R: Runner>(
     r: &mut R,
@@ -1795,6 +1946,8 @@ fn arms<R: Runner>(r: &mut R) {
     for (name, encode) in [
         ("ob/encode/add", ob_add as fn(&mut [u8], &ObSrc) -> usize),
         ("ob/encode/add_unchecked", ob_add_unchecked),
+        ("ob/encode/add_counted", ob_add_counted),
+        ("ob/encode/add_counted_unchecked", ob_add_counted_unchecked),
         ("ob/encode/add_struct", ob_add_struct),
         ("ob/encode/add_struct_unchecked", ob_add_struct_unchecked),
         ("ob/encode/bulk_add", ob_bulk_add),
@@ -1897,6 +2050,26 @@ fn arms<R: Runner>(r: &mut R) {
         decode_arm(r, name, &tr_ref, tr_sum, decode);
     }
     car_arms(r);
+    let (frame, sum) = update_reference();
+    for (name, expected, decode) in [
+        (
+            "update/decode/getters",
+            sum,
+            update_getters as fn(&[u8]) -> u64,
+        ),
+        ("update/decode/handwritten", sum, update_handwritten),
+        ("update/seen/try_decode", 1, update_seen),
+    ] {
+        decode_arm(r, name, &frame, expected, decode);
+    }
+    let trades = trades_src();
+    encode_arm(
+        r,
+        "trades/encode/add_struct_text",
+        &text_trades_src(&trades),
+        &trades_reference(&trades),
+        trades_add_struct_text,
+    );
 }
 
 struct CarSrc {

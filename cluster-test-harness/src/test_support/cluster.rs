@@ -34,18 +34,6 @@ fn classpath() -> Result<OsString, ClusterError> {
     })
 }
 
-fn launch_node(base_port: u16, member_id: u16, node_count: u16) -> Result<Child, ClusterError> {
-    launch_node_impl(base_port, member_id, node_count, false, "echo", None)
-}
-
-fn launch_node_keep_dirs(
-    base_port: u16,
-    member_id: u16,
-    node_count: u16,
-) -> Result<Child, ClusterError> {
-    launch_node_impl(base_port, member_id, node_count, true, "echo", None)
-}
-
 /// `jvm_args` replaces [`jvm::test_options`] when given.
 fn launch_node_impl(
     base_port: u16,
@@ -148,16 +136,15 @@ fn kill_all(processes: &mut [Child]) {
 
 /// Three nodes on `base_port`, each read up to `CLUSTER_READY`: node 0's
 /// Aeron directory and the processes. A failed launch kills those started.
-fn launch_three(base_port: u16, keep: bool) -> Result<(Vec<Child>, PathBuf), ClusterError> {
+fn launch_three(
+    base_port: u16,
+    keep: bool,
+    service: &str,
+) -> Result<(Vec<Child>, PathBuf), ClusterError> {
     let mut processes = Vec::new();
     let mut leader_aeron_dir = PathBuf::new();
     for member_id in 0..3u16 {
-        let launched = if keep {
-            launch_node_keep_dirs(base_port, member_id, 3)
-        } else {
-            launch_node(base_port, member_id, 3)
-        };
-        let mut child = match launched {
+        let mut child = match launch_node_impl(base_port, member_id, 3, keep, service, None) {
             Ok(child) => child,
             Err(e) => {
                 kill_all(&mut processes);
@@ -178,7 +165,24 @@ fn launch_three(base_port: u16, keep: bool) -> Result<(Vec<Child>, PathBuf), Clu
     Ok((processes, leader_aeron_dir))
 }
 
+fn three_node_with(service: &str) -> Result<TestCluster, ClusterError> {
+    let base_port = NEXT_BASE_PORT.fetch_add(300, Ordering::SeqCst);
+    let (processes, aeron_dir) = launch_three(base_port, false, service)?;
+    let channel = format!("aeron:udp?endpoint=localhost:{}", base_port + 2);
+    Ok(TestCluster {
+        processes,
+        ingress_channel: channel.clone(),
+        egress_channel: channel,
+        aeron_dir,
+        base_port,
+    })
+}
+
 impl TestCluster {
+    /// The message on which the leader of a [`Self::three_node_halting`]
+    /// cluster dies.
+    pub const HALT_LEADER: &[u8] = b"halt the leader";
+
     /// Launch one node running the echo service.
     ///
     /// # Errors
@@ -239,17 +243,17 @@ impl TestCluster {
     /// As [`Self::single_node`], for any of the three nodes; those already
     /// started are killed.
     pub fn three_node() -> Result<Self, ClusterError> {
-        let base_port = NEXT_BASE_PORT.fetch_add(300, Ordering::SeqCst);
-        let (processes, leader_aeron_dir) = launch_three(base_port, false)?;
-        let ingress = format!("aeron:udp?endpoint=localhost:{}", base_port + 2);
-        let egress = format!("aeron:udp?endpoint=localhost:{}", base_port + 2);
-        Ok(Self {
-            processes,
-            ingress_channel: ingress,
-            egress_channel: egress,
-            aeron_dir: leader_aeron_dir,
-            base_port,
-        })
+        three_node_with("echo")
+    }
+
+    /// Three echo nodes whose leader takes the first [`Self::HALT_LEADER`] and
+    /// dies without an answer. The next leader echoes a second one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::three_node`].
+    pub fn three_node_halting() -> Result<Self, ClusterError> {
+        three_node_with("halting")
     }
 
     /// The Aeron directory of node 0's media driver.
@@ -265,7 +269,7 @@ impl TestCluster {
     ///
     /// As [`Self::three_node`].
     pub fn restart_keep_dirs(&self) -> Result<Self, ClusterError> {
-        let (processes, _) = launch_three(self.base_port, true)?;
+        let (processes, _) = launch_three(self.base_port, true, "echo")?;
         let ingress = format!("aeron:udp?endpoint=localhost:{}", self.base_port + 2);
         let egress = format!("aeron:udp?endpoint=localhost:{}", self.base_port + 2);
         Ok(Self {

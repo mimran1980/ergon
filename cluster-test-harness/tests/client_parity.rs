@@ -435,11 +435,15 @@ fn a_timed_out_fan_out_connect_names_the_members_it_skipped() -> Result<(), Box<
         .ok_or("the blocking connect succeeded")?;
     let polled = async_connect_error(fan_out_builder(endpoints, timeout)?, &client_driver.dir)?;
     for error in [blocking, polled] {
-        let ClusterError::ConnectFailed { reason } = &error else {
-            return Err(format!("expected ConnectFailed, got {error:?}").into());
+        let ClusterError::Timeout {
+            skipped_members, ..
+        } = &error
+        else {
+            return Err(format!("expected Timeout, got {error:?}").into());
         };
-        assert!(reason.contains("timeout"), "{reason}");
-        assert!(reason.contains(REJECTED), "{reason}");
+        assert_eq!(skipped_members.len(), 1, "{error}");
+        assert!(skipped_members[0].starts_with(REJECTED), "{error}");
+        assert!(error.to_string().contains(REJECTED), "{error}");
     }
     Ok(())
 }

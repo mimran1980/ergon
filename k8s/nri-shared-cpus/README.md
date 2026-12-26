@@ -17,13 +17,13 @@ is one containerd NRI approach; choose whichever fits your cluster.
 
 | item | state |
 |---|---|
-| tag | 0.1.7 (and `latest`) |
-| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.7`. Anyone can pull it; no image pull secret |
-| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7` |
-| digests | `docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.7` |
+| tag | 0.1.8 (and `latest`) |
+| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.8`. Anyone can pull it; no image pull secret |
+| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.8` |
+| digests | `docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.8` |
 | platforms | `linux/amd64`, `linux/arm64` |
-| checked | The unit lane, the cgroup lane and the kind e2e (`test/e2e.sh`, 23 steps, 0 failed, on an x86 host with SMT) at the 0.1.7 source (2026-12-24) |
-| verified on EKS | AL2023 `c8g.xlarge`, Kubernetes 1.36, containerd 2.3.5, the same plugin and chart source as published 0.1.2 (`85098f8b`; 0.1.3 to 0.1.5 leave CPU placement unchanged, 0.1.6 adds the shared-burst resource; neither it nor 0.1.7 was re-run on EKS), built from that source and pushed to the run's ECR (the GHCR image itself not pulled there): NRI socket, nodeadm TOML merge, kubelet drop-in merge, `/opt` writable, `system-node-critical` outside `kube-system` ([RELEASE.md](RELEASE.md)) |
+| checked | The unit lane, the cgroup lane and the kind e2e (`test/e2e.sh`, 23 steps, 0 failed, on an x86 host with SMT and on arm64 without) at the 0.1.8 source (2026-12-26) |
+| verified on EKS | AL2023 `c8g.xlarge`, Kubernetes 1.36, containerd 2.3.5, the same plugin and chart source as published 0.1.2 (`85098f8b`; 0.1.3 to 0.1.5 leave CPU placement unchanged, 0.1.6 adds the shared-burst resource; 0.1.6 to 0.1.8 were not re-run on EKS), built from that source and pushed to the run's ECR (the GHCR image itself not pulled there): NRI socket, nodeadm TOML merge, kubelet drop-in merge, `/opt` writable, `system-node-critical` outside `kube-system` ([RELEASE.md](RELEASE.md)) |
 | measured | one Azure Cobalt VM, helpers on the shared CPU, with the [node settings](#quiet-isolated-cpus): p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs over 3 reps of 60 s, 0 involuntary switches; 3.5 to 5.5 µs is the hypervisor's floor. Shared-CPU scaling as designed ([BENCHMARKS.md](BENCHMARKS.md)) |
 | not measured | how often node events reach isolated CPUs in production ([BENCHMARKS.md](BENCHMARKS.md#remaining-risk-node-events)) |
 | release gate | [`RELEASE.md`](RELEASE.md) |
@@ -75,7 +75,7 @@ admission policy, not another image:
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.7 \
+     --version 0.1.8 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
@@ -99,7 +99,7 @@ admission policy, not another image:
    selector before installing:
 
    ```sh
-   helm template ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus --version 0.1.7 \
+   helm template ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus --version 0.1.8 \
      --set 'nodeSelector.ergon\.io/shared-cpus=null' \
      --set 'nodeSelector.eks\.amazonaws\.com/nodegroup=trading' | grep -A2 'nodeSelector:'
    ```
@@ -112,7 +112,7 @@ admission policy, not another image:
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.7 \
+     --version 0.1.8 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
@@ -193,7 +193,7 @@ admission policy, not another image:
    proves the layout.
 
 **Flux:** `HelmRepository` type `oci`, url `oci://ghcr.io/mimran1980/charts`,
-chart `ergon-shared-cpus` version `0.1.7`, the same values (the three
+chart `ergon-shared-cpus` version `0.1.8`, the same values (the three
 `hostContract` ones included). Copy the two admission files into
 the repo Flux applies. Do not point a Kustomization at all of `admission/`.
 
@@ -442,7 +442,7 @@ rejects unknown keys. `config.*` keys become
 | `config.hotContract.mode` | `enforce` | `enforce` refuses a hot create when the node contract fails. `warn` logs it, counts it, posts an Event, sets the contract gauge to 0 and lets the create go on ([Warn mode](#warn-mode)). With `config.profiles` it is the default of each profile that sets none. `enforce` renders no `hotContract` block, so an older image reads the file |
 | `config.nodeProfileLabel`, `config.profiles` | unset | named layouts, below |
 | `image.repository` | `ghcr.io/mimran1980/ergon-shared-cpus` | |
-| `image.tag` | empty: the chart's `appVersion` (`0.1.7`) | ignored when `image.digest` is set |
+| `image.tag` | empty: the chart's `appVersion` (`0.1.8`) | ignored when `image.digest` is set |
 | `image.digest` | empty | `sha256:…` renders `repository@digest`; empty keeps `repository:tag` |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `layoutRevision` | empty | a ConfigMap edit does not roll the DaemonSet. Drain trading workloads, then set a new revision, before changing `sharedCpus` |

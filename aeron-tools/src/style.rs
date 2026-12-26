@@ -27,7 +27,8 @@ use clap::ValueEnum;
 #[cfg(feature = "tui")]
 use ratatui::style::{Color, Modifier, Style};
 
-use crate::health::{Health, Verdict, WATCHED_ARCHIVE_TYPES, WATCHED_SYSTEM};
+use crate::counter_docs::Watch;
+use crate::health::{Health, Verdict, watch};
 pub use crate::streams::LAG_HEADROOM_PCT;
 use crate::streams::{IPC_PREFIX, StreamWarning, stream_warning};
 use crate::tables::{Tab, Table};
@@ -862,8 +863,7 @@ pub fn row_look(tab: Tab, columns: &[&str], row: &[String]) -> Option<RowLook> {
             let id: i32 = get("id")?.parse().ok()?;
             let type_id: i32 = get("type")?.parse().ok()?;
             let value: i64 = get("value")?.parse().ok()?;
-            let watched = (type_id == 0 && WATCHED_SYSTEM.contains(&id))
-                || WATCHED_ARCHIVE_TYPES.contains(&type_id);
+            let watched = watch(type_id, id) == Some(Watch::Flat);
             let rising = get("per s")
                 .and_then(|s| s.parse::<f64>().ok())
                 .is_some_and(|r| r > 0.0);

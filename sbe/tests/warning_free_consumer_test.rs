@@ -128,6 +128,64 @@ ergo-sbe = {{ path = "{sbe_path}", features = ["compact_str", "smol_str", "bytes
     Ok(())
 }
 
+/// Each form of `sbe_mod!` keeps the generated code out of the lints a strict
+/// crate denies, the use of its own deprecated getters included.
+#[test]
+fn every_sbe_mod_form_passes_a_strict_crates_lints() -> Result<(), Box<dyn Error>> {
+    let schema = Schema::from_ir(ergo_sbe::parse(ergo_sbe::SchemaSource::file(
+        &Paths::sbe_dir().join("tests/fixtures/schemas/codegen-matrix-schema.xml"),
+    ))?);
+    let config = GenerationConfig::new("codec")
+        .with_validate(true)
+        .with_deprecated_attrs(true);
+    let modules = Generator::new(config).generate(&schema)?;
+    let src = &modules.modules().next().ok_or("no module")?.source;
+
+    let krate = ScratchCrate::new("strict_forms", true);
+    let dir = std::env::temp_dir().join(krate.name());
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src"))?;
+    for name in ["plain", "public", "file"] {
+        fs::write(dir.join(format!("{name}.rs")), src)?;
+    }
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"#![deny(warnings, clippy::all, clippy::pedantic, clippy::nursery)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+ergo_sbe::sbe_mod!(plain);
+ergo_sbe::sbe_mod!(pub public);
+ergo_sbe::sbe_mod!(plain_from = "file");
+ergo_sbe::sbe_mod!(pub(crate) public_from = "file");
+"#,
+    )?;
+    let sbe_path = Paths::sbe_dir().display().to_string().replace('\\', "\\\\");
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [dependencies]\nergo-sbe = {{ path = \"{sbe_path}\", \
+             features = [\"compact_str\", \"smol_str\", \"bytes\", \"jiff\"] }}\n",
+            krate.name(),
+        ),
+    )?;
+    krate.write_lockfile(&dir);
+    let out = krate
+        .cargo()
+        .current_dir(&dir)
+        .env("OUT_DIR", &dir)
+        .args(["clippy", "--quiet"])
+        .output()?;
+    let _ = fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("error"))
+        .take(20)
+        .collect();
+    assert!(out.status.success(), "{errors:#?}\n{:.3000}", stderr);
+    Ok(())
+}
+
 /// Stale 0.1 names must not appear in Full generated Car source.
 #[test]
 fn generated_full_car_has_no_try_wrap_aliases() -> Result<(), Box<dyn Error>> {

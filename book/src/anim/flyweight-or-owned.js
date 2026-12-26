@@ -1,10 +1,10 @@
 // A borrowed view and an owned DTO have different work and lifetimes.
 // Sources:
-//   book/examples/flyweight-access.rs:39 per-field CarDecoder access
-//   samples/sbe-feature-tour/src/lib.rs:412 CarDomain::try_from_decoder round trip
-//   sbe/src/codegen/domain_cluster.rs:750 materialise group entries
-//   sbe/src/codegen/domain_cluster.rs:894 Strings mode copies text with to_owned
-//   sbe/src/codegen/domain_cluster.rs:914 Bytes mode copies data with to_vec
+//   book/examples/flyweight-access.rs per-field CarDecoder access
+//   samples/sbe-feature-tour/src/lib.rs CarDomain::try_from_decoder round trip
+//   sbe/src/codegen/domain_cluster.rs materialise group entries
+//   sbe/src/codegen/domain_cluster.rs Strings mode copies text with to_owned
+//   sbe/src/codegen/domain_cluster.rs Bytes mode copies data with to_vec
 // The three tiles summarise a Car; widths are conceptual, not byte offsets.
 Anim.register('flyweight-or-owned', (stage, api) => {
   const el = api.el;

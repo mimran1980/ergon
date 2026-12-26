@@ -1,11 +1,12 @@
 # Domain objects (DTOs)
 
-> **Latency-sensitive paths: never use DTOs.** Domain objects allocate (`Vec`,
-> `String`) and copy every field out of the wire buffer. If latency matters,
-> use the zero-copy flyweight decoder instead. DTOs are for tooling, logging,
-> and offline processing, not the hot path.
+`with_domain_objects` generates an owned struct per message, `CarDomain` for `Car`,
+which outlives the buffer.
 
-`with_domain_objects` builds that owned struct. It is not `with_domain_type`.
+> **Not for the hot path.** Decoding one allocates (`Vec`, `String`) and copies
+> every field. Use it for tools, logs and offline work.
+
+`with_domain_type` is something else: it changes the Rust type of one field.
 Borrowed view versus owned snapshot:
 [Flyweight vs whole struct](../core-concepts/flyweight-vs-struct.md).
 `with_conversion` versus `with_domain_type`:

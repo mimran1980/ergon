@@ -476,7 +476,7 @@ impl<'t> Compiler<'t> {
                         .ok_or_else(|| format!("{} has no type", begin.name))?;
                     FieldKind::Primitive {
                         prim,
-                        // As codegen: any `length` attribute (even 1) makes an array.
+                        // As codegen: a length left by `resolve_schema` makes an array.
                         length: enc.length,
                         optional: enc.presence == Presence::Optional,
                         null: to_width(enc.null_value, prim),

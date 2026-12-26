@@ -1,13 +1,7 @@
 # Codegen as a library
 
-Generator-API examples showing how to call `ergo-sbe` as a library to generate and
-inspect codecs programmatically (without a `build.rs`).
-
-The other samples (`l3-book`, `sbe-feature-tour`, `exchange-example`) all use
-`build.rs` to generate codecs at compile time and then exercise them
-end-to-end. These examples complement them by showing the generator API
-itself, which is useful for tooling, golden-file workflows, and understanding what the
-generator produces.
+How to call the generator from your own program, with no `build.rs`: for a tool, or to
+look at what it produces.
 
 ## From schema XML to generated Rust
 

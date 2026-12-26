@@ -40,9 +40,9 @@ use std::time::{Duration, Instant};
 
 use ergo_aeron::AeronControlledFragmentHandlerAction::{AERON_ACTION_ABORT, AERON_ACTION_CONTINUE};
 use ergo_aeron::{
-    Aeron, AeronCError, AeronContext, AeronDriver, AeronDriverContext, AeronInferableBoolean,
-    AeronSubscription, AeronThreadingMode, ChannelStatus, DriverIdleStrategies, IdleStrategyRole,
-    NativeIdleStrategy, RunningAeronDriver,
+    Aeron, AeronCError, AeronContext, AeronDriver, AeronDriverContext, AeronDriverErrorCode,
+    AeronErrorType, AeronInferableBoolean, AeronSubscription, AeronThreadingMode, ChannelStatus,
+    DriverIdleStrategies, IdleStrategyRole, NativeIdleStrategy, RunningAeronDriver,
 };
 
 use crate::snapshot::{Pulse, default_dir, now_ms, pulse, stream_key};
@@ -157,18 +157,24 @@ impl Backoff {
 /// How long a viewer waits before trying again when its driver asked it to
 /// retry joining.
 const RETRY_AFTER: Duration = Duration::from_millis(100);
-/// How many joins in a row a viewer tries when its driver says "please retry".
+/// How many joins in a row a viewer tries when Aeron says to retry.
 ///
 /// Past it the viewer returns the driver's error (20 tries of 100 ms, about
 /// 2 s): an endpoint that never finishes closing is a fault to show, not to
 /// wait on for ever.
 pub const REJOIN_ATTEMPTS: u32 = 20;
 
-/// Whether Aeron's reason for refusing a subscription is "retry": the
-/// driver's own words for an endpoint it is still closing.
+/// Whether a refused join is worth another try: the driver is still closing
+/// the endpoint, or a command buffer is full.
 #[must_use]
-pub fn retry_later(reason: &str) -> bool {
-    reason.contains("please retry")
+pub fn retry_later(error: &AeronCError) -> bool {
+    // The client reports a driver's refusal as the negated error code.
+    let closing = -AeronDriverErrorCode::ResourceTemporarilyUnavailable.code();
+    error.native_code() == Some(closing)
+        || matches!(
+            error.kind(),
+            AeronErrorType::ClientErrorBufferFull | AeronErrorType::ClientErrorDriverBufferFull
+        )
 }
 
 /// How often a viewer checks how far behind it is.
@@ -1068,7 +1074,7 @@ pub struct Viewer {
     lost_seen: i64,
     /// Refusals to hand out before asking Aeron (the test seam of
     /// [`Viewer::rejoin_failing`]); empty in normal use.
-    refusals: VecDeque<String>,
+    refusals: VecDeque<AeronCError>,
     /// Term length per image (its registration id), from its log file.
     terms: HashMap<i64, i64>,
     /// The right to be this driver's viewer, released last.
@@ -1276,7 +1282,8 @@ impl Viewer {
         let mut viewer = Self::attach(dir, channel, stream, label, claim)?;
         viewer.gap_fills_seen = viewer.system_counter(GAP_FILLS_LABEL);
         viewer.lost_seen = viewer.lost_bytes().unwrap_or(0);
-        viewer.subscription = Some(viewer.subscribe()?);
+        viewer.room_to_join()?;
+        viewer.subscription = Some(viewer.subscribe().map_err(aeron_error)?);
         Ok(viewer)
     }
 
@@ -1351,7 +1358,7 @@ impl Viewer {
     ///
     /// [`TapError::Viewer`] when the subscription cannot be closed.
     #[doc(hidden)]
-    pub fn rejoin_failing(&mut self, reasons: Vec<String>) -> Result<(), TapError> {
+    pub fn rejoin_failing(&mut self, reasons: Vec<AeronCError>) -> Result<(), TapError> {
         if let Some(s) = self.subscription.take() {
             s.close().map_err(aeron_error)?;
         }
@@ -1415,17 +1422,18 @@ impl Viewer {
         self.subscription.is_some()
     }
 
-    fn subscribe(&mut self) -> Result<AeronSubscription, TapError> {
-        if let Some(why) = self.refusals.pop_front() {
-            return Err(TapError::Viewer(why));
+    /// `Err` while the driver's shared memory has no room for an image.
+    fn room_to_join(&self) -> Result<(), TapError> {
+        short_of_space(&self.dir, self.keep_free).map_or(Ok(()), |why| Err(TapError::Viewer(why)))
+    }
+
+    fn subscribe(&mut self) -> Result<AeronSubscription, AeronCError> {
+        if let Some(refusal) = self.refusals.pop_front() {
+            return Err(refusal);
         }
-        if let Some(why) = short_of_space(&self.dir, self.keep_free) {
-            return Err(TapError::Viewer(why));
-        }
-        let subscription = self
-            .aeron
-            .add_subscription(&self.channel, self.stream_id, Duration::from_secs(5))
-            .map_err(aeron_error)?;
+        let subscription =
+            self.aeron
+                .add_subscription(&self.channel, self.stream_id, Duration::from_secs(5))?;
         // The count belongs to the driver and outlives a subscription (an
         // earlier viewer's, the image this one left, still dropping): only
         // frames dropped from now on are this subscription's.
@@ -1755,6 +1763,7 @@ impl Viewer {
             if Instant::now() < at {
                 return Ok(batch);
             }
+            self.room_to_join()?;
             match self.subscribe() {
                 Ok(s) => {
                     self.rejoin_at = None;
@@ -1766,12 +1775,12 @@ impl Viewer {
                 // (seen on a busy machine): Aeron says to retry, so wait a
                 // moment and join again instead of ending the stream, but
                 // only REJOIN_ATTEMPTS times: past that it is a fault.
-                Err(TapError::Viewer(why)) if retry_later(&why) => {
+                Err(e) if retry_later(&e) => {
                     self.rejoin_tries += 1;
                     if self.rejoin_tries >= REJOIN_ATTEMPTS {
                         self.rejoin_tries = 0;
                         return Err(TapError::Viewer(format!(
-                            "gave up joining again after {REJOIN_ATTEMPTS} tries {} ms apart: {why}",
+                            "gave up joining again after {REJOIN_ATTEMPTS} tries {} ms apart: {e}",
                             RETRY_AFTER.as_millis()
                         )));
                     }
@@ -1780,7 +1789,7 @@ impl Viewer {
                 }
                 Err(e) => {
                     self.rejoin_tries = 0;
-                    return Err(e);
+                    return Err(aeron_error(e));
                 }
             }
         }

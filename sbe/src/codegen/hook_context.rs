@@ -219,8 +219,8 @@ fn data_row(vd: &MessageVarData) -> crate::FieldInfo {
     }
 }
 
-/// The prefix a message's generated group types carry: the message name in a
-/// multi-message schema, nothing otherwise.
+/// The prefix a message's generated group types carry: the message name when
+/// [`super::names::groups_carry_message_name`], nothing otherwise.
 pub(crate) fn group_prefix(msg: &MessageStructure, multi_message: bool) -> String {
     if multi_message {
         to_pascal_case(&msg.name)

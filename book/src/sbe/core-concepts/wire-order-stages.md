@@ -3,12 +3,9 @@
 SBE is positional: groups and var-data appear in a fixed schema order with no
 per-field tags. Two nearly identical groups back-to-back (bids then asks)
 are common. Swap them and the bytes still look valid; prices land on the
-wrong side of the book. That mistake is a type error here, not a
-production incident.
+wrong side of the book. Here that mistake does not compile.
 
-sbe-tool uses `.parent()` to hand encoder ownership back up the tree. In Rust
-that fights the borrow checker. ergo-sbe uses scoped closures so nested
-schemas stay readable:
+Each group is a closure, so the code nests as the schema does:
 
 ```rust,no_run
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:encode_sample_car}}

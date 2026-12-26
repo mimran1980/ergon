@@ -1,7 +1,7 @@
 //! Parse `<types>`: type / composite / enum / set elements.
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use roxmltree::{Document, Node};
 
@@ -14,47 +14,32 @@ use super::attr::{
     parse_deprecated_attr, parse_presence, parse_primitive_type, reject_duplicate_type_name,
     string_attr, structural, validate_sbe_name,
 };
-use super::error::{Fault, FaultKind};
+use super::document::SchemaDoc;
+use super::error::Fault;
 use super::ext::extension_content;
-use super::message::char_value_ref;
+use super::message::type_value_ref;
 use super::registry::{
-    PendingComposite, TypeRegistry, canonical_constant, canonical_integer, compute_type_size,
+    PendingType, TypeRegistry, canonical_constant, canonical_integer, compute_type_size,
     estimate_composite_member_size, resolve_type_to_tokens, single_char_value,
     value_in_declared_range,
 };
-use super::warn::{WarnState, warn_once};
 
 pub(crate) fn parse_types_node(
     node: Node<'_, '_>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
-    warn_state: &WarnState,
+    doc: &SchemaDoc,
 ) -> Result<(), Fault> {
-    // Pass 1: typedefs, enums and sets, but not composites, so a composite
-    // `<ref>` can resolve targets that appear later in the same `<types>` block.
-    let mut composite_nodes = Vec::new();
-    // A `char` `valueRef` type waits for the block's enums, which may follow it.
-    // shortcut: an enum in a later `<types>` block or include is reported as
-    // not found for a `char`; defer like composites if a schema needs it.
-    let mut value_ref_types = Vec::new();
+    // A type may be named above the element that declares it, so read each kind
+    // after the kinds it names: typedefs, the enums and sets encoded as them,
+    // the constants that take an enum's value, then composites.
+    let mut nodes = Vec::new();
     for type_child in element_children(node) {
-        match type_child.tag_name().name() {
-            "type"
-                if type_child.grammar_attr("valueRef").is_some()
-                    && type_child.grammar_attr("primitiveType") == Some("char") =>
-            {
-                value_ref_types.push(type_child);
-            }
-            "type" => register_type(type_child, registry, warn_state)?,
-            "composite" => {
-                composite_nodes.push(type_child);
-            }
-            "enum" => {
-                parse_enum(type_child, registry, tokens)?;
-            }
-            "set" => {
-                parse_set(type_child, registry, tokens)?;
-            }
+        let order = match type_child.tag_name().name() {
+            "type" if type_child.grammar_attr("valueRef").is_none() => 0,
+            "enum" | "set" => 1,
+            "type" => 2,
+            "composite" => 3,
             other => {
                 return Err(Fault::invalid(
                     type_child,
@@ -64,27 +49,20 @@ pub(crate) fn parse_types_node(
                     ),
                 ));
             }
-        }
+        };
+        nodes.push((order, type_child));
     }
-
-    for type_node in value_ref_types {
-        register_type(type_node, registry, warn_state)?;
-    }
-
-    // Pass 2: expand composites in dependency order so `<ref type="Later">`
-    // and `type="NamedEnum"` resolve when the target is already registered.
-    let still = expand_ready_composites(composite_nodes, registry, tokens, warn_state)?;
-    if !still.is_empty() {
-        // The rest name a type a later `<types>` block or include may
-        // declare: sbe-tool resolves refs across the whole document.
-        let text: Rc<str> = Rc::from(node.document().input_text());
-        registry
-            .pending_composites
-            .extend(still.into_iter().map(|c| PendingComposite {
-                text: Rc::clone(&text),
-                start: c.range().start,
-            }));
-    }
+    nodes.sort_by_key(|(order, _)| *order);
+    let nodes = nodes.into_iter().map(|(_, n)| (n, doc)).collect();
+    let still = read_ready_types(nodes, registry, tokens)?;
+    // The rest name a type a later `<types>` block or include may
+    // declare: sbe-tool resolves names across the whole document.
+    registry
+        .pending
+        .extend(still.into_iter().map(|(n, doc)| PendingType {
+            doc: doc.clone(),
+            start: n.range().start,
+        }));
     Ok(())
 }
 
@@ -92,12 +70,12 @@ pub(crate) fn parse_types_node(
 fn register_type(
     node: Node<'_, '_>,
     registry: &mut TypeRegistry,
-    warn_state: &WarnState,
+    doc: &SchemaDoc,
 ) -> Result<(), Fault> {
     let name = string_attr(node, "name", "type @name")?;
     validate_sbe_name(node, &name, "type @name")?;
     reject_duplicate_type_name(node, &name, registry)?;
-    let mut encoding = parse_type_element(node, registry, warn_state)?;
+    let mut encoding = parse_type_element(node, registry, doc)?;
     // A field of this type keeps its name, for `named_type` selectors.
     encoding.referenced_type = Some(name.clone());
     // Constant presence must declare a constant value (text body or valueRef).
@@ -117,23 +95,29 @@ fn register_type(
     Ok(())
 }
 
-/// Expand every composite whose named types are registered, repeating while
-/// that makes progress; return the composites still waiting.
-fn expand_ready_composites<'a, 'i>(
-    mut pending: Vec<Node<'a, 'i>>,
+/// Read every child of `<types>`, given with its document, whose named types
+/// are registered, repeating while that makes progress; return the ones still
+/// waiting.
+fn read_ready_types<'a, 'i>(
+    mut pending: Vec<(Node<'a, 'i>, &'a SchemaDoc)>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
-    warn_state: &WarnState,
-) -> Result<Vec<Node<'a, 'i>>, Fault> {
+) -> Result<Vec<(Node<'a, 'i>, &'a SchemaDoc)>, Fault> {
     loop {
         let before = pending.len();
         let mut still = Vec::new();
-        for cnode in pending {
-            if first_unresolved_ref(cnode, registry).is_none() {
-                parse_composite(warn_state, cnode, registry, tokens)?;
-            } else {
-                still.push(cnode);
+        for (node, doc) in pending {
+            if first_unresolved_ref(node, registry).is_some() {
+                still.push((node, doc));
+                continue;
             }
+            match node.tag_name().name() {
+                "enum" => parse_enum(doc, node, registry, tokens),
+                "set" => parse_set(doc, node, registry, tokens),
+                "composite" => parse_composite(doc, node, registry, tokens),
+                _ => register_type(node, registry, doc),
+            }
+            .map_err(|fault| fault.in_document(doc))?;
         }
         if still.is_empty() || still.len() == before {
             return Ok(still);
@@ -142,40 +126,34 @@ fn expand_ready_composites<'a, 'i>(
     }
 }
 
-/// Expand the composites that waited for later `<types>` blocks. Called once
-/// every block and include has been read: a name still unknown then is not
-/// declared anywhere, or the composites reference each other.
-pub(crate) fn resolve_pending_composites(
+/// Read the types that waited for later `<types>` blocks. Called once every
+/// block and include has been read: a name still unknown then is not declared
+/// anywhere, or the types reference each other.
+pub(crate) fn resolve_pending_types(
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
-    warn_state: &WarnState,
 ) -> Result<(), Fault> {
-    let pending = std::mem::take(&mut registry.pending_composites);
+    let pending = std::mem::take(&mut registry.pending);
     if pending.is_empty() {
         return Ok(());
     }
-    let mut texts: Vec<Rc<str>> = Vec::new();
+    let mut docs: Vec<&SchemaDoc> = Vec::new();
     for p in &pending {
-        if !texts.iter().any(|t| Rc::ptr_eq(t, &p.text)) {
-            texts.push(Rc::clone(&p.text));
+        if !docs.iter().any(|d| Arc::ptr_eq(&d.source, &p.doc.source)) {
+            docs.push(&p.doc);
         }
     }
-    let docs = texts
+    let parsed = docs
         .iter()
-        .map(|t| Document::parse(t))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Fault {
-            kind: FaultKind::Invalid {
-                what: "schema document".to_string(),
-                value: e.to_string(),
-            },
-            span: None,
-        })?;
-    let composites: Vec<HashMap<usize, Node<'_, '_>>> = docs
+        .map(|d| {
+            Document::parse(d.text()).map_err(|e| Fault::malformed(d.text(), &e).in_document(d))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let elements: Vec<HashMap<usize, Node<'_, '_>>> = parsed
         .iter()
         .map(|d| {
             d.descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "composite")
+                .filter(Node::is_element)
                 .map(|n| (n.range().start, n))
                 .collect()
         })
@@ -183,38 +161,84 @@ pub(crate) fn resolve_pending_composites(
     let nodes = pending
         .iter()
         .filter_map(|p| {
-            let doc = texts.iter().position(|t| Rc::ptr_eq(t, &p.text))?;
-            composites[doc].get(&p.start).copied()
+            let doc = docs
+                .iter()
+                .position(|d| Arc::ptr_eq(&d.source, &p.doc.source))?;
+            Some((elements[doc].get(&p.start).copied()?, docs[doc]))
         })
         .collect();
 
-    let still = expand_ready_composites(nodes, registry, tokens, warn_state)?;
-    let Some((at, target)) = still
-        .first()
-        .and_then(|n| first_unresolved_ref(*n, registry))
-    else {
-        return Ok(());
-    };
-    let cyclic = still.iter().any(|n| n.grammar_attr("name") == Some(target));
-    Err(Fault::invalid(
-        at,
-        "composite ref",
-        if cyclic {
-            format!("{target}: ref types cannot create circular dependencies")
+    let still = read_ready_types(nodes, registry, tokens)?;
+    // A waiting type may only wait for another one. Follow them to a type
+    // nobody declares, or back to one already passed.
+    let mut next = still.first();
+    let mut passed = Vec::new();
+    while let Some((node, doc)) = next {
+        let Some((at, target)) = first_unresolved_ref(*node, registry) else {
+            break;
+        };
+        passed.extend(node.grammar_attr("name"));
+        next = still
+            .iter()
+            .find(|(n, _)| n.grammar_attr("name") == Some(target));
+        let (what, value) = if passed.contains(&target) {
+            let why = "ref types cannot create circular dependencies";
+            ("composite ref", format!("{target}: {why}"))
+        } else if next.is_some() {
+            continue;
         } else {
-            format!("{target}: ref type not found")
-        },
-    ))
+            match at.tag_name().name() {
+                "enum" => ("enum encodingType", target.to_string()),
+                "set" => ("set encodingType", target.to_string()),
+                "type" if waits_for_enum(at) == Some(target) => {
+                    ("valueRef enum name not found", target.to_string())
+                }
+                _ => ("composite ref", format!("{target}: ref type not found")),
+            }
+        };
+        return Err(Fault::invalid(at, what, value).in_document(doc));
+    }
+    Ok(())
 }
 
-/// The first member (searching nested composites too) that names a type not
-/// registered yet, with that name. `None` when the composite can be expanded
-/// now, or when `parse_composite` will report the problem itself.
+/// The enum a constant `<type>` takes its value from.
+///
+/// shortcut: a `char` does not wait for an enum of a later `<types>` block or
+/// include, which is then reported as not found; drop the test if a schema
+/// needs it.
+fn waits_for_enum<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    constant_enum(node).filter(|_| node.grammar_attr("primitiveType") != Some("char"))
+}
+
+/// The enum a constant `<type>`, `char` included, names in its `valueRef`.
+fn constant_enum<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    if node.grammar_attr("presence") != Some("constant") {
+        return None;
+    }
+    let (enum_name, _) = node.grammar_attr("valueRef")?.split_once('.')?;
+    Some(enum_name)
+}
+
+/// The child of `<types>`, or the first member of a composite (searching nested
+/// ones too), that names a type not registered yet, with that name. `None` when
+/// `node` can be read now, or when reading it will report the problem itself.
 fn first_unresolved_ref<'a, 'i>(
     node: Node<'a, 'i>,
     registry: &TypeRegistry,
 ) -> Option<(Node<'a, 'i>, &'a str)> {
+    let unknown =
+        |t: &&str| !registry.encodings.contains_key(*t) && !registry.registry.contains_key(*t);
+    match node.tag_name().name() {
+        "composite" => {}
+        "type" => return Some((node, waits_for_enum(node).filter(unknown)?)),
+        _ => return Some((node, node.grammar_attr("encodingType").filter(unknown)?)),
+    }
     let self_name = node.grammar_attr("name")?;
+    // An enum inside the composite is registered while the composite is read.
+    let own = |t: &&str| {
+        element_children(node)
+            .any(|c| c.tag_name().name() == "enum" && c.grammar_attr("name") == Some(*t))
+    };
     for child in element_children(node) {
         let target = match child.tag_name().name() {
             "group" | "data" | "field" => return None,
@@ -223,26 +247,19 @@ fn first_unresolved_ref<'a, 'i>(
                 .or_else(|| child.grammar_attr("ref")),
             "type" => child
                 .grammar_attr("ref")
-                .or_else(|| child.grammar_attr("type")),
-            "composite" => {
+                .or_else(|| child.grammar_attr("type"))
+                .filter(unknown)
+                .or_else(|| waits_for_enum(child).filter(|t| !own(t))),
+            _ => {
                 if let Some(hit) = first_unresolved_ref(child, registry) {
                     return Some(hit);
                 }
                 None
             }
-            _ => None,
         };
-        let Some(t) = target else {
-            continue;
-        };
-        if is_primitive_name(t)
-            || t == self_name
-            || registry.encodings.contains_key(t)
-            || registry.registry.contains_key(t)
-        {
-            continue;
+        if let Some(t) = target.filter(|t| *t != self_name).filter(unknown) {
+            return Some((child, t));
         }
-        return Some((child, t));
     }
     None
 }
@@ -250,7 +267,7 @@ fn first_unresolved_ref<'a, 'i>(
 pub(crate) fn parse_type_element(
     node: Node<'_, '_>,
     registry: &TypeRegistry,
-    warn_state: &WarnState,
+    doc: &SchemaDoc,
 ) -> Result<Encoding, Fault> {
     let primitive = node
         .grammar_attr("primitiveType")
@@ -280,13 +297,12 @@ pub(crate) fn parse_type_element(
     };
     if null_value.is_some() && presence != Presence::Optional {
         let type_name = node.grammar_attr("name").unwrap_or("<unnamed>");
-        warn_once(
+        doc.warn(
             &format!(
                 "warning: nullValue specified on non-optional type '{type_name}' \
                  \u{2014} nullValue is only meaningful for optional types"
             ),
-            Some(node),
-            warn_state,
+            node,
         );
     }
     let min_value = match node.grammar_attr("minValue") {
@@ -317,12 +333,9 @@ pub(crate) fn parse_type_element(
                     if primitive_type == Some(PrimitiveType::Char) {
                         // One char, whatever `length` says, as in sbe-tool.
                         char_length_dropped = length.take().is_some();
-                        let type_name = node.grammar_attr("name").unwrap_or("<unnamed>");
-                        return char_value_ref(node, s, type_name, registry);
                     }
-                    super::registry::check_float_constant(primitive_type, s)
-                        .map(|()| s.to_string())
-                        .map_err(|e| Fault::invalid(node, "constant value", e))
+                    let type_name = node.grammar_attr("name").unwrap_or("<unnamed>");
+                    type_value_ref(node, s, type_name, primitive_type, registry)
                 })
                 .transpose()?,
         }
@@ -349,6 +362,7 @@ pub(crate) fn parse_type_element(
     Ok(Encoding {
         primitive_type,
         offset,
+        offset_computed: false,
         presence,
         own_presence: Presence::Required,
         since_version,
@@ -372,7 +386,7 @@ pub(crate) fn parse_type_element(
 }
 
 pub(crate) fn parse_composite(
-    warn_state: &WarnState,
+    doc: &SchemaDoc,
     node: Node<'_, '_>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
@@ -395,7 +409,7 @@ pub(crate) fn parse_composite(
             semantic_type: node.grammar_attr("semanticType").map(str::to_string),
             ..Encoding::default()
         },
-        span: None,
+        span: Some(doc.span(node)),
         extensions: extension_content(node),
     });
 
@@ -421,7 +435,7 @@ pub(crate) fn parse_composite(
         if tag == "enum" {
             let enum_name = string_attr(child, "name", "composite nested enum @name")?;
             parse_nested_type(child, &enum_name, registry, tokens, |r, t| {
-                parse_enum(child, r, t)
+                parse_enum(doc, child, r, t)
             })?;
             let since_val = opt_u16_attr(child, "sinceVersion", "sinceVersion")?.unwrap_or(0);
             if let Some(mut resolved) = resolve_type_to_tokens(
@@ -430,7 +444,7 @@ pub(crate) fn parse_composite(
                 None,
                 registry,
                 since_val,
-                Some(child.range()),
+                Some(doc.span(child)),
                 None,
             ) {
                 if let Some(first) = resolved.first_mut() {
@@ -444,7 +458,7 @@ pub(crate) fn parse_composite(
         if tag == "set" {
             let set_name = string_attr(child, "name", "composite nested set @name")?;
             parse_nested_type(child, &set_name, registry, tokens, |r, t| {
-                parse_set(child, r, t)
+                parse_set(doc, child, r, t)
             })?;
             let since_val = opt_u16_attr(child, "sinceVersion", "sinceVersion")?.unwrap_or(0);
             if let Some(mut resolved) = resolve_type_to_tokens(
@@ -453,7 +467,7 @@ pub(crate) fn parse_composite(
                 None,
                 registry,
                 since_val,
-                Some(child.range()),
+                Some(doc.span(child)),
                 None,
             ) {
                 if let Some(first) = resolved.first_mut() {
@@ -474,7 +488,7 @@ pub(crate) fn parse_composite(
                 ));
             }
             parse_nested_type(child, &nested_name, registry, tokens, |r, t| {
-                parse_composite(warn_state, child, r, t)
+                parse_composite(doc, child, r, t)
             })?;
             let since_val = opt_u16_attr(child, "sinceVersion", "sinceVersion")?.unwrap_or(0);
             if let Some(off) = opt_usize_attr(child, "offset", "offset")? {
@@ -499,7 +513,7 @@ pub(crate) fn parse_composite(
                 None,
                 registry,
                 since_val,
-                Some(child.range()),
+                Some(doc.span(child)),
                 None,
             ) {
                 // Apply explicit member offset onto the BeginField wrapper.
@@ -532,7 +546,8 @@ pub(crate) fn parse_composite(
                     format!("{ref_name}: composite cannot reference itself"),
                 ));
             }
-            let since_val = opt_u16_attr(child, "sinceVersion", "sinceVersion")?.unwrap_or(0);
+            // An explicit 0 is not the same as no attribute.
+            let ref_version = opt_u16_attr(child, "sinceVersion", "sinceVersion")?;
             if let Some(off) = opt_usize_attr(child, "offset", "offset")? {
                 let member_size = estimate_composite_member_size(child, registry).unwrap_or(1);
                 let end = off.saturating_add(member_size);
@@ -556,8 +571,8 @@ pub(crate) fn parse_composite(
                 ref_name,
                 None,
                 registry,
-                since_val,
-                Some(child.range()),
+                0,
+                Some(doc.span(child)),
                 None,
             )
             .ok_or_else(|| {
@@ -574,6 +589,18 @@ pub(crate) fn parse_composite(
                 }
                 first.extensions = extension_content(child);
             }
+            if let Some(version) = ref_version {
+                // sbe-tool replaces the version on the member and on an enum's,
+                // set's or composite's own token; the registered type keeps its own.
+                let own_tokens = if registry.encodings.contains_key(ref_name) {
+                    1
+                } else {
+                    2
+                };
+                for token in resolved.iter_mut().take(own_tokens) {
+                    token.encoding.since_version = version;
+                }
+            }
             composite_tokens.extend(resolved);
             continue;
         }
@@ -581,6 +608,18 @@ pub(crate) fn parse_composite(
         if tag == "type" {
             let member_name = string_attr(child, "name", "composite member @name")?;
             validate_sbe_name(child, &member_name, "composite member @name")?;
+            // A constant may take its value from an inline enum declared below
+            // it; its own turn then finds the same definition.
+            if let Some(enum_name) = constant_enum(child)
+                && !registry.registry.contains_key(enum_name)
+                && let Some(later) = element_children(node).find(|c| {
+                    c.tag_name().name() == "enum" && c.grammar_attr("name") == Some(enum_name)
+                })
+            {
+                parse_nested_type(later, enum_name, registry, tokens, |r, t| {
+                    parse_enum(doc, later, r, t)
+                })?;
+            }
             let type_name = child
                 .grammar_attr("type")
                 .or_else(|| child.grammar_attr("primitiveType"))
@@ -638,7 +677,7 @@ pub(crate) fn parse_composite(
                 let is_named_ref = has_ref_attr
                     || (child.grammar_attr("type").is_some() && !is_primitive_name(t_name));
                 if !is_named_ref {
-                    let mut encoding = parse_type_element(child, registry, warn_state)?;
+                    let mut encoding = parse_type_element(child, registry, doc)?;
                     // A zero-length member takes no fixed space; `<data>` marks
                     // its own copy of `varData` as variable-length.
                     if encoding.length == Some(0) {
@@ -649,7 +688,7 @@ pub(crate) fn parse_composite(
                         name: member_name.clone(),
                         signal: Signal::BeginField,
                         encoding: encoding.clone(),
-                        span: None,
+                        span: Some(doc.span(child)),
                         extensions: extension_content(child),
                     });
                     composite_tokens.push(Token {
@@ -657,7 +696,7 @@ pub(crate) fn parse_composite(
                         name: member_name.clone(),
                         signal: Signal::EndField,
                         encoding: Encoding::default(),
-                        span: None,
+                        span: Some(doc.span(child)),
                         extensions: Default::default(),
                     });
                 } else if let Some(mut resolved) = resolve_type_to_tokens(
@@ -666,7 +705,7 @@ pub(crate) fn parse_composite(
                     None,
                     registry,
                     since_val,
-                    Some(child.range()),
+                    Some(doc.span(child)),
                     None,
                 ) {
                     if let Some(first) = resolved.first_mut() {
@@ -677,7 +716,7 @@ pub(crate) fn parse_composite(
                     }
                     composite_tokens.extend(resolved);
                 } else {
-                    let mut encoding = parse_type_element(child, registry, warn_state)?;
+                    let mut encoding = parse_type_element(child, registry, doc)?;
                     if encoding.length == Some(0) {
                         encoding.is_variable_length = true;
                     }
@@ -686,7 +725,7 @@ pub(crate) fn parse_composite(
                         name: member_name.clone(),
                         signal: Signal::BeginField,
                         encoding: encoding.clone(),
-                        span: None,
+                        span: Some(doc.span(child)),
                         extensions: extension_content(child),
                     });
                     composite_tokens.push(Token {
@@ -694,12 +733,12 @@ pub(crate) fn parse_composite(
                         name: member_name.clone(),
                         signal: Signal::EndField,
                         encoding: Encoding::default(),
-                        span: None,
+                        span: Some(doc.span(child)),
                         extensions: Default::default(),
                     });
                 }
             } else {
-                let mut encoding = parse_type_element(child, registry, warn_state)?;
+                let mut encoding = parse_type_element(child, registry, doc)?;
                 if encoding.length == Some(0) {
                     encoding.is_variable_length = true;
                 }
@@ -708,7 +747,7 @@ pub(crate) fn parse_composite(
                     name: member_name.clone(),
                     signal: Signal::BeginField,
                     encoding: encoding.clone(),
-                    span: None,
+                    span: Some(doc.span(child)),
                     extensions: extension_content(child),
                 });
                 composite_tokens.push(Token {
@@ -716,14 +755,14 @@ pub(crate) fn parse_composite(
                     name: member_name.clone(),
                     signal: Signal::EndField,
                     encoding: Encoding::default(),
-                    span: None,
+                    span: Some(doc.span(child)),
                     extensions: Default::default(),
                 });
             }
         }
     }
 
-    composite_tokens.push(structural(&name, Signal::EndComposite, Some(node.range())));
+    composite_tokens.push(structural(&name, Signal::EndComposite, doc.span(node)));
 
     registry
         .registry
@@ -781,6 +820,7 @@ fn same_wire_definition(a: &[Token], b: &[Token]) -> bool {
 }
 
 pub(crate) fn parse_enum(
+    doc: &SchemaDoc,
     node: Node<'_, '_>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
@@ -879,7 +919,7 @@ pub(crate) fn parse_enum(
             null_value: own_null.or(null_sentinel),
             ..Encoding::default()
         },
-        span: None,
+        span: Some(doc.span(node)),
         extensions: extension_content(node),
     });
 
@@ -948,13 +988,13 @@ pub(crate) fn parse_enum(
                     description: collect_description(child),
                     ..Encoding::default()
                 },
-                span: None,
+                span: Some(doc.span(child)),
                 extensions: extension_content(child),
             });
         }
     }
 
-    enum_tokens.push(structural(&name, Signal::EndEnum, Some(node.range())));
+    enum_tokens.push(structural(&name, Signal::EndEnum, doc.span(node)));
 
     registry.registry.insert(name, enum_tokens.clone());
     tokens.extend(enum_tokens);
@@ -962,6 +1002,7 @@ pub(crate) fn parse_enum(
 }
 
 pub(crate) fn parse_set(
+    doc: &SchemaDoc,
     node: Node<'_, '_>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
@@ -1007,7 +1048,7 @@ pub(crate) fn parse_set(
             description: collect_description(node),
             ..Encoding::default()
         },
-        span: None,
+        span: Some(doc.span(node)),
         extensions: extension_content(node),
     });
 
@@ -1068,13 +1109,13 @@ pub(crate) fn parse_set(
                     description: collect_description(child),
                     ..Encoding::default()
                 },
-                span: None,
+                span: Some(doc.span(child)),
                 extensions: extension_content(child),
             });
         }
     }
 
-    set_tokens.push(structural(&name, Signal::EndSet, Some(node.range())));
+    set_tokens.push(structural(&name, Signal::EndSet, doc.span(node)));
 
     registry.registry.insert(name, set_tokens.clone());
     tokens.extend(set_tokens);

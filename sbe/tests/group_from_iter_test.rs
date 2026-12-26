@@ -338,6 +338,7 @@ fn from_iter_count_at_dimension_max() -> Result<(), Box<dyn Error>> {
         matches!(
             result,
             Err(sbe_rt::EncodeError::GroupCountOverflow {
+                group: "acceleration",
                 maximum: 65_535,
                 actual: 65_536
             })
@@ -358,6 +359,7 @@ fn from_iter_count_at_dimension_max() -> Result<(), Box<dyn Error>> {
         matches!(
             result,
             Err(sbe_rt::EncodeError::GroupCountOverflow {
+                group: "fuelFigures",
                 maximum: 65_535,
                 actual: 65_536
             })
@@ -393,7 +395,7 @@ fn from_iter_count_at_dimension_max() -> Result<(), Box<dyn Error>> {
         let r = L2DepthEncoder::wrap_and_apply_header(&mut short, 0).fixed(&fixed())
             .levels_from(std::iter::repeat_n(e, MAX + 1));
         assert!(
-            matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 65_535, actual: 65_536 })),
+            matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { group: "levels", maximum: 65_535, actual: 65_536 })),
             "overflow is reported before the extent"
         );
         "#
@@ -452,7 +454,7 @@ fn count_over_declared_num_in_group_max_is_err() -> Result<(), Box<dyn Error>> {
         fn over<T>(r: Result<T, sbe_rt::EncodeError>, what: &str) {
             let r = r.map(|_| ());
             assert!(
-                matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2 })),
+                matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2, .. })),
                 "{what}: {r:?}"
             );
         }
@@ -571,7 +573,7 @@ fn count_max_is_the_count_members_own() -> Result<(), Box<dyn Error>> {
             .fixed_legs_from([leg.clone(), leg.clone()])
             .map(|_| ());
         assert!(
-            matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2 })),
+            matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2, .. })),
             "{r:?}"
         );
         "#,
@@ -608,7 +610,7 @@ fn length_helpers_refuse_a_count_over_declared_max() -> Result<(), Box<dyn Error
         fn over<T>(r: Result<T, sbe_rt::EncodeError>, what: &str) {
             let r = r.map(|_| ());
             assert!(
-                matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2 })),
+                matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2, .. })),
                 "{what}: {r:?}"
             );
         }
@@ -653,7 +655,7 @@ fn ragged_nested_length_refuses_a_count_over_declared_max() -> Result<(), Box<dy
         };
         let r = entries(2).map(|_| ());
         assert!(
-            matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2 })),
+            matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2, .. })),
             "nested ragged: {r:?}"
         );
         assert!(entries(1).is_ok(), "one nested entry is within the maximum");
@@ -689,7 +691,7 @@ fn ragged_nested_failure_stays_failed() -> Result<(), Box<dyn Error>> {
         });
         let r = r.map(|s| s.encoded_length());
         assert!(
-            matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2 })),
+            matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2, .. })),
             "retry after a swallowed nested failure: {r:?}"
         );
         "#,
@@ -718,7 +720,7 @@ fn flat_length_helpers_refuse_a_count_over_declared_max() -> Result<(), Box<dyn 
         fn over<T>(r: Result<T, sbe_rt::EncodeError>, what: &str) {
             let r = r.map(|_| ());
             assert!(
-                matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2 })),
+                matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2, .. })),
                 "{what}: {r:?}"
             );
         }
@@ -764,7 +766,7 @@ fn dto_encoded_length_refuses_a_count_over_declared_max() -> Result<(), Box<dyn 
         r#"
         fn over<T: std::fmt::Debug>(r: Result<T, sbe_rt::EncodeError>, what: &str) {
             assert!(
-                matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2 })),
+                matches!(r, Err(sbe_rt::EncodeError::GroupCountOverflow { maximum: 1, actual: 2, .. })),
                 "{what}: {r:?}"
             );
         }
@@ -784,6 +786,46 @@ fn dto_encoded_length_refuses_a_count_over_declared_max() -> Result<(), Box<dyn 
             dyn_legs: vec![CappedDynLegsEntryDomain { px: 5, inner: vec![inner()] }],
         };
         assert_eq!(dto.encoded_length()?, 1 + 3 + 1 + 3 + 1 + 3 + 1);
+        "#,
+    );
+    Ok(())
+}
+
+/// The size of a DTO refuses a list its encoder refuses, also where only the
+/// count type limits the group (255 for a `uint8`), at message level and nested.
+#[test]
+fn dto_encoded_length_refuses_a_count_over_the_count_type() -> Result<(), Box<dyn Error>> {
+    let xml = CAPPED_XML.replace(r#" maxValue="1""#, "");
+    let schema = ergo_sbe::Schema::from_ir(ergo_sbe::parse(ergo_sbe::SchemaSource::xml(&xml))?);
+    let config = ergo_sbe::GenerationConfig::new("uncapped_dto")
+        .with_domain_objects(ergo_sbe::DomainVarData::Bytes);
+    let src = ergo_sbe::Generator::new(config)
+        .generate(&schema)?
+        .modules()
+        .next()
+        .ok_or("no module")?
+        .source
+        .clone();
+    compile_and_run(
+        "uncapped_dto",
+        &src,
+        r#"
+        let legs = |n: usize| vec![CappedFixedLegsEntryDomain { qty: 3 }; n];
+        let nested = |n: usize| {
+            let inner = vec![CappedDynLegsEntryInnerEntryDomain { q: 4 }; n];
+            vec![CappedDynLegsEntryDomain { px: 5, inner }]
+        };
+        let full = CappedDomain { id: 1, fixed_legs: legs(255), dyn_legs: nested(255) };
+        let mut buf = vec![0u8; full.encoded_length_with_header()?];
+        assert_eq!(full.encode(&mut buf)?, buf.len());
+        for (group, over) in [
+            ("fixedLegs", CappedDomain { id: 1, fixed_legs: legs(256), dyn_legs: vec![] }),
+            ("inner", CappedDomain { id: 1, fixed_legs: vec![], dyn_legs: nested(256) }),
+        ] {
+            let refused = Err(sbe_rt::EncodeError::GroupCountOverflow { group, maximum: 255, actual: 256 });
+            assert_eq!(over.encode(&mut buf), refused, "encode");
+            assert_eq!(over.encoded_length_with_header(), refused, "size");
+        }
         "#,
     );
     Ok(())

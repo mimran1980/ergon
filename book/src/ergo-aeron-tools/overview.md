@@ -1,42 +1,19 @@
 # `ergo-aeron-tools`
 
-`ergo-aeron-tools` shows what an Aeron media driver is doing: every counter with its
-rate, one row per stream with every position and which subscriber holds the
-publisher back, the error log, the loss report, the driver's own metadata,
-and one stream's messages decoded with your SBE schemas. It reads the
-driver's `cnc.dat` and `loss-report.dat` and, for messages, the stream's log
-file. For these tabs it starts no
-Aeron client and adds no subscription, so the driver and its publishers
-cannot tell it is there. That is **PASSIVE** mode, the default. An archive
-control session (`--control`, or `c` on the Recordings tab) makes it a
-**CLIENT** of the live driver and archive ([Archive tabs](archive.md)), and
-`--embedded` makes it **EMBEDDED**: a driver of its own that can join a stream
-named by its channel as a guarded receiver ([Attached or embedded](modes.md)).
-The top line of the screen always says which of the three it is.
+`ergo-aeron-tools` shows what an Aeron media driver is doing: its counters, one row
+per stream with every position and the subscriber that holds the publisher back,
+the error log, the loss report, and a stream's messages decoded with your SBE
+schemas. It is a terminal screen, and every tab is also a command for scripts.
 
-## Which mode
+![The terminal screen on the example driver: a held stream and its subscriber, a counter explained, the error log, decoded messages and help](tui.gif)
 
-| Command or tab | Mode | What it does to the live system |
-|---|---|---|
-| `counters`, `streams`, `errors`, `loss`, `driver`, `health`, `snapshot`, `log`, `messages`, `recording-lag`, `history`; the Counters, Streams, Errors, Loss, Driver and Messages tabs | PASSIVE | reads `cnc.dat`, `loss-report.dat` and log files; nothing is sent, so nothing can be felt |
-| `archive-dir`; the Archive dir tab | PASSIVE | reads the archive's files (catalogue, mark file, recordings) read-only |
-| `recordings`, `recording`, `replay` and the Recordings and Payload tabs with a control session | CLIENT | adds an Aeron client and an archive control session. Replay asks the archive to publish a recording and can cancel its own replay session |
-| `--embedded` (any command, the screen) | EMBEDDED | starts a driver of its own and joins streams as a real receiver: a publisher with no other receiver is paced by it |
-| `driver` actions with `--write` | PASSIVE reads, then a write | changes the driver; off unless `--write` and `--confirm` are given ([Driver tabs](driver.md)) |
+It reads the driver's files. It starts no Aeron client and adds no subscription, so
+the driver and its publishers cannot tell it is there. Two options change that, and
+[the table below](#which-mode) says how.
 
-In the terminal UI the screen starts PASSIVE unless `--control` or `--embedded`
-is given. `c` (or `F12`) on the Recordings tab asks, then attaches a client
-and the top line changes to CLIENT; the same key asks again, then detaches and
-it is PASSIVE again once the client's readers have ended (also for `--control`
-and `--embedded` runs, where `c` then asks for a channel again). EMBEDDED cannot be entered from a running screen, because
-it starts a driver: quit and start with `--embedded`. `?` shows the mode, how
-to move between modes and which keys work on the tab you are on. On the command
-line, one line on standard error (`CLIENT: ...` or `EMBEDDED: ...`, both with `--embedded` and a client command) says so
-before it connects; standard output and JSON are unchanged, and `--help` names
-the mode of each command.
-
-[Debugging with the command line](../debugging.md) says which command answers
-which question, and which exit statuses to trust.
+New to Aeron? [Debug and monitor](https://mimran1980.github.io/ergo-aeron/docs/debug-and-monitor.html)
+in the ergo-aeron book goes from the question, such as who holds a publisher
+back, to the command.
 
 ## Install
 
@@ -85,22 +62,26 @@ Without `archive` (`--no-default-features --features cli,tui`),
 `recordings`, `recording`, `replay` and `--control` say `built without the
 archive control reader` and exit 2 ([Archive tabs](archive.md)).
 
-Then, where the driver's directory is visible:
-
-```sh
-ergo-aeron-tools --aeron-dir /dev/shm/aeron
-```
-
 | Feature | Default | Adds |
 |---|---|---|
 | `cli`, `tui` | yes | the subcommands and the terminal UI |
 | `archive` | yes | the archive control reader ([Archive tabs](archive.md)) |
 | `http` | no | `--schema https://...` |
 
-With no subcommand on a terminal it opens the screen below. With a
-subcommand it prints and exits, so every tab also works in a pipe
-([In scripts and pipes](cli.md)). `--aeron-dir` defaults to `AERON_DIR`, then
-to Aeron's own default directory.
+## First run
+
+On the host that runs the driver:
+
+```sh
+ergo-aeron-tools --aeron-dir /dev/shm/aeron           # the screen; ? lists the keys, q quits
+ergo-aeron-tools --aeron-dir /dev/shm/aeron streams   # one tab as text, then exit
+```
+
+`--aeron-dir` is the driver's directory. It defaults to `AERON_DIR`, then to Aeron's
+own default. More on the second form: [In scripts and pipes](cli.md). For a driver in
+Kubernetes: [In Kubernetes](kubernetes.md).
+
+### With no driver of your own
 
 In a checkout of the repository, `just run-sample` starts a driver with live
 SBE publishers and consumers and opens `ergo-aeron-tools` on them. `just
@@ -110,21 +91,19 @@ run it only when you do not need them. The viewer is read-only in both unless
 you add `write`,
 which unlocks `driver terminate` on the sample's own driver. Streams and keys:
 [`samples/README.md`](https://github.com/mimran1980/ergon/blob/main/samples/README.md#watch-it-live-just-run-sample).
-For a driver in a cluster, see [In Kubernetes](kubernetes.md).
 
 To see a driver with trouble in it, start the example driver: one IPC
 stream (1001) whose only subscriber never polls, so its publisher sits at its
 limit, one (1002) carrying a car-schema message every 20 ms, and one refused
 endpoint in the error log. Ctrl-C stops it and removes its directory.
 
-> **Get permission first.** The example driver starts a real media driver,
-> attaches a client to it and publishes messages. It **deletes the directory
-> it is given when it starts and again when it stops**: give it a path that
-> does not exist yet (a new name each run), never the directory of a driver or
-> an archive you want to keep.
+> The example driver **deletes the directory it is given when it starts and again
+> when it stops**. Give it a path that does not exist yet, never the directory of a
+> driver or an archive you want to keep.
 
 ```sh
 cargo run -p ergo-aeron-tools --example fixture_driver -- target/fixture-aeron-1
+# In a second terminal:
 cargo run -p ergo-aeron-tools --bin ergo-aeron-tools -- --aeron-dir target/fixture-aeron-1 \
     --schema sbe/tests/fixtures/schemas/car.xml
 ```
@@ -134,6 +113,32 @@ The Messages tab is [Live messages](messages.md). With `--control URI` or
 Payload and Archive dir ([Archive tabs](archive.md)); `--archive-dir` alone
 opens with no driver, and an archive seen in the driver's counters adds the
 Recordings tab by itself.
+
+## Which mode
+
+The top line of the screen always says which of the three you are in.
+
+| Command or tab | Mode | What it does to the live system |
+|---|---|---|
+| `counters`, `streams`, `errors`, `loss`, `driver`, `health`, `snapshot`, `log`, `messages`, `recording-lag`, `history`; the Counters, Streams, Errors, Loss, Driver and Messages tabs | PASSIVE | reads `cnc.dat`, `loss-report.dat` and log files; nothing is sent |
+| `archive-dir`; the Archive dir tab | PASSIVE | reads the archive's files (catalogue, mark file, recordings) read-only |
+| `recordings`, `recording`, `replay` and the Recordings and Payload tabs with a control session | CLIENT | adds an Aeron client and an archive control session. Replay asks the archive to publish a recording and can cancel its own replay session |
+| `--embedded` (any command, the screen) | EMBEDDED | starts a driver of its own and joins streams as a real receiver: a publisher with no other receiver is paced by it |
+| `driver` actions with `--write` | PASSIVE reads, then a write | changes the driver; off unless `--write` and `--confirm` are given ([Driver tabs](driver.md)) |
+
+In the terminal UI the screen starts PASSIVE unless `--control` or `--embedded`
+is given. `c` (or `F12`) on the Recordings tab asks, then attaches a client
+and the top line changes to CLIENT; the same key asks again, then detaches and
+it is PASSIVE again once the client's readers have ended (also for `--control`
+and `--embedded` runs, where `c` then asks for a channel again). EMBEDDED cannot be entered from a running screen, because
+it starts a driver: quit and start with `--embedded`. `?` shows the mode, how
+to move between modes and which keys work on the tab you are on. On the command
+line, one line on standard error (`CLIENT: ...` or `EMBEDDED: ...`, both with `--embedded` and a client command) says so
+before it connects; standard output and JSON are unchanged, and `--help` names
+the mode of each command.
+
+[Debugging with the command line](../debugging.md) says which command answers
+which question, and which exit statuses to trust.
 
 ## The screen
 

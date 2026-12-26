@@ -8,8 +8,9 @@ and `snapshot`:
 {{#include ../../../aeron-tools/tests/book/help.txt}}
 ```
 
-The global flags go before or after the subcommand. `ergo-aeron-tools` is the
-installed binary ([Install](overview.md#install)).
+The global flags go before or after the subcommand; `--stream`, `--session` and
+`--channel` go after it (before it they are the terminal UI's, and a subcommand
+refuses them). `ergo-aeron-tools` is the installed binary ([Install](overview.md#install)).
 
 ## Formats
 
@@ -127,6 +128,9 @@ ergo-aeron-tools counters --watch 1 | head -1
 ergo-aeron-tools streams | jq 'select(.headroom_pct != null and .headroom_pct < 10)'
 ```
 
+A table cell keeps 160 characters: a longer one ends in `…` and a line on
+standard error says so. JSON holds it whole.
+
 A dead driver's rows are printed as read, and only the exit status (1) and a
 `driver gone` line on stderr say they are stale. A pipeline hides that status:
 `streams | jq` ends with `jq`'s 0 unless the script sets `set -o pipefail` (Bash,
@@ -172,7 +176,8 @@ how many lines were copied. For the whole of a large message, use
 ## `health` and `snapshot`
 
 `health` reads twice, `--between MS` apart (default 1000), and prints one
-verdict with its reasons ([what it watches](driver.md#health)):
+verdict with its reasons ([what it watches](driver.md#health)). `--format json`
+also names the driver it judged: `dir`, `pid` and `heartbeat_age_ms`.
 
 ```text
 {{#include ../../../aeron-tools/tests/book/health.txt}}
@@ -228,8 +233,10 @@ ergo-aeron-tools messages --stream 1001 --follow --format raw > capture.bin
 sbe-inspect schemas/ < capture.bin
 ```
 
-`--counts` prints the count, rate and average size per message type instead
-of the messages (not with `--follow`). A reader that falls behind the
+`--counts` prints the count and average size per message type instead of the
+messages (not with `--follow`); `per s` is `-`, or `null` in JSON, because one
+read has no rate. `--follow` looks at the driver's heartbeat once a second while
+the stream is idle, and ends with exit 1 when the driver is gone. A reader that falls behind the
 stream (a slow pipe) skips forward to data the driver still has and says so
 on standard error, `fell behind: skipped N bytes ...`, at most once a second;
 a stalled pipe never holds the publisher. Bytes the embedded receiver never got
@@ -351,7 +358,7 @@ command) reads and writes none ([history](modes.md#history)).
 | Status | When |
 |---|---|
 | 0 | printed; or a write failed because the reader closed the pipe (a run that had finished writing keeps its own status; not for `driver terminate`); or a followed stream closed; for `driver terminate`, only that the driver stopped: its `cnc.dat` gone, its heartbeat cleared or another driver started there; or its `--dry-run` printed |
-| 1 | `driver`, `streams`, `counters`, `errors` or `loss` found a cleared or expired driver heartbeat |
+| 1 | `driver`, `streams`, `counters`, `errors`, `loss`, `messages`, `log --stream` or `recording-lag` found a cleared or expired driver heartbeat |
 | 1 | `health` judged `ALARM`; or `driver terminate` was sent and, after `--wait`, the driver still runs, does not answer (heartbeat stale, files still there: it may be paused) or cannot be read; or an interrupt (`--embedded` only) ended the `--wait`: it prints that the termination was requested and is not confirmed; or `archive-dir verify` found an entry Java's `verify` would mark INVALID |
 | 2 | for `archive-dir`, no `--archive-dir`, or a catalogue, mark file or segment that cannot be read or holds a length Aeron never writes (what was printed before it stands); for `recordings`, `recording` and `replay`, no `--control`, a control channel that is not an `aeron:` URI, no archive answering in 10 s, no such recording, an `aeron:ipc` control channel with `--embedded`, or a build without the archive control reader; for `replay`, also a position outside the recording or inside a frame, `--format raw` to a terminal, a schema that does not load, or a replay that the archive fails, never connects or ends short of what was asked (what was printed before it stands) |
 | 2 | in embedded mode, the driver did not start, its directory exists, or the channel is refused (`fc=min`, IPC, a spy, a parameter given twice), or `AERON_CONGESTIONCONTROL_SUPPLIER` names a supplier other than `default` or `static`; a `--channel` without `--embedded`; `history` with history off; an interrupt (`--embedded` only) between the two reads of `health --between`, which prints no verdict; no driver could be read at the directory (`health` then prints no verdict, only the reason), or bad arguments (including `health --watch`), or no subcommand with stdout not a terminal (the screen is never written into a pipe); for `messages` and `log`, also a stream that is not there or cannot be chosen; for `messages`, a schema that does not load, or `--format raw` to a terminal; for `log`, a log file that is not a regular file, cannot be read or fails its checks, or is deleted or replaced while being read; for `driver terminate`, a refusal (no `--write`, no `--confirm`, a token that does not match, a driver that is no longer the one read or whose heartbeat is already stale, or an action log that cannot be written, or an interrupt before the request was sent, or `--embedded` with no other driver's directory in `--aeron-dir`: nothing was sent) or a request that could not be written |

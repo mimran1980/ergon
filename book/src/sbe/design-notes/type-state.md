@@ -8,7 +8,7 @@ state into the next concrete type:
 (buf, msg_offset, offset)  +  PhantomData / zero-sized stage identity
 ```
 
-No heap, no vtable, no enum discriminant, no “which stage am I in?” branch:
+No heap, no vtable, no enum discriminant, no branch on the stage:
 the stage is the type, so the methods that exist are the ones legal at
 that point. Inlining can remove the intermediate moves. Decoder stages also
 carry acting version and block length; dynamic group callbacks check that the

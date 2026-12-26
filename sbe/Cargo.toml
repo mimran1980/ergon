@@ -9,7 +9,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+homepage = "https://mimran1980.github.io/ergon/sbe/getting-started.html"
 authors.workspace = true
 include = [
     "src/**/*.rs",

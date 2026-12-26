@@ -1,26 +1,23 @@
 # Depend on the generator
 
-The minimal path is codegen only. Generated codecs embed their own
-`sbe_rt` and do not link `ergo-sbe` into the application. Schema parse
-errors render a source snippet when `main` in `build.rs` returns
-`ergo_sbe::miette::Result<()>`; with `Box<dyn std::error::Error>` they print a
-raw `Debug` dump:
+Generated codecs carry their own runtime module, `sbe_rt`, so a build
+dependency is enough:
 
 ```toml
 [build-dependencies]
 ergo-sbe = "0.1"
-# no [dependencies] ergo-sbe
 ```
 
-For convenience, also add `ergo-sbe` as a normal dependency when you use
-`sbe_mod!` (the macro expands in the app crate):
+Add `ergo-sbe` as a normal dependency too only for what lives in it:
 
-```toml
-[build-dependencies]
-ergo-sbe = "0.1"
+| You use | `[dependencies]` needs |
+|---|---|
+| `include!` of the generated file | nothing |
+| the `sbe_mod!` macro, a shorter include | `ergo-sbe = "0.1"` |
+| `CompactString`, `SmolStr` or `Bytes` fields | `ergo-sbe` with [that feature](../configuration/feature-integrations.md) |
+| the generator at run time, with no `build.rs` | `ergo-sbe = "0.1"` ([Codegen as a library](../../samples/codegen-library.md)) |
 
-[dependencies]
-ergo-sbe = "0.1"   # only needed for sbe_mod!
-```
+`"0.1"` accepts any 0.1.x release, and any 0.x release may break the API.
+Commit `Cargo.lock`, or pin one release with `"=0.1.N"`.
 
-See [Samples](../../samples/overview.md) for monorepo crates that use each pattern.
+Which sample uses which set-up: [Build patterns](../../samples/build-patterns.md).

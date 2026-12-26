@@ -81,8 +81,8 @@
             <type name="mantissa" primitiveType="int64"/>
             <type name="exponent" primitiveType="int8"/>
         </composite>
-        <!-- Same shape as Decimal, but mapped via with_domain_type(...,
-             DomainImpl::Manual); see build.rs and demo_domain_type_manual_impl in lib.rs. -->
+        <!-- Same shape as Decimal, but mapped via with_manual_domain_type(...);
+             see build.rs and demo_domain_type_manual_impl in lib.rs. -->
         <composite name="ManualDecimal" description="mantissa * 10^exponent">
             <type name="mantissa" primitiveType="int64"/>
             <type name="exponent" primitiveType="int8"/>

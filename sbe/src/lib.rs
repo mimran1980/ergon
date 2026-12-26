@@ -356,13 +356,12 @@ pub mod xsd;
 pub use build::{BuildError, generate};
 pub use codegen::{GenerateError, GeneratedModule, GeneratedModuleSet, Generator};
 pub use config::{
-    BlockInfo, CompositeMapping, ConversionSelector, DomainImpl, DomainVarData, EnumMapping,
-    EnumVariantInfo, FieldInfo, FieldKind, GenerationConfig, GenerationProfile, ItemContext,
-    ItemKind, SetChoiceInfo,
+    BlockInfo, CompositeMapping, ConversionSelector, DomainVarData, EnumMapping, EnumVariantInfo,
+    FieldInfo, FieldKind, GenerationConfig, GenerationProfile, ItemContext, SetChoiceInfo,
 };
 pub use ir::{
     ByteOrder, Encoding, ExtensionAttr, ExtensionElement, Extensions, Ir, Presence, PrimitiveType,
-    Signal, Token,
+    Signal, Token, TokenSpan,
 };
 pub use resolve::{ResolveError, resolve_schema};
 pub use schema::Schema;

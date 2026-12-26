@@ -7,14 +7,14 @@ use std::net::Ipv4Addr;
 use crate::finding::{Finding, Severity};
 
 const T24_EVIDENCE: &str = "the NIC device plugin's env contract \
-     (RUSTERON_DPDK_{SENDER,RECEIVER}_{PCI,IPV4_CIDR,GATEWAY}); not measured here";
+     (ERGON_DPDK_{SENDER,RECEIVER}_{PCI,IPV4_CIDR,GATEWAY}); not measured here";
 
 /// The three sender values a granted pair always sets, in the order the
 /// checks below validate them: PCI address, IPv4 cidr, gateway.
 const SENDER: [&str; 3] = [
-    "RUSTERON_DPDK_SENDER_PCI",
-    "RUSTERON_DPDK_SENDER_IPV4_CIDR",
-    "RUSTERON_DPDK_SENDER_GATEWAY",
+    "ERGON_DPDK_SENDER_PCI",
+    "ERGON_DPDK_SENDER_IPV4_CIDR",
+    "ERGON_DPDK_SENDER_GATEWAY",
 ];
 
 /// Why a PCI value cannot be spliced into a line: not a
@@ -99,14 +99,14 @@ pub fn t24_dpdk_nic_pair(on_dpdk: bool, env: impl Fn(&str) -> Option<String>) ->
 /// prefix, and gateway as [`DpdkNicPair::ENV`]. T24 reports it. Copied from what the kubelet allocated, never guessed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DpdkNicPair {
-    /// `RUSTERON_DPDK_SENDER_PCI`: `[domain:]bus:dev.func`, or a DPDK device
+    /// `ERGON_DPDK_SENDER_PCI`: `[domain:]bus:dev.func`, or a DPDK device
     /// name (`net_tap0`) in the plugin's test mode.
     pub pci: String,
-    /// The address of `RUSTERON_DPDK_SENDER_IPV4_CIDR`.
+    /// The address of `ERGON_DPDK_SENDER_IPV4_CIDR`.
     pub addr: Ipv4Addr,
-    /// The prefix length of `RUSTERON_DPDK_SENDER_IPV4_CIDR`, 0 to 32.
+    /// The prefix length of `ERGON_DPDK_SENDER_IPV4_CIDR`, 0 to 32.
     pub prefix_len: u8,
-    /// `RUSTERON_DPDK_SENDER_GATEWAY`.
+    /// `ERGON_DPDK_SENDER_GATEWAY`.
     pub gateway: Ipv4Addr,
 }
 

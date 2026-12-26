@@ -20,8 +20,7 @@ work. For the method, fairness rules, ceilings and gate, see
 | You want | Page |
 |---|---|
 | ergo-sbe against sbe-tool, per workload | [Performance at a glance](../project/performance.md#codec-cost): Criterion means, ratio ranges and gate verdicts. The run is from 2026-11-06, before the 0.1.47 encoder and decoder changes |
-| Each way to read or write a group, with p99.99 and max | [Short text and whole groups](benchmarks/text-and-groups.md), including single timed calls |
-| Before and after 0.1.47 | [What changed](whats-new.md#faster-with-nothing-to-change) |
+| Each way to read or write a group, with p99.99 and max | [Short text and whole groups](benchmarks/text-and-groups.md), including single timed calls and before and after 0.1.47 |
 | Header-only and partial reads | [Reading part of a message](benchmarks/partial-reads.md): not measured yet |
 
 Cite the run ID, commit, host, rustc and profile when quoting a ratio.

@@ -20,11 +20,12 @@ a case that was not run says "by the source". `...` marks output left out.
 | [What is on the stream?](#what-is-on-the-stream) | `ergo-aeron-tools --safe --no-history messages --stream N` |
 | [Is the archive recording?](#is-the-archive-recording) | `ergo-aeron-tools --safe --no-history recording-lag` |
 | [Is the cluster healthy?](#is-the-cluster-healthy) | `ergo-aeron-tools --safe --no-history counters --type 201 --explain` |
+| [How do I let an LLM use the tools?](llms.md) | `ERGO_AERON_SAFE=1` in its environment, then `health` |
 
 `schema.xml` and `frame.bin` stand for your own schema file and a file that
 holds one frame.
 
-> **For AI agents**
+> **For AI agents** ([one page with the commands, exit codes and limits](llms.md))
 >
 > - Start every Aeron command with `--safe --no-history`. Safe mode refuses
 >   every command that attaches a client, starts a driver or changes the
@@ -38,9 +39,8 @@ holds one frame.
 >   that some stage failed, not which one, and a failing consumer can hide the
 >   producer's status.
 > - Exit 0 does not mean healthy. `health` exits 0 on `WARN`, `snapshot` exits
->   0 on a dead driver, and `recording-lag` exits 0 with no rows and does not
->   check the driver's heartbeat. Check the fields, not only the status
->   ([exit codes](#exit-codes)).
+>   0 on a dead driver, and `recording-lag` exits 0 with no rows. Check the
+>   fields, not only the status ([exit codes](#exit-codes)).
 > - Diagnostics and warnings that leave the exit status at 0 go to stderr.
 >   Read it. The reasons `health` gives are part of its result on stdout.
 > - Read all of a command's output and never put `head` after a check. A closed
@@ -115,16 +115,18 @@ sbe-inspect sbe/tests/fixtures/schemas/duplicate-message-id.xml --input bin < /d
 ```
 
 ```text
-sbe-inspect: sbe/inspect/tests/fixtures/not-a-schema.xml is not a valid SBE schema: missing root <messageSchema> element
-sbe-inspect: sbe/tests/fixtures/schemas/invalid-type-ref.xml is not a valid SBE schema: invalid type for field 'badField': NonExistentType
-sbe-inspect: sbe/tests/fixtures/schemas/duplicate-message-id.xml is not a valid SBE schema: resolution error: duplicate template id 1 for message AnotherMessageWithId1
+sbe-inspect: sbe/inspect/tests/fixtures/not-a-schema.xml is not a valid SBE schema: missing root <messageSchema> element (sbe/inspect/tests/fixtures/not-a-schema.xml:4:1)
+sbe-inspect: sbe/tests/fixtures/schemas/invalid-type-ref.xml is not a valid SBE schema: invalid type for field 'badField': NonExistentType (sbe/tests/fixtures/schemas/invalid-type-ref.xml:15:9)
+sbe-inspect: sbe/tests/fixtures/schemas/duplicate-message-id.xml is not a valid SBE schema: resolution error: duplicate template id 1 for message AnotherMessageWithId1 (sbe/tests/fixtures/schemas/duplicate-message-id.xml:18:5)
 ```
 
-A file that does not exist exits 2 too: `sbe-inspect: cannot read no-such.xml: No such file or directory (os error 2)`.
+Each ends with the file, line and column. A file that does not exist exits 2 too: `sbe-inspect: cannot read no-such.xml: No such file or directory (os error 2)`.
 
 A directory given as a plain argument skips what does not load, prints one
-stderr line per skipped file and exits 0 when at least one schema loaded. Make
-an example directory holding one good schema and two files that do not load:
+stderr line per skipped file and exits 0 when at least one schema loaded. It reads
+subfolders and links, and leaves out names that start with `..`, so a Kubernetes
+ConfigMap mount is read once. Make an example directory holding one good schema
+and two files that do not load:
 
 ```sh
 mkdir schemas
@@ -134,8 +136,8 @@ sbe-inspect schemas/ --input bin < /dev/null
 ```
 
 ```text
-sbe-inspect: skipped schemas/invalid-type-ref.xml: schemas/invalid-type-ref.xml is not a valid SBE schema: invalid type for field 'badField': NonExistentType
-sbe-inspect: skipped schemas/not-a-schema.xml: schemas/not-a-schema.xml is not a valid SBE schema: missing root <messageSchema> element
+sbe-inspect: skipped schemas/invalid-type-ref.xml: schemas/invalid-type-ref.xml is not a valid SBE schema: invalid type for field 'badField': NonExistentType (schemas/invalid-type-ref.xml:15:9)
+sbe-inspect: skipped schemas/not-a-schema.xml: schemas/not-a-schema.xml is not a valid SBE schema: missing root <messageSchema> element (schemas/not-a-schema.xml:4:1)
 ```
 
 If no schema loaded, the exit status is 2 and the message is
@@ -335,7 +337,8 @@ value that differs, a reading that is no longer `complete`, or an exit status
 of 1 as a reason to investigate, not as proof that the wire broke. A reader of
 an older version legitimately skips fixed fields that a newer writer added.
 The inspector will not replace such a frame, because that would drop the
-skipped bytes: it passes the frame through and `--strict` exits 1. A frame
+skipped bytes: it passes the frame through, says so in one line on stderr, and
+`--strict` exits 1. A frame
 that a version 2 writer made with 4 more bytes in its block, read with the
 version 1 `car.xml`, did exactly that. Confirm with the generated old decoder
 that it reads the frame, and compare the fields both schemas share.
@@ -390,17 +393,19 @@ cargo test -p ergo-sbe --test validate_test
 ## Is my driver alive?
 
 `health` reads the driver twice, one second apart, and prints one verdict.
+`dir` and `pid` say which driver it judged.
 
 ```sh
 ergo-aeron-tools --safe --no-history --aeron-dir "$AERON_DIR" health --format json
 ```
 
 ```text
-{"reasons":["Errors: version=1.54.4 commit=+guilty: 1",...,"IPC stream 1001 session -1548096363: publisher at its limit, slowest subscriber 33792 bytes behind"],"verdict":"WARN"}
+{"dir":"...","heartbeat_age_ms":198,"pid":28212,"reasons":["IPC stream 1001 session -1548096363: publisher at its limit, slowest subscriber 33792 bytes behind","Errors: version=1.54.4 commit=+guilty: 1",...],"verdict":"WARN"}
 ```
 
 `WARN` is what the fixture driver is built to show. The reasons left out above
-are cycle-time gauges.
+are cycle-time gauges, which are normal on a desktop
+([what to make of them](ergo-aeron-tools/driver.md#health)).
 
 | Exit | Meaning |
 |---|---|
@@ -411,19 +416,20 @@ are cycle-time gauges.
 After the driver is killed (SIGKILL), ten seconds or more later:
 
 ```text
-{"reasons":["driver heartbeat 14999 ms old (liveness timeout 10000 ms): driver gone",...],"verdict":"ALARM"}
+{"dir":"...","heartbeat_age_ms":14999,"pid":28212,"reasons":["driver heartbeat 14999 ms old (liveness timeout 10000 ms): driver gone",...],"verdict":"ALARM"}
 ```
 
 Exit 1. A driver set to delete its directory when it stops (the fixture driver
 is) leaves nothing to read after a clean stop, so `health` exits 2 with
-`cannot read the Aeron driver at ...: Timed out waiting for CnC file to become
-available ...`. After a client was killed without closing, `health` gives
+`cannot read the Aeron driver at ...: it has no cnc.dat: no driver has run in
+this directory, or the driver deleted its files when it stopped ...`. A wrong
+`--aeron-dir` says the same. After a client was killed without closing, `health` gives
 `WARN`, exit 0, with `Client liveness timeouts: 1` among the reasons.
 
 `driver` prints the driver's identity, the heartbeat age and `alive`, which is
 false when the heartbeat is cleared or older than the liveness timeout. On a
-dead driver, `driver`, `streams`, `counters`, `errors` and `loss` still print
-what it left, say `driver gone` on stderr and exit 1 (`driver` did so on the
+dead driver, `driver`, `streams`, `counters`, `errors`, `loss`, `messages`,
+`log --stream` and `recording-lag` still print what it left, say `driver gone` on stderr and exit 1 (`driver` did so on the
 killed driver). A pipeline hides that status, see
 [In scripts and pipes](ergo-aeron-tools/cli.md).
 
@@ -441,8 +447,7 @@ above that, or when `heartbeat_ms` is negative (cleared by a driver that
 closed). That does not prove the driver is alive: one that was killed a moment
 ago still passes. Read twice, a second apart, and check that `heartbeat_ms`
 advances (it did: 1797826770413, then 1797826771414). On the killed driver the
-age was 13403. `recording-lag` does not check the heartbeat, so run `health`
-first.
+age was 13403.
 
 `health` watches the driver's error, flow-control, timeout, invalid-packet and
 similar counters, and warns when an IPC publisher is at its limit with a
@@ -471,6 +476,9 @@ Stream 1001 has `headroom %` of 0.0 and subscriber 2 is 33792 bytes behind: its
 publisher is back-pressured by a subscriber that does not poll. Stream 1002
 has full headroom and no backlog. The `snd` and `rcv` columns are for UDP
 streams and read `-` on IPC.
+
+What the limits are and how to choose them: [Back pressure](https://mimran1980.github.io/ergo-aeron/docs/media_driver_configuration_and_backpressure_guide.html#back-pressure)
+in the ergo-aeron book.
 
 In JSON each stream is one line. The fields to read are `stream_id`,
 `session_id`, `channel`, `headroom_pct`, `slowest` (the registration id of
@@ -565,7 +573,7 @@ ergo-aeron-tools --safe --no-history --aeron-dir "$AERON_DIR" streams --format j
   | jq -r 'select(.stream_id == 1002) | .session_id' | sort -u
 sid=ID   # the one id you want from that list
 ergo-aeron-tools --safe --no-history --aeron-dir "$AERON_DIR" \
-  --schema sbe/tests/fixtures/schemas/car.xml messages --stream 1002 --session="$sid" --format json
+  --schema sbe/tests/fixtures/schemas/car.xml messages --stream 1002 --session "$sid" --format json
 ```
 
 The recipes below leave `--session` out because the fixture has one session
@@ -606,13 +614,11 @@ ergo-aeron-tools --safe --no-history --aeron-dir "$AERON_DIR" \
 ```
 
 ```text
-{"avg bytes":"108","count":"21","message":"Car","per s":"-"}
+{"avg bytes":108,"count":21,"message":"Car","per s":null}
 ```
 
-The values are strings. The table form can
-print a `per s` in the thousands for a stream that publishes about every 20 ms,
-so use `count` and `avg bytes` and leave `per s` alone. What the driver no longer
-keeps is not shown, so a small result does not prove that little was
+`per s` is always `null` here (`-` in a table), because one read has no rate. What
+the driver no longer keeps is not shown, so a small result does not prove that little was
 published.
 
 To check the payloads against the schema, pipe the raw form into the
@@ -684,6 +690,7 @@ The second line is the second run. `recorded` rose from 704 to 832 with
 | You see | It means |
 |---|---|
 | `recorded` flat while `source` rises, or `lag` grows | The recorder is behind or stopped |
+| `lag` above 0, `recorded` and `source` both flat | The recorder has stopped short. `health` warns of it; no command here says why, so check the archive's process |
 | `lag` null | No stream to compare with. Read `note`. If that is null too, check that the driver carries the row's `stream_id` and `session_id` (`streams`) |
 | No rows, exit 0 | Use `archive-dir` to tell the cases apart. `--format json` prints nothing and `--format table` prints the column header |
 | Exit 2 | The driver cannot be read, or the sample was partial |
@@ -917,8 +924,8 @@ A driver with no cluster counters prints no row for `--type 201` and exits 0
 |---|---|---|---|
 | `sbe-inspect` | done, also with no input, also with `--strict` and nothing to read | `--strict` and some input was not recognised | schema does not load, no schema loaded, bad arguments |
 | `health` | `OK` or `WARN` | `ALARM` | driver cannot be read |
-| `driver`, `streams`, `counters`, `errors`, `loss` | printed, also for a partial read (see the `partial` line and stderr) | the driver is gone: its heartbeat is cleared or expired (the rows are still printed) | the driver's directory cannot be read |
-| `recording-lag` | printed, also with no rows | - | driver cannot be read, or a partial sample (the rows printed are incomplete evidence) |
+| `driver`, `streams`, `counters`, `errors`, `loss`, `messages`, `log --stream` | printed, also for a partial read (see the `partial` line and stderr) | the driver is gone: its heartbeat is cleared or expired (the rows are still printed) | the driver's directory cannot be read |
+| `recording-lag` | printed, also with no rows | the driver is gone | driver cannot be read, or a partial sample (the rows printed are incomplete evidence) |
 | `archive-dir verify` | no error finding, if all the output was read | at least one error finding | could not finish or do what was asked (catalogue unreadable, no such recording, no `--archive-dir`): findings already printed are incomplete |
 | `recordings`, `recording`, `replay` | printed | - | `--safe`, no such recording, bad position |
 
@@ -927,9 +934,9 @@ A closed output pipe can give exit 0 from `archive-dir verify` and
 other Aeron commands that print (a dead driver's 1 included), but not from
 `driver terminate`. Read the whole output.
 
-On a driver with archive or cluster counters, `counters --format table` printed
-`partial data: output reached the passive memory budget` on stderr with exit 0.
-Read stderr even on exit 0, and check that the rows you need are there.
+Read stderr even on exit 0. A `partial data` line means rows can be missing;
+`text over 160 characters ends in …` means only that a table shortened a long
+label or channel, which `--format json` prints whole.
 
 Report what you established, and what you could not:
 

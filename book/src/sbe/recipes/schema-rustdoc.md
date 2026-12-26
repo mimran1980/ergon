@@ -1,5 +1,8 @@
 # Schema descriptions as rustdoc
 
+A `description` in the schema becomes the doc comment of the generated item, so your
+editor shows it:
+
 ```xml
 <field name="serialNumber" id="1" type="uint64" description="VIN-style serial"/>
 ```

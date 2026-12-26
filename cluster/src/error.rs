@@ -137,8 +137,9 @@ impl std::fmt::Display for PublicationFailure {
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClusterError {
-    /// Connecting failed for a reason other than a protocol error, such as the
-    /// context or a subscription.
+    /// The connect was refused for good: the cluster answered with an error,
+    /// such as its session limit, or a setting is missing or wrong. A connect
+    /// that got no answer is [`Self::Timeout`].
     #[error("connect failed: {reason}")]
     ConnectFailed {
         /// What failed.
@@ -151,13 +152,16 @@ pub enum ClusterError {
         /// and stripped of control characters.
         detail: String,
     },
-    /// A step timed out.
-    #[error("timeout in phase '{phase}' after {after_ms}ms")]
+    /// No answer came in time. Another connect may succeed.
+    #[error("timeout in phase '{phase}' after {after_ms}ms{}", skipped_suffix(skipped_members))]
     Timeout {
-        /// The phase that timed out (`connect`, `poll`, `keep_alive`, ...).
+        /// The phase that timed out: `connect`.
         phase: &'static str,
-        /// Milliseconds elapsed before the timeout fired.
+        /// The timeout that ran out, in milliseconds.
         after_ms: u64,
+        /// With ingress endpoints, each member that the connect left out
+        /// because its publication could not be added: `endpoint: error`.
+        skipped_members: Box<[String]>,
     },
     /// The session has lost its leader and awaits the next one. Retryable.
     #[error("session is not connected")]
@@ -266,6 +270,18 @@ pub enum ClusterError {
     },
 }
 
+/// `offer`, `try_claim` and `poll` move this error in their result, so a larger
+/// one adds instructions to each call.
+const _: () = assert!(size_of::<ClusterError>() <= 48);
+
+fn skipped_suffix(members: &[String]) -> String {
+    if members.is_empty() {
+        String::new()
+    } else {
+        format!("; members not added: {}", members.join("; "))
+    }
+}
+
 impl ClusterError {
     /// Wraps an [`AeronCError`] with a static context label.
     #[cold]
@@ -332,6 +348,9 @@ impl ClusterError {
     /// attempts: [`Self::NotConnected`] clears only when a poll reaches the new
     /// leader, and a wait that expires turns it into [`Self::SessionClosed`].
     /// Back pressure has no such limit, so stop at a deadline of your own.
+    ///
+    /// This is about calls on a session. After a failed connect, start another
+    /// on [`Self::Timeout`].
     #[must_use = "the retry decision is the point of calling this"]
     #[inline]
     pub const fn is_retryable(&self) -> bool {

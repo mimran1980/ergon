@@ -98,7 +98,7 @@ another model would actually consume.
 I originally compared models mainly through benchmark rank and ordinary
 input/output price. That missed the largest category in this workload:
 repeated context. In the [cumulative token table](cumulative-token-usage-since-2026-06-28.md#cumulative-token-usage-since-2026-06-28)
-about 96.8% of all tokens (116,361,341,066 of 120,261,192,909) are cache reads.
+about 97.0% of all tokens (167,409,343,462 of 172,562,775,717) are cache reads.
 
 DeepSeek's cache-hit rate was so low that keeping a large and useful context
 alive became affordable. This mattered more to my workflow than a modest

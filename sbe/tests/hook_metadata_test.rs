@@ -379,10 +379,10 @@ fn config_and_item_context_debug_stay_short_and_useful() -> Result<(), Box<dyn s
     // Hooks must report its arity, never try to format the closures.
     assert!(rendered.contains("hooks: Hooks(1)"), "{rendered}");
 
-    let ir = parse(SchemaSource::xml(&std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/schemas/example-schema.xml"),
-    )?))?;
+    let ir = parse(SchemaSource::file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/schemas/example-schema.xml"
+    )))?;
     Generator::new(config).generate(&Schema::from_ir(ir))?;
 
     let captured = seen.lock().expect("hook sink").clone();

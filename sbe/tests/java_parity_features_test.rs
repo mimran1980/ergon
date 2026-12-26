@@ -665,6 +665,197 @@ fn deprecated_getter_note_names_schema_version() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// Every getter of a deprecated field, group or `<data>` is marked, whatever
+/// its type, on the message, entry and memoized decoders; no other one is.
+#[test]
+fn every_getter_of_a_deprecated_member_is_marked() -> Result<(), Box<dyn std::error::Error>> {
+    // The same members in the message and in a group entry.
+    let members = |ids: u32| {
+        [
+            r#"<field name="kept" id="ID" type="uint32"/>"#,
+            r#"<field name="oldInt" id="ID" type="uint32" DEP/>"#,
+            r#"<field name="oldOptional" id="ID" type="uint32" presence="optional" DEP/>"#,
+            r#"<field name="oldLater" id="ID" type="uint32" sinceVersion="1" DEP/>"#,
+            r#"<field name="oldText" id="ID" type="Text" DEP/>"#,
+            r#"<field name="oldFlag" id="ID" type="Flag" DEP/>"#,
+            r#"<field name="oldSet" id="ID" type="Marks" DEP/>"#,
+            r#"<field name="oldPrice" id="ID" type="Price" DEP/>"#,
+        ]
+        .iter()
+        .zip(ids..)
+        .map(|(member, id)| member.replace("ID", &id.to_string()))
+        .collect::<String>()
+        .replace("DEP", r#"deprecated="2""#)
+    };
+    let xml = format!(
+        r#"<messageSchema package="dep" id="1" version="2">
+          <types>
+            <composite name="messageHeader">
+              <type name="blockLength" primitiveType="uint16"/>
+              <type name="templateId" primitiveType="uint16"/>
+              <type name="schemaId" primitiveType="uint16"/>
+              <type name="version" primitiveType="uint16"/>
+            </composite>
+            <composite name="groupSizeEncoding">
+              <type name="blockLength" primitiveType="uint16"/>
+              <type name="numInGroup" primitiveType="uint16"/>
+            </composite>
+            <composite name="varStringEncoding">
+              <type name="length" primitiveType="uint16"/>
+              <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
+            </composite>
+            <composite name="Price"><type name="mantissa" primitiveType="int64"/></composite>
+            <type name="Text" primitiveType="char" length="4" characterEncoding="US-ASCII"/>
+            <enum name="Flag" encodingType="uint8">
+              <validValue name="No">0</validValue><validValue name="Yes">1</validValue>
+            </enum>
+            <set name="Marks" encodingType="uint8"><choice name="one">0</choice></set>
+          </types>
+          <message name="M" id="1">
+            {fields}
+            <group name="rows" id="20">
+              {entry_fields}
+              <group name="oldCells" id="40" deprecated="2">
+                <field name="cell" id="41" type="uint8"/>
+              </group>
+              <data name="oldNote" id="42" type="varStringEncoding" deprecated="2"/>
+            </group>
+            <group name="oldLegs" id="50" deprecated="2">
+              <field name="leg" id="51" type="uint8"/>
+            </group>
+            <data name="note" id="60" type="varStringEncoding"/>
+            <data name="oldMemo" id="61" type="varStringEncoding" deprecated="2"/>
+          </message>
+        </messageSchema>"#,
+        fields = members(1),
+        entry_fields = members(21),
+    );
+    let schema = Schema::from_ir(parse(SchemaSource::xml(&xml))?);
+    let config = GenerationConfig::new("m")
+        .with_deprecated_attrs(true)
+        .with_conversion(ergo_sbe::ConversionSelector::named_type("Price"));
+    let out = Generator::new(config)
+        .generate(&schema)?
+        .modules()
+        .next()
+        .ok_or("no module")?
+        .source
+        .clone();
+
+    let mut getters = 0;
+    let mut wrong = Vec::new();
+    for item in syn::parse_file(&out)?.items {
+        let syn::Item::Impl(block) = item else {
+            continue;
+        };
+        let syn::Type::Path(owner) = &*block.self_ty else {
+            continue;
+        };
+        let owner = owner.path.segments[0].ident.to_string();
+        if !["MDecoder", "RowsEntryDecoder", "MMemoizedDecoder"].contains(&owner.as_str()) {
+            continue;
+        }
+        for item in block.items {
+            let syn::ImplItem::Fn(getter) = item else {
+                continue;
+            };
+            // A getter borrows; the wire-order stages take `self`.
+            let owned = getter
+                .sig
+                .receiver()
+                .is_none_or(|r| matches!(r.kind, syn::ReceiverKind::Value));
+            if !matches!(getter.vis, syn::Visibility::Public(_)) || owned {
+                continue;
+            }
+            let name = getter.sig.ident.to_string();
+            let expected = name.split('_').any(|word| word == "old");
+            let marked = getter.attrs.iter().any(|a| a.path().is_ident("deprecated"));
+            getters += usize::from(expected);
+            if marked != expected {
+                wrong.push(format!("{owner}::{name}: marked = {marked}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(getters > 40, "only {getters} getters seen");
+    Ok(())
+}
+
+/// The getters that look at the next group or `<data>` in wire order are marked
+/// too, on the decoder and on its stages. `into_*` and `skip_*` are not: a
+/// reader of what follows a deprecated `<data>` has no other way past it.
+#[test]
+fn the_wire_order_getters_of_a_deprecated_member_are_marked()
+-> Result<(), Box<dyn std::error::Error>> {
+    let xml = r#"<messageSchema package="dep" id="1" version="2">
+          <types>
+            <composite name="messageHeader">
+              <type name="blockLength" primitiveType="uint16"/>
+              <type name="templateId" primitiveType="uint16"/>
+              <type name="schemaId" primitiveType="uint16"/>
+              <type name="version" primitiveType="uint16"/>
+            </composite>
+            <composite name="groupSizeEncoding">
+              <type name="blockLength" primitiveType="uint16"/>
+              <type name="numInGroup" primitiveType="uint16"/>
+            </composite>
+            <composite name="varStringEncoding">
+              <type name="length" primitiveType="uint16"/>
+              <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
+            </composite>
+          </types>
+          <message name="Texts" id="1">
+            <data name="oldNote" id="1" type="varStringEncoding" deprecated="2"/>
+            <data name="memo" id="2" type="varStringEncoding"/>
+            <data name="oldMemo" id="3" type="varStringEncoding" deprecated="2"/>
+          </message>
+          <message name="Rows" id="2">
+            <group name="rows" id="4">
+              <data name="oldNote" id="5" type="varStringEncoding" deprecated="2"/>
+              <data name="memo" id="6" type="varStringEncoding"/>
+            </group>
+            <group name="oldLegs" id="7" deprecated="2">
+              <field name="leg" id="8" type="uint8"/>
+            </group>
+          </message>
+        </messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(xml))?);
+    let set =
+        Generator::new(GenerationConfig::new("m").with_deprecated_attrs(true)).generate(&schema)?;
+    let out = &set.modules().next().ok_or("no module")?.source;
+
+    let mut marked = Vec::new();
+    for item in syn::parse_file(out)?.items {
+        let syn::Item::Impl(block) = item else {
+            continue;
+        };
+        let syn::Type::Path(owner) = &*block.self_ty else {
+            continue;
+        };
+        let owner = owner.path.segments[0].ident.to_string();
+        for item in block.items {
+            if let syn::ImplItem::Fn(f) = item
+                && f.attrs.iter().any(|a| a.path().is_ident("deprecated"))
+            {
+                marked.push(format!("{owner}::{}", f.sig.ident));
+            }
+        }
+    }
+    for getter in [
+        "TextsDecoder::old_note_slice",
+        "TextsDecoderAfterMemo::old_memo_slice",
+        "TextsDecoderAfterMemo::old_memo_len",
+        "RowsRowsEntryDecoder::old_note_slice",
+        "RowsDecoderAfterRows::old_legs_count",
+    ] {
+        assert!(marked.iter().any(|m| m == getter), "{getter}: {marked:#?}");
+    }
+    let passes = |m: &&String| m.contains("::into_") || m.contains("::skip_");
+    assert_eq!(marked.iter().find(passes), None);
+    assert!(marked.iter().all(|m| m.contains("::old_")), "{marked:#?}");
+    Ok(())
+}
+
 // ── Debug / Display inspection tests ───────────────────────────────────
 // These encode real messages and inspect the rendered Debug/Display strings
 // to catch regressions like the set-field-silently-dropped bug.
@@ -944,11 +1135,8 @@ fn bulk_decode_handles_multi_byte_primitive_arrays() -> Result<(), Box<dyn std::
 
 #[test]
 fn xiinclude_shared_type_warning_path_does_not_panic() -> Result<(), Box<dyn std::error::Error>> {
-    // A composite with nullValue on a non-optional field triggers the warn_once
-    // path. The warning must be emitted when that composite is type-checked —
-    // this test proves the path is exercised without panicking. (Dedup is
-    // verified architecturally: warn_once is keyed on byte-offset + message,
-    // and reset_warn_once() ensures fresh state per parse.)
+    // A nullValue on a non-optional member prints a warning. It must not stop
+    // the parse of the schema, or of another that uses the composite.
 
     let common = r#"<?xml version="1.0"?>
 <messageSchema package="common" id="0" version="0" byteOrder="littleEndian">

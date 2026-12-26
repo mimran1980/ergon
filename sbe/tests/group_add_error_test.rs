@@ -246,9 +246,10 @@ fn unchecked_tier_cannot_be_built_in_safe_code() -> Result<(), Box<dyn Error>> {
         // ILLEGAL: the group's region, count and tier cannot be set from outside.
         let _g = LevelsEncoder::<sbe_rt::Attached, false> {
             region: &mut [],
+            room: 0,
+            spare: 0,
             start: 0,
             count: 0,
-            written: 0,
             _c: core::marker::PhantomData,
         };
     "#,

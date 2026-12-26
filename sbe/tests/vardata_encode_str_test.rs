@@ -610,3 +610,51 @@ fn as_str_unchecked_survives_when_as_str_is_taken() -> Result<(), Box<dyn std::e
     );
     Ok(())
 }
+
+/// A text DTO follows the schema's `characterEncoding`: text that is not ASCII
+/// is refused by a US-ASCII field, in a message and in a group entry, and
+/// written to a UTF-8 field and to one that declares no encoding.
+#[test]
+fn a_text_dto_refuses_non_ascii_in_an_ascii_field() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{DomainVarData, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    for (module, var_data, feature) in [
+        ("vdstr_dto_string", DomainVarData::Strings, ""),
+        #[cfg(feature = "compact_str")]
+        (
+            "vdstr_dto_compact",
+            DomainVarData::CompactStrings,
+            "compact_str",
+        ),
+        #[cfg(feature = "smol_str")]
+        ("vdstr_dto_smol", DomainVarData::SmolStrings, "smol_str"),
+    ] {
+        let config = GenerationConfig::new(module).with_domain_objects(var_data);
+        let set = Generator::new(config).generate(&schema)?;
+        let src = &set.modules().next().ok_or("one module")?.source;
+        let code = r#"
+        let good = MsgDomain {
+            seq: 1,
+            legs: vec![MsgLegsEntryDomain { qty: 2, leg_tag: "leg".into(), leg_note: "né".into() }],
+            tag: "tag".into(),
+            note: "né".into(),
+            blob: "né".into(),
+        };
+        let mut buf = [0u8; 256];
+        let len = good.encode(&mut buf)?;
+        assert_eq!(MsgDomain::try_from_slice_with_header(&buf[..len], 0)?, good);
+        let mut bad = good.clone();
+        bad.tag = "né".into();
+        assert_eq!(bad.encode(&mut buf), Err(sbe_rt::EncodeError::InvalidAscii { field: "tag" }));
+        let mut bad = good.clone();
+        bad.legs[0].leg_tag = "né".into();
+        assert_eq!(bad.encode(&mut buf), Err(sbe_rt::EncodeError::InvalidAscii { field: "legTag" }));
+        "#;
+        if feature.is_empty() {
+            compile_and_run(module, src, code);
+        } else {
+            common::compile_and_run_with_feature(module, src, code, feature);
+        }
+    }
+    Ok(())
+}

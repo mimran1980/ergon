@@ -2,10 +2,13 @@
 
 ergo-sbe's exact sizing is built for encoding straight into a claimed
 region: size the frame, claim exactly that many bytes, encode into the claim,
-commit. No scratch buffer, no copy. Connecting and adding the publication:
-[ergo-aeron](https://docs.rs/ergo-aeron). The generated `send` and `send_fixed` do
+commit. No scratch buffer, no copy. The generated `send` and `send_fixed` do
 the last three steps and check the result, so a frame that does not fill its
 claim is a typed error and the claim is aborted, never a corrupt publication.
+
+The ergo-aeron book has [a small tested program](https://mimran1980.github.io/ergo-aeron/docs/sbe.html)
+that connects, sends messages of different lengths with `try_claim` and decodes
+them in the poll handler.
 
 <div class="ergon-anim" data-anim="try-claim-send" data-title="try_claim: encode straight into the publication's term buffer"></div>
 

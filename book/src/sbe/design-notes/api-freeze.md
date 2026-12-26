@@ -13,11 +13,10 @@ is the artifact for API shape review.
 | Field bytes | at `message_offset + HEADER_LENGTH + field_offset` | at `body_offset + field_offset` |
 
 **Decision: keep ergon semantics.** One offset works for encode wrap,
-`wrap_and_apply_header`, and claim buffers. sbe-tool refugees who pass `8`
-for a frame at zero will mis-align every field, which is the top migration
-trap. Loud rustdoc on every generated `wrap` / `wrap_and_apply_header` /
-`decode` documents this; the book chapter
-[Coming from sbe-tool](../getting-started/from-sbe-tool.md) is the full mapping.
+`wrap_and_apply_header`, and claim buffers. The cost is the first trap when
+[coming from sbe-tool](../getting-started/from-sbe-tool.md): passing `8` for a
+frame at zero misaligns every field. The rustdoc of each generated `wrap`,
+`wrap_and_apply_header` and `decode` says so.
 
 ## 2. `*FixedFields` is intentionally exhaustive
 
@@ -25,8 +24,7 @@ Generated `CarFixedFields` (and peers) are not `#[non_exhaustive]`.
 
 **Decision: exhaustive is a feature.** When the schema adds a fixed field,
 every `fixed(&…)` call site must update. Silent `Default` / ignored new
-fields would hide schema drift. Do not “fix” this with `#[non_exhaustive]`
-without a major-version design review.
+fields would hide schema drift.
 
 ## 3. Stage struct naming
 
@@ -43,7 +41,7 @@ Rationale: [Type-state design note](type-state.md).
 ## 4. `_unchecked` companions are a supported opt-in
 
 Decision: supported production opt-in after a proven trust boundary, not
-“benchmarking only”.
+for benchmarks only.
 
 - Default generation exposes the three-tier constructor boundary: `try_*`
   (`Result`), bare `wrap` (panic after extent proof), bare `decode` (panic if
@@ -63,11 +61,7 @@ See [Trust boundaries](../feature-tour/trust-boundaries.md).
 path needs no turbofish. Body-only encoding uses `wrap` / `HeaderAbsent`
 explicitly.
 
-## 6. No renames bundled with this note
-
-This audit records decisions; it does not rename public generated types.
-
-## 7. `#[non_exhaustive]` policy for generated structs
+## 6. `#[non_exhaustive]` policy for generated structs
 
 | Struct | `#[non_exhaustive]` | Rationale |
 |--------|---------------------|-----------|
@@ -89,5 +83,4 @@ This audit records decisions; it does not rename public generated types.
 | `GenerateError` | Yes | Future validation variants are additive |
 | `ParseError` | Yes (1.0) | Typed `Io` / `Include` causes; exhaustive matches need a wildcard |
 
-**Decision: keep generated consumer-facing structs non-exhaustive via non-`pub` fields rather than `#[non_exhaustive]`.** A downstream crate cannot construct one directly, so adding a field is not a breaking change. The fields are private to the generated module, because the getters read, and the setters write, without bounds checks. `#[non_exhaustive]` is reserved for public enums that will gain variants over time (`GenerateError`, `ConnectStep`).
-Any future rename lands in one release with CHANGELOG entries.
+**Decision: private fields, not `#[non_exhaustive]`, on generated structs.** A downstream crate cannot construct one directly, so adding a field is not a breaking change. The fields are private to the generated module, because the getters read, and the setters write, without bounds checks. `#[non_exhaustive]` is reserved for public enums that will gain variants over time (`GenerateError`, `ConnectStep`).

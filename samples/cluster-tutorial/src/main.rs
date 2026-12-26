@@ -1,118 +1,51 @@
-//! Aeron Cluster client tutorial: connect, offer, poll, keep-alive, close.
+//! Aeron Cluster client tutorial: connect, send and wait for the answers, close.
 //!
-//! Demonstrates the five most common `AeronCluster` client patterns:
+//! Starts a one-node Java cluster whose service echoes each message, connects
+//! the Rust client to it and checks that every message comes back. The client
+//! loop is [`exchange`] in `lib.rs`: it polls, keeps the session alive, offers
+//! a refused message again and follows the cluster to a new leader.
 //!
-//! 1. **Connect** via `SessionBuilder` with ingress endpoints
-//! 2. **Offer** application messages via the allocation-free claim path
-//! 3. **Poll egress** with an `EgressListener` for session events and echoes
-//! 4. **Keep-alive** from the poll loop (`poll` itself never sends one)
-//! 5. **Close** the session cleanly
-//!
-//! Requires `just fetch-aeron-jars`. Seeds a
-//! single-node Java cluster via `TestCluster::single_node()`, connects the
-//! Rust client, sends a few messages, and verifies the cluster echoes them.
-//!
-//! Run:
 //! ```sh
 //! just fetch-aeron-jars
 //! cargo run --manifest-path samples/cluster-tutorial/Cargo.toml
 //! ```
 
-use ergo_aeron_cluster::cluster_codec_types::EventCode;
-use ergo_aeron_cluster::{AeronCluster, EgressListener, SessionBuilder, SessionState};
+use cluster_tutorial::{REPLY_TIMEOUT, Unanswered, exchange};
+use ergo_aeron_cluster::{SessionBuilder, SessionState};
 use ergo_aeron_cluster_test_harness::TestCluster;
-use std::time::{Duration, Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // ── 1. Launch a test cluster and connect ─────────────────────────────
-    // In production you'd connect to an already-running Aeron Cluster over
-    // its configured ingress/egress channels.
+    // 1. Connect. Yours is already running: use its ingress channel, and an egress channel
+    // on this host. The media driver here is the test node's. In production
+    // run your own, because a leader that dies takes its driver with it.
     let cluster = TestCluster::single_node()?;
-    let aeron_dir = cluster.aeron_dir().to_string_lossy().into_owned();
-
-    let builder = SessionBuilder::default()
+    let mut client = SessionBuilder::default()
         .ingress_channel(&cluster.ingress_channel)?
         .egress_channel(&cluster.egress_channel)?
-        .ingress_stream_id(101)
-        .egress_stream_id(102)
-        .message_timeout(Duration::from_secs(10))?
-        .new_leader_timeout(Duration::from_secs(5))?;
-
-    builder.validate()?;
-    println!("session config: validated");
-
-    let mut client = AeronCluster::connect(&builder, &aeron_dir)?;
+        .connect(&cluster.aeron_dir().to_string_lossy())?;
     println!(
-        "connected: session={} term={} leader={} state={:?}",
+        "connected: session={} term={} leader={}",
         client.cluster_session_id(),
         client.leadership_term_id(),
         client.leader_member_id(),
-        client.state()
     );
 
-    // ── 2. Create an egress listener ─────────────────────────────────────
-    struct EchoListener {
-        echo_count: usize,
-    }
+    // 2. Send, and poll until every message is answered.
+    let messages: [&[u8]; 3] = [b"hello", b"world", b"aeron-cluster-rust"];
+    // An echo does no harm twice, so an unanswered message may be sent again.
+    let echoes = exchange(
+        &mut client,
+        &messages,
+        REPLY_TIMEOUT,
+        Unanswered::SendAgain,
+        |n, payload| {
+            (payload == messages[n]).then(|| String::from_utf8_lossy(payload).into_owned())
+        },
+    )?;
+    println!("echoed: {echoes:?}");
 
-    impl EgressListener for EchoListener {
-        fn on_message(&mut self, _csid: i64, _ts: i64, buffer: &[u8]) {
-            self.echo_count += 1;
-            println!(
-                "  egress: {} bytes (echo #{})",
-                buffer.len(),
-                self.echo_count
-            );
-        }
-        fn on_session_event(
-            &mut self,
-            _cid: i64,
-            _csid: i64,
-            _ltid: i64,
-            _lmid: i32,
-            code: EventCode,
-            detail: &str,
-        ) {
-            println!("  session event: {code:?} / {detail}");
-        }
-        fn on_new_leader(&mut self, _csid: i64, ltid: i64, lmid: i32, endpoints: &str) {
-            println!("  new leader: term={ltid} member={lmid} eps={endpoints}");
-        }
-    }
-
-    // ── 3. Offer messages (allocation-free claim path) ───────────────────
-    let mut listener = EchoListener { echo_count: 0 };
-
-    let messages = ["hello", "world", "aeron-cluster-rust"];
-    for msg in &messages {
-        client.offer(msg.as_bytes())?;
-        println!("offered: {msg}");
-    }
-
-    // ── 4. Poll egress until all echoes received ─────────────────────────
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline && listener.echo_count < messages.len() {
-        client.keep_alive_if_due()?;
-        let n = client.poll(&mut listener, 10)?;
-        if n == 0 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    assert_eq!(
-        listener.echo_count,
-        messages.len(),
-        "expected {} echoes, got {}",
-        messages.len(),
-        listener.echo_count
-    );
-    println!("all {} messages echoed", messages.len());
-
-    // ── 5. Close ─────────────────────────────────────────────────────────
+    // 3. Close.
     client.close()?;
-    // A zero fragment limit drives the session state alone: PendingClose
-    // becomes Closed.
-    client.poll(&mut listener, 0)?;
     assert_eq!(client.state(), SessionState::Closed);
     println!("tutorial complete: session closed");
     Ok(())

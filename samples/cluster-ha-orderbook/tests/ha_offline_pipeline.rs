@@ -35,7 +35,7 @@ fn snap(epoch: i64, sequence: u64, bids: Vec<Level>, asks: Vec<Level>) -> L2Snap
 /// Publish `s` through the claim path and return the full frame (header + payload).
 fn publish_frame(s: &L2Snapshot) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut pubr = ClusterBookPublisher::new(RecordingClaimIngress::new(s.epoch, 99));
-    if pubr.publish_snapshot(s, s.exchange_ts_ns + 1) != PublishOutcome::Published {
+    if pubr.publish_snapshot(s, s.exchange_ts_ns + 1)? != PublishOutcome::Published {
         return Err("publish failed".into());
     }
     pubr.into_ingress()

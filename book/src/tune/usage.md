@@ -2,9 +2,8 @@
 
 Run `ergon-tune` on the node and in the pod, before deploying and again with
 the application running. Fix every `WARN`, then rerun until none is left, and
-gate the node or CI with `--require`. Every command, flag and exit code below
-is the `ergon-tune` binary's own (`tune/src/bin/ergon-tune.rs`); the check
-catalogue is in [Host checks](overview.md).
+gate the node or CI with `--require`. What each check means:
+[Host checks](overview.md#what-it-checks).
 
 ## When to run
 
@@ -30,14 +29,14 @@ ergon-tune --hot 2-7 --family c7i --busy-poll --all  # AWS c7i, busy-polling soc
 |---|---|
 | `--hot CPUS` | the busy-spinning CPUs (a list such as `2-7`); default: the node's isolated ones. Name them: without hot CPUs the per-CPU checks have nothing to check |
 | `--nic NAME` or `--nic PCI` | adds T2, T6 and T20 for that NIC, and for an interface name T31 (runs `ethtool -S`) and T32; the first one is also K7's and K8's; repeatable. A value with two colons and a dot is a PCI address (`0000:00:06.0`), else an interface name (`ens6`) |
-| `--family NAME` | the AWS instance family, `c7i`, `c7a`, `c8g` or `c9g` (size optional, `c7i.2xlarge`): adds T26, which checks the host's CPU layout and the `--hot` map against it |
+| `--family NAME` | the AWS instance family, such as `c7i` or `m8g` (size optional, `c7i.2xlarge`): adds T26, which checks the host's instance type, CPU layout and the `--hot` map against it |
 | `--tcp` | the app sends latency-sensitive TCP. T21 and T33 warn when their settings are enabled. Without this flag, they report info. Under `--root`, both are `UNKNOWN` because the tree's `/proc/sys/net` may refer to a different network namespace. |
 | `--busy-poll` | sockets busy-poll: K5 asks for `CAP_NET_ADMIN` |
 | `--component io\|md\|rt` | who runs on the hot CPUs, for T3's severity (default `md`) |
 | `--shared-stops` | adds T37: spins on the first two hot CPUs for a second and reports stops they share. Run it only while nothing else runs there. Under `--root` it is `UNKNOWN`. |
-| `--root DIR` | check a tree mounted from the node (such as `/host`) instead of `/` |
+| `--root DIR` | check a tree mounted from the node (such as `/host`) instead of `/`. T9 is not checked there (it reads its own process's quota, so your program checks that at start), nor are T21, T29, T31 and T33, which belong to a network namespace |
 | `--all` | also print the checks that passed |
-| `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start |
+| `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start, or when there are no hot CPUs to check |
 | `--help`, `-h` | usage; exits 0 |
 
 ### What the command does not run

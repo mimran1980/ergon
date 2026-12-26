@@ -24,6 +24,8 @@ pub const SESSION_MSG_HDR_TEMPLATE_ID: u16 = SessionMessageHeaderEncoder::TEMPLA
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishOutcome {
     Published,
+    /// Refused for now (back pressure, or no leader). The next image carries
+    /// everything this one did, so there is nothing to send again.
     Dropped,
     EncodeFailed,
 }
@@ -33,7 +35,16 @@ pub enum PublishOutcome {
 pub trait ClaimIngress {
     /// Claim `payload_len` application bytes (header written by implementor).
     /// `fill` receives only the payload slice.
-    fn try_claim_app<F>(&mut self, payload_len: usize, fill: F) -> PublishOutcome
+    ///
+    /// # Errors
+    ///
+    /// A refusal that trying again cannot clear, such as a closed session or a
+    /// payload longer than one frame.
+    fn try_claim_app<F>(
+        &mut self,
+        payload_len: usize,
+        fill: F,
+    ) -> Result<PublishOutcome, ClusterError>
     where
         F: FnOnce(&mut [u8]) -> Result<(), sbe_rt::EncodeError>;
 }
@@ -59,14 +70,18 @@ impl RecordingClaimIngress {
 }
 
 impl ClaimIngress for RecordingClaimIngress {
-    fn try_claim_app<F>(&mut self, payload_len: usize, fill: F) -> PublishOutcome
+    fn try_claim_app<F>(
+        &mut self,
+        payload_len: usize,
+        fill: F,
+    ) -> Result<PublishOutcome, ClusterError>
     where
         F: FnOnce(&mut [u8]) -> Result<(), sbe_rt::EncodeError>,
     {
         self.claim_attempts += 1;
         if self.fail_next {
             self.fail_next = false;
-            return PublishOutcome::Dropped;
+            return Ok(PublishOutcome::Dropped);
         }
         let total = MSG_HDR_TOTAL + payload_len;
         let mut buf = vec![0u8; total];
@@ -85,9 +100,9 @@ impl ClaimIngress for RecordingClaimIngress {
         match fill(&mut buf[MSG_HDR_TOTAL..]) {
             Ok(()) => {
                 self.committed.push(buf);
-                PublishOutcome::Published
+                Ok(PublishOutcome::Published)
             }
-            Err(_) => PublishOutcome::EncodeFailed,
+            Err(_) => Ok(PublishOutcome::EncodeFailed),
         }
     }
 }
@@ -98,27 +113,25 @@ pub struct AeronClusterIngress<'a> {
 }
 
 impl ClaimIngress for AeronClusterIngress<'_> {
-    fn try_claim_app<F>(&mut self, payload_len: usize, fill: F) -> PublishOutcome
+    fn try_claim_app<F>(
+        &mut self,
+        payload_len: usize,
+        fill: F,
+    ) -> Result<PublishOutcome, ClusterError>
     where
         F: FnOnce(&mut [u8]) -> Result<(), sbe_rt::EncodeError>,
     {
         let mut claim = match self.cluster.try_claim(payload_len) {
-            Ok(c) => c,
-            Err(ClusterError::Publication { .. }) | Err(ClusterError::NotConnected) => {
-                return PublishOutcome::Dropped;
-            }
-            Err(_) => return PublishOutcome::Dropped,
+            Ok(claim) => claim,
+            Err(error) if error.is_retryable() => return Ok(PublishOutcome::Dropped),
+            Err(error) => return Err(error),
         };
-        match fill(claim.payload_mut()) {
-            Ok(()) => match claim.commit() {
-                Ok(_) => PublishOutcome::Published,
-                Err(_) => PublishOutcome::Dropped,
-            },
-            Err(_) => {
-                let _ = claim.abort();
-                PublishOutcome::EncodeFailed
-            }
+        if fill(claim.payload_mut()).is_err() {
+            claim.abort()?;
+            return Ok(PublishOutcome::EncodeFailed);
         }
+        claim.commit()?;
+        Ok(PublishOutcome::Published)
     }
 }
 
@@ -144,11 +157,16 @@ impl<I: ClaimIngress> ClusterBookPublisher<I> {
     /// AppMessage(L2Book) carrying the snapshot's epoch and sequence.
     /// Nothing ties `snapshot.epoch` to the header's leadership term: stamp it
     /// with the ingress's current term, or followers reject it as stale.
+    ///
+    /// # Errors
+    ///
+    /// As [`ClaimIngress::try_claim_app`]: stop publishing and connect again,
+    /// or send a shallower book.
     pub fn publish_snapshot(
         &mut self,
         snapshot: &L2Snapshot,
         receive_ts_ns: u64,
-    ) -> PublishOutcome {
+    ) -> Result<PublishOutcome, ClusterError> {
         let L2Snapshot {
             epoch,
             sequence,
@@ -255,7 +273,7 @@ mod tests {
             asks: vec![lvl(101, 2)],
         };
         let mut pubr = ClusterBookPublisher::new(RecordingClaimIngress::new(7, 42));
-        let o = pubr.publish_snapshot(&snapshot, 1_100);
+        let o = pubr.publish_snapshot(&snapshot, 1_100)?;
         assert_eq!(o, PublishOutcome::Published);
         let frames = &pubr.ingress().committed;
         assert_eq!(frames.len(), 1);

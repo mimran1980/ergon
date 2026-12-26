@@ -9,7 +9,7 @@ mod common;
 
 use common::{BUILT, TestResult, healthy};
 #[cfg(feature = "archive")]
-use ergo_aeron_tools::archive::Control;
+use ergo_aeron_tools::archive::{Control, Status};
 use ergo_aeron_tools::help;
 use ergo_aeron_tools::monitor::{ClientState, Mode, Posture};
 #[cfg(feature = "archive")]
@@ -92,6 +92,29 @@ fn the_embedded_mark_replaces_the_passive_one() -> TestResult {
     Ok(())
 }
 
+/// The mark goes by what the reader says of its session, not by the words of
+/// its status line.
+#[cfg(feature = "archive")]
+#[test]
+fn a_session_is_connected_or_not_however_its_status_line_is_worded() -> TestResult {
+    let mut m = Monitor::new(BUILT);
+    m.update(with_archive());
+    m.key(Key::Char('c'));
+    m.key(Key::Enter);
+    let reworded = Status::connected(42, "0 recordings in archive 42");
+    m.take_archive(Tab::Recordings, Table::default(), reworded);
+    let top = first_line(&m)?;
+    assert!(top.contains("CLIENT: connected to aeron:ipc"), "{top}");
+    m.take_archive(
+        Tab::Recordings,
+        Table::default(),
+        "archive 42 is not answering".into(),
+    );
+    let top = first_line(&m)?;
+    assert!(top.contains("CLIENT: cannot connect to aeron:ipc"), "{top}");
+    Ok(())
+}
+
 #[cfg(feature = "archive")]
 #[test]
 fn the_mark_flips_to_client_when_c_is_confirmed_and_back_when_it_is_detached() -> TestResult {
@@ -110,7 +133,7 @@ fn the_mark_flips_to_client_when_c_is_confirmed_and_back_when_it_is_detached() -
         "{top}"
     );
     assert!(!top.contains("PASSIVE:"), "{top}");
-    m.take_archive(Tab::Recordings, Table::default(), ANSWERED.into());
+    m.take_archive(Tab::Recordings, Table::default(), answered());
     let top = first_line(&m)?;
     assert!(
         top.contains("CLIENT: connected to aeron:ipc as an Aeron client"),
@@ -171,6 +194,12 @@ fn given() -> Control {
 #[cfg(feature = "archive")]
 const ANSWERED: &str = "archive 42 on aeron:ipc stream 10: 0 recordings";
 
+/// What a connected reader sends.
+#[cfg(feature = "archive")]
+fn answered() -> Status {
+    Status::connected(42, ANSWERED)
+}
+
 /// The whole screen as text, `width` columns wide.
 fn render_at(m: &Monitor, width: u16) -> Result<String, Box<dyn std::error::Error>> {
     let mut terminal = Terminal::new(TestBackend::new(width, 30))?;
@@ -209,7 +238,7 @@ fn a_control_run_names_its_own_channel_and_says_connecting_until_the_archive_ans
         top.contains("CLIENT: cannot connect to aeron:udp?endpoint=10.0.0.5:8010"),
         "{top}"
     );
-    m.take_archive(Tab::Recordings, Table::default(), ANSWERED.into());
+    m.take_archive(Tab::Recordings, Table::default(), answered());
     let top = first_line(&m)?;
     assert!(
         top.contains("CLIENT: connected to aeron:udp?endpoint=10.0.0.5:8010 as an Aeron client"),
@@ -276,7 +305,7 @@ fn an_embedded_run_with_a_client_marks_both_and_detaches_it() -> TestResult {
             response: None,
         });
     m.update(healthy(10_000));
-    m.take_archive(Tab::Recordings, Table::default(), ANSWERED.into());
+    m.take_archive(Tab::Recordings, Table::default(), answered());
     // Wide enough for both marks in words.
     let wide = render_at(&m, 240)?;
     let top = wide.lines().next().unwrap_or_default();

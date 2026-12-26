@@ -1,17 +1,17 @@
 // Decoder lanes: how random access, memoized and staged decoders find a tail.
 //
 // Sources:
-//   sbe/src/codegen/tail_cache.rs:204   base lane: tail_offset_k = walk_tail_{k-1}(tail_offset_{k-1}), no cache
-//   sbe/src/codegen/tail_cache.rs:238   memoized ensure_tail_start: walk from the frontier, publish each end
-//   sbe/src/codegen/runtime.rs:28       TailBoundaryCache<N>: known_through + one end slot per tail
-//   sbe/src/codegen/runtime.rs:98       publish only at the frontier slot
-//   sbe/src/codegen/tail_cache.rs:100   a level is skipped one at a time; its fixed-size orders in one count x length step
-//   samples/l3-book/schemas/l3-book.xml:30 L3Book: fixed block, bids, asks, symbol
-//   samples/l3-book/tests/l3_tests.rs:992  lane fixture: bids 2/1/3 orders, asks 1/2, "BTCUSDT"
-//   samples/l3-book/tests/l3_tests.rs:1126 memoized read order: symbol, bids, asks, symbol
+//   sbe/src/codegen/tail_cache.rs   base lane: tail_offset_k = walk_tail_{k-1}(tail_offset_{k-1}), no cache
+//   sbe/src/codegen/tail_cache.rs   memoized ensure_tail_start: walk from the frontier, publish each end
+//   sbe/src/codegen/runtime.rs       TailBoundaryCache<N>: known_through + one end slot per tail
+//   sbe/src/codegen/runtime.rs       publish only at the frontier slot
+//   sbe/src/codegen/tail_cache.rs   a level is skipped one at a time; its fixed-size orders in one count x length step
+//   samples/l3-book/schemas/l3-book.xml L3Book: fixed block, bids, asks, symbol
+//   samples/l3-book/tests/l3_tests.rs  lane fixture: bids 2/1/3 orders, asks 1/2, "BTCUSDT"
+//   samples/l3-book/tests/l3_tests.rs memoized read order: symbol, bids, asks, symbol
 //                                          (both lanes are shown in this order; decode_random_access
-//                                          at :1026 reads symbol once, then bids and asks)
-//   samples/l3-book/tests/l3_tests.rs:1076 staged: into_bids, into_asks, into_symbol_as_str
+//                                          reads symbol once, then bids and asks)
+//   samples/l3-book/tests/l3_tests.rs staged: into_bids, into_asks, into_symbol_as_str
 // Sizes from the generated codec: header 8, fixed block 17, level 18, order 17,
 // group header 4, var-data length 4; book_encoded_length(fixture) = 307.
 // Counts shown are levels the code steps over (orders are skipped in bulk), not timings.

@@ -257,6 +257,50 @@ fn t26_accepts_a_family_with_a_size_suffix() -> R {
 }
 
 #[test]
+fn t26_warns_when_the_host_is_another_family_of_the_same_vendor() -> R {
+    let f = c9g_tuned("t26-c8g-on-c9g")?;
+    let found = t26_family_layout(&f.host(), "c8g", &HotSet::new().with(1, Role::Loop));
+    let bad = warned(&found);
+    assert_eq!(bad.len(), 1, "{found:#?}");
+    assert!(
+        bad[0]
+            .message
+            .contains("declared family c8g but this host is c9g.2xlarge"),
+        "{:#?}",
+        bad[0]
+    );
+    Ok(())
+}
+
+#[test]
+fn t26_accepts_any_family_that_is_the_hosts_own() -> R {
+    let f = c9g_tuned("t26-m8g")?;
+    f.file("/sys/class/dmi/id/product_name", "m8g.2xlarge\n")?;
+    let found = t26_family_layout(&f.host(), "m8g", &HotSet::new().with(1, Role::Loop));
+    assert!(warned(&found).is_empty(), "{found:#?}");
+    assert!(
+        found.last().is_some_and(|f| f.status == Status::Ok),
+        "{found:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn t26_is_unknown_for_the_hosts_own_family_when_the_vendor_cannot_be_read() -> R {
+    let f = c9g_tuned("t26-m8g-no-vendor")?;
+    f.file("/sys/class/dmi/id/product_name", "m8g.2xlarge\n")?;
+    f.file("/proc/cpuinfo", "processor\t: 0\n")?;
+    let found = t26_family_layout(&f.host(), "m8g", &HotSet::new().with(1, Role::Loop));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].is_unknown(), "{:#?}", found[0]);
+    assert!(
+        HostCheckPolicy::Require.refusal(&found).is_some(),
+        "{found:#?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn t26_severity_is_warn_so_require_refuses() -> R {
     let f = c7i_tuned("t26-sev")?;
     f.file(

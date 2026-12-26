@@ -7,5 +7,10 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+ergo-aeron = "0.1.1"
 ergo-aeron-cluster = { path = "../../cluster" }
 ergo-aeron-cluster-test-harness = { path = "../../cluster-test-harness" }
+
+[dev-dependencies]
+ergo-aeron = { version = "0.1.1", features = ["media-driver"] }
+serial_test = { version = "4", features = ["file_locks"] }

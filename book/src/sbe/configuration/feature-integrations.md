@@ -1,130 +1,30 @@
 # Feature integrations
 
-Optional Cargo features. Enable the first three on both `[build-dependencies]` and
-`[dependencies]`. `jiff` only adds helpers your code calls, so `[dependencies]` alone.
-
-| Feature | Best for |
-|---------|----------|
-| `compact_str` | Tickers / symbols / venue codes in DTOs (≤24 B inline) |
-| `smol_str` | Long-lived DTOs that clone often |
-| `bytes` | Relay / forwarding, shared buffers |
-| `jiff` | Helpers between raw `i64` timestamps and `jiff::Timestamp` |
+Optional types for the generated code. Each but `jiff` is a Cargo feature of
+`ergo-sbe`, needed in both dependency sections:
 
 ```toml
 [build-dependencies]
 ergo-sbe = { version = "0.1", features = ["compact_str"] }
 
 [dependencies]
-ergo-sbe = { version = "0.1", features = ["compact_str", "jiff"] }
+ergo-sbe = { version = "0.1", features = ["compact_str"] }
 ```
 
-Measure with `var_data_types_bench` / `jiff_converter_bench` rather than
-quoting numbers from this page. DTO materialisation is never the hot path.
+## Var-data types
 
-## CompactString
+| Feature | Good for | Owned structs: `with_domain_objects(..)` | On a staged decoder |
+|---|---|---|---|
+| `compact_str` | symbols and venue codes: 24 bytes or fewer need no heap | `DomainVarData::CompactStrings` | `into_<field>_as_compact_str()` |
+| `smol_str` | values cloned often: a clone costs the same at any length | `DomainVarData::SmolStrings` | `into_<field>_as_smol_str()` |
+| `bytes` | forwarding: clones share one buffer | `DomainVarData::BytesCrate` | `into_<field>_as_bytes()` |
 
-Primarily for domain DTOs. Replaces `String` with
-`compact_str::CompactString` (≤24 bytes on the stack). The codec also gains
-`into_<field>_as_compact_str()` on text var-data stages.
+The two string accessors return an `Err` for bytes that are not UTF-8. `into_<field>_as_bytes()`
+copies the field once, and its clones share that copy. `ergo-sbe` re-exports each crate, so the types are
+`ergo_sbe::compact_str::CompactString`, `ergo_sbe::smol_str::SmolStr` and
+`ergo_sbe::bytes::Bytes`.
 
-```rust,ignore
-use ergo_sbe::{DomainVarData, GenerationConfig};
-
-let config = GenerationConfig::new("msgs")
-    .with_domain_objects(DomainVarData::CompactStrings);
-```
-
-```rust,ignore
-pub struct QuoteDomain {
-    pub symbol: ergo_sbe::compact_str::CompactString,
-    pub venue: ergo_sbe::compact_str::CompactString,
-    pub price: Decimal,
-}
-```
-
-```rust,ignore
-let (symbol, _next_stage) = L3BookDecoder::try_decode(wire, 0)?
-    .skip_bids()?
-    .skip_asks()?
-    .into_symbol_as_compact_str()?;
-```
-
-## SmolStr
-
-O(1) clone regardless of length. `DomainVarData::SmolStrings` plus
-`into_<field>_as_smol_str()`.
-
-```rust,ignore
-let config = GenerationConfig::new("msgs")
-    .with_domain_objects(DomainVarData::SmolStrings);
-```
-
-## Bytes
-
-Reference-counted buffer. `DomainVarData::BytesCrate` plus
-`into_<field>_as_bytes()`.
-
-```rust,ignore
-let config = GenerationConfig::new("relay")
-    .with_domain_objects(DomainVarData::BytesCrate);
-```
-
-```rust,ignore
-let original = bytes::Bytes::copy_from_slice(b"payload");
-let clone = original.clone();
-let sub = original.slice(4..);
-```
-
-```rust,ignore
-let (payload, next) = stage.into_payload_as_bytes()?;
-```
-
-## jiff
-
-Timestamp fields are usually `uint64` or `int64` with
-`semanticType="UTCTimestamp"`. Map them to `jiff::Timestamp` with
-`with_domain_type`. This needs no ergo-sbe feature, only `jiff = "1"` in your own
-`[dependencies]`:
-
-```rust,ignore
-use ergo_sbe::{GenerationConfig, ConversionSelector};
-
-let config = GenerationConfig::new("msgs")
-    .with_domain_type(
-        ConversionSelector::semantic_type("UTCTimestamp"),
-        "jiff::Timestamp",
-    );
-```
-
-```rust,ignore
-let created: jiff::Timestamp = dec.created_at()?;
-enc.created_at(jiff::Timestamp::now())?;
-```
-
-One `semantic_type("UTCTimestamp")` covers every field with that attribute.
-Worked example: [Timestamps](../recipes/timestamps.md#one-selector-many-fields).
-
-The `jiff` feature adds helpers for raw `i64` nanoseconds and microseconds:
-
-```rust,no_run
-use ergo_sbe::jiff_converters::*;
-
-let ts = i64_nanos_to_timestamp(1_720_000_000_000_000_000);
-let ns = timestamp_to_i64_nanos(ts);
-let micros = i64_micros_to_timestamp(1_720_000_000_000_000);
-assert_eq!(timestamp_to_i64_micros(micros), 1_720_000_000_000_000);
-```
-
-## Combining
-
-```toml
-[build-dependencies]
-ergo-sbe = { version = "0.1", features = ["compact_str", "bytes"] }
-
-[dependencies]
-ergo-sbe = { version = "0.1", features = ["compact_str", "bytes"] }
-jiff = "1"
-```
+In `build.rs`:
 
 ```rust,ignore
 let config = GenerationConfig::new("msgs")
@@ -133,4 +33,39 @@ let config = GenerationConfig::new("msgs")
         ConversionSelector::semantic_type("UTCTimestamp"),
         "jiff::Timestamp",
     );
+```
+
+In the application, for a message with a text field `symbol` and a binary field
+`payload`:
+
+```rust,ignore
+let (symbol, next) = QuoteDecoder::try_decode(wire, 0)?.into_symbol_as_compact_str()?;
+let (payload, _complete) = next.into_payload_as_bytes()?;
+```
+
+`var_data_types_bench` measures the three.
+
+## jiff
+
+Timestamps need no `ergo-sbe` feature. Map the fields with `with_domain_type`, as in
+the `build.rs` above, and put `jiff = "1"` in your own `[dependencies]`:
+
+```rust,ignore
+let created: jiff::Timestamp = dec.created_at()?;
+enc.created_at(jiff::Timestamp::now())?;
+```
+
+One selector covers every field with that `semanticType`, in its own `timeUnit`:
+[Timestamp conversions](../recipes/timestamps.md).
+
+The `jiff` feature adds helpers for raw `i64` values. Your code calls them, so only
+`[dependencies]` needs it:
+
+```rust,no_run
+use ergo_sbe::jiff_converters::*;
+
+let ts = i64_nanos_to_timestamp(1_720_000_000_000_000_000);
+let ns = timestamp_to_i64_nanos(ts);
+let micros = i64_micros_to_timestamp(1_720_000_000_000_000);
+assert_eq!(timestamp_to_i64_micros(micros), 1_720_000_000_000_000);
 ```

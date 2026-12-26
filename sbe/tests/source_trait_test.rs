@@ -260,6 +260,31 @@ fn encode_from_matches_the_dto_byte_for_byte() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// A list too long for its group's count is one error, which names the group,
+/// from the DTO, a source and an iterator.
+#[test]
+fn a_list_too_long_for_its_group_is_one_error() -> Result<(), Box<dyn std::error::Error>> {
+    let mut car = car()?;
+    car.fuel_figures = vec![car.fuel_figures[0].clone(); 65_536];
+    let mut buf = [0u8; 512];
+    let dto = car.encode(&mut buf).map(|_| ());
+    let sized = CarEncoder::encoded_length_with_header_from(&car).map(|_| ());
+    let source = CarEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+        .encode_from(&car)
+        .map(|_| ());
+    for (path, result) in [("dto", dto), ("length", sized), ("source", source)] {
+        let Err(error @ sbe_rt::EncodeError::GroupCountOverflow { .. }) = result else {
+            return Err(format!("{path}: {result:?}").into());
+        };
+        assert_eq!(
+            error.to_string(),
+            "group count overflow for fuelFigures: max 65535, actual 65536",
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
 /// Encoding from a source allocates nothing: groups are iterators and
 /// var-data is borrowed.
 #[test]
@@ -377,8 +402,8 @@ fn a_miscounted_group_is_an_error() -> Result<(), Box<dyn std::error::Error>> {
     assert!(
         matches!(
             r,
-            Err(sbe_rt::EncodeError::ValueOutOfRange {
-                field: "fuelFigures",
+            Err(sbe_rt::EncodeError::GroupCountOverflow {
+                group: "fuelFigures",
                 ..
             })
         ),

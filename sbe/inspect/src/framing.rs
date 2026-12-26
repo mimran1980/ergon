@@ -18,7 +18,7 @@ const SOFH_SBE: [u64; 2] = [0x5BE0, 0xEB50];
 /// SOFH header: 4-byte length (including the header), 2-byte encoding type.
 const SOFH_LEN: usize = 6;
 /// Aeron data frame header (`aeron_udp_protocol.h`: `AERON_DATA_HEADER_LENGTH`).
-const AERON_HEADER: usize = 32;
+pub const AERON_HEADER: usize = 32;
 /// Aeron frame alignment (`AERON_FRAME_ALIGNMENT`).
 const AERON_ALIGN: usize = 32;
 const AERON_PAD: u64 = 0x00;

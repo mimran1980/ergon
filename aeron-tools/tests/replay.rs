@@ -147,7 +147,10 @@ fn listed() -> Monitor {
     m.take_archive(
         Tab::Recordings,
         recordings_table([&recording(0, 4096)]),
-        "archive 42 on aeron:ipc stream 10: 1 recordings".into(),
+        ergo_aeron_tools::archive::Status::connected(
+            42,
+            "archive 42 on aeron:ipc stream 10: 1 recordings",
+        ),
     );
     m.apply(Action::SelectTab(at(Tab::Recordings)));
     m

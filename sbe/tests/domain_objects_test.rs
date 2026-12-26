@@ -2140,6 +2140,67 @@ fn versioned_boolean_none_round_trips() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// `with_null_as_option` reads the null of a boolean with `sinceVersion` as
+/// `None`, and only the null: an undeclared byte stays `InvalidBoolean`, with
+/// that byte, in the message and in a group entry.
+#[test]
+fn null_as_option_keeps_an_undeclared_boolean_an_error() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{ConversionSelector, GenerationConfig, Generator, Schema, SchemaSource, parse};
+    const XML: &str = r#"<messageSchema package="boolnull" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="numInGroup" primitiveType="uint16"/>
+    </composite>
+    <enum name="BooleanType" encodingType="uint8">
+      <validValue name="F">0</validValue>
+      <validValue name="T">1</validValue>
+    </enum>
+  </types>
+  <message name="M" id="1">
+    <field name="a" id="1" type="BooleanType" presence="optional" sinceVersion="1"/>
+    <field name="b" id="2" type="BooleanType" sinceVersion="1"/>
+    <group name="legs" id="3" dimensionType="groupSizeEncoding">
+      <field name="c" id="4" type="BooleanType" presence="optional" sinceVersion="1"/>
+    </group>
+  </message>
+</messageSchema>"#;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(XML))?);
+    let config = GenerationConfig::new("boolnull")
+        .with_null_as_option(ConversionSelector::named_type("BooleanType"));
+    let set = Generator::new(config).generate(&schema)?;
+    compile_and_run(
+        "null_as_option_boolean",
+        &set.modules().next().ok_or("no module")?.source,
+        r#"
+        let good = [2, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1];
+        let undeclared = |field| Err(sbe_rt::DecodeError::InvalidBoolean { field, discriminant: 7 });
+        for (at, field) in [(8, "a"), (9, "b"), (14, "c")] {
+            for (byte, expected) in [
+                (0, Ok(Some(false))), (1, Ok(Some(true))), (255, Ok(None)), (7, undeclared(field)),
+            ] {
+                let mut frame = good;
+                frame[at] = byte;
+                let m = MDecoder::try_decode(&frame, 0)?;
+                let read = match field {
+                    "a" => m.a_bool(),
+                    "b" => m.b_bool(),
+                    _ => m.legs()?.next().ok_or("no leg")?.c_bool(),
+                };
+                assert_eq!(format!("{read:?}"), format!("{expected:?}"), "{field} = {byte}");
+            }
+        }
+        "#,
+    );
+    Ok(())
+}
+
 /// A domain-typed enum (here a generated mapping) under `with_null_as_option`
 /// or `sinceVersion` is `Option<app type>` on the DTO. `None` must write
 /// `NullVal` at message level and in nested entries alike: skipping it would
@@ -2536,5 +2597,72 @@ fn dto_from_a_truncated_frame_returns_an_error() -> Result<(), Box<dyn std::erro
         }
         "#,
     );
+    Ok(())
+}
+
+/// Schema names that end in `Entry` (a message `OrderEntry`, a group `mdEntry`
+/// with a group inside) name the same codec types in a DTO as in the codec.
+#[test]
+fn names_that_end_in_entry_compile_in_a_dto() -> Result<(), Box<dyn std::error::Error>> {
+    use ergo_sbe::{GenerationConfig, Generator, Schema, SchemaSource, parse};
+    let message = |name: &str, id: u8| {
+        format!(
+            r#"<message name="{name}" id="{id}">
+                 <field name="seq" id="1" type="uint8"/>
+                 <group name="mdEntry" id="2" dimensionType="groupSizeEncoding">
+                   <field name="px" id="3" type="uint8"/>
+                   <group name="legs" id="4" dimensionType="groupSizeEncoding">
+                     <field name="qty" id="5" type="uint8"/>
+                   </group>
+                 </group>
+                 <group name="fills" id="6" dimensionType="groupSizeEncoding">
+                   <field name="qty" id="7" type="uint8"/>
+                 </group>
+               </message>"#
+        )
+    };
+    // The codec prefixes a group's types with the message only when there are several.
+    let one = message("OrderEntry", 1);
+    let two = format!("{one}{}", message("Quote", 2));
+    for (module, messages) in [("entry_one", one), ("entry_two", two)] {
+        let xml = format!(
+            r#"<messageSchema package="entries" id="1" version="0" byteOrder="littleEndian">
+                 <types>
+                   <composite name="messageHeader">
+                     <type name="blockLength" primitiveType="uint16"/>
+                     <type name="templateId" primitiveType="uint16"/>
+                     <type name="schemaId" primitiveType="uint16"/>
+                     <type name="version" primitiveType="uint16"/>
+                   </composite>
+                   <composite name="groupSizeEncoding">
+                     <type name="blockLength" primitiveType="uint16"/>
+                     <type name="numInGroup" primitiveType="uint16"/>
+                   </composite>
+                 </types>
+                 {messages}
+               </messageSchema>"#
+        );
+        let schema = Schema::from_ir(parse(SchemaSource::xml(&xml))?);
+        let config = GenerationConfig::new(module).with_domain_objects(DomainVarData::Bytes);
+        let set = Generator::new(config).generate(&schema)?;
+        compile_and_run(
+            module,
+            &set.modules().next().ok_or("no module")?.source,
+            r#"
+            let dto = OrderEntryDomain {
+                seq: 1,
+                md_entry: vec![OrderEntryMdEntryEntryDomain {
+                    px: 2,
+                    legs: vec![OrderEntryMdEntryEntryLegsEntryDomain { qty: 3 }],
+                }],
+                fills: vec![OrderEntryFillsEntryDomain { qty: 4 }],
+            };
+            let mut buf = [0u8; 64];
+            let len = dto.encode(&mut buf)?;
+            assert_eq!(&buf[8..len], [1, 1, 0, 1, 0, 2, 1, 0, 1, 0, 3, 1, 0, 1, 0, 4]);
+            assert_eq!(OrderEntryDomain::try_from_slice_with_header(&buf[..len], 0)?, dto);
+            "#,
+        );
+    }
     Ok(())
 }

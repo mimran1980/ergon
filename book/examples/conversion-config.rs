@@ -45,6 +45,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     // ANCHOR_END: with_domain_type
 
+    // ANCHOR: optional_decimal
+    use ergo_sbe::{ConversionSelector, GenerationConfig};
+    let _cfg = GenerationConfig::new("msgs")
+        .with_domain_type(ConversionSelector::named_type("Decimal"), "rust_decimal::Decimal")
+        .with_domain_type(
+            ConversionSelector::named_type("OptionalDecimal"),
+            "Option<rust_decimal::Decimal>",
+        );
+    // ANCHOR_END: optional_decimal
+
     // Prove both configs generate successfully.
     let _ = Generator::new(
         GenerationConfig::new("msgs_a").with_conversion(ConversionSelector::named_type("Decimal")),

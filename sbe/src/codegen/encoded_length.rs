@@ -6,8 +6,8 @@
 //! - `Staged`: nested groups or entry varData → staged builder types.
 
 use crate::structured_ir::{
-    MessageStructure, SchemaElements, get_dim_num_layout, get_dimension_info, get_vardata_info,
-    rust_type,
+    MessageGroup, MessageStructure, SchemaElements, get_dim_num_layout, get_dimension_info,
+    get_vardata_info, rust_type,
 };
 use proc_macro2::TokenStream;
 
@@ -16,12 +16,11 @@ use proc_macro2::TokenStream;
 /// records it in that accumulator. Empty when the schema declares no such maximum.
 fn count_over_max(
     elements: &SchemaElements,
-    dim_type: &str,
+    g: &MessageGroup,
     count: &TokenStream,
     state: Option<TokenStream>,
 ) -> TokenStream {
-    let Some((over, error)) =
-        super::group_encoder::declared_count_overflow(elements, dim_type, count)
+    let Some((over, error)) = super::group_encoder::declared_count_overflow(elements, g, count)
     else {
         return TokenStream::new();
     };
@@ -241,6 +240,7 @@ fn generate_staged(
     let mut tail_idx: usize = 0;
 
     for g in &msg.groups {
+        let g_name = &g.name;
         let g_snake = syn::Ident::new(&crate::codegen::to_snake_case(&g.name), span);
         let (_, dim_size, _, _) = get_dimension_info(elements, &g.dimension_type);
         let (_, _, num_prim) = get_dim_num_layout(elements, &g.dimension_type);
@@ -248,13 +248,8 @@ fn generate_staged(
         let count_max =
             super::group_encoder::count_max_tokens(elements, &g.dimension_type, &count_ty);
         let count_ident = quote::quote! { count };
-        let g_refuse = count_over_max(elements, &g.dimension_type, &count_ident, None);
-        let g_fail = count_over_max(
-            elements,
-            &g.dimension_type,
-            &count_ident,
-            Some(quote::quote! { state }),
-        );
+        let g_refuse = count_over_max(elements, g, &count_ident, None);
+        let g_fail = count_over_max(elements, g, &count_ident, Some(quote::quote! { state }));
         let ds = syn::LitInt::new(&dim_size.to_string(), span);
         let g_bl = syn::LitInt::new(&g.block_length.to_string(), span);
 
@@ -412,6 +407,7 @@ fn generate_staged(
                         if builder.written as u64 > #count_max as u64 {
                             sbe_rt::cold();
                             return Err(sbe_rt::EncodeError::GroupCountOverflow {
+                                group: #g_name,
                                 maximum: sbe_rt::group_diag_count(#count_max as u64)?,
                                 actual: sbe_rt::group_diag_count(builder.written as u64)?,
                             });
@@ -658,7 +654,7 @@ fn generate_uniform_stages(
         let bl = syn::LitInt::new(&ng.block_length.to_string(), span);
         let count = quote::quote! { count };
         if ng.has_fixed_stride() {
-            let refuse = count_over_max(elements, &ng.dimension_type, &count, None);
+            let refuse = count_over_max(elements, ng, &count, None);
             let next_ident = &next.ident;
             let advance = next.advance(depth);
             ts.extend(quote::quote! {
@@ -679,12 +675,7 @@ fn generate_uniform_stages(
                 }
             });
         } else {
-            let fail = count_over_max(
-                elements,
-                &ng.dimension_type,
-                &count,
-                Some(quote::quote! { self.state }),
-            );
+            let fail = count_over_max(elements, ng, &count, Some(quote::quote! { self.state }));
             let nested_prefix = format!("{prefix}{}", crate::codegen::to_pascal_case(&ng.name));
             let nested = syn::Ident::new(&format!("{nested_prefix}UniformEncodedLength"), span);
             let outer = (0..depth).map(syn::Index::from);
@@ -839,12 +830,7 @@ fn generate_direct(
         checked_param_decls.push(quote::quote! { #param_ident: #count_ty });
         checked_param_names.push(param_ident.clone());
 
-        let refuse = count_over_max(
-            elements,
-            &g.dimension_type,
-            &quote::quote! { #param_ident },
-            None,
-        );
+        let refuse = count_over_max(elements, g, &quote::quote! { #param_ident }, None);
         checked_body.push(quote::quote! {
             #refuse
             let count = match sbe_rt::count_to_usize(#param_ident as u64) {
@@ -1106,6 +1092,7 @@ pub(super) fn generate_support() -> TokenStream {
                     }
                     None => {
                         let error = sbe_rt::EncodeError::GroupCountOverflow {
+                            group: "group",
                             maximum: u32::MAX,
                             actual: u32::MAX,
                         };
@@ -1223,12 +1210,7 @@ fn generate_ragged_wrappers(
 
         let sub_name = format!("{}{}{}RaggedBuilder", msg_name, sub_chain, ng_pascal);
         let sub_ident = syn::Ident::new(&sub_name, span);
-        let refuse = count_over_max(
-            elements,
-            &ng.dimension_type,
-            &quote::quote! { inner.written },
-            None,
-        );
+        let refuse = count_over_max(elements, ng, &quote::quote! { inner.written }, None);
         // The nested encoder refuses more entries than a declared maximum; so does this.
         let enter = if refuse.is_empty() {
             quote::quote! {

@@ -2,9 +2,9 @@
 
 use roxmltree::{Node, NodeType};
 
-use crate::ir::{ByteOrder, Encoding, Presence, PrimitiveType, Signal, Token};
+use crate::ir::{ByteOrder, Encoding, Presence, PrimitiveType, Signal, Token, TokenSpan};
 
-use super::error::{Fault, FaultKind};
+use super::error::Fault;
 use super::registry::TypeRegistry;
 
 /// Grammar attribute reads. Only an attribute with no namespace is grammar,
@@ -41,17 +41,13 @@ pub(crate) fn is_primitive_name(s: &str) -> bool {
     )
 }
 
-pub(crate) fn structural(
-    name: &str,
-    signal: Signal,
-    span: Option<std::ops::Range<usize>>,
-) -> Token {
+pub(crate) fn structural(name: &str, signal: Signal, span: TokenSpan) -> Token {
     Token {
         id: None,
         name: name.to_string(),
         signal,
         encoding: Encoding::default(),
-        span,
+        span: Some(span),
         extensions: Default::default(),
     }
 }
@@ -297,17 +293,11 @@ pub(crate) fn earliest_deprecated(a: Option<u16>, b: Option<u16>) -> Option<u16>
     }
 }
 
-pub(crate) fn parse_byte_order(s: &str) -> Result<ByteOrder, Fault> {
+pub(crate) fn parse_byte_order(node: Node<'_, '_>, s: &str) -> Result<ByteOrder, Fault> {
     match s {
         "littleEndian" => Ok(ByteOrder::LittleEndian),
         "bigEndian" => Ok(ByteOrder::BigEndian),
-        _ => Err(Fault {
-            kind: FaultKind::Invalid {
-                what: "byteOrder".to_string(),
-                value: s.to_string(),
-            },
-            span: None,
-        }),
+        _ => Err(Fault::invalid(node, "byteOrder", s)),
     }
 }
 

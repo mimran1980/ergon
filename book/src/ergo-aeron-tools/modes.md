@@ -214,8 +214,8 @@ It is on when any of these holds, and nothing in the tool turns it off:
 | `ERGO_AERON_PROD=REASON` (non-empty) | `[PROD SAFE: REASON]` |
 | the host name or `NODE_NAME` holds one of `ERGO_AERON_PROD_PATTERNS` | `[PROD SAFE: host name matched 'prod']` |
 
-`ERGO_AERON_PROD_PATTERNS` is a comma-separated list of case-insensitive
-parts of a name, matched as substrings: `prod` also matches `preprod` and
+`ERGO_AERON_PROD_PATTERNS` is a list of case-insensitive parts of a name,
+separated by commas or lines, matched as substrings: `prod` also matches `preprod` and
 `product-feed`, so name a test machine so that no pattern is part of its name.
 Unset, it is `prod`; set but empty, names are not matched; set to text that is
 not valid UTF-8 (or a `NODE_NAME` that is not), safe mode stays on, because a

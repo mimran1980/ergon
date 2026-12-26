@@ -4,19 +4,22 @@
 #
 # book/diagrams.tsv has one row per diagram and source file:
 #   diagram<TAB>source<TAB>blob
-# where diagram is a fragment under book/src/diagrams/, source is a file its
-# facts were verified against, and blob is that file's `git hash-object` when
-# the diagram was last verified (all paths from the repository root).
+# where diagram is a fragment under book/src/diagrams/ or an animation under
+# book/src/anim/, source is a file its facts were verified against, and blob is
+# that file's `git hash-object` when the diagram was last verified (all paths
+# from the repository root).
 #
 # Fails, naming the diagram, when:
 # * a listed source's blob differs (it changed) or the source is missing;
 # * a listed diagram is missing;
 # * a fragment under book/src/diagrams/ (any depth) has no rows;
+# * an animation (a file that calls Anim.register) has no rows, or names a file
+#   of this repository that has no row for it;
 # * a row is malformed.
 #
 # After re-verifying a diagram against the changed sources (and fixing it),
-# record the new blobs with `--restamp DIAGRAM` (its path or its name, e.g.
-# `cpu-quota`). Restamping without re-verifying defeats the check.
+# record the new blobs with `--restamp DIAGRAM` (its path, or a fragment's name,
+# e.g. `cpu-quota`). Restamping without re-verifying defeats the check.
 #
 # Usage: check-book-diagrams.sh [--restamp DIAGRAM] [ROOT]   (default: repo root)
 set -euo pipefail
@@ -29,6 +32,7 @@ fi
 root=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 tsv=$root/book/diagrams.tsv
 dir=book/src/diagrams
+anim=book/src/anim
 rc=0
 
 fail() {
@@ -41,6 +45,11 @@ row_ok() {
     local d s b extra
     IFS=$'\t' read -r d s b extra <<<"$1"
     [ -n "$d" ] && [ -n "$s" ] && [ -z "$extra" ] && [[ $b =~ ^[0-9a-f]{40}$ ]]
+}
+
+# animations: every animation, without the runtime they run on.
+animations() {
+    [ ! -d "$root/$anim" ] || find "$root/$anim" -type f -name '*.js' -exec grep -l '^Anim\.register(' {} + | sort
 }
 
 if [ ! -f "$tsv" ]; then
@@ -74,6 +83,7 @@ fi
 
 echo "=== book diagram staleness check ==="
 listed=
+pairs=
 rows=0
 while IFS= read -r line || [ -n "$line" ]; do
     case $line in '#'* | '') continue ;; esac
@@ -84,6 +94,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     IFS=$'\t' read -r d s b <<<"$line"
     rows=$((rows + 1))
     listed+=$d$'\n'
+    pairs+=$d$'\t'$s$'\n'
     if [ ! -f "$root/$d" ]; then
         fail "$d: listed diagram is missing"
     elif [ ! -f "$root/$s" ]; then
@@ -98,7 +109,19 @@ done <"$tsv"
 while IFS= read -r f; do
     rel=${f#"$root"/}
     grep -Fqx -- "$rel" <<<"$listed" || fail "$rel: no rows in book/diagrams.tsv: list every source its facts were verified against"
-done < <(find "$root/$dir" -type f -name '*.html' | sort)
+done < <(
+    find "$root/$dir" -type f -name '*.html' | sort
+    animations
+)
+
+while IFS= read -r f; do
+    rel=${f#"$root"/}
+    while IFS= read -r s; do
+        s=${s%.}
+        [ -f "$root/$s" ] || continue
+        grep -Fqx -- "$rel"$'\t'"$s" <<<"$pairs" || fail "$rel names $s but has no row for it"
+    done < <(grep -oE '[A-Za-z0-9_.][A-Za-z0-9_./-]+' "$f" | sort -u)
+done < <(animations)
 
 if [ "$rc" -ne 0 ]; then
     echo "check-book-diagrams: FAIL"

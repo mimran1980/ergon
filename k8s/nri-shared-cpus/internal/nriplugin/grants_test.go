@@ -507,9 +507,9 @@ func TestResolveGrantsCpuqosAMD64Grants(t *testing.T) {
 // container's env.
 func dpdkSenderEnv() map[string]string {
 	return map[string]string{
-		"RUSTERON_DPDK_SENDER_PCI":       "0000:00:06.0",
-		"RUSTERON_DPDK_SENDER_IPV4_CIDR": "10.0.1.20/24",
-		"RUSTERON_DPDK_SENDER_GATEWAY":   "10.0.1.1",
+		"ERGON_DPDK_SENDER_PCI":       "0000:00:06.0",
+		"ERGON_DPDK_SENDER_IPV4_CIDR": "10.0.1.20/24",
+		"ERGON_DPDK_SENDER_GATEWAY":   "10.0.1.1",
 	}
 }
 
@@ -542,21 +542,21 @@ func TestResolveGrantsDpdkMissingPciFailsClosed(t *testing.T) {
 	cfg := grantConfig(t)
 	r := baseRequest()
 	r.Env = dpdkSenderEnv()
-	delete(r.Env, "RUSTERON_DPDK_SENDER_PCI")
+	delete(r.Env, "ERGON_DPDK_SENDER_PCI")
 	r.PodAnnotations = map[string]string{
 		names.DpdkPrefix + r.Container: names.DpdkEnaPairValue,
 	}
 	_, err := resolveGrants(cfg, &r)
 	if err == nil {
-		t.Fatal("annotation without RUSTERON_DPDK_SENDER_PCI must be refused (fail closed)")
+		t.Fatal("annotation without ERGON_DPDK_SENDER_PCI must be refused (fail closed)")
 	}
-	if !strings.Contains(err.Error(), "RUSTERON_DPDK_SENDER_PCI") {
+	if !strings.Contains(err.Error(), "ERGON_DPDK_SENDER_PCI") {
 		t.Errorf("refusal %q must name the missing key", err)
 	}
 	// An empty value is a missing key.
-	r.Env["RUSTERON_DPDK_SENDER_PCI"] = "  "
+	r.Env["ERGON_DPDK_SENDER_PCI"] = "  "
 	_, err = resolveGrants(cfg, &r)
-	if err == nil || !strings.Contains(err.Error(), "RUSTERON_DPDK_SENDER_PCI") {
+	if err == nil || !strings.Contains(err.Error(), "ERGON_DPDK_SENDER_PCI") {
 		t.Errorf("an empty PCI must be refused naming the key, got %v", err)
 	}
 }
@@ -591,8 +591,8 @@ func TestResolveGrantsDpdkPairCopiesTheTwoLines(t *testing.T) {
 	if _, ok := env["AERON_DIR"]; ok {
 		t.Error("the plugin must not set AERON_DIR")
 	}
-	if _, ok := env["RUSTERON_DPDK_HUGE_DIR"]; ok {
-		t.Error("the plugin must not set RUSTERON_DPDK_HUGE_DIR")
+	if _, ok := env["ERGON_DPDK_HUGE_DIR"]; ok {
+		t.Error("the plugin must not set ERGON_DPDK_HUGE_DIR")
 	}
 }
 
@@ -615,8 +615,8 @@ func TestResolveGrantsDpdkBadValueRefused(t *testing.T) {
 func TestResolveGrantsDpdkUnparsablePairRefused(t *testing.T) {
 	cfg := grantConfig(t)
 	for key, bad := range map[string]string{
-		"RUSTERON_DPDK_SENDER_IPV4_CIDR": "10.0.1.999/24",
-		"RUSTERON_DPDK_SENDER_GATEWAY":   "not-an-ip",
+		"ERGON_DPDK_SENDER_IPV4_CIDR": "10.0.1.999/24",
+		"ERGON_DPDK_SENDER_GATEWAY":   "not-an-ip",
 	} {
 		r := baseRequest()
 		r.Env = dpdkSenderEnv()
@@ -670,8 +670,8 @@ func TestResolveGrantsDpdkPairKeepsPrefixAndVdev(t *testing.T) {
 	} {
 		r := baseRequest()
 		r.Env = dpdkSenderEnv()
-		r.Env["RUSTERON_DPDK_SENDER_PCI"] = tc.pci
-		r.Env["RUSTERON_DPDK_SENDER_IPV4_CIDR"] = tc.cidr
+		r.Env["ERGON_DPDK_SENDER_PCI"] = tc.pci
+		r.Env["ERGON_DPDK_SENDER_IPV4_CIDR"] = tc.cidr
 		r.PodAnnotations = map[string]string{names.DpdkPrefix + r.Container: names.DpdkEnaPairValue}
 		g, err := resolveGrants(cfg, &r)
 		if err != nil {

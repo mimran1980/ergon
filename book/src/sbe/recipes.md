@@ -11,17 +11,16 @@ Runnable code: [sbe-feature-tour](https://github.com/mimran1980/ergon/tree/main/
 
 ## Quick reference
 
-**Known vs unknown group count:**
+**Known group count:** give it first.
 
 ```rust,no_run
 {{#include ../../../samples/sbe-feature-tour/src/lib.rs:encode_sample_car}}
 ```
-*(From `sbe-feature-tour`: known-count groups with chaining, tested in CI.)*
 
-**Unknown size:** count back-patched after the closure (streaming producers).
+**Unknown count:** `<group>_unknown_size` writes the count after the closure returns:
 
 ```rust,ignore
-let unknown_len = CarEncoder::wrap_and_apply_header(&mut buf, 0)
+let len = CarEncoder::wrap_and_apply_header(&mut buf, 0)
     .fixed(&fields)
     .fuel_figures_unknown_size(|g| {
         for row in rows {
@@ -37,8 +36,14 @@ let unknown_len = CarEncoder::wrap_and_apply_header(&mut buf, 0)
     .model_as_str("Civic")?
     .activation_code_as_str("active")?
     .encoded_length_with_header();
+```
 
-println!("known={known_len} unknown={unknown_len}");
+**From an iterator:** `<group>_from(iter)` takes the count from `len()`, so the iterator must be an
+`ExactSizeIterator`. After a `filter`, use `_unknown_size` instead. Entries with strings or nested
+groups also take a closure: see [Iterator groups](feature-tour/iterator-groups.md).
+
+```rust,no_run
+{{#include ../../../samples/sbe-feature-tour/src/lib.rs:demo_group_from}}
 ```
 
 ## Unknown enum values

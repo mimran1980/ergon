@@ -1,0 +1,7 @@
+# ergon command-line tools
+
+> Two command-line tools that an AI agent can run without a terminal: ergo-aeron-tools reads a live Aeron media driver, its streams, messages and archive; sbe-inspect (crate ergo-sbe-inspect) checks SBE schemas and decodes SBE bytes. Both print JSON with `--format json`. ergo-aeron-tools is passive and read-only by default; set `ERGO_AERON_SAFE=1` to refuse everything else.
+
+- [For LLMs and AI agents](https://mimran1980.github.io/ergon/llms.html): which command answers which question, exit codes, what is read-only, limits and common errors. Read this first.
+- [ergo-aeron-tools](https://mimran1980.github.io/ergon/ergo-aeron-tools/overview.html): install, first run and modes
+- [sbe-inspect](https://mimran1980.github.io/ergon/inspect/overview.html): what a reading can be, and how sure it is

@@ -43,11 +43,12 @@ animation shows order, not timings.
 |---|---|---|
 | a blocking call: file or socket I/O outside the poll, DNS, `sleep`, a lock, a channel `recv` | the thread stops until it returns | before the loop, or on the housekeeping thread |
 | a connect or TLS handshake | waits on the peer and costs CPU each time | a helper thread that dials and hands the connected socket over |
+| `AeronCluster::connect` | waits for the cluster, up to `message_timeout` | `connect_async`, as [`connect`](https://docs.rs/ergo-aeron-cluster/latest/ergo_aeron_cluster/struct.AeronCluster.html#method.connect) explains |
 | `poll_blocking`, or `add_*` with a timeout | busy-waits for the media driver | before the loop; in it, the async poller's `poll()` once a turn |
 | allocation | the allocator can lock and fault | reserve before the loop (`VecDeque::with_capacity`) |
 | logging that formats and writes | a write blocks when stdout is full | a bounded non-blocking queue to a logging thread |
 | host checks, `ThrottleWatch`, `FaultWatch`, `ClockWatch` | each reads a file or asks the kernel | the housekeeping thread |
-| `Instant::now()` or `SystemTime::now()` for durations | a vDSO call each | `quanta::Clock` (the TSC), calibrated before the loop ([clocks](clocks.md)) |
+| `Instant::now()` or `SystemTime::now()` for durations | a vDSO call each | `quanta::Clock` (the TSC), calibrated before the loop ([clocks](clocks.md)); for a cluster session, `keep_alive_if_due_at` with that clock |
 | creating a thread | it inherits the loop's CPU mask: it would run on the loop's CPU | before the loop pins itself |
 | waiting for a retryable Aeron error to clear | stalls every other source | keep the message, retry next turn |
 

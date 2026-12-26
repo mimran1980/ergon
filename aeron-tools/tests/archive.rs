@@ -616,7 +616,7 @@ fn without_the_archive_feature_a_control_command_says_so() -> TestResult {
         status = feed
             .drain()
             .into_iter()
-            .map(|(_, _, s)| s)
+            .map(|(_, _, s)| s.text)
             .collect::<String>();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

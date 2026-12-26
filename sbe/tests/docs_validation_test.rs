@@ -580,6 +580,22 @@ fn book_fences_no_ignored() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The codec of the schema file a page shows (`{{#include some.xml}}`), which its
+/// literal fences are about.
+fn shown_codec_source(
+    md: &str,
+    md_path: &Path,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let shows_schema = |line: &&str| line.starts_with("{{#include ") && line.ends_with(".xml}}");
+    let Some(include) = md.lines().find(shows_schema) else {
+        return Ok(None);
+    };
+    let xml = resolve_book_include(include, md_path)?;
+    let schema = Schema::from_ir(parse(SchemaSource::xml(&xml))?);
+    let set = Generator::new(GenerationConfig::new("docs_codec")).generate(&schema)?;
+    Ok(set.modules().next().map(|module| module.source.clone()))
+}
+
 #[test]
 fn book_fences_compile() -> Result<(), Box<dyn std::error::Error>> {
     // chrono is here for the book's "keep chrono" example only.
@@ -596,10 +612,15 @@ fn book_fences_compile() -> Result<(), Box<dyn std::error::Error>> {
     let md_files = book_md_files()?;
     assert!(!md_files.is_empty(), "no book markdown files found");
 
+    let shown_codecs = md_files
+        .iter()
+        .map(|md_path| shown_codec_source(&fs::read_to_string(md_path)?, md_path))
+        .collect::<Result<Vec<_>, _>>()?;
+
     // Collect every fence first, compile them all in parallel, then report
     // the first failure in book order, exactly as a one-by-one loop would.
     let mut jobs = Vec::new();
-    for md_path in &md_files {
+    for (md_path, shown_codec) in md_files.iter().zip(&shown_codecs) {
         // Cluster pages need `ergo-aeron-cluster` (which links Aeron). This
         // harness compiles fences against ergo-sbe only; cluster recipes are
         // compile-checked as `rust,no_run` doctests on that crate.
@@ -625,10 +646,17 @@ fn book_fences_compile() -> Result<(), Box<dyn std::error::Error>> {
         }
         let md = fs::read_to_string(md_path)?;
         let fences = extract_all_rust_fences(&md);
+        // The literal fences of a page that shows a schema are one program, as
+        // its reader puts them together.
+        let mut program = String::new();
         for (_line, body) in &fences {
             let resolved = resolve_book_include(body, md_path)?;
             if resolved.trim().is_empty() {
                 skipped += 1;
+                continue;
+            }
+            if shown_codec.is_some() && !body.trim().starts_with("{{#include") {
+                program.push_str(&resolved);
                 continue;
             }
             let (module, codec, deps, imports) = if body.trim().starts_with("{{#include") {
@@ -644,6 +672,10 @@ fn book_fences_compile() -> Result<(), Box<dyn std::error::Error>> {
                 jobs.len()
             );
             jobs.push((md_path, name, resolved, module, codec, deps, imports));
+        }
+        if let Some(codec) = shown_codec {
+            let name = format!("book_program_{}", jobs.len());
+            jobs.push((md_path, name, program, "docs_codec", codec, "", ""));
         }
     }
     let results = parallel_map(

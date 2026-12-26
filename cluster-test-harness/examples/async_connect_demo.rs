@@ -1,78 +1,51 @@
 //! Demonstrates the poll-driven `async_connect()` and zero-copy
 //! `try_claim()`, the two Java-parity features.
 //!
+//! `samples/cluster-tutorial` has the loop of a client that stays connected.
+//!
 //! ```bash
 //! cargo run -p ergo-aeron-cluster-test-harness --example async_connect_demo
 //! ```
 
-use ergo_aeron_cluster::{
-    AeronCluster, SessionBuilder, cluster_codec_types::EventCode, egress::EgressListener,
-};
-use std::time::Duration;
+use ergo_aeron::IdleStrategy;
+use ergo_aeron_cluster::{AeronCluster, EgressListener, SessionBuilder, default_idle};
+use ergo_aeron_cluster_test_harness::TestCluster;
+use std::time::{Duration, Instant};
 
-struct L(usize);
-impl EgressListener for L {
-    fn on_message(&mut self, _cs: i64, _ts: i64, b: &[u8]) {
+/// Less than the 10 s after which a cluster closes a session that sends
+/// nothing, so this demo needs no keep-alives.
+const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Echoes(usize);
+
+impl EgressListener for Echoes {
+    fn on_message(&mut self, _: i64, _: i64, payload: &[u8]) {
         self.0 += 1;
-        println!(
-            "  Echo #{}: {:?}",
-            self.0,
-            std::str::from_utf8(b).unwrap_or("<bin>")
-        );
-    }
-    fn on_session_event(&mut self, _: i64, _: i64, _: i64, _: i32, c: EventCode, _: &str) {
-        println!("  SessionEvent {c:?}");
-    }
-    fn on_new_leader(&mut self, _: i64, _: i64, _: i32, _: &str) {}
-    fn on_challenge(&mut self, _: i64, _: i64, _: &[u8]) {}
-    fn on_admin_response(
-        &mut self,
-        _: i64,
-        _: i64,
-        _: ergo_aeron_cluster::cluster_codec_types::AdminRequestType,
-        _: ergo_aeron_cluster::cluster_codec_types::AdminResponseCode,
-        _: &str,
-        _: &[u8],
-    ) {
+        println!("  Echo: {:?}", String::from_utf8_lossy(payload));
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== async_connect + try_claim demo ===\n");
-    let cluster = ergo_aeron_cluster_test_harness::TestCluster::single_node()?;
-
+    let cluster = TestCluster::single_node()?;
     let builder = SessionBuilder::default()
-        .ingress_channel(cluster.ingress_channel.clone())?
-        .egress_channel(cluster.egress_channel.clone())?
-        .message_timeout(Duration::from_secs(5))?;
+        .ingress_channel(&cluster.ingress_channel)?
+        .egress_channel(&cluster.egress_channel)?;
 
     // 1. Poll-driven async connect
     println!("Step: async_connect (poll-driven)...");
-    let aeron_dir = cluster
-        .aeron_dir()
-        .to_str()
-        .ok_or("Aeron directory is not valid UTF-8")?;
-    let mut ac = AeronCluster::connect_async(builder, aeron_dir);
-    let mut steps = 0;
-    loop {
-        steps += 1;
-        match ac.poll() {
-            Ok(true) => { /* more work */ }
-            Ok(false) => break,
-            Err(e) => {
-                eprintln!("connect error: {e}");
-                return Ok(());
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
-        if steps > 500 {
-            eprintln!("connect didn't complete");
-            return Ok(());
-        }
+    let mut connecting =
+        AeronCluster::connect_async(builder, cluster.aeron_dir().to_string_lossy());
+    let mut idle = default_idle();
+    let mut polls = 0;
+    // `poll` fails once the builder's message timeout has passed.
+    while connecting.poll()? {
+        polls += 1;
+        idle.idle(0);
     }
-    let mut client = ac.finish()?;
+    let mut client = connecting.finish()?;
     println!(
-        "  Connected after {steps} polls: session={} term={}",
+        "  Connected after {polls} polls: session={} term={}",
         client.cluster_session_id(),
         client.leadership_term_id()
     );
@@ -82,22 +55,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let payload = b"zero-copy hello";
     let mut claim = client.try_claim(payload.len())?;
     claim.payload_mut().copy_from_slice(payload);
-    let pos = claim.commit()?;
-    println!("  Claimed + committed at position {pos}");
+    let position = claim.commit()?;
+    println!("  Claimed + committed at position {position}");
 
     // 3. Poll egress for the echo
-    let mut listener = L(0);
-    for _ in 0..30 {
-        let _ = client.poll(&mut listener, 10);
-        if listener.0 >= 1 {
-            break;
+    let mut echoes = Echoes(0);
+    let sent = Instant::now();
+    while echoes.0 == 0 {
+        if sent.elapsed() >= ECHO_TIMEOUT {
+            return Err(format!("no echo within {ECHO_TIMEOUT:?}").into());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        idle.idle(client.poll(&mut echoes, 10)?);
     }
 
-    let _ = client.send_keep_alive();
-    let _ = client.close();
+    client.close()?;
     println!("\n=== Done: zero-copy round-trip verified ===");
-
     Ok(())
 }

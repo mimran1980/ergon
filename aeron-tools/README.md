@@ -1,11 +1,15 @@
 # ergo-aeron-tools
 
+[![Book](https://img.shields.io/badge/book-mimran1980.github.io%2Fergon-blue)](https://mimran1980.github.io/ergon/ergo-aeron-tools/overview.html)
+
 `ergo-aeron-tools` shows what an [Aeron](https://github.com/aeron-io/aeron) media
 driver is doing: every counter with its rate, one row per stream with every
 position and which subscriber holds the publisher back, the error log, the loss
 report, the driver's metadata, and one stream's messages decoded with your SBE
 schemas. It has a terminal UI and a subcommand per tab, and reads an Aeron
 Archive too.
+
+![The terminal screen on the example driver: a held stream and its subscriber, a counter explained, the error log, decoded messages and help](https://raw.githubusercontent.com/mimran1980/ergon/main/book/src/ergo-aeron-tools/tui.gif)
 
 By default it is **PASSIVE**: it reads the driver's files and starts no Aeron
 client and adds no subscription, so the driver and its publishers cannot tell
@@ -17,6 +21,9 @@ them.
 Built for Aeron 1.54.4. Part of [ergon](https://github.com/mimran1980/ergon).
 0.x alpha: any release may change the API. Written with heavy AI assistance
 ([disclosure](https://mimran1980.github.io/ergon/project/ai-assistance.html)).
+
+Its Aeron client and its embedded driver come from
+[ergo-aeron](https://crates.io/crates/ergo-aeron) ([book](https://mimran1980.github.io/ergo-aeron/)).
 
 ## Install
 
@@ -75,8 +82,8 @@ ergo-aeron-tools --aeron-dir target/fixture-aeron health --format table
 
 ```text
 WARN
-  Errors: version=1.54.4 commit=+guilty: 1
   IPC stream 1001 session -1101031012: publisher at its limit, slowest subscriber 33792 bytes behind
+  Errors: version=1.54.4 commit=+guilty: 1
 ```
 
 `WARN` is the right verdict here (exit 0): the held subscriber and the refused
@@ -213,7 +220,7 @@ scanning past a bad file and recover compatible duplicate declarations.
 (so `recordings` and `recording`), `replay` and the terminal UI's
 `c` / `F12`; reads stay on. It is on with `--safe`, with `ERGO_AERON_SAFE` set to
 anything but empty or `0`, with `ERGO_AERON_PROD=REASON`, and when the host name
-or `NODE_NAME` holds a part of `ERGO_AERON_PROD_PATTERNS` (comma separated,
+or `NODE_NAME` holds a part of `ERGO_AERON_PROD_PATTERNS` (commas or lines,
 default `prod`). Nothing in the tool turns it off. In production it also marks
 the top line red and asks before each tap of a stream's messages. It guards
 against mistakes and is not a security boundary: use RBAC on `kubectl exec`

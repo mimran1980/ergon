@@ -1,29 +1,29 @@
 // One limit cursor (sbe-tool) and ergo-sbe's split lanes, on one frame.
 //
 // Sources:
-//   sbe/tests/fixtures/schemas/basic-group-schema.xml:20  TestMessage1: block 16, Tag1 u32 at 0,
+//   sbe/tests/fixtures/schemas/basic-group-schema.xml  TestMessage1: block 16, Tag1 u32 at 0,
 //                                    group Entries (u16 blockLength + u8 count = 3 B), entry 28 B
-//   sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:581  fixture: tag1 7, "SYM1"/1, "SYM2"/-2, ""/0
-//   sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs:623  both generators emit identical bytes
-//   sbe/tests/sbe_tool_reference/basic_group/src/test_message_1_codec.rs:293  sbe-tool wrap(offset = body):
+//   sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs  fixture: tag1 7, "SYM1"/1, "SYM2"/-2, ""/0
+//   sbe/tests/sbe_tool_multi_schema_wire_parity_test.rs  both generators emit identical bytes
+//   sbe/tests/sbe_tool_reference/basic_group/src/test_message_1_codec.rs  sbe-tool wrap(offset = body):
 //                                    limit = offset + acting_block_length
-//   .../test_message_1_codec.rs:316  header(h, 0) adds ENCODED_LENGTH (8) itself
-//   .../test_message_1_codec.rs:332  tag_1 reads at self.offset + 0
-//   .../test_message_1_codec.rs:337  entries_decoder(self) consumes the message decoder
-//   .../test_message_1_codec.rs:383  group wrap reads the dimension at limit, limit += 3
-//   .../test_message_1_codec.rs:361  every entry read goes through parent.as_ref().expect()
-//   .../test_message_1_codec.rs:411  advance: offset = limit, limit += block_length
-//   sbe/tests/sbe_tool_reference/basic_group/src/lib.rs:80  each read slices buf (one bound check)
-//   sbe/src/codegen/message_decoder.rs:312   ergo-sbe body_offset = message_offset + HEADER_LENGTH
-//   sbe/src/codegen/message_decoder.rs:335   extent proved once at wrap, reads unchecked after
-//   sbe/src/codegen/message_decoder.rs:193   base decoder carries no cache: Sync
-//   sbe/src/codegen/message_decoder.rs:1192  tail_offset_0 = byte_offset() + acting_block_length
-//   sbe/src/codegen/message_decoder.rs:1243  group getter takes &self and calls tail_offset_k()
-//   sbe/src/codegen/group_decoder.rs:744     fixed-stride next(): entry at offset, offset += block
-//   sbe/src/codegen/tail_stages.rs:700       staged finish() returns the following stage
-//   sbe/tests/conformance_test.rs:415        into_entries()?, for e in &mut ents, ents.finish()?
-//   sbe/src/codegen/runtime.rs:29            memoized cache is Cell: Send, not Sync
-//   book/src/project/performance.md          measured ratios live there; these frames show counts only
+//   .../test_message_1_codec.rs  header(h, 0) adds ENCODED_LENGTH (8) itself
+//   .../test_message_1_codec.rs  tag_1 reads at self.offset + 0
+//   .../test_message_1_codec.rs  entries_decoder(self) consumes the message decoder
+//   .../test_message_1_codec.rs  group wrap reads the dimension at limit, limit += 3
+//   .../test_message_1_codec.rs  every entry read goes through parent.as_ref().expect()
+//   .../test_message_1_codec.rs  advance: offset = limit, limit += block_length
+//   sbe/tests/sbe_tool_reference/basic_group/src/lib.rs  each read slices buf (one bound check)
+//   sbe/src/codegen/message_decoder.rs   ergo-sbe body_offset = message_offset + HEADER_LENGTH
+//   sbe/src/codegen/message_decoder.rs   extent proved once at wrap, reads unchecked after
+//   sbe/src/codegen/message_decoder.rs   base decoder carries no cache: Sync
+//   sbe/src/codegen/message_decoder.rs  tail_offset_0 = byte_offset() + acting_block_length
+//   sbe/src/codegen/message_decoder.rs  group getter takes &self and calls tail_offset_k()
+//   sbe/src/codegen/group_decoder.rs     fixed-stride next(): entry at offset, offset += block
+//   sbe/src/codegen/tail_stages.rs       staged finish() returns the following stage
+//   sbe/tests/conformance_test.rs        into_entries()?, for e in &mut ents, ents.finish()?
+//   sbe/src/codegen/runtime.rs            memoized cache is Cell: Send, not Sync
+//   scripts/check-bench-gate.sh             the ratio ceiling, 1.0 unless a pair names its own
 // Every offset and value below is computed from the schema and fixture; the
 // wrong reads (0 from padding, 65552 from the header) are what those bytes hold
 // in the zeroed buffer the parity test encodes into. Costs are counts read off

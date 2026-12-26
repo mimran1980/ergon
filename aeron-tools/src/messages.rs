@@ -135,6 +135,57 @@ pub const COLUMNS: [&str; 6] = [
     "decoded",
 ];
 
+/// What a message was read as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// A JSON object or array.
+    Json,
+    /// Shown as bytes, unread.
+    Raw,
+    /// The header's `schemaId` and `templateId` are both loaded.
+    Exact,
+    /// The `templateId` is in a loaded schema with another id.
+    TemplateOnly,
+    /// No usable header: read as a bare message body.
+    Inferred,
+    /// Plain text.
+    Text,
+    /// An Aeron padding frame.
+    Padding,
+    /// Several schemas would read it.
+    Ambiguous,
+    /// Nothing reads it.
+    Unknown,
+}
+
+impl Class {
+    /// The class as printed.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Raw => "Raw",
+            Self::Exact => "Exact",
+            Self::TemplateOnly => "TemplateOnly",
+            Self::Inferred => "Inferred",
+            Self::Text => "Text",
+            Self::Padding => "Padding",
+            Self::Ambiguous => "Ambiguous",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+impl From<MatchClass> for Class {
+    fn from(class: MatchClass) -> Self {
+        match class {
+            MatchClass::Exact => Self::Exact,
+            MatchClass::TemplateOnly => Self::TemplateOnly,
+            MatchClass::Inferred => Self::Inferred,
+        }
+    }
+}
+
 /// One tapped message, decoded once when it arrives.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decoded {
@@ -148,9 +199,8 @@ pub struct Decoded {
     pub stream_id: i32,
     /// The message bytes.
     pub bytes: Vec<u8>,
-    /// `JSON`, `Raw`, `Exact`, `TemplateOnly`, `Inferred`, `Text`,
-    /// `Padding`, `Ambiguous` or `Unknown`.
-    pub class: &'static str,
+    /// What it was read as.
+    pub class: Class,
     /// The message's schema name, `JSON` for JSON payloads or `?` without a name.
     pub name: String,
     /// The `compact` reading on one line, safe to print.
@@ -431,9 +481,11 @@ impl<'a> Payload<'a> {
     }
 
     /// The match class and message name.
-    fn classify(&self) -> (&'static str, String) {
-        self.naming()
-            .map_or_else(|| ("Unknown", "?".to_owned()), |r| classify(&r.reading))
+    fn classify(&self) -> (Class, String) {
+        self.naming().map_or_else(
+            || (Class::Unknown, "?".to_owned()),
+            |r| classify(&r.reading),
+        )
     }
 
     /// The package of the schema, id and version that named the row, and
@@ -527,14 +579,15 @@ fn guess_note(reading: &Reading<'_>, len: usize) -> String {
 }
 
 /// A reading's match class and message name.
-fn classify(r: &Reading<'_>) -> (&'static str, String) {
-    match r {
-        Reading::Message(msg) => (msg.class.as_str(), msg.name.clone()),
-        Reading::Text(_) => ("Text", "?".to_owned()),
-        Reading::Padding(_) => ("Padding", "?".to_owned()),
-        Reading::Ambiguous(_) => ("Ambiguous", "?".to_owned()),
-        Reading::Framed(_) | Reading::Unknown(_) => ("Unknown", "?".to_owned()),
-    }
+fn classify(r: &Reading<'_>) -> (Class, String) {
+    let class = match r {
+        Reading::Message(msg) => return (msg.class.into(), msg.name.clone()),
+        Reading::Text(_) => Class::Text,
+        Reading::Padding(_) => Class::Padding,
+        Reading::Ambiguous(_) => Class::Ambiguous,
+        Reading::Framed(_) | Reading::Unknown(_) => Class::Unknown,
+    };
+    (class, "?".to_owned())
 }
 
 /// Decode `messages`, read at `seen_ms`, a few at a time.
@@ -563,7 +616,7 @@ pub(crate) fn raw_chunks(
 ) -> impl Iterator<Item = Vec<Decoded>> {
     message_chunks(messages, move |m| {
         let mut d = undecoded(m, seen_ms);
-        d.class = "Raw";
+        d.class = Class::Raw;
         d.name.push('?');
         d.line = raw_line(&d.bytes);
         d
@@ -605,7 +658,7 @@ fn undecoded(m: Captured, seen_ms: i64) -> Decoded {
         session_id: m.session_id,
         stream_id: m.stream_id,
         bytes: m.bytes,
-        class: "Unknown",
+        class: Class::Unknown,
         name: String::new(),
         line: String::new(),
         interpreted: BTreeMap::new(),
@@ -645,7 +698,7 @@ fn decode_for(
 ) -> Decoded {
     let mut d = undecoded(m, seen_ms);
     if let Some(json) = payload::json(&d.bytes) {
-        d.class = "JSON";
+        d.class = Class::Json;
         d.name.push_str("JSON");
         d.line = clean(&compact_text(&json));
         return d;
@@ -691,7 +744,7 @@ pub fn row(d: &Decoded) -> Vec<String> {
         d.position.to_string(),
         utc(d.seen_ms),
         d.bytes.len().to_string(),
-        d.class.to_owned(),
+        d.class.as_str().to_owned(),
         d.name.clone(),
         d.line.clone(),
     ]
@@ -742,7 +795,7 @@ fn preview_for(schemas: Schemas<'_>, d: &Decoded, snapshot: bool, raw: bool) -> 
         utc(d.seen_ms),
         d.bytes.len()
     )];
-    if raw || raw_only(d) || d.class == "Text" {
+    if raw || raw_only(d) || d.class == Class::Text {
         lines.extend(
             payload::raw(&d.bytes, d.bytes.len())
                 .lines()
@@ -750,7 +803,7 @@ fn preview_for(schemas: Schemas<'_>, d: &Decoded, snapshot: bool, raw: bool) -> 
         );
         return lines;
     }
-    if d.class == "JSON"
+    if d.class == Class::Json
         && let Some(json) = payload::json(&d.bytes)
     {
         lines.extend(format!("{json:#}").lines().map(clean));
@@ -844,7 +897,7 @@ fn preview_for(schemas: Schemas<'_>, d: &Decoded, snapshot: bool, raw: bool) -> 
 
 /// Whether the message was explicitly shown raw or rejected as JSON.
 fn raw_only(d: &Decoded) -> bool {
-    d.class == "Raw" || (d.class == "Unknown" && payload::json_candidate(&d.bytes))
+    d.class == Class::Raw || (d.class == Class::Unknown && payload::json_candidate(&d.bytes))
 }
 
 /// The message as one JSON object: where it sits, its class and name, the
@@ -868,13 +921,13 @@ pub fn json<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Value {
     // The same start of the message as its row is read from, so what this
     // makes is bounded by the budget too.
     let start = &d.bytes[..d.bytes.len().min(crate::budget::DECODE_INPUT)];
-    let payload = (d.class != "JSON" && !raw_only(d))
+    let payload = (d.class != Class::Json && !raw_only(d))
         .then(|| Payload::read(schemas.into(), start, d.bytes.len()));
     let (guess, body) = match payload.as_ref().and_then(|p| p.body.as_ref()) {
         Some(r) if r.guess => (Some(r), None),
         other => (None, other),
     };
-    let reading = if d.class == "JSON" {
+    let reading = if d.class == Class::Json {
         payload::json(&d.bytes).unwrap_or(Value::Null)
     } else {
         body.map_or(Value::Null, value)
@@ -903,7 +956,7 @@ pub fn json<'a>(schemas: impl Into<Schemas<'a>>, d: &Decoded) -> Value {
         "session_id": d.session_id,
         "stream_id": d.stream_id,
         "length": d.bytes.len(),
-        "class": d.class,
+        "class": d.class.as_str(),
         "message": d.name,
         "decoded": d.line,
         "reading": reading,

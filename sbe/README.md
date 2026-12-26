@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/ergo-sbe)](https://crates.io/crates/ergo-sbe)
 [![CI](https://github.com/mimran1980/ergon/actions/workflows/ci.yml/badge.svg)](https://github.com/mimran1980/ergon/actions/workflows/ci.yml)
 [![API Docs](https://docs.rs/ergo-sbe/badge.svg)](https://docs.rs/ergo-sbe/)
-[![Book](https://img.shields.io/badge/book-mimran1980.github.io%2Fergon-blue)](https://mimran1980.github.io/ergon/)
+[![Book](https://img.shields.io/badge/book-mimran1980.github.io%2Fergon-blue)](https://mimran1980.github.io/ergon/sbe/getting-started.html)
 
 `ergo-sbe` generates Rust SBE codecs with compile-time wire-order enforcement,
 closure-based groups, exact buffer sizing, and zero heap allocation on hot
@@ -17,6 +17,17 @@ not as an unqualified "implements every SBE edge case".
 > Details: [AI assistance disclosure](https://mimran1980.github.io/ergon/project/ai-assistance.html).
 
 ## Quick example
+
+It needs Rust 1.99 or newer. In `Cargo.toml`, `ergo-sbe` is a build dependency, and a
+normal one for the `sbe_mod!` macro only:
+
+```toml
+[build-dependencies]
+ergo-sbe = "0.1"
+
+[dependencies]
+ergo-sbe = "0.1"
+```
 
 One call in `build.rs` parses the schema, generates the codec and writes it into
 `OUT_DIR`:
@@ -33,7 +44,8 @@ fn main() -> ergo_sbe::miette::Result<()> {
 ```
 
 Add `ergo_sbe::sbe_mod!(messages);` and `use messages::*;` to your crate, then
-encode and decode. For a message `Heartbeat` with one `uint32` field `seq`:
+encode and decode. For a message `Heartbeat` with one `uint32` field `seq`
+([its schema](https://mimran1980.github.io/ergon/sbe/getting-started.html#2-write-a-schema)):
 
 ```rust
 fn round_trip() -> Result<(), Box<dyn std::error::Error>> {
@@ -63,9 +75,9 @@ A schema can also be inline XML: `SchemaSource::xml(text)`.
 
 ## Documentation
 
-Upgrading from 0.1.46? Read
-[What changed in 0.1.47](https://mimran1980.github.io/ergon/sbe/whats-new.html)
-first: two `unsafe` contracts are stricter.
+Upgrading? Read the
+[changelog](https://github.com/mimran1980/ergon/blob/main/CHANGELOG.md) first: an
+entry under Changed can need a change in your code.
 
 The [ergon book](https://mimran1980.github.io/ergon/) is the full guide:
 
@@ -74,6 +86,7 @@ The [ergon book](https://mimran1980.github.io/ergon/) is the full guide:
 - [Core concepts](https://mimran1980.github.io/ergon/sbe/core-concepts.html): trust boundary, wire order, buffer sizing
 - [Configuration](https://mimran1980.github.io/ergon/sbe/configuration.html): conversions, domain types, hooks
 - [Recipes](https://mimran1980.github.io/ergon/sbe/recipes.html): Aeron `try_claim`, DTOs, timestamps
+- [SBE over Aeron](https://mimran1980.github.io/ergo-aeron/docs/sbe.html): a small program with ergo-aeron that sends with `try_claim` and decodes in place
 - [Benchmarks](https://mimran1980.github.io/ergon/sbe/benchmarks.html): figures, method and gates
 - [Samples](https://mimran1980.github.io/ergon/samples/overview.html): start with the feature tour
 

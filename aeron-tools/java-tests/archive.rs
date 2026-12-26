@@ -327,8 +327,8 @@ fn the_online_reader_matches_the_catalogue_and_sends_only_read_requests() -> Tes
     Ok(())
 }
 
-/// `--count` cutting the list says how many recordings it left out and where
-/// the next page starts, on standard error so the rows stay clean.
+/// `--count` cutting the list says there are more and where the next page
+/// starts, on standard error so the rows stay clean.
 #[test]
 fn a_count_that_cuts_the_list_says_how_many_more_there_are() -> TestResult {
     let root = scratch("count-note");
@@ -354,7 +354,7 @@ fn a_count_that_cuts_the_list_says_how_many_more_there_are() -> TestResult {
     let (rows, note) = run("2")?;
     assert_eq!(rows.lines().count(), 2, "{rows}");
     assert!(note.contains(&notice), "{note}");
-    assert!(note.contains("1 more not shown"), "{note}");
+    assert!(note.contains("at least 1 more not shown"), "{note}");
     assert!(note.contains(&format!("--from {}", ids[2])), "{note}");
     let (rows, note) = run("3")?;
     assert_eq!(rows.lines().count(), 3, "{rows}");
@@ -481,7 +481,7 @@ fn the_archive_is_seen_in_a_real_drivers_counters_and_connected_only_on_the_key(
     let mut status = String::new();
     while !status.starts_with("archive 42 on aeron:ipc") && Instant::now() < deadline {
         for (tab, table, s) in feed.drain() {
-            status.clone_from(&s);
+            status.clone_from(&s.text);
             monitor.take_archive(tab, table, s);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1153,7 +1153,7 @@ fn f08_a_feed_releases_a_lost_driver_during_the_refresh_wait() -> TestResult {
         Ok(feed
             .drain()
             .iter()
-            .any(|(_, _, status)| status.contains("archive 42")))
+            .any(|(_, _, status)| status.text.contains("archive 42")))
     })?;
     assert!(clients(&dir)? > before);
     let moved = root.join("previous-aeron");

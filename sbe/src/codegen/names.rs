@@ -7,6 +7,8 @@
 //!   [`type_names`] of the finished module, so every item another emitter or
 //!   a hook declares is in the way, and steps aside by
 //!   [`super::conversion_helpers::free_name`] when taken.
+//! - A group's types carry the message's name when
+//!   [`groups_carry_message_name`] says so.
 //! - [`check`] refuses clashes among generated items (including generated
 //!   re-exports): one name twice in one namespace (E0428) or one
 //!   enum variant twice, a local item capturing a schema type a shared
@@ -19,10 +21,30 @@ use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt as _;
 
 use super::GenerateError;
+use super::runtime::to_pascal_case;
+use crate::structured_ir::{MessageGroup, MessageStructure};
 
 /// The type declarations and explicit bindings at this scope.
 pub(crate) fn type_names<'a>(items: impl IntoIterator<Item = &'a syn::Item>) -> HashSet<String> {
     items.into_iter().flat_map(|i| defined(i).types).collect()
+}
+
+/// Whether every group's type names start with the message's name: beside a
+/// second message, and in a lone message one of whose groups would otherwise
+/// define the message's own `{Name}Decoder` and `{Name}Encoder`.
+pub(crate) fn groups_carry_message_name(messages: &[MessageStructure]) -> bool {
+    fn takes(groups: &[MessageGroup], scope: &str, message: &str) -> bool {
+        groups.iter().any(|g| {
+            let scoped = format!("{scope}{}", to_pascal_case(&g.name));
+            message == scoped
+                || message == format!("{scoped}Entry")
+                || takes(&g.groups, &scoped, message)
+        })
+    }
+    messages.len() > 1
+        || messages
+            .iter()
+            .any(|m| takes(&m.groups, "", &to_pascal_case(&m.name)))
 }
 
 /// Names one generated item defines, per namespace.

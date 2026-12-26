@@ -1,8 +1,8 @@
 # Exact sizing
 
-Which length API to call is [Buffer sizing](../core-concepts/buffer-sizing.md).
-This page walks one message: the builder counts the shape, then the encoder
-writes that many bytes.
+One message, sized and then written: the builder counts the shape, and the encoder
+writes that many bytes. Which length call suits which message:
+[Buffer sizing](../core-concepts/buffer-sizing.md).
 
 ```rust,no_run
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:demo_car_size_and_encode}}

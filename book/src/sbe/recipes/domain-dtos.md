@@ -7,9 +7,8 @@ not an owned DTO):
 [with_conversion vs with_domain_type](../configuration/conversion-vs-domain.md).
 The compiled tour example is [Domain objects](../feature-tour/domain-objects.md).
 
-Use a DTO when you want owned values (`Vec` groups, owned tails) and simple
-structs, not the zero-copy hot path. DTOs allocate on decode; the
-flyweight path does not. A DTO-vs-flyweight latency A/B was not measured.
+Use a DTO when the values must outlive the buffer. Decoding one allocates; the
+flyweight does not.
 
 For re-encode, eligible flat groups are bulk-written directly from
 `&[EntryDomain]`: no temporary `Vec<Entry>` and no encode-time allocation.
@@ -26,15 +25,8 @@ check no range. `with_all_enums_as_option()` /
 `None` writes the schema `NullVal` image (including on a reused buffer), and
 `bulk_add_domain` / `to_wire_entry` use that same mapping.
 
-DTO re-encode of eligible flat groups is a DTO-to-DTO diagnostic
-(`group_encode_bench`), not an ergon/sbe-tool ratio. Read a fresh run; do not
-quote numbers from this page.
-
-```rust,no_run
-// build.rs: DomainVarData picks the DTO field type for var-data:
-// .with_domain_objects(DomainVarData::Strings) // String (invalid UTF-8 → InvalidUtf8 error)
-// .with_domain_objects(DomainVarData::Bytes)        // Vec<u8> (byte-exact)
-```
+In `build.rs`, `.with_domain_objects(DomainVarData::Bytes)` turns DTOs on
+([which `DomainVarData`](#with_domain_objectsdomainvardata)).
 
 Generated shape (illustrative; your names follow your schema):
 
@@ -94,10 +86,11 @@ SBE `<data>` is length-prefixed bytes. The enum picks the DTO field type:
 |------|------------|---------------|-------------|
 | `.with_domain_objects(DomainVarData::Strings)` | `String` | `InvalidUtf8` error (strict) | Text schemas when validity is known |
 | `.with_domain_objects(DomainVarData::Bytes)` | `Vec<u8>` | n/a (raw copy) | Binary tails or byte-exact re-encode |
+| `CompactStrings`, `SmolStrings`, `BytesCrate` | `CompactString`, `SmolStr`, `bytes::Bytes` | as `Strings`, except `BytesCrate` | Short text, frequent clones, shared buffers. Each needs [a Cargo feature](../configuration/feature-integrations.md) |
 
 **`Strings` rejects invalid UTF-8.** Materialise returns `InvalidUtf8`
-for bad bytes; there is no silent empty-string fallback. Use `Bytes` (or stay
-on flyweights) when you need audit / replay fidelity of non-UTF-8 tails.
+for bad bytes. Use `Bytes` when you must write back exactly what came in.
+Encoding text that is not ASCII into a US-ASCII field returns `InvalidAscii`.
 
 Runnable demo (text path):
 [sbe-feature-tour](https://github.com/mimran1980/ergon/tree/main/samples/sbe-feature-tour)

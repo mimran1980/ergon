@@ -12,8 +12,10 @@
 
 use std::time::{Duration, Instant};
 
-use ergo_aeron::cformat;
-use ergo_aeron_cluster::{AeronCluster, EgressListener, SessionBuilder, SessionState};
+use ergo_aeron::{IdleStrategy, cformat};
+use ergo_aeron_cluster::{
+    AeronCluster, EgressListener, SessionBuilder, SessionState, default_idle,
+};
 use ergo_aeron_cluster_test_harness::TestCluster;
 
 /// Prints each new leader.
@@ -59,10 +61,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     cluster.kill_node(usize::try_from(leader)?);
 
     let mut listener = Leaders;
+    let mut idle = default_idle();
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
-        let _ = client.keep_alive_if_due();
-        client.poll(&mut listener, 10)?;
+        match client.keep_alive_if_due() {
+            // Back pressure, or the dead leader: poll on.
+            Err(error) if !error.is_retryable() => return Err(error.into()),
+            _ => {}
+        }
+        let fragments = client.poll(&mut listener, 10)?;
         if client.state() == SessionState::Connected && client.leader_member_id() != leader {
             println!(
                 "\n=== Result: failover handled, now on leader member {} ===",
@@ -70,11 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        idle.idle(fragments);
     }
-    println!(
-        "\n=== Result: no new leader within 60s (state {:?}) ===",
-        client.state()
-    );
-    Ok(())
+    Err(format!("no new leader within 60s (state {:?})", client.state()).into())
 }

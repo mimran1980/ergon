@@ -184,7 +184,7 @@ fn not_serving(listener: &BookCapture, phase: &str) -> Result<(), Box<dyn Error>
 /// Encode one AppMessage(L2Book) payload (no SessionMessageHeader).
 fn encode_payload(snapshot: &L2Snapshot) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut pubr = ClusterBookPublisher::new(RecordingClaimIngress::new(snapshot.epoch, 1));
-    if pubr.publish_snapshot(snapshot, 1_100) != PublishOutcome::Published {
+    if pubr.publish_snapshot(snapshot, 1_100)? != PublishOutcome::Published {
         return Err("encode publish failed".into());
     }
     let frame = &pubr.ingress().committed[0];

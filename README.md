@@ -19,12 +19,12 @@ Exit criteria: [Road to 1.0](https://mimran1980.github.io/ergon/project/road-to-
 
 | Package | Get it |
 |---|---|
-| Helm chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.7` |
-| Image (amd64, arm64) | `docker pull ghcr.io/mimran1980/ergon-shared-cpus:0.1.7` |
+| Helm chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.8` |
+| Image (amd64, arm64) | `docker pull ghcr.io/mimran1980/ergon-shared-cpus:0.1.8` |
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.7 -n ergon-system --create-namespace \
+  --version 0.1.8 -n ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set hostContract.kubeletConfig.enabled=true \
   --set hostContract.sys.enabled=true \
@@ -75,7 +75,7 @@ Start with `ergo-sbe`. Add another crate only for a need you have. Which one
 does what, and how to call it: the
 [book introduction](https://mimran1980.github.io/ergon/).
 
-Upgrading `ergo-sbe` from 0.1.46: [what changed and what to do](https://mimran1980.github.io/ergon/sbe/whats-new.html).
+Upgrading? Each release's changes are in the [changelog](CHANGELOG.md).
 
 ## Set up
 

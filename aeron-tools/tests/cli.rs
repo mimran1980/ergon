@@ -360,6 +360,116 @@ fn messages_prints_the_streams_retained_messages_in_every_format() -> TestResult
     Ok(())
 }
 
+#[test]
+fn message_counts_are_numbers_and_one_read_has_no_rate() -> TestResult {
+    let stream = car_stream("cli-count-types", 3014, 3)?;
+    let dir = stream.fx.dir.display().to_string();
+    let schema = car_schema();
+    let counts = |format: &str| {
+        run(&[
+            "messages",
+            "--aeron-dir",
+            &dir,
+            "--schema",
+            &schema,
+            "--counts",
+            "--format",
+            format,
+        ])
+    };
+    let row: serde_json::Value = serde_json::from_slice(&counts("json")?.stdout)?;
+    assert_eq!(
+        row,
+        serde_json::json!({"message": "Car", "count": 3, "per s": null, "avg bytes": 108})
+    );
+    let table = String::from_utf8(counts("table")?.stdout)?;
+    let row: Vec<&str> = table
+        .lines()
+        .nth(1)
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert_eq!(row, ["Car", "3", "-", "108"], "{table}");
+    Ok(())
+}
+
+/// Half of all session ids are negative, and `streams` prints them so.
+#[test]
+fn a_negative_session_id_is_a_value_not_a_flag() -> TestResult {
+    use ergo_aeron_tools::cli::Command;
+
+    let parse = |args: &[&str]| {
+        Args::try_parse_from(std::iter::once(&"ergo-aeron-tools").chain(args))
+            .map_err(|e| e.to_string())
+    };
+    let ids = ["--stream", "-3", "--session", "-1362093805"];
+    let ui = parse(&ids)?;
+    assert_eq!((ui.stream, ui.session), (Some(-3), Some(-1_362_093_805)));
+    for name in ["messages", "log"] {
+        let args = parse(&[&[name], ids.as_slice()].concat())?;
+        let Some(
+            Command::Messages {
+                stream, session, ..
+            }
+            | Command::Log {
+                stream, session, ..
+            },
+        ) = args.command
+        else {
+            return Err(name.into());
+        };
+        assert_eq!((stream, session), (Some(-3), Some(-1_362_093_805)));
+    }
+    // A flag after a forgotten value is still a mistake.
+    assert!(parse(&["messages", "--session", "--follow"]).is_err());
+    Ok(())
+}
+
+/// The screen's `--stream` is not the command's: read before a command it
+/// would be dropped, and another stream's messages shown.
+#[test]
+fn a_stream_named_before_the_command_is_refused_not_ignored() -> TestResult {
+    let stream = car_stream("cli-early-stream", 3015, 1)?;
+    let dir = stream.fx.dir.display().to_string();
+    let out = run(&["--aeron-dir", &dir, "--stream", "9", "messages"])?;
+    let err = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert_eq!(out.stdout, b"");
+    assert!(
+        err.contains("--stream") && err.contains("after the command"),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// A label the table shortens is not a row that is missing: only the second
+/// is partial data. JSON holds the label whole.
+#[test]
+fn a_shortened_label_is_not_reported_as_partial_data() -> TestResult {
+    let fx = Fixture::start("cli-long-label")?;
+    let (_ctx, aeron) = fx.client()?;
+    let uri = std::ffi::CString::new(format!(
+        "aeron:ipc?term-length=65536|alias={}",
+        "x".repeat(170)
+    ))?;
+    let _p = aeron.add_publication(&uri, 3016, Duration::from_secs(5))?;
+    fx.wait_for(|s| s.counters.iter().any(|c| c.type_id == 12))?;
+    let dir = fx.dir.display().to_string();
+    let counters = |format: &str| run(&["counters", "--aeron-dir", &dir, "--format", format]);
+    let table = counters("table")?;
+    assert!(String::from_utf8(table.stdout)?.contains('…'));
+    let err = String::from_utf8(table.stderr)?;
+    assert!(!err.contains("partial data"), "{err}");
+    assert!(
+        err.contains("160 characters") && err.contains("--format json"),
+        "{err}"
+    );
+    let json = counters("json")?;
+    assert!(String::from_utf8(json.stdout)?.contains(&"x".repeat(170)));
+    assert_eq!(String::from_utf8(json.stderr)?, "");
+    Ok(())
+}
+
 /// `messages` with `ERGON_SCHEMA_DIR` set and the given extra arguments.
 fn messages_with_env(
     dir: &str,
@@ -1450,6 +1560,20 @@ fn no_driver_is_exit_status_two_with_a_reason() -> TestResult {
 }
 
 #[test]
+fn a_directory_no_driver_ran_in_is_said_to_be_that() -> TestResult {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-wrong-dir");
+    std::fs::create_dir_all(&dir)?;
+    for dir in [dir.join("missing"), dir] {
+        let out = run(&["streams", "--aeron-dir", &dir.display().to_string()])?;
+        let err = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains("no driver has run in this directory"), "{err}");
+        assert!(!err.contains("Timed out"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_hostile_directory_name_cannot_move_the_cursor_through_stderr() -> TestResult {
     for dir in ["/tmp/a\nb", "/tmp/\r\u{1b}[2J", "/tmp/\u{9b}c\td"] {
         for sub in ["driver", "health", "snapshot"] {
@@ -1475,5 +1599,28 @@ fn health_has_no_watch_and_says_so() -> TestResult {
     let err = String::from_utf8(out.stderr)?;
     assert!(err.contains("health") && err.contains("--watch"), "{err}");
     assert_eq!(err.lines().count(), 1, "{err}");
+    Ok(())
+}
+
+#[test]
+fn health_json_says_which_driver_it_judged() -> TestResult {
+    let args = Args::try_parse_from(["tool", "health", "--between", "0", "--format", "json"])?;
+    let command = args.command.as_ref().ok_or("no subcommand")?;
+    let sample = common::healthy(10_000);
+    let mut out = Vec::new();
+    let status =
+        ergo_aeron_tools::cli::run_with(&args, command, &mut out, false, || Ok(sample.clone()))?;
+    assert_eq!(status, 0);
+    let health: serde_json::Value = serde_json::from_slice(&out)?;
+    assert_eq!(
+        health,
+        serde_json::json!({
+            "verdict": "OK",
+            "reasons": [],
+            "dir": "/dev/shm/aeron-test",
+            "pid": 4121,
+            "heartbeat_age_ms": 3,
+        })
+    );
     Ok(())
 }

@@ -1,5 +1,7 @@
 # ergo-sbe-inspect
 
+[![Book](https://img.shields.io/badge/book-mimran1980.github.io%2Fergon-blue)](https://mimran1980.github.io/ergon/inspect/overview.html)
+
 Decode [SBE](https://github.com/aeron-io/simple-binary-encoding) bytes at run
 time, with no compile step. Load any number of schemas, give it bytes, and it
 says which message of which schema they most likely hold, how sure that is, and

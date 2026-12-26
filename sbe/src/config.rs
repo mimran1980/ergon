@@ -33,7 +33,7 @@
 //! | [`with_shared_module`](GenerationConfig::with_shared_module) | Multi-schema: shared types in one module, `pub use super::common::*` |
 //! | [`with_external_sbe_rt`](GenerationConfig::with_external_sbe_rt) | `pub use path::sbe_rt as sbe_rt` instead of inlining runtime |
 //! | [`with_keyword_append_token`](GenerationConfig::with_keyword_append_token) | Schema field `type` → `type_` (default `"_"`) |
-//! | [`with_deprecated_attrs`](GenerationConfig::with_deprecated_attrs) | `#[deprecated(note = "deprecated since schema version N")]` on decoder getters of schema-deprecated fields |
+//! | [`with_deprecated_attrs`](GenerationConfig::with_deprecated_attrs) | `#[deprecated(note = "deprecated since schema version N")]` on the getters of schema-deprecated fields, groups and `<data>` |
 
 /// Selects which fields receive conversion / domain-type methods.
 ///
@@ -153,21 +153,11 @@ pub enum DomainVarData {
     BytesCrate,
 }
 
-/// Who writes the `TryFromSbe`/`TryToSbe` impl for a built-in
-/// [`GenerationConfig::with_domain_type`] mapping (`bool` /
-/// `rust_decimal::Decimal` / `jiff::Timestamp`).
-///
-/// It matters only for those three type paths. ergo-sbe has no built-in
-/// conversion for any other `rust_type`, so it never generates one.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub enum DomainImpl {
-    /// ergo-sbe writes the impl for you (default).
-    #[default]
+/// Who writes the `TryFromSbe`/`TryToSbe` impl for a built-in type:
+/// ergo-sbe ([`GenerationConfig::with_domain_type`]) or the user
+/// ([`GenerationConfig::with_manual_domain_type`]).
+enum DomainImpl {
     Generated,
-    /// You write `impl TryFromSbe<Wire>` / `impl TryToSbe<Wire>` yourself,
-    /// for example for a custom rounding rule, or null or validation
-    /// behaviour the built-in impl does not match. ergo-sbe still generates the concrete
-    /// `price(...)?` / `price()?` signatures that call it.
     Manual,
 }
 
@@ -309,25 +299,6 @@ pub enum GenerationProfile {
     /// meta-attribute constants, and `AnyMessage`/`FrameCursor` dispatch.
     /// Domain DTOs and conversions stay off unless re-enabled explicitly.
     Lean,
-}
-
-/// Kinds of generated items a hook can observe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ItemKind {
-    /// An SBE enum type.
-    Enum,
-    /// An SBE bitset type.
-    Set,
-    /// An SBE composite type.
-    Composite,
-    /// A message decoder (flyweight over `&[u8]`).
-    MessageDecoder,
-    /// A message encoder (writes into `&mut [u8]`).
-    MessageEncoder,
-    /// A domain DTO struct.
-    DomainStruct,
-    /// One repeating-group entry decoder, nested groups included.
-    GroupEntryDecoder,
 }
 
 /// One enum variant for hook introspection.
@@ -527,7 +498,7 @@ pub enum ItemContext<'a> {
         /// Extension content of the `<group>` element.
         extensions: crate::ir::Extensions,
         /// Entry decoder type as generated (`"QuoteLegsEntryDecoder"`: the
-        /// multi-message prefix and parent-group prefix applied).
+        /// message prefix, if any, and parent-group prefix applied).
         name: String,
         /// Group decoder (iterator) type as generated (`"QuoteLegsDecoder"`).
         group_decoder: String,
@@ -963,8 +934,12 @@ impl GenerationConfig {
     /// well-known `TryFromSbe`/`TryToSbe` impls for `bool`,
     /// `rust_decimal::Decimal`, and `jiff::Timestamp` when those paths
     /// are used. For any other `rust_type`, no impl is auto-generated.
-    /// The `jiff` impl serves a `uint64` or `int64` `UTCTimestamp` field; on
-    /// another 64-bit integer, generation fails.
+    /// The impls serve an enum whose value 0 means false and value 1 means true,
+    /// a composite of an `int64` mantissa and an `int8` exponent, and a `uint64`
+    /// or `int64` `UTCTimestamp` field. On any other field, generation fails.
+    ///
+    /// `"Option<rust_decimal::Decimal>"` is built in too, for a composite whose
+    /// mantissa is `presence="optional"`: `None` is its null.
     ///
     /// To skip the built-in impl and supply your own, use
     /// [`Self::with_manual_domain_type`].
@@ -1007,9 +982,10 @@ impl GenerationConfig {
     ///
     /// ergo-sbe still generates the concrete `price(...)?` / `price()?`
     /// signatures that call those impls. A missing impl fails closed with a
-    /// named compile error, and for the three built-ins the generated
-    /// accessor's rustdoc carries the exact impl `Generated` would have
-    /// written, ready to copy and adjust.
+    /// named compile error. Where the built-in conversion could serve a field
+    /// of a message, the generated accessor's rustdoc carries that impl, ready
+    /// to copy and adjust. A timestamp's counts in the field's own `timeUnit`,
+    /// because your impl gets the raw wire value.
     ///
     /// A module (or shared module) has one impl per type and wire type: a field
     /// cannot be manual while another field of the same wire type uses the
@@ -1049,10 +1025,9 @@ impl GenerationConfig {
     ) -> Self {
         let sel = selector;
         let mut ty: String = rust_type.into();
-        // One spelling for the built-in types, so every rule about them sees
-        // both. Generated code cannot shadow either crate name.
-        if matches!(ty.as_str(), "::jiff::Timestamp" | "::rust_decimal::Decimal") {
-            ty.drain(..2);
+        // One spelling for a built-in type, so two mappings to it agree.
+        if let Some(built_in) = crate::codegen::BuiltInType::from_path(&ty) {
+            ty = built_in.path().into();
         }
         if !self.conversions.contains(&sel) {
             self.conversions.push(sel.clone());
@@ -1285,12 +1260,12 @@ impl GenerationConfig {
     /// Register `bool` converters for every boolean enum in the schema, as
     /// if `with_domain_type(named_type("BooleanType"), "bool")` were called
     /// for each. An enum is boolean by its name, by `semanticType="Boolean"`,
-    /// or by a true/false value pair with discriminants `0` and `1`.
+    /// or by value names that are a yes/no pair. It has exactly two values, `0`
+    /// for false and `1` for true.
     ///
-    /// Only the canonical `{0, 1}` discriminant representation is detected
-    /// automatically. Schemas with non-standard boolean encodings (e.g.
-    /// `Yes=5, No=3`) should use explicit [`ConversionSelector::named_type`]
-    /// with [`GenerationConfig::with_conversion`] instead.
+    /// For any other encoding (e.g. `Yes=0, No=1`), map the enum by
+    /// [`ConversionSelector::named_type`] with
+    /// [`GenerationConfig::with_manual_domain_type`] and your own impl.
     #[must_use]
     pub const fn with_bool_domain_type(mut self, enable: bool) -> Self {
         self.auto_bool_domain = enable;
@@ -1298,7 +1273,15 @@ impl GenerationConfig {
     }
 
     /// Emit `#[deprecated(note = "deprecated since schema version N")]` on
-    /// decoder getters of fields the schema marks `deprecated="N"`.
+    /// the getters of every field, group and `<data>` the schema marks
+    /// `deprecated="N"`, on the message, entry and memoized decoders and on
+    /// the decoder stages. Setters and the wire-order calls (`into_*`,
+    /// `ordered()`) are not marked: those must pass every group and `<data>`
+    /// anyway.
+    ///
+    /// The generated module calls these getters itself, for `Debug` say.
+    /// [`crate::sbe_mod!`] allows that; in a module of your own, add
+    /// `#[allow(deprecated)]` to it.
     #[must_use]
     pub const fn with_deprecated_attrs(mut self, enable: bool) -> Self {
         self.deprecated_attrs = enable;

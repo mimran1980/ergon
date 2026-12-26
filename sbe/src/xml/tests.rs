@@ -474,12 +474,10 @@ fn parse_composite_with_undefined_type_member() -> Result<(), Box<dyn std::error
 
 #[test]
 fn parse_include_file_not_found_is_error() -> Result<(), Box<dyn std::error::Error>> {
-    let xml = r#"<?xml version="1.0"?>
-<messageSchema package="x" id="1" version="0" byteOrder="littleEndian">
-  <types><composite name="messageHeader"><type name="blockLength" primitiveType="uint16"/></composite></types>
-  <include href="definitely_nonexistent_file_12345.xml"/>
-</messageSchema>"#;
-    let err = parse(crate::SchemaSource::xml(xml)).unwrap_err();
+    let dir = TempXmlDir::new("not_found")?;
+    let missing = "definitely_nonexistent_file_12345.xml";
+    let root = dir.write("root.xml", &stub_schema_including(missing))?;
+    let err = parse(crate::SchemaSource::file(&root)).unwrap_err();
     match &err {
         ParseError::Include {
             href,
@@ -487,8 +485,8 @@ fn parse_include_file_not_found_is_error() -> Result<(), Box<dyn std::error::Err
             attempted,
             ..
         } => {
-            assert_eq!(href, "definitely_nonexistent_file_12345.xml");
-            assert!(!attempted.is_empty());
+            assert_eq!(href, missing);
+            assert_eq!(attempted, &[dir.0.join(missing)]);
         }
         other => panic!("expected Include/NotFound, got {other:?}"),
     }
@@ -1118,16 +1116,16 @@ fn compute_type_size_unknown_signal() -> Result<(), Box<dyn std::error::Error>> 
 
 #[test]
 fn parse_malformed_include_file_is_error() -> Result<(), Box<dyn std::error::Error>> {
-    // The include file is found but contains invalid XML — covers the
-    // Document::parse error handler in parse_schema (xml.rs:544-548).
-    let xml = r#"<?xml version="1.0"?>
-<messageSchema package="x" id="1" version="0" byteOrder="littleEndian">
-  <types><composite name="messageHeader"><type name="blockLength" primitiveType="uint16"/><type name="templateId" primitiveType="uint16"/><type name="schemaId" primitiveType="uint16"/><type name="version" primitiveType="uint16"/></composite></types>
-  <include href="bad-include.xml"/>
-</messageSchema>"#;
+    // The include file is found but contains invalid XML.
+    let bad = sbe_test_resource("bad-include.xml");
+    let xml = stub_schema_including(&bad.display().to_string());
+    let result = parse(crate::SchemaSource::xml(&xml));
     assert!(
-        parse(crate::SchemaSource::xml(xml)).is_err(),
-        "malformed include file must error"
+        matches!(
+            result,
+            Err(ParseError::Invalid { .. } | ParseError::MalformedXml { .. })
+        ),
+        "malformed include file must error: {result:?}"
     );
 
     Ok(())
@@ -1277,7 +1275,7 @@ fn parses_message_header_composite_and_message_fields() -> Result<(), Box<dyn st
         sources: Vec::new(),
         extensions: Default::default(),
     };
-    crate::resolve::resolve_schema(&mut expected_ir, None).unwrap();
+    crate::resolve::resolve_schema(&mut expected_ir).unwrap();
 
     // Normalise spans — parsed tokens carry real source locations but
     // expected tokens are hand-built with `None`.
@@ -1557,19 +1555,19 @@ fn parse_with_shared_resolves_types_without_include() -> Result<(), Box<dyn std:
 }
 
 #[test]
-fn xinclude_without_base_falls_back_to_hardcoded_paths() -> Result<(), Box<dyn std::error::Error>> {
-    // Without a base dir, the hardcoded submodule path probes should work
-    // for common schemas.
-    let path = sbe_sample_resource("example-schema.xml");
-    let content = std::fs::read_to_string(&path).unwrap();
-    let ir = parse(crate::SchemaSource::xml(&content)).unwrap();
-
-    assert_eq!(ir.package, "baseline");
+fn inline_xml_has_no_folder_to_include_from() -> Result<(), Box<dyn std::error::Error>> {
+    let content = std::fs::read_to_string(sbe_sample_resource("example-schema.xml"))?;
+    let result = parse(crate::SchemaSource::xml(&content));
     assert!(
-        ir.tokens.iter().any(|t| t.name == "groupSizeEncoding"),
-        "expected groupSizeEncoding from included file via hardcoded paths"
+        matches!(
+            result,
+            Err(ParseError::Include {
+                cause: crate::IncludeCause::NoFolder,
+                ..
+            })
+        ),
+        "{result:?}"
     );
-
     Ok(())
 }
 

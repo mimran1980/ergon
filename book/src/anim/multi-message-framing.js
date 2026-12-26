@@ -1,38 +1,38 @@
 // Multi-message framing: each decode tells you where the next message starts.
 //
 // Sources:
-//   samples/sbe-feature-tour/src/lib.rs:436   demo_any_message: Heartbeat then Note, one buffer
-//   samples/sbe-feature-tour/src/lib.rs:472   Heartbeat: offset += d.encoded_length_with_header()?
-//   samples/sbe-feature-tour/src/lib.rs:479   Note: offset += complete.encoded_length() + HEADER_LENGTH
-//   samples/sbe-feature-tour/schemas/feature-tour.xml:20  8-byte header: blockLength, templateId, schemaId, version (u16 each)
-//   samples/sbe-feature-tour/schemas/feature-tour.xml:93  Heartbeat id 1: sequence u64, timestamp u64 (block 16)
-//   samples/sbe-feature-tour/schemas/feature-tour.xml:127 Note id 3: noteId u32 (block 4), body u32 length + UTF-8
-//   sbe/src/codegen/runtime.rs:3282   AnyMessage::try_decode: header length check, read header, schemaId, match templateId
-//   sbe/src/codegen/runtime.rs:3314   unknown template: Err(UnknownTemplateLength), no skip
-//   sbe/src/codegen/message_decoder.rs:306   try_wrap: one fixed-extent check, no copy
-//   sbe/src/codegen/message_decoder.rs:1401  base encoded_length_with_header: walks the tails (none for Heartbeat)
-//   sbe/src/codegen/message_decoder.rs:1768  Metadata::remaining(): after the acting fixed block only
-//   sbe/src/codegen/tail_stages.rs:332       into_*_as_str: UTF-8 check over the var-data bytes
-//   sbe/src/codegen/tail_stages.rs:948       complete stage encoded_length_with_header: tail_start - offset + 8
-//   sbe/src/codegen/tail_stages.rs:954       complete stage remaining(): &buf[tail_start..]
-//   sbe/src/codegen/runtime.rs:3170   FrameCursor, LengthPrefixU32Le: 4-byte LE prefix per frame
-//   sbe/src/codegen/runtime.rs:3443   decode_frame: unknown template -> Unknown { header, frame }
-//   sbe/src/codegen/runtime.rs:3363   decode_frame, known template: <Msg>Decoder::try_decode reads the header again
-//   sbe/src/codegen/message_decoder.rs:444  per-message try_decode: header read + checks, then try_wrap
-//   sbe/src/codegen/runtime.rs:3239   FrameCursor: offset = frame_end; any error parks offset at buf.len()
-//   sbe/src/codegen/schema_dispatch.rs:224  AnySchemaMessage::decode keeps the whole slice as one frame
-//   sbe/tests/schema_dispatch_test.rs:113   unknown schema -> Other { template_id: 77, .. }
-//   cluster/schemas/aeron-cluster-codecs.xml:134  SessionMessageHeader: 3 x int64 (block 24), fixed-only
-//   cluster/schemas/aeron-cluster-codecs.xml:181  SessionKeepAlive: 2 x int64 (block 16)
-//   sbe/src/codegen/runtime.rs:3268   try_decode arm calls try_wrap itself: the extent check happens before it returns
-//   sbe/src/codegen/tail_stages.rs:229 into_*: prefix-fits check, maxValue check (feature-tour.xml:31), checked_var_data_bounds
-//   sbe/src/codegen/tail_cache.rs:8   base decoder re-walks tails on every access; memoized() walks each boundary once
-//   book/src/cluster/chained-decoding.md:149     headers carry no complete length; unknown template stops try_decode
-//   book/src/cluster/chained-decoding.md:167     remaining() is only the next message for a fixed-only message
+//   samples/sbe-feature-tour/src/lib.rs   demo_any_message: Heartbeat then Note, one buffer
+//   samples/sbe-feature-tour/src/lib.rs   Heartbeat: offset += d.encoded_length_with_header()?
+//   samples/sbe-feature-tour/src/lib.rs   Note: offset += complete.encoded_length() + HEADER_LENGTH
+//   samples/sbe-feature-tour/schemas/feature-tour.xml  8-byte header: blockLength, templateId, schemaId, version (u16 each)
+//   samples/sbe-feature-tour/schemas/feature-tour.xml  Heartbeat id 1: sequence u64, timestamp u64 (block 16)
+//   samples/sbe-feature-tour/schemas/feature-tour.xml Note id 3: noteId u32 (block 4), body u32 length + UTF-8
+//   sbe/src/codegen/runtime.rs   AnyMessage::try_decode: header length check, read header, schemaId, match templateId
+//   sbe/src/codegen/runtime.rs   unknown template: Err(UnknownTemplateLength), no skip
+//   sbe/src/codegen/message_decoder.rs   try_wrap: one fixed-extent check, no copy
+//   sbe/src/codegen/message_decoder.rs  base encoded_length_with_header: walks the tails (none for Heartbeat)
+//   sbe/src/codegen/message_decoder.rs  Metadata::remaining(): after the acting fixed block only
+//   sbe/src/codegen/tail_stages.rs       into_*_as_str: UTF-8 check over the var-data bytes
+//   sbe/src/codegen/tail_stages.rs       complete stage encoded_length_with_header: tail_start - offset + 8
+//   sbe/src/codegen/tail_stages.rs       complete stage remaining(): &buf[tail_start..]
+//   sbe/src/codegen/runtime.rs   FrameCursor, LengthPrefixU32Le: 4-byte LE prefix per frame
+//   sbe/src/codegen/runtime.rs   decode_frame: unknown template -> Unknown { header, frame }
+//   sbe/src/codegen/runtime.rs   decode_frame, known template: <Msg>Decoder::try_decode reads the header again
+//   sbe/src/codegen/message_decoder.rs  per-message try_decode: header read + checks, then try_wrap
+//   sbe/src/codegen/runtime.rs   FrameCursor: offset = frame_end; any error parks offset at buf.len()
+//   sbe/src/codegen/schema_dispatch.rs  AnySchemaMessage::decode keeps the whole slice as one frame
+//   sbe/tests/schema_dispatch_test.rs   unknown schema -> Other { template_id: 77, .. }
+//   cluster/schemas/aeron-cluster-codecs.xml  SessionMessageHeader: 3 x int64 (block 24), fixed-only
+//   cluster/schemas/aeron-cluster-codecs.xml  SessionKeepAlive: 2 x int64 (block 16)
+//   sbe/src/codegen/runtime.rs   try_decode arm calls try_wrap itself: the extent check happens before it returns
+//   sbe/src/codegen/tail_stages.rs into_*: prefix-fits check, maxValue check (feature-tour.xml), checked_var_data_bounds
+//   sbe/src/codegen/tail_cache.rs   base decoder re-walks tails on every access; memoized() walks each boundary once
+//   book/src/cluster/chained-decoding.md     headers carry no complete length; unknown template stops try_decode
+//   book/src/cluster/chained-decoding.md     remaining() is only the next message for a fixed-only message
 // Byte offsets follow from those schemas: Heartbeat 0..24, Note 24..56.
 // The third frame (templateId 9, 12-byte block, 20-byte frame) is illustrative.
-// Counts are reads and checks in the generated code, not timings; measured
-// ratios are in book/src/project/performance.md.
+// Counts are reads and checks in the generated code, not timings; the
+// measured ratios are on the book's performance page.
 Anim.register('multi-message-framing', (stage, api) => {
   const el = api.el;
   // Narrow (phones): a 260-unit viewBox so text stays legible at 360px, and
@@ -277,37 +277,37 @@ Anim.register('multi-message-framing', (stage, api) => {
     {
       ms: 6000, lane: L1, call: 'AnyMessage::try_decode(&stream, 0)?',
       row: 'A', at: 0, hot: ['h1'], hdr: HB, hdrHot: [1, 2], hdrLabel: 'header at offset 0', arm: '1', fallback: 'Err',
-      cost: 'this step: read 8 B header, 4 checks', total: 'so far: 8 B read, 4 checks',
-      caption: 'try_decode checks 8 bytes remain, copies the header, checks schemaId is 77 and matches templateId 1: Heartbeat. In that arm try_wrap checks the 16-byte block fits (0 + 8 + 16 ≤ 56) and returns a view over the buffer, copying nothing.',
+      cost: 'this step: read 8 B header, 5 checks', total: 'so far: 8 B read, 5 checks',
+      caption: 'try_decode checks 8 bytes remain, copies the header, checks schemaId is 77 and matches templateId 1: Heartbeat. In that arm try_wrap checks that the declared 16-byte block is no shorter than the schema\'s and that it fits (0 + 8 + 16 ≤ 56) and returns a view over the buffer, copying nothing.',
     },
     {
       ms: 5000, lane: L1, call: 'Heartbeat(d) => d.sequence()',
       row: 'A', at: 0, hot: ['seq'], hdr: HB, hdrLabel: 'header at offset 0', arm: '1', fallback: 'Err',
-      cost: 'this step: read 8 B, 0 checks', total: 'so far: 16 B read, 4 checks',
+      cost: 'this step: read 8 B, 0 checks', total: 'so far: 16 B read, 5 checks',
       caption: 'The extent was proved before try_decode returned, so d.sequence() reads 8 bytes in place with no further check.',
     },
     {
       ms: 5500, lane: L1, call: 'offset += d.encoded_length_with_header()?  // 24',
       row: 'A', at: 24, ok: ['h1', 'seq', 'ts'], hdr: HB, hdrHot: [0], hdrLabel: 'header at offset 0',
-      cost: 'this step: 0 B read; 8 + blockLength 16 = 24', total: 'so far: 16 B read, 4 checks',
+      cost: 'this step: 0 B read; 8 + blockLength 16 = 24', total: 'so far: 16 B read, 5 checks',
       caption: 'Heartbeat has no groups or var-data, so its length is the 8-byte header plus the 16-byte blockLength from the header. The cursor moves to 24 without reading anything new.',
     },
     {
       ms: 5500, lane: L1, call: 'AnyMessage::try_decode(&stream, 24)?',
       row: 'A', at: 24, hot: ['h2', 'id'], hdr: NOTE, hdrHot: [1, 2], hdrLabel: 'header at offset 24', arm: '3', fallback: 'Err',
-      cost: 'this step: read 8 B header + 4 B noteId, 4 checks', total: 'so far: 28 B read, 8 checks',
-      caption: 'The next header, at 24, says templateId 3: Note, with a 4-byte block. try_wrap checks 24 + 8 + 4 ≤ 56; note_id() reads the block. The Note still has a var-data tail after byte 36.',
+      cost: 'this step: read 8 B header + 4 B noteId, 5 checks', total: 'so far: 28 B read, 10 checks',
+      caption: 'The next header, at 24, says templateId 3: Note, with a 4-byte block. try_wrap makes the same two checks, 24 + 8 + 4 ≤ 56 among them; note_id() reads the block. The Note still has a var-data tail after byte 36.',
     },
     {
       ms: 7000, lane: 'The trap: Metadata::remaining()', call: 'd.get_metadata().remaining()  // starts at limit() = 36',
       row: 'A', at: 24, ghost: 36, ghostLabel: 'remaining(): 36, wrong', hot: ['len'], hdr: NOTE, hdrHot: [0], hdrLabel: 'header at offset 24',
-      cost: 'this step: 0 B read; 24 + 8 + blockLength 4 = 36', total: 'so far: 28 B read, 8 checks',
+      cost: 'this step: 0 B read; 24 + 8 + blockLength 4 = 36', total: 'so far: 28 B read, 10 checks',
       caption: 'Metadata::remaining() starts where the fixed block ends, byte 36. For a message with a tail, byte 36 is not the next message: it is the Note\'s own length prefix. A header alone never gives the frame end.',
     },
     {
       ms: 7000, lane: L1, call: 'let (body, complete) = d.into_body_as_str()?;',
       row: 'A', at: 56, atLabel: 'offset 56 = len', hot: ['len', 'body'], ok: ['h2', 'id', 'len', 'body'], hdr: NOTE, hdrLabel: 'header at offset 24',
-      cost: 'this step: read 4 B length, 3 checks, UTF-8 over 16 B', total: 'so far: 48 B read, 11 checks, no byte twice',
+      cost: 'this step: read 4 B length, 3 checks, UTF-8 over 16 B', total: 'so far: 48 B read, 13 checks, no byte twice',
       caption: 'The staged walk checks the 4-byte length fits, reads it (16), checks it is within the schema maxValue and that 16 bytes remain, validates them as UTF-8 and returns the complete stage at tail_start 56. complete.encoded_length() + 8 = 24 + 8 = 32, so the offset moves from 24 to 56: arithmetic, no rescan.',
     },
     {

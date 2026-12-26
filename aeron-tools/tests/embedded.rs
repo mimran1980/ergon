@@ -23,7 +23,10 @@ use std::time::{Duration, Instant};
 
 use common::TestResult;
 use common::driver::{Fixture, now_ms};
-use ergo_aeron::{Aeron, AeronPublication, AeronSubscription, ChannelStatus, NativeIdleStrategy};
+use ergo_aeron::{
+    Aeron, AeronCError, AeronDriverErrorCode, AeronErrorType, AeronPublication, AeronSubscription,
+    ChannelStatus, NativeIdleStrategy,
+};
 use ergo_aeron_tools::embedded::{
     Embedded, EmbeddedError, IDLE_STRATEGY, REJOIN_ATTEMPTS, RESTING_TIMEOUT, Viewer,
     WINDOW_LIMIT_TIMEOUT, retry_later, viewer_channel,
@@ -774,28 +777,45 @@ fn the_receivers_name_says_it_can_slow_a_publisher() {
     );
 }
 
-/// A viewer whose driver is still closing the endpoint it left (the error
-/// seen once under load on the rejoin) tries again instead of failing.
-#[test]
-fn a_driver_still_closing_the_endpoint_is_a_retry_not_a_failure() {
-    let seen = "Aeron error -1: GenericError [lastError=(-10) resource temporarily unavailable\n[aeron_driver_conductor_execute_add_network_subscription, aeron_driver_conductor.c:5159] receive_channel_endpoint found in CLOSING state, please retry\n\n]";
-    assert!(retry_later(seen));
-    assert!(!retry_later("Aeron error -1: invalid channel uri"));
-    assert!(!retry_later(""));
+/// The driver's refusal `code`, as the client reports it.
+fn refused(code: AeronDriverErrorCode) -> AeronCError {
+    AeronErrorType::Native(-code.code()).into()
 }
 
-/// `n` refusals as a busy driver words them, each numbered so an error
-/// names the one it came from.
-fn retries(n: u32) -> Vec<String> {
+/// A viewer whose driver is still closing the endpoint it left (seen once
+/// under load on the rejoin), or whose command buffer is full, tries again
+/// instead of failing.
+#[test]
+fn a_driver_still_closing_the_endpoint_is_a_retry_not_a_failure() {
+    assert!(retry_later(&refused(
+        AeronDriverErrorCode::ResourceTemporarilyUnavailable
+    )));
+    assert!(retry_later(&AeronErrorType::ClientErrorBufferFull.into()));
+    assert!(retry_later(
+        &AeronErrorType::ClientErrorDriverBufferFull.into()
+    ));
+    assert!(!retry_later(&refused(AeronDriverErrorCode::InvalidChannel)));
+    assert!(!retry_later(&AeronErrorType::TimedOut.into()));
+}
+
+/// `n` refusals to retry; the one at the limit is another kind, so an error
+/// shows which refusal it came from.
+fn retries(n: u32) -> Vec<AeronCError> {
     (1..=n)
-        .map(|i| format!("Aeron error -1: receive_channel_endpoint found in CLOSING state, please retry (refusal {i})"))
+        .map(|i| {
+            if i == REJOIN_ATTEMPTS {
+                AeronErrorType::ClientErrorDriverBufferFull.into()
+            } else {
+                refused(AeronDriverErrorCode::ResourceTemporarilyUnavailable)
+            }
+        })
         .collect()
 }
 
 /// Leave `viewer`'s stream, make the next joins fail with `reasons`, and poll
 /// until it has joined again, a poll fails, or 10 s have passed. How long it
 /// took, or the error that poll returned.
-fn rejoin(viewer: &mut Viewer, reasons: Vec<String>) -> Result<Duration, String> {
+fn rejoin(viewer: &mut Viewer, reasons: Vec<AeronCError>) -> Result<Duration, String> {
     viewer.rejoin_failing(reasons).map_err(|e| e.to_string())?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
@@ -816,7 +836,6 @@ fn a_rejoin_the_driver_keeps_asking_to_retry_is_bounded_and_loud() -> TestResult
     let e = Embedded::start(&scratch("retry"))?;
     let typed = format!("aeron:udp?endpoint=localhost:{}", port()?);
     let mut viewer = Viewer::open(e.dir(), &typed, 3310, None)?;
-    let limit = usize::try_from(REJOIN_ATTEMPTS)?;
     // One refusal short of the limit: the last try works.
     let took = rejoin(&mut viewer, retries(REJOIN_ATTEMPTS - 1))?;
     assert!(viewer.joined());
@@ -831,20 +850,20 @@ fn a_rejoin_the_driver_keeps_asking_to_retry_is_bounded_and_loud() -> TestResult
     let err = rejoin(&mut viewer, retries(REJOIN_ATTEMPTS + 5))
         .err()
         .ok_or("a join the driver never accepts did not fail")?;
+    let last = AeronCError::from(AeronErrorType::ClientErrorDriverBufferFull).to_string();
     assert!(
-        err.contains("please retry") && err.contains(&format!("refusal {limit}")),
-        "the error does not carry the driver's last words: {err}"
+        err.contains(&last),
+        "the error does not carry the last refusal ({last}): {err}"
     );
     assert!(!viewer.joined());
     // A refusal that is not "retry" fails on the first try, with no wait.
     let started = Instant::now();
-    let err = rejoin(
-        &mut viewer,
-        vec!["Aeron error -1: invalid channel uri".into()],
-    )
-    .err()
-    .ok_or("a refusal that is not retry did not fail")?;
-    assert!(err.contains("invalid channel uri"), "{err}");
+    let invalid = refused(AeronDriverErrorCode::InvalidChannel);
+    let said = invalid.to_string();
+    let err = rejoin(&mut viewer, vec![invalid])
+        .err()
+        .ok_or("a refusal that is not retry did not fail")?;
+    assert!(err.contains(&said), "{err}");
     assert!(
         started.elapsed() < Duration::from_millis(100),
         "waited: {:?}",

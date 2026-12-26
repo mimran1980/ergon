@@ -11,7 +11,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
 export LOG=$tmp/log
-unset ERGO_AERON_SAFE ERGO_AERON_PROD_PATTERNS ERGO_AERON_TIMEOUT ERGO_AERON_NAMESPACE NO_COLOR
+unset ERGO_AERON_SAFE ERGO_AERON_PROD ERGO_AERON_PROD_PATTERNS ERGO_AERON_TIMEOUT ERGO_AERON_NAMESPACE NO_COLOR
 
 cat >"$tmp/bin/kind" <<'FAKE'
 #!/usr/bin/env bash
@@ -181,6 +181,29 @@ for bad in 0 -1 10m x 1000000 9223372036854775808; do
     ERGO_AERON_TIMEOUT=$bad plugin 2 health
     [ "$(execs)" = 0 ] || fail "ran with ERGO_AERON_TIMEOUT=$bad"
 done
+
+# The plugin reads the production list as ergo-aeron-tools does: one table for both.
+while IFS=$'\t' read -r list name want mark; do
+    case $mark in
+    '') unset ERGO_AERON_PROD ;;
+    '""') export ERGO_AERON_PROD= ;;
+    *) export ERGO_AERON_PROD="$mark" ;;
+    esac
+    case $list in
+    '#'*) continue ;;
+    -) unset ERGO_AERON_PROD_PATTERNS ;;
+    '""') export ERGO_AERON_PROD_PATTERNS= ;;
+    *)
+        printf -v value '%b' "$list"
+        export ERGO_AERON_PROD_PATTERNS="$value"
+        ;;
+    esac
+    PODS="p,$name,Running," plugin 0 streams "$name"
+    got=no
+    ! LC_ALL=C argv_has '<ERGO_AERON_SAFE=1>' || got=yes # the line holds the list's bytes
+    [ "$got" = "$want" ] || fail "list '$list', name $name: production $got, not $want"
+done <"$root/aeron-tools/tests/fixtures/production-names.tsv"
+unset ERGO_AERON_PROD_PATTERNS ERGO_AERON_PROD
 
 PODS='a,n1,Running,
 b,n2,Running,'

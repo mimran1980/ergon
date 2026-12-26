@@ -10,7 +10,7 @@
 //! It guards against mistakes. It is not a security boundary: whoever can
 //! run the tool can change its environment.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::sync::OnceLock;
 
 use crate::tables::clean;
@@ -19,8 +19,8 @@ use crate::tables::clean;
 pub const SAFE_VAR: &str = "ERGO_AERON_SAFE";
 /// A reason: any non-empty value marks this as production.
 pub const PROD_VAR: &str = "ERGO_AERON_PROD";
-/// Comma-separated parts of a production machine's name (default `prod`;
-/// empty: names are not looked at).
+/// Parts of a production machine's name, separated by commas or lines
+/// (default `prod`; empty: names are not looked at).
 pub const PATTERNS_VAR: &str = "ERGO_AERON_PROD_PATTERNS";
 /// The node's name, matched like the host name.
 pub const NODE_VAR: &str = "NODE_NAME";
@@ -56,23 +56,27 @@ pub fn detect(flag: bool, var: impl Fn(&str) -> Option<OsString>, host: &str) ->
     let marked = lossy(PROD_VAR)
         .filter(|reason| !reason.is_empty())
         .map(|reason| shorten(&clean(&reason)));
-    let patterns = lossy(PATTERNS_VAR).unwrap_or_else(|| "prod".to_owned());
     let node = lossy(NODE_VAR);
-    let matched = [("host name", Some(host)), (NODE_VAR, node.as_deref())]
-        .into_iter()
-        .find_map(|(source, name)| {
-            let name = name?.to_lowercase();
-            patterns
-                .split(',')
-                .map(|p| p.trim().to_lowercase())
-                .find(|p| !p.is_empty() && name.contains(p.as_str()))
-                .map(|p| (source, shorten(&clean(&p))))
-        });
-    let env = var(SAFE_VAR).is_some_and(|v| !v.is_empty() && v.as_os_str() != "0");
+    let names = [("host name", Some(host)), (NODE_VAR, node.as_deref())];
+    let matched = production_match(
+        var(PATTERNS_VAR).as_deref(),
+        names
+            .into_iter()
+            .filter_map(|(source, name)| Some((source, name?))),
+    );
     // What cannot be read cannot rule production out: fail closed.
-    let unreadable = [PATTERNS_VAR, NODE_VAR]
-        .into_iter()
-        .find(|name| var(name).is_some_and(|v| v.to_str().is_none()));
+    let unreadable = if matched.is_err() {
+        Some(PATTERNS_VAR)
+    } else {
+        var(NODE_VAR)
+            .is_some_and(|v| v.to_str().is_none())
+            .then_some(NODE_VAR)
+    };
+    let matched = matched
+        .ok()
+        .flatten()
+        .map(|(source, p)| (source, shorten(&clean(&p))));
+    let env = var(SAFE_VAR).is_some_and(|v| !v.is_empty() && v.as_os_str() != "0");
     let safe = Safe {
         marked,
         matched,
@@ -86,6 +90,30 @@ pub fn detect(flag: bool, var: impl Fn(&str) -> Option<OsString>, host: &str) ->
         || safe.matched.is_some()
         || safe.unreadable.is_some())
     .then_some(safe)
+}
+
+/// The production list ([`PATTERNS_VAR`]) is not text.
+#[derive(Debug)]
+pub(crate) struct NotText;
+
+/// The first of `names`, each with its source, that holds a part of the
+/// production `list` ([`PATTERNS_VAR`]'s value), with that part.
+///
+/// Parts end at a comma or a line end, case and surrounding space do not count,
+/// unset is `prod` and empty holds nothing. `kubectl aeron` must read the list
+/// the same way.
+pub(crate) fn production_match<'a, S>(
+    list: Option<&OsStr>,
+    names: impl IntoIterator<Item = (S, &'a str)>,
+) -> Result<Option<(S, String)>, NotText> {
+    let list = list.map_or(Some("prod"), OsStr::to_str).ok_or(NotText)?;
+    Ok(names.into_iter().find_map(|(source, name)| {
+        let name = name.to_lowercase();
+        list.split([',', '\n'])
+            .map(|part| part.trim().to_lowercase())
+            .find(|part| !part.is_empty() && name.contains(part.as_str()))
+            .map(|part| (source, part))
+    }))
 }
 
 /// `text` cut to what the mark has room for.
@@ -175,7 +203,7 @@ impl Safe {
         let mut parts = Vec::new();
         if let Some(reason) = &self.marked {
             parts.push(format!(
-                "{PROD_VAR} is set ({reason}): restart without it (unset it where it is set). kubectl aeron sets it from the context, API server and node names: {PATTERNS_VAR}= kubectl aeron ... ends name matching, and a context it cannot read stays safe."
+                "{PROD_VAR} is set ({reason}): restart without it (unset it where it is set). kubectl aeron sets it from the context, API server and node names, or passes on yours: {PATTERNS_VAR}= kubectl aeron ... ends name matching, and a context it cannot read stays safe."
             ));
         }
         if let Some((source, pattern)) = &self.matched {

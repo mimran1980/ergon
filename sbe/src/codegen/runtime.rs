@@ -246,6 +246,21 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                 core::hint::cold_path();
             }
 
+            /// Whether a field that ends at `end` is missing from a block of `acting`
+            /// bytes. `extent` is the end of its version's last field: all of them
+            /// test it, so one branch serves every getter. `black_box` stops the
+            /// compiler folding this into a test per field; only a cut block reaches it.
+            #[inline(always)]
+            pub(crate) const fn past_block(end: usize, extent: usize, acting: usize) -> bool {
+                if acting >= extent {
+                    return false;
+                }
+                cold();
+                core::hint::black_box(());
+                end > acting
+            }
+
+
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             pub enum DecodeError {
                 /// Buffer shorter than needed for `field` (`needed` vs `available` bytes).
@@ -361,16 +376,16 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                 FixedArrayTooLong { field: &'static str, max_length: usize, actual: usize },
                 /// ASCII fixed-array `*_str` received a non-ASCII `&str`.
                 InvalidAscii { field: &'static str },
-                /// Value outside the schema's declared `minValue` / `maxValue`, or a
-                /// group longer than its count type. `min` / `max` are the effective
-                /// bounds; an undeclared one is the SBE default and was not checked.
+                /// Value outside the schema's declared `minValue` / `maxValue`.
+                /// `min` / `max` are the effective bounds; an undeclared one is the
+                /// SBE default and was not checked.
                 ValueOutOfRange { field: &'static str, min: i128, max: i128, actual: i128 },
                 /// Tried to write more group entries than the declared count.
                 GroupFull { declared: u32, attempted: u32 },
                 /// Known-size group closure returned without adding enough entries.
                 GroupCountMismatch { declared: u32, actual: u32 },
-                /// Unknown-size group entry count does not fit in `numInGroup`.
-                GroupCountOverflow { maximum: u32, actual: u32 },
+                /// More entries than `numInGroup` holds in the group with this schema name.
+                GroupCountOverflow { group: &'static str, maximum: u32, actual: u32 },
                 /// Checked arithmetic overflow in encoded length computation.
                 EncodedLengthOverflow,
                 /// A domain-type conversion failed, as hand-written encode code
@@ -387,7 +402,7 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                     at: FieldPath,
                 },
                 /// A domain conversion refused the value at `at` (`None` from
-                /// a mapped setter's `?`).
+                /// a domain setter's `?`).
                 Conversion { at: Option<FieldPath>, error: ConversionError },
             }
 
@@ -413,6 +428,14 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                 }
             }
 
+            impl From<&'static str> for EncodeError {
+                /// The refusal of a built-in conversion, or of your own with this error type.
+                #[inline]
+                fn from(reason: &'static str) -> Self {
+                    Self::Conversion { at: None, error: ConversionError::Reason(reason) }
+                }
+            }
+
             impl core::fmt::Display for EncodeError {
                 #[cold]
                 fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -425,7 +448,7 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                         Self::ValueOutOfRange { field, min, max, actual } => write!(f, "value out of range for field {}: min {}, max {}, actual {}", field, min, max, actual),
                         Self::GroupFull { declared, attempted } => write!(f, "group full: declared count {}, attempted to write {}", declared, attempted),
                         Self::GroupCountMismatch { declared, actual } => write!(f, "group count mismatch: declared {declared}, wrote {actual}"),
-                        Self::GroupCountOverflow { maximum, actual } => write!(f, "group count overflow: max {maximum}, actual {actual}"),
+                        Self::GroupCountOverflow { group, maximum, actual } => write!(f, "group count overflow for {group}: max {maximum}, actual {actual}"),
                         Self::EncodedLengthOverflow => write!(f, "encoded length computation overflowed"),
                         Self::DomainConversionFailed { field, reason } => write!(f, "domain conversion failed for field {field}: {reason}"),
                         Self::Decode(e) => write!(f, "decode error: {e}"),
@@ -845,16 +868,44 @@ pub(crate) fn generate_sbe_rt_src() -> String {
             /// the length costs one branch.
             #[inline]
             pub(crate) fn copy_payload(slot: &mut [u8], data: &[u8]) {
+                assert!(slot.len() == data.len());
+                // SAFETY: `slot` is as long as `data`, asserted above, and `&mut` keeps
+                // the two apart.
+                unsafe { copy_bytes(slot.as_mut_ptr(), data) }
+            }
+
+            /// Writes a length prefix and its bytes; returns the address after them.
+            ///
+            /// # Safety
+            /// `at` is valid for writes of `P + data.len()` bytes, none in `data`.
+            #[inline]
+            pub(crate) unsafe fn put_var_data<const P: usize>(
+                at: *mut u8,
+                prefix: [u8; P],
+                data: &[u8],
+            ) -> *mut u8 {
+                // SAFETY: the caller promises room for the prefix and the data after it.
+                unsafe {
+                    at.cast::<[u8; P]>().write_unaligned(prefix);
+                    copy_bytes(at.add(P), data);
+                    at.add(P + data.len())
+                }
+            }
+
+            /// # Safety
+            /// `to` is valid for writes of `data.len()` bytes, none in `data`.
+            #[inline]
+            unsafe fn copy_bytes(to: *mut u8, data: &[u8]) {
                 /// # Safety
-                /// `slot` and `data` have one length, from `N` to `4 * N`, as the match
+                /// As for [`copy_bytes`], and `data` is `N` to `4 * N` bytes, as the match
                 /// arms below select. Then `inner <= last`, so the four offsets are in
-                /// `0..=last` and every chunk ends inside; `&mut` keeps the two apart.
+                /// `0..=last` and every chunk ends inside.
                 #[inline]
-                unsafe fn chunks<const N: usize>(slot: &mut [u8], data: &[u8]) {
+                unsafe fn chunks<const N: usize>(to: *mut u8, data: &[u8]) {
                     let last = data.len() - N;
                     let inner = data.len() / (2 * N) * N;
-                    let (to, from) = (slot.as_mut_ptr(), data.as_ptr());
-                    // SAFETY: the caller promises equal lengths of `N..=4 * N`. `inner` is
+                    let from = data.as_ptr();
+                    // SAFETY: the caller promises a length of `N..=4 * N`. `inner` is
                     // 0 below `2 * N`, `2 * N` at `4 * N` and `N` between, so `inner` and
                     // `last - inner` are both within `0..=last` and every chunk ends inside.
                     unsafe {
@@ -864,12 +915,13 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                         from.add(last).copy_to_nonoverlapping(to.add(last), N);
                     }
                 }
-                assert!(slot.len() == data.len());
-                match data.len() {
-                    // SAFETY: equal lengths, asserted above, in the range of the chunk size.
-                    4..=15 => unsafe { chunks::<4>(slot, data) },
-                    16..=64 => unsafe { chunks::<16>(slot, data) },
-                    _ => slot.copy_from_slice(data),
+                // SAFETY: the caller's promise, with a length in the range of the chunk size.
+                unsafe {
+                    match data.len() {
+                        4..=15 => chunks::<4>(to, data),
+                        16..=64 => chunks::<16>(to, data),
+                        n => data.as_ptr().copy_to_nonoverlapping(to, n),
+                    }
                 }
             }
 
@@ -1137,11 +1189,40 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                 if count > u32::MAX as u64 {
                     cold();
                     Err(EncodeError::GroupCountOverflow {
+                        group: "group",
                         maximum: u32::MAX,
                         actual: u32::MAX,
                     })
                 } else {
                     Ok(count as u32)
+                }
+            }
+
+            /// Refuse a var-data length over the field's maximum.
+            #[inline(always)]
+            pub(crate) const fn check_var_data(
+                field: &'static str,
+                max_length: usize,
+                actual: usize,
+            ) -> Result<(), EncodeError> {
+                if actual > max_length {
+                    cold();
+                    return Err(EncodeError::VarDataTooLong { field, max_length, actual });
+                }
+                Ok(())
+            }
+
+            /// `GroupFull` for one entry past `count`, or `GroupCountOverflow` where the
+            /// counts do not fit that error.
+            #[inline(always)]
+            pub(crate) fn group_full(count: u64, written: u64) -> EncodeError {
+                match (u32::try_from(count), u32::try_from(written.saturating_add(1))) {
+                    (Ok(declared), Ok(attempted)) => EncodeError::GroupFull { declared, attempted },
+                    _ => EncodeError::GroupCountOverflow {
+                        group: "group",
+                        maximum: u32::MAX,
+                        actual: u32::MAX,
+                    },
                 }
             }
 
@@ -1156,8 +1237,8 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                 }
             }
 
-            /// End offset of `count` entries of `block` bytes starting at `offset`,
-            /// or the error for a buffer of `buf_len` bytes that cannot hold them.
+            /// Whether a buffer of `buf_len` bytes holds `count` entries of `block`
+            /// bytes from `offset`.
             ///
             /// Every fixed-stride group encoder calls this once, before the first
             /// entry, so entries are carved from a region already known to fit.
@@ -1167,7 +1248,7 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                 offset: usize,
                 count: usize,
                 block: usize,
-            ) -> Result<usize, EncodeError> {
+            ) -> Result<(), EncodeError> {
                 let Some(needed) = count.checked_mul(block) else {
                     cold();
                     return Err(EncodeError::EncodedLengthOverflow);
@@ -1184,7 +1265,7 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                         available: buf_len.saturating_sub(offset),
                     });
                 }
-                Ok(end)
+                Ok(())
             }
 
             /// End of a var-data field of `len` bytes behind a `prefix`-byte length at
@@ -1217,39 +1298,24 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                 Ok(end)
             }
 
-            /// [`group_extent`] for the unchecked tier: asserted in debug builds only.
+            /// Whether a list of `len` items fits `group`, which holds at most `max` entries: the
+            /// declared `numInGroup` `maxValue`, else the count type's maximum. A plain
+            /// comparison, not `try_from`: the compiler then still knows the count is `len`.
             #[inline]
-            pub(crate) fn group_extent_trusted(
-                buf_len: usize,
-                offset: usize,
-                count: usize,
-                block: usize,
-            ) -> usize {
-                debug_assert!(
-                    group_extent(buf_len, offset, count, block).is_ok(),
-                    "unchecked group: the buffer is shorter than the declared entries"
-                );
-                offset + count * block
-            }
-
-            /// The group count for an iterator of `len` items, or `GroupCountOverflow`
-            /// past `max`: the declared `numInGroup` `maxValue`, else the count type's maximum.
-            #[inline]
-            pub(crate) fn len_to_count<C: TryFrom<usize> + Into<u64> + Copy>(
+            pub(crate) const fn check_count(
+                group: &'static str,
                 len: usize,
-                max: C,
-            ) -> Result<C, EncodeError> {
-                let max = max.into();
-                match C::try_from(len) {
-                    Ok(count) if count.into() <= max => Ok(count),
-                    _ => {
-                        cold();
-                        Err(EncodeError::GroupCountOverflow {
-                            maximum: u32::try_from(max).unwrap_or(u32::MAX),
-                            actual: u32::try_from(len).unwrap_or(u32::MAX),
-                        })
-                    }
+                max: u64,
+            ) -> Result<(), EncodeError> {
+                if len as u64 > max {
+                    cold();
+                    return Err(EncodeError::GroupCountOverflow {
+                        group,
+                        maximum: if max > u32::MAX as u64 { u32::MAX } else { max as u32 },
+                        actual: if len as u64 > u32::MAX as u64 { u32::MAX } else { len as u32 },
+                    });
                 }
+                Ok(())
             }
 
             /// `a * b` for encoded-length / verify arithmetic, never wrapping.
@@ -1407,8 +1473,8 @@ pub(crate) const SEALED_MODULE: &str = "__sbe_message_sealed";
 /// shared `SbeMessage` supertrait at all.
 pub(crate) struct GenerationContext {
     pub(crate) sealed_path: syn::Path,
-    /// [`super::generated_bool_enums`] of this pass's domain types.
-    pub(crate) generated_bools: Vec<String>,
+    /// The built-in conversions this module emits or imports.
+    pub(crate) built_ins: Vec<super::BuiltInImpl>,
 }
 
 /// The sealing module declaration for a generated module that owns the
@@ -1914,51 +1980,141 @@ pub(crate) fn emit_field_consts(f: &MessageField) -> proc_macro2::TokenStream {
 
 /// Whether `f` lies outside the extent [`emit_readable_extent_body`] proves.
 ///
-/// Such a field may end past a valid frame's block, so every getter that reads
-/// it must compare its end with `acting_block_length` first and return the
-/// absent value instead: `None`, `NullVal`, the empty set or the null image.
-/// The extent filter and the `sinceVersion == 0` getter emitters both key on
-/// this one predicate; `sinceVersion > 0` getters always carry that guard.
+/// Such a field may end past a valid frame's block. Unless a required field of
+/// its version ends later in a group entry, every getter that reads it must
+/// compare its end with `acting_block_length` first and return the absent value
+/// instead: `None`, `NullVal`, the empty set or the null image. The extent,
+/// [`absent_guard`] and [`message_absent_guard`] all key on this one predicate.
 pub(crate) fn outside_readable_extent(f: &MessageField) -> bool {
     f.presence == Presence::Optional
 }
 
-/// `if END > self.acting_block_length { return ABSENT; }` for a
-/// `sinceVersion == 0` getter of a field [`outside_readable_extent`], where
-/// `END` is `end` (the field's offset plus its size); empty for every other
-/// field, so required getters stay unchanged.
-pub(crate) fn block_length_guard(
+/// Where the last of `fields` that a writer of `version` has ends, of those `keep` picks.
+fn extent_of(fields: &[MessageField], version: u16, keep: impl Fn(&MessageField) -> bool) -> usize {
+    fields
+        .iter()
+        .filter(|f| f.presence != Presence::Constant && f.since_version <= version && keep(f))
+        .map(|f| f.offset.saturating_add(f.field_type.size()))
+        .max()
+        .unwrap_or(0)
+}
+
+/// `if ABSENT { return VALUE; }`, the first lines of the getter of field `f` of
+/// a group entry with these `fields`; empty when every entry holds `f`.
+///
+/// A field is absent when the frame's version is older, or when the block is cut
+/// before the field's end. A field that ends within the extent
+/// [`emit_readable_extent_body`] proves needs no test for the cut: a group's
+/// constructors refuse a shorter block. The others of one `sinceVersion` share
+/// one test, so the compiler keeps one branch for all their getters
+/// (`sbe_rt::past_block`).
+pub(crate) fn absent_guard(
     f: &MessageField,
-    end: usize,
-    absent: &proc_macro2::TokenStream,
+    fields: &[MessageField],
+    value: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    if !outside_readable_extent(f) {
+    guard(f, fields, value, false)
+}
+
+/// [`absent_guard`] for a message. Its bare `wrap` and `wrap_unchecked` take a
+/// block length shorter than the extent, so a field within the extent has a test
+/// of its own, which the compiler drops after `try_wrap`. A required field of
+/// version 0 that is not an array goes without.
+pub(crate) fn message_absent_guard(
+    f: &MessageField,
+    fields: &[MessageField],
+    value: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let is_array = matches!(f.field_type, FieldType::Primitive(_, Some(_)));
+    let tested = f.since_version > 0 || outside_readable_extent(f) || is_array;
+    guard(f, fields, value, tested)
+}
+
+/// What the getter of the array field `f` returns when the frame does not have
+/// it, and the line of its documentation that says so: the null of its type in
+/// each element, as in sbe-tool. Text reads as empty, a `uint8` one too. A
+/// required field of version 0 is in every frame that is not cut short.
+pub(crate) fn absent_array(
+    f: &MessageField,
+    prim: PrimitiveType,
+    len: &syn::LitInt,
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+    let is_text = prim == PrimitiveType::Char || f.character_encoding.is_some();
+    if is_text || (f.since_version == 0 && !outside_readable_extent(f)) {
+        let element = format_ident!("{}", rust_type(prim));
+        return (
+            quote::quote! { [0 as #element; #len] },
+            proc_macro2::TokenStream::new(),
+        );
+    }
+    let null = composite_member_null_value(prim, f.null_value);
+    let doc =
+        "Each element is the null value of its type when the message does not have the field.";
+    (
+        quote::quote! { [#null; #len] },
+        quote::quote! { #[doc = #doc] },
+    )
+}
+
+/// The guard of `f`; `tested_in_extent` is whether a field that ends within the
+/// proven extent is tested too.
+fn guard(
+    f: &MessageField,
+    fields: &[MessageField],
+    value: &proc_macro2::TokenStream,
+    tested_in_extent: bool,
+) -> proc_macro2::TokenStream {
+    let lit = |n: usize| syn::LitInt::new(&n.to_string(), proc_macro2::Span::call_site());
+    let since = f.since_version;
+    let end = f.offset.saturating_add(f.field_type.size());
+    let proven = extent_of(fields, since, |f| !outside_readable_extent(f));
+    let extent = extent_of(fields, since, |_| true);
+    let mut tests = Vec::new();
+    if since > 0 {
+        let since = lit(usize::from(since));
+        tests.push(quote::quote! { self.acting_version < #since });
+    }
+    let (end_lit, extent_lit) = (lit(end), lit(extent));
+    if end > proven && extent > end {
+        tests.push(quote::quote! {
+            sbe_rt::past_block(#end_lit, #extent_lit, self.acting_block_length)
+        });
+    } else if end > proven || tested_in_extent {
+        tests.push(quote::quote! { #end_lit > self.acting_block_length });
+    }
+    if tests.is_empty() {
         return proc_macro2::TokenStream::new();
     }
-    let end = syn::LitInt::new(&end.to_string(), proc_macro2::Span::call_site());
     quote::quote! {
-        if #end > self.acting_block_length {
-            return #absent;
+        if #(#tests)||* {
+            return #value;
         }
     }
 }
 
 /// The body of the `*_bool` getter of a `sinceVersion > 0` field, whose enum
 /// getter `getter` and raw getter `raw_getter` both return `Option`. The null of
-/// an optional field is `Ok(None)`; any other non-boolean value is
-/// `InvalidBoolean`, with the value on the wire.
+/// an optional field, or of any under `null_as_option`, is `Ok(None)`; any other
+/// non-boolean value is `InvalidBoolean`, with the value on the wire.
 pub(crate) fn versioned_bool_body(
     f: &MessageField,
     enum_ident: &syn::Ident,
     getter: &syn::Ident,
     raw_getter: &syn::Ident,
     field_name: &proc_macro2::TokenStream,
+    null_as_option: bool,
 ) -> proc_macro2::TokenStream {
-    let unless_null = (f.presence == Presence::Optional)
+    let unless_null = (null_as_option || f.presence == Presence::Optional)
         .then(|| quote::quote! { if raw != #enum_ident::NullVal.raw() });
+    // Under `null_as_option` the getter is `None` for an undeclared value too.
+    let not_a_bool = if null_as_option {
+        quote::quote! { None | Some(None) }
+    } else {
+        quote::quote! { Some(None) }
+    };
     quote::quote! {
         match (self.#getter().map(#enum_ident::as_bool), self.#raw_getter()) {
-            (Some(None), Some(raw)) #unless_null => Err(sbe_rt::DecodeError::InvalidBoolean {
+            (#not_a_bool, Some(raw)) #unless_null => Err(sbe_rt::DecodeError::InvalidBoolean {
                 field: #field_name,
                 discriminant: raw as u64,
             }),
@@ -1969,7 +2125,7 @@ pub(crate) fn versioned_bool_body(
 
 /// The `[u8; size]` null image a `sinceVersion == 0` getter of composite field
 /// `f` returns past the block; empty when `f` is in the readable extent, where
-/// [`block_length_guard`] emits nothing to use it.
+/// [`absent_guard`] emits nothing to use it.
 pub(crate) fn absent_composite_image(
     f: &MessageField,
     comp_name: &str,
@@ -2015,15 +2171,7 @@ pub(crate) fn emit_readable_extent_body(fields: &[MessageField]) -> proc_macro2:
     let span = proc_macro2::Span::call_site();
     let in_extent =
         |f: &&MessageField| f.presence != Presence::Constant && !outside_readable_extent(f);
-    let extent_at = |max_version: u16| -> usize {
-        fields
-            .iter()
-            .filter(in_extent)
-            .filter(|f| f.since_version <= max_version)
-            .map(|f| f.offset.saturating_add(f.field_type.size()))
-            .max()
-            .unwrap_or(0)
-    };
+    let extent_at = |version| extent_of(fields, version, |f| !outside_readable_extent(f));
 
     let mut versions: Vec<u16> = fields
         .iter()
@@ -2174,36 +2322,13 @@ pub(crate) fn generate_enum(src: &mut String, tokens: &[Token]) {
         })
         .collect();
 
-    // Detect boolean enum type: name convention, semanticType attribute, or
-    // exactly two variants that form a true/false pair (same heuristic as
-    // structured_ir::is_bool_value_enum so that auto_bool_domain and trait
-    // emission agree).
-    let is_bool = tokens[0].name == "BooleanType"
-        || tokens[0].encoding.semantic_type.as_deref() == Some("Boolean")
-        || (variants.len() == 2 && {
-            let names: Vec<String> = variants
-                .iter()
-                .map(|v| v.variant_ident.to_string())
-                .collect();
-            crate::structured_ir::is_boolean_value_pair(&names[0], &names[1])
-        });
-
-    let (false_ident, true_ident) = if is_bool {
-        let f = variants
-            .iter()
-            .find(|v| v.disc.to_string() == "0")
-            .map(|v| v.variant_ident.clone());
-        let t = variants
-            .iter()
-            .find(|v| v.disc.to_string() == "1")
-            .map(|v| v.variant_ident.clone());
-        (f, t)
-    } else {
-        (None, None)
-    };
+    let bool_variants = crate::structured_ir::bool_enum(tokens).map(|b| {
+        [b.no, b.yes]
+            .map(|name| syn::Ident::new(&to_pascal_case(name), proc_macro2::Span::call_site()))
+    });
 
     // From<bool> / From<Name> for bool impls for boolean types
-    let from_bool_impl = if let (Some(fv), Some(tv)) = (&false_ident, &true_ident) {
+    let from_bool_impl = if let Some([fv, tv]) = &bool_variants {
         quote::quote! {
             impl From<bool> for #name_ident {
                 #[inline]
@@ -2226,7 +2351,7 @@ pub(crate) fn generate_enum(src: &mut String, tokens: &[Token]) {
 
     // as_bool() merged into the main impl block to avoid a separate impl
     // block that shifts code layout (LTO alignment regression).
-    let as_bool_method = if let (Some(fv), Some(tv)) = (&false_ident, &true_ident) {
+    let as_bool_method = if let Some([fv, tv]) = &bool_variants {
         quote::quote! {
             /// Returns `Some(true)` / `Some(false)` for the valid boolean
             /// values. Returns `None` for `NullVal` or any unknown raw
@@ -2713,7 +2838,30 @@ pub(crate) fn composite_decoder_ctor_of(
     composite_decoder_ctor(&members, ctor)
 }
 
-pub(crate) fn generate_composite(src: &mut String, tokens: &[Token], byte_order: ByteOrder) {
+/// What a composite is to the message headers of a schema set.
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderRole {
+    /// The header of the schema that declares it.
+    pub(crate) own: bool,
+    /// The header of any schema in the set, so it gets the peek helpers.
+    pub(crate) peeked: bool,
+}
+
+/// `MESSAGE_HEADER_ENCODED_LENGTH` for a header of `size` bytes.
+pub(crate) fn header_length_const(size: usize) -> proc_macro2::TokenStream {
+    let size = syn::LitInt::new(&size.to_string(), proc_macro2::Span::call_site());
+    quote::quote! {
+        /// Canonical wire size of the SBE message header.
+        pub const MESSAGE_HEADER_ENCODED_LENGTH: usize = #size;
+    }
+}
+
+pub(crate) fn generate_composite(
+    src: &mut String,
+    tokens: &[Token],
+    byte_order: ByteOrder,
+    header: HeaderRole,
+) {
     let raw_name = &tokens[0].name;
     let name = to_pascal_case(raw_name);
     let size = tokens[0].encoding.offset.unwrap_or(0);
@@ -3046,12 +3194,9 @@ pub(crate) fn generate_composite(src: &mut String, tokens: &[Token], byte_order:
 
     // MessageHeader convenience: peek methods + ENCODED_LENGTH so callers
     // do not duplicate the schema-declared header layout for dispatch.
-    if raw_name == "messageHeader" {
-        let hs_lit = size_lit.clone();
-        let extras = quote::quote! {
-            /// Canonical wire size of the SBE message header.
-            pub const MESSAGE_HEADER_ENCODED_LENGTH: usize = #hs_lit;
-
+    if header.own {
+        src.push_str(&header_length_const(size).to_string());
+        let peeked = quote::quote! {
             /// Parsed `(template_id, schema_id)` from [`MessageHeader::peek_header`].
             /// Named fields prevent silent transposition of the two `u16` values.
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3059,7 +3204,12 @@ pub(crate) fn generate_composite(src: &mut String, tokens: &[Token], byte_order:
                 pub template_id: u16,
                 pub schema_id: u16,
             }
-
+        };
+        src.push_str(&peeked.to_string());
+    }
+    if header.peeked {
+        let hs_lit = size_lit.clone();
+        let extras = quote::quote! {
             impl #name_ident {
                 /// Read the header fields from a buffer without constructing a
                 /// full `MessageHeader`. Returns `None` when the buffer is
@@ -4302,6 +4452,29 @@ pub(crate) fn deprecated_attr_tokens(deprecated: Option<u16>) -> proc_macro2::To
         }
         _ => quote::quote! {},
     }
+}
+
+/// `earlier`, then `getters`: the methods that read one schema member, each
+/// marked `#[deprecated]` when the schema deprecates the member. Marking them
+/// here, not where each is emitted, covers every type a member can have.
+pub(crate) fn append_getters(
+    mut earlier: proc_macro2::TokenStream,
+    getters: proc_macro2::TokenStream,
+    deprecated: Option<u16>,
+) -> proc_macro2::TokenStream {
+    let mark = deprecated_attr_tokens(deprecated);
+    if mark.is_empty() {
+        earlier.extend(getters);
+        return earlier;
+    }
+    for token in getters {
+        // At this level `pub` starts a method: a body is one nested token.
+        if matches!(&token, proc_macro2::TokenTree::Ident(ident) if ident == "pub") {
+            earlier.extend(mark.clone());
+        }
+        earlier.extend([token]);
+    }
+    earlier
 }
 
 /// Append `///` rustdoc lines for a schema description (doctest-safe).

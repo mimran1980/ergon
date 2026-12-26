@@ -1,23 +1,23 @@
 // Composites are their wire bytes: the feature-tour Engine three ways.
 //
 // Sources:
-//   samples/sbe-feature-tour/schemas/feature-tour.xml:54   Engine: capacity u16, numCylinders u8,
+//   samples/sbe-feature-tour/schemas/feature-tour.xml   Engine: capacity u16, numCylinders u8,
 //                                                           maxRpm constant, manufacturerCode char[3],
 //                                                           fuel constant, efficiency, boosterEnabled, booster
-//   samples/sbe-feature-tour/schemas/feature-tour.xml:45   Booster: boostType char + horsePower u8 (2 bytes)
-//   samples/sbe-feature-tour/schemas/feature-tour.xml:108  Car.engine follows extras in the fixed block
-//   sbe/src/codegen/field_type.rs:14       uint8/char -> u8, uint16 -> u16 (member Rust types)
-//   sbe/src/codegen/runtime.rs:2230        byteOrder picks from_le_bytes or from_be_bytes
-//   sbe/src/codegen/runtime.rs:2499        #[repr(transparent)] pub struct Engine(pub [u8; N])
-//   sbe/src/codegen/runtime.rs:2516        const assert size_of::<Engine>() == N
-//   sbe/src/codegen/runtime.rs:2748        EngineDecoder { buf, offset } flyweight
-//   sbe/src/codegen/message_encoder.rs:798 encoder copies val.0 into the frame
-//   sbe/src/codegen/message_decoder.rs:884 engine() flyweight at self.offset + 35
-//   sbe/src/codegen/message_decoder.rs:908 engine_value(): read_bytes_unchecked::<N> copy
-//   sbe/tests/composite_layout_test.rs:97  10-byte fixture d0 07 04 '1' '2' '3' 35 1 'N' 200
+//   samples/sbe-feature-tour/schemas/feature-tour.xml   Booster: boostType char + horsePower u8 (2 bytes)
+//   samples/sbe-feature-tour/schemas/feature-tour.xml  Car.engine follows extras in the fixed block
+//   sbe/src/codegen/field_type.rs       uint8/char -> u8, uint16 -> u16 (member Rust types)
+//   sbe/src/codegen/runtime.rs        byteOrder picks from_le_bytes or from_be_bytes
+//   sbe/src/codegen/runtime.rs        #[repr(transparent)] pub struct Engine(pub [u8; N])
+//   sbe/src/codegen/runtime.rs        const assert size_of::<Engine>() == N
+//   sbe/src/codegen/runtime.rs        EngineDecoder { buf, offset } flyweight
+//   sbe/src/codegen/message_encoder.rs encoder copies val.0 into the frame
+//   sbe/src/codegen/message_decoder.rs engine() flyweight at self.offset + 35
+//   sbe/src/codegen/message_decoder.rs engine_value(): read_bytes_unchecked::<N> copy
+//   sbe/tests/composite_layout_test.rs  10-byte fixture d0 07 04 '1' '2' '3' 35 1 'N' 200
 //     (the test uses sbe/tests/fixtures/schemas/example-schema.xml: same Engine and Car layout)
-//   sbe/tests/composite_layout_test.rs:192 engine at frame byte 8 + 35 = 43
-//   sbe/tests/sbe_tool_reference/all_types_be/src/lib.rs:115  u16::from_be_bytes in a BE schema
+//   sbe/tests/composite_layout_test.rs engine at frame byte 8 + 35 = 43
+//   sbe/tests/sbe_tool_reference/all_types_be/src/lib.rs  u16::from_be_bytes in a BE schema
 //
 // Native layout, measured with offset_of! on rustc 1.99 (64-bit):
 //   #[repr(C)] Engine { u16, u8, [u8; 3], i8, u8, Booster { u8, u8 } }: size 10, align 2,
@@ -246,7 +246,7 @@ Anim.register('composite-wire-image', (stage, api) => {
 
   const states = [
     {
-      ms: 6500, lane: 'The schema decides the bytes', code: '<composite name="Engine">  feature-tour.xml:54',
+      ms: 6500, lane: 'The schema decides the bytes', code: '<composite name="Engine">',
       draw: () => SCENES.schema(), result: '2 + 1 + 3 + 1 + 1 + 2 = 10 wire bytes',
       cost: 'Constants live in the code, not the frame.',
       caption: 'Engine in the feature-tour schema: capacity (uint16), numCylinders, a 3-char manufacturer code, efficiency, boosterEnabled and a nested 2-byte Booster. maxRpm and fuel are constants, so they take no wire bytes; their accessors just return 9000 and "Petrol". SBE packs members back to back: 10 bytes, no gaps.',
@@ -268,7 +268,7 @@ Anim.register('composite-wire-image', (stage, api) => {
       ms: 5000, lane: 'Nested composites are wire images too', code: 'Booster(read_bytes::<2>(&self.0, 8))',
       draw: () => SCENES.image([8, 9]), result: 'booster() = Booster([0x4e, 0xc8]) = NITROUS, 200 hp',
       cost: 'A 2-byte copy; no re-packing of members.',
-      caption: 'booster() returns the nested Booster composite (feature-tour.xml:45) by copying its 2 bytes from offset 8. Booster is itself a [u8; 2] wire image with its own accessors, so composites nest without any layout translation.',
+      caption: 'booster() returns the nested Booster composite by copying its 2 bytes from offset 8. Booster is itself a [u8; 2] wire image with its own accessors, so composites nest without any layout translation.',
     },
     {
       ms: 6500, lane: 'Endianness is explicit, per schema', code: 'u16::from_be_bytes(read_bytes::<2>(&self.0, 0))',

@@ -26,8 +26,7 @@ use super::conversion_helpers::{
     tail_accessor_ident,
 };
 use super::converter_impls::is_optional_domain_field;
-use super::doc_attr_tokens;
-use super::{to_pascal_case, to_snake_case};
+use super::{append_getters, doc_attr_tokens, to_pascal_case, to_snake_case};
 
 /// Emit `memoized()` plus the `{Name}MemoizedDecoder` wrapper.
 ///
@@ -160,6 +159,7 @@ pub(crate) fn generate_memoized_decoder(
 
     // Group getters: identical names, cached tail starts.
     for (gi, g) in msg.groups.iter().enumerate() {
+        let earlier = std::mem::take(&mut impl_body);
         let scoped = &group_unique_names[gi];
         let g_snake = to_snake_case(&g.name);
         let g_snake_ident = syn::Ident::new(&g_snake, span);
@@ -194,12 +194,14 @@ pub(crate) fn generate_memoized_decoder(
                 )
             }
         });
+        impl_body = append_getters(earlier, impl_body, g.deprecated);
     }
 
     // Var-data getters: a warm slot gives the end directly, so the length
     // header is not re-read. Publishing happens only after validation.
     let mut vd_idx = msg.groups.len();
     for vd in &msg.var_data {
+        let earlier = std::mem::take(&mut impl_body);
         let (type_pascal, prefix_size, len_field, _) = get_vardata_info(elements, &vd.type_name);
         let vd_snake = to_snake_case(&vd.name);
         let vd_ident = syn::Ident::new(&vd_snake, span);
@@ -270,6 +272,7 @@ pub(crate) fn generate_memoized_decoder(
             vd.character_encoding.as_deref(),
             &taken_accessor_names,
         ));
+        impl_body = append_getters(earlier, impl_body, vd.deprecated);
         vd_idx += 1;
     }
 
@@ -340,13 +343,14 @@ pub(crate) fn forward_fixed_fields(
 ) -> proc_macro2::TokenStream {
     let mut out = proc_macro2::TokenStream::new();
     for f in fields {
-        out.extend(forward_one_field(
+        let getters = forward_one_field(
             f,
             conversions,
             domain_types,
             null_as_option,
             all_enums_as_option,
-        ));
+        );
+        out = append_getters(out, getters, f.deprecated);
     }
     out
 }
@@ -390,11 +394,15 @@ fn forward_one_field(
 
     let ret: syn::Type = if f.presence == Presence::Constant {
         match &f.field_type {
-            FieldType::Primitive(prim, None)
-                if *prim == PrimitiveType::Char
-                    && f.constant_value.as_ref().is_some_and(|v| v.len() > 1) =>
+            FieldType::Primitive(PrimitiveType::Char, _)
+                if f.constant_value.as_ref().is_some_and(|v| v.len() > 1) =>
             {
                 syn::parse_quote!(&'static str)
+            }
+            // The base getter returns one value, whatever `length` the type declares.
+            FieldType::Primitive(prim, _) => {
+                let scalar = syn::Ident::new(rust_type(*prim), span);
+                syn::parse_quote!(#scalar)
             }
             _ => wire_ty.clone(),
         }

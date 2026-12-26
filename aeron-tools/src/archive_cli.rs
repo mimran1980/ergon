@@ -11,7 +11,7 @@ use serde_json::json;
 #[cfg(feature = "archive")]
 use crate::archive::replay::{ReplayFrom, Wanted};
 #[cfg(feature = "archive")]
-use crate::archive::{Control, MAX_LIST, Online, detail, find_lag};
+use crate::archive::{ArchiveError, Control, MAX_LIST, Online, detail, find_lag};
 use crate::archive::{LAG_COLUMNS, lag_line, lags};
 use crate::archive_dir::{
     Catalog, DISK_COLUMNS, Descriptor, DiskScan, FRAME_COLUMNS, Frames, Limits, Mark,
@@ -19,7 +19,7 @@ use crate::archive_dir::{
     disk_scan, frame_row, mark_fields, recording_cells, segment_row, segments_with,
     try_verify_each,
 };
-use crate::cli::{ArchiveDirAction, Args, Command, Format, report};
+use crate::cli::{ArchiveDirAction, Args, Command, Format, report, report_gone};
 #[cfg(feature = "archive")]
 use crate::cli::{builtin, interpreter, print_batch, schemas};
 use crate::log::DEFAULT_DUMP;
@@ -466,6 +466,7 @@ fn recording_lag<W: Write>(
             return Ok(2);
         }
     };
+    let gone = report_gone(&s);
     if !json {
         writeln!(out, "{}", fixed_header(*look, None, &LAG_COLUMNS))?;
     }
@@ -484,7 +485,7 @@ fn recording_lag<W: Write>(
     for note in s.notes {
         report(note);
     }
-    Ok(if partial { 2 } else { 0 })
+    Ok(if partial { 2 } else { i32::from(gone) })
 }
 
 /// Say, before connecting, that the command attaches a client: to the live
@@ -649,6 +650,41 @@ pub fn online<W: Write>(
     control_commands(args, command, (dir, via), (out, f))
 }
 
+/// The first `count` recordings `list` gives, and what to say about the rest.
+/// It asks for one more than it shows and no more: a script that polls must
+/// not make the archive read its whole catalogue each time.
+#[cfg(feature = "archive")]
+fn page(
+    count: i32,
+    list: impl FnOnce(i32) -> Result<Vec<Descriptor>, ArchiveError>,
+) -> Result<(Vec<Descriptor>, Option<String>), ArchiveError> {
+    let shown = count.clamp(0, MAX_LIST);
+    let asked = shown.saturating_add(1).min(MAX_LIST);
+    let mut found = list(asked)?;
+    let rest = found.split_off(found.len().min(usize::try_from(shown).unwrap_or(0)));
+    let note = rest.first().map_or_else(
+        // A full request may not be the end, and cannot ask for one more.
+        || {
+            found
+                .last()
+                .filter(|_| asked == shown && usize::try_from(asked) == Ok(found.len()))
+                .map(|last| {
+                    format!(
+                        "one request holds at most {MAX_LIST} recordings, so more may exist: --from {}",
+                        last.recording_id.saturating_add(1)
+                    )
+                })
+        },
+        |next| {
+            let id = next.recording_id;
+            Some(format!(
+                "at least 1 more not shown (--count {count} cut the list); the next is recording {id}: --from {id}"
+            ))
+        },
+    );
+    Ok((found, note))
+}
+
 /// `recordings` and `recording ID`, on the control session `--control` names.
 #[cfg(feature = "archive")]
 fn control_commands<W: Write>(
@@ -686,35 +722,23 @@ fn control_commands<W: Write>(
             count,
         } => {
             let filter = channel.as_deref().zip(*stream);
-            // Ask for the most one request holds: what --count cuts can then be counted.
-            let list = match session.list(*from, MAX_LIST, filter) {
-                Ok(l) => l,
+            let (list, note) = match page(*count, |n| session.list(*from, n, filter)) {
+                Ok(page) => page,
                 Err(e) => {
                     report(e);
                     return Ok(2);
                 }
             };
             drop(session);
-            let shown = usize::try_from((*count).clamp(0, MAX_LIST)).unwrap_or(0);
             if !json {
                 let tab = Some(Tab::Recordings);
                 writeln!(out, "{}", fixed_header(look, tab, &RECORDING_COLUMNS))?;
             }
-            for d in list.iter().take(shown) {
+            for d in &list {
                 descriptor_out(out, (f, &look), Tab::Recordings, d)?;
             }
-            if let Some(next) = list.get(shown) {
-                let more = list.len() - shown;
-                // A full request may have left more behind than it returned.
-                let or_more = if list.len() >= usize::try_from(MAX_LIST).unwrap_or(usize::MAX) {
-                    " or more"
-                } else {
-                    ""
-                };
-                report(format_args!(
-                    "{more}{or_more} more not shown (--count {count} cut the list); the next is recording {id}: --from {id}",
-                    id = next.recording_id
-                ));
+            if let Some(note) = note {
+                report(note);
             }
         }
         Command::Recording { id } => {
@@ -760,6 +784,45 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn a_page_asks_the_archive_for_one_more_than_it_shows() -> TestResult {
+        let mut asked = Vec::new();
+        for count in [1, 0, MAX_LIST, -3] {
+            let (shown, note) = page(count, |n| {
+                asked.push(n);
+                Ok(Vec::new())
+            })?;
+            assert!(shown.is_empty() && note.is_none());
+        }
+        assert_eq!(asked, [2, 1, MAX_LIST, 1]);
+        Ok(())
+    }
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn a_full_request_says_more_may_exist_and_how_to_go_on() -> TestResult {
+        let holds = |held: i64| {
+            move |n: i32| -> Result<Vec<Descriptor>, ArchiveError> {
+                Ok((5..5 + held.min(n.into()))
+                    .map(|recording_id| Descriptor {
+                        recording_id,
+                        ..Descriptor::default()
+                    })
+                    .collect())
+            }
+        };
+        let full = i64::from(MAX_LIST);
+        let (shown, note) = page(MAX_LIST, holds(full + 1))?;
+        assert_eq!(i64::try_from(shown.len())?, full);
+        let note = note.ok_or("a full request said nothing")?;
+        assert!(note.contains("more may exist"), "{note}");
+        assert!(note.contains(&format!("--from {}", 5 + full)), "{note}");
+        // One short of full is the end of the list.
+        assert_eq!(page(MAX_LIST, holds(full - 1))?.1, None);
+        Ok(())
+    }
 
     #[test]
     fn disk_reports_partial_data_when_only_the_first_sample_is_cut() -> TestResult {

@@ -1,6 +1,5 @@
 //! Top-level `<messageSchema>` walk, `xi:include` loading, and header validation.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -14,12 +13,12 @@ use super::attr::{
     collect_description, element_children, opt_u16_attr, parse_byte_order, reject_unknown_attrs,
     string_attr, u16_attr,
 };
-use super::error::{Fault, FaultKind, IncludeCause};
+use super::document::SchemaDoc;
+use super::error::{Fault, IncludeCause};
 use super::ext::{extension_content, merge_extensions};
 use super::message::parse_message;
 use super::registry::TypeRegistry;
-use super::types::{parse_types_node, resolve_pending_composites};
-use super::warn::WarnState;
+use super::types::{parse_types_node, resolve_pending_types};
 use crate::ir::Extensions;
 
 /// Deepest element nesting a schema document may have. The parser,
@@ -94,8 +93,8 @@ impl<'a> IncludeWalk<'a> {
     }
 }
 
-enum IncludeHit<'a> {
-    Loaded(PathBuf, Cow<'a, str>),
+enum IncludeHit {
+    Loaded(PathBuf, String),
     Skip,
 }
 
@@ -104,7 +103,7 @@ pub(crate) fn parse_schema(
     base_dir: Option<&Path>,
     walk: &mut IncludeWalk<'_>,
     initial_registry: TypeRegistry,
-    warn_state: &WarnState,
+    doc: &SchemaDoc,
     dependencies: &mut Vec<PathBuf>,
 ) -> Result<Ir, Fault> {
     reject_unknown_attrs(root, "messageSchema", crate::schema_attrs::MESSAGE_SCHEMA)?;
@@ -113,7 +112,7 @@ pub(crate) fn parse_schema(
     let version = opt_u16_attr(root, "version", "messageSchema @version")?.unwrap_or(0);
     let byte_order = root
         .grammar_attr("byteOrder")
-        .map(parse_byte_order)
+        .map(|s| parse_byte_order(root, s))
         .transpose()?
         .unwrap_or(ByteOrder::LittleEndian);
 
@@ -131,21 +130,18 @@ pub(crate) fn parse_schema(
     // First pass: Parse all types, including included files
     for child in element_children(root) {
         if child.tag_name().name() == "include" {
-            if let Some(href) = child.grammar_attr("href") {
-                ingest_include(
-                    href,
-                    Some(child.range()),
-                    base_dir,
-                    walk,
-                    &mut registry,
-                    &mut tokens,
-                    warn_state,
-                    dependencies,
-                    &mut extensions,
-                )?;
-            }
+            ingest_include(
+                child,
+                base_dir,
+                walk,
+                &mut registry,
+                &mut tokens,
+                doc,
+                dependencies,
+                &mut extensions,
+            )?;
         } else if child.tag_name().name() == "types" {
-            parse_types_node(child, &mut registry, &mut tokens, warn_state)?;
+            parse_types_node(child, &mut registry, &mut tokens, doc)?;
             merge_extensions(&mut extensions, extension_content(child));
         } else if child.tag_name().name() == "message" {
             // messages are parsed in second pass
@@ -161,11 +157,11 @@ pub(crate) fn parse_schema(
         }
     }
 
-    // Composites that named a type from a later block or include.
-    resolve_pending_composites(&mut registry, &mut tokens, warn_state)?;
+    // Types that named one from a later block or include.
+    resolve_pending_types(&mut registry, &mut tokens)?;
 
     // Gap 3: validate header type structure (must have the required fields).
-    validate_header_type(&header_type, &registry)?;
+    validate_header_type(root, &header_type, &registry)?;
 
     // Second pass: parse every message and reject duplicate message names.
     let mut seen_message_names: HashSet<String> = HashSet::new();
@@ -186,7 +182,7 @@ pub(crate) fn parse_schema(
                 &header_type,
                 &registry,
                 &mut tokens,
-                warn_state,
+                doc,
                 &mut data_types,
             )?;
         }
@@ -239,19 +235,17 @@ fn mark_var_data_composites(tokens: &mut [Token]) {
 }
 
 pub(crate) fn validate_header_type(
+    root: Node<'_, '_>,
     header_type: &str,
     registry: &TypeRegistry,
 ) -> Result<(), Fault> {
+    let invalid = |why: String| Fault::invalid(root, "headerType", format!("{header_type}{why}"));
     let tokens = match registry.registry.get(header_type) {
         Some(t) if !t.is_empty() && t[0].signal == Signal::BeginComposite => t,
-        _ => {
-            return Err(Fault {
-                kind: FaultKind::Invalid {
-                    what: "headerType".to_string(),
-                    value: format!("{header_type}: expected a defined composite"),
-                },
-                span: None,
-            });
+        Some(_) => return Err(invalid(": expected a defined composite".to_string())),
+        None => {
+            let members = "blockLength, templateId, schemaId and version";
+            return Err(registry.missing_composite(root, header_type, members, "headerType"));
         }
     };
 
@@ -263,13 +257,9 @@ pub(crate) fn validate_header_type(
 
     for required_name in &["blockLength", "templateId", "schemaId", "version"] {
         let Some(field) = fields.get(required_name) else {
-            return Err(Fault {
-                kind: FaultKind::Invalid {
-                    what: "headerType".to_string(),
-                    value: format!("{header_type}: missing required field '{required_name}'"),
-                },
-                span: None,
-            });
+            return Err(
+                invalid(format!(": missing required field '{required_name}'")).at(&tokens[0]),
+            );
         };
         if !matches!(
             field.encoding.primitive_type,
@@ -282,15 +272,10 @@ pub(crate) fn validate_header_type(
         ) || field.encoding.length.unwrap_or(1) != 1
             || field.encoding.presence == Presence::Optional
         {
-            return Err(Fault {
-                kind: FaultKind::Invalid {
-                    what: "headerType".to_string(),
-                    value: format!(
-                        "{header_type}.{required_name}: expected a required or constant scalar unsigned integer"
-                    ),
-                },
-                span: None,
-            });
+            return Err(invalid(format!(
+                ".{required_name}: expected a required or constant scalar unsigned integer"
+            ))
+            .at(field));
         }
     }
 
@@ -307,127 +292,109 @@ pub(crate) fn validate_header_type(
             ) || field.encoding.length.unwrap_or(1) != 1
                 || field.encoding.presence == Presence::Optional)
         {
-            return Err(Fault {
-                kind: FaultKind::Invalid {
-                    what: "headerType".to_string(),
-                    value: format!(
-                        "{header_type}.{count_name}: expected a required or constant scalar unsigned integer"
-                    ),
-                },
-                span: None,
-            });
+            return Err(invalid(format!(
+                ".{count_name}: expected a required or constant scalar unsigned integer"
+            ))
+            .at(field));
         }
     }
     Ok(())
 }
 
-/// Load one included document (and any includes it itself declares).
+/// Load the document that `include`, an element of `doc`, names (and any
+/// includes it itself declares).
 fn ingest_include(
-    href: &str,
-    span: Option<std::ops::Range<usize>>,
+    include: Node<'_, '_>,
     base_dir: Option<&Path>,
     walk: &mut IncludeWalk<'_>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
-    warn_state: &WarnState,
+    doc: &SchemaDoc,
     dependencies: &mut Vec<PathBuf>,
     extensions: &mut Extensions,
 ) -> Result<(), Fault> {
-    let (resolved, included_content) = match read_include_file(href, base_dir, walk) {
+    let Some(href) = include.grammar_attr("href") else {
+        return Ok(());
+    };
+    let (resolved, text) = match read_include_file(href, base_dir, walk) {
         Ok(IncludeHit::Skip) => return Ok(()),
-        Ok(IncludeHit::Loaded(path, content)) => (path, content),
-        Err(mut fault) => {
-            if fault.span.is_none() {
-                fault.span = span.clone();
-            }
-            return Err(fault);
+        Ok(IncludeHit::Loaded(path, text)) => (path, text),
+        Err(fault) => {
+            return Err(Fault {
+                span: Some(include.range()),
+                ..fault
+            });
         }
     };
     if !dependencies.iter().any(|p| p == &resolved) {
         dependencies.push(resolved.clone());
     }
     walk.stack.push(resolved.clone());
+    let included = doc.included(&resolved.display().to_string(), text);
     let result = ingest_included_document(
-        href,
-        span,
+        &included,
         resolved.parent(),
-        &included_content,
         walk,
         registry,
         tokens,
-        warn_state,
         dependencies,
         extensions,
-    );
+    )
+    .map_err(|fault| fault.in_document(&included));
     walk.stack.pop();
     walk.finished.insert(resolved);
     result
 }
 
 fn ingest_included_document(
-    href: &str,
-    span: Option<std::ops::Range<usize>>,
+    doc: &SchemaDoc,
     inc_base: Option<&Path>,
-    included_content: &str,
     walk: &mut IncludeWalk<'_>,
     registry: &mut TypeRegistry,
     tokens: &mut Vec<Token>,
-    warn_state: &WarnState,
     dependencies: &mut Vec<PathBuf>,
     extensions: &mut Extensions,
 ) -> Result<(), Fault> {
-    let included_doc = Document::parse(included_content).map_err(|e| Fault {
-        kind: FaultKind::Invalid {
-            what: format!("included file {href}"),
-            value: e.to_string(),
-        },
-        span: span.clone(),
-    })?;
-    let Some(inc_node) = included_doc.root().children().find(Node::is_element) else {
+    let xml = Document::parse(doc.text()).map_err(|e| Fault::malformed(doc.text(), &e))?;
+    let Some(inc_node) = xml.root().children().find(Node::is_element) else {
         return Ok(());
     };
     check_nesting_depth(inc_node)?;
     merge_extensions(extensions, extension_content(inc_node));
     match inc_node.tag_name().name() {
         "types" => {
-            parse_types_node(inc_node, registry, tokens, warn_state)?;
+            parse_types_node(inc_node, registry, tokens, doc)?;
             return Ok(());
         }
         // sbe-tool splices an included <message> in as a schema message; we
         // only read messages from the root document, so dropping it would
         // silently lose a codec.
         "message" => {
-            return Err(Fault {
-                kind: FaultKind::Invalid {
-                    what: format!("included file {href}"),
-                    value: "a <message> in an included file is not supported; \
-                            declare it in the root schema"
-                        .to_string(),
-                },
-                span,
-            });
+            return Err(Fault::invalid(
+                inc_node,
+                "included file",
+                "a <message> in an included file is not supported; \
+                 declare it in the root schema",
+            ));
         }
         _ => {}
     }
     for sub_child in element_children(inc_node) {
         match sub_child.tag_name().name() {
             "include" => {
-                if let Some(nested) = sub_child.grammar_attr("href") {
-                    ingest_include(
-                        nested,
-                        Some(sub_child.range()),
-                        inc_base,
-                        walk,
-                        registry,
-                        tokens,
-                        warn_state,
-                        dependencies,
-                        extensions,
-                    )?;
-                }
+                ingest_include(
+                    sub_child,
+                    inc_base,
+                    walk,
+                    registry,
+                    tokens,
+                    doc,
+                    dependencies,
+                    extensions,
+                )?;
             }
             "types" => {
-                parse_types_node(sub_child, registry, tokens, warn_state)?;
+                parse_types_node(sub_child, registry, tokens, doc)?;
                 merge_extensions(extensions, extension_content(sub_child));
             }
             _ => {}
@@ -436,103 +403,51 @@ fn ingest_included_document(
     Ok(())
 }
 
-/// Resolve an included schema file path.
+/// Read an included schema file: `href` relative to `base_dir`, the folder of
+/// the document that names it, or absolute.
 ///
-/// Resolution order:
-/// 1. Relative to `base_dir` (when provided)
-/// 2. Direct path (CWD-relative)
-/// 3. Well-known submodule paths for the ergon repo layout
-///
-/// Returns the resolved path and file contents, or `Err(Fault)` if a cycle
-/// is detected or the file cannot be found. A file already fully ingested
-/// in this walk is [`IncludeHit::Skip`] (shared/diamond include).
-fn read_include_file<'a>(
+/// A file already fully ingested in this walk is [`IncludeHit::Skip`]
+/// (shared/diamond include).
+fn read_include_file(
     href: &str,
     base_dir: Option<&Path>,
-    walk: &IncludeWalk<'a>,
-) -> Result<IncludeHit<'a>, Fault> {
-    const fn is_not_found(f: &Fault) -> bool {
-        matches!(
-            &f.kind,
-            FaultKind::Include {
-                cause: IncludeCause::NotFound,
-                ..
-            }
-        )
-    }
-    const fn is_cycle(f: &Fault) -> bool {
-        matches!(
-            &f.kind,
-            FaultKind::Include {
-                cause: IncludeCause::Cycle { .. },
-                ..
-            }
-        )
-    }
-
+    walk: &IncludeWalk<'_>,
+) -> Result<IncludeHit, Fault> {
     if let Some(files) = walk.files {
         let path = base_dir.map_or_else(|| PathBuf::from(href), |dir| dir.join(href));
         let (resolved, text) = files
             .get(&path)
             .ok_or_else(|| Fault::include(href, vec![path.clone()], IncludeCause::NotFound))?;
         return match walk.classify(resolved) {
-            Ok(true) => Ok(IncludeHit::Loaded(resolved.clone(), Cow::Borrowed(text))),
+            Ok(true) => Ok(IncludeHit::Loaded(resolved.clone(), text.clone())),
             Ok(false) => Ok(IncludeHit::Skip),
             Err(cause) => Err(Fault::include(href, vec![path], cause)),
         };
     }
-    let mut attempted = Vec::new();
-    let mut try_one = |raw: PathBuf| -> Result<IncludeHit, Fault> {
-        attempted.push(raw.clone());
-        match raw.canonicalize() {
-            Ok(canon) => match walk.classify(&canon) {
-                Err(cause) => Err(Fault::include(href, attempted.clone(), cause)),
-                Ok(false) => Ok(IncludeHit::Skip),
-                Ok(true) => match std::fs::read_to_string(&canon) {
-                    Ok(content) => Ok(IncludeHit::Loaded(canon, Cow::Owned(content))),
-                    Err(source) => Err(Fault::include(
-                        href,
-                        attempted.clone(),
-                        IncludeCause::Io {
-                            path: canon,
-                            source,
-                        },
-                    )),
-                },
-            },
-            Err(_) => match std::fs::read_to_string(&raw) {
-                Ok(content) => Ok(IncludeHit::Loaded(raw, Cow::Owned(content))),
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => Err(
-                    Fault::include(href, attempted.clone(), IncludeCause::NotFound),
-                ),
-                Err(source) => Err(Fault::include(
-                    href,
-                    attempted.clone(),
-                    IncludeCause::Io { path: raw, source },
-                )),
-            },
+    let path = match base_dir {
+        Some(dir) => dir.join(href),
+        None if Path::new(href).is_absolute() => PathBuf::from(href),
+        None => return Err(Fault::include(href, Vec::new(), IncludeCause::NoFolder)),
+    };
+    let read = || {
+        let canon = path.canonicalize().map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                IncludeCause::NotFound
+            } else {
+                let path = path.clone();
+                IncludeCause::Io { path, source }
+            }
+        })?;
+        if !walk.classify(&canon)? {
+            return Ok(IncludeHit::Skip);
+        }
+        match std::fs::read_to_string(&canon) {
+            Ok(text) => Ok(IncludeHit::Loaded(canon, text)),
+            Err(source) => Err(IncludeCause::Io {
+                path: canon,
+                source,
+            }),
         }
     };
-
-    macro_rules! try_include {
-        ($path:expr) => {
-            match try_one($path) {
-                Ok(ok) => return Ok(ok),
-                Err(f) if is_cycle(&f) => return Err(f),
-                Err(f) if is_not_found(&f) => {}
-                Err(f) => return Err(f),
-            }
-        };
-    }
-
-    if let Some(dir) = base_dir {
-        try_include!(dir.join(href));
-    }
-    try_include!(PathBuf::from(href));
-    try_include!(PathBuf::from(format!("sbe/tests/fixtures/schemas/{href}")));
-    try_include!(PathBuf::from(format!(
-        "../sbe/tests/fixtures/schemas/{href}"
-    )));
-
-    Err(Fault::include(href, attempted, IncludeCause::NotFound))
+    read().map_err(|cause| Fault::include(href, vec![path.clone()], cause))
 }

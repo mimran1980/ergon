@@ -13,10 +13,10 @@ use super::attr::{
     parse_deprecated_attr, parse_presence, parse_schema_usize, reject_unknown_attrs, string_attr,
     structural, u16_attr, validate_sbe_name,
 };
+use super::document::SchemaDoc;
 use super::error::Fault;
 use super::ext::extension_content;
 use super::registry::{TypeRegistry, resolve_type_to_tokens};
-use super::warn::{WarnState, warn_once};
 
 use crate::schema_attrs;
 
@@ -25,7 +25,7 @@ pub(crate) fn parse_message(
     header_type: &str,
     registry: &TypeRegistry,
     tokens: &mut Vec<Token>,
-    warn_state: &WarnState,
+    doc: &SchemaDoc,
     data_types: &mut HashSet<String>,
 ) -> Result<(), Fault> {
     reject_unknown_attrs(node, "message", schema_attrs::MESSAGE)?;
@@ -53,7 +53,7 @@ pub(crate) fn parse_message(
             offset: block_length.map(|b| b as usize),
             ..Encoding::default()
         },
-        span: None,
+        span: Some(doc.span(node)),
         extensions: extension_content(node),
     });
 
@@ -84,9 +84,10 @@ pub(crate) fn parse_message(
     for child in element_children(node) {
         parse_message_child(
             child,
+            since_version,
             registry,
             tokens,
-            warn_state,
+            doc,
             data_types,
             &mut after_data_composite,
         )?;
@@ -112,7 +113,7 @@ pub(crate) fn parse_message(
         }
     }
 
-    tokens.push(structural(&name, Signal::EndMessage, Some(node.range())));
+    tokens.push(structural(&name, Signal::EndMessage, doc.span(node)));
     Ok(())
 }
 
@@ -218,17 +219,22 @@ fn value_ref_mismatch(node: Node<'_, '_>, type_name: &str, value_ref: &str) -> F
     )
 }
 
-/// The char a `valueRef` on a `char` names: codegen takes it as a literal, as
-/// sbe-tool's `lookupValueRef` gives it.
-pub(super) fn char_value_ref(
+/// The value of a constant `<type>` with a `valueRef`, whose enum must have the
+/// type's own encoding (sbe-tool `EncodedDataType.lookupValueRef`): the char it
+/// names, which codegen takes as a literal, or the reference to an integer.
+pub(super) fn type_value_ref(
     node: Node<'_, '_>,
     value_ref: &str,
     type_name: &str,
+    primitive: Option<PrimitiveType>,
     registry: &TypeRegistry,
 ) -> Result<String, Fault> {
     match value_ref_enum(node, value_ref, registry)? {
+        (encoding, _) if encoding != primitive => {
+            Err(value_ref_mismatch(node, type_name, value_ref))
+        }
         (Some(PrimitiveType::Char), Some(value)) => Ok(value.to_string()),
-        _ => Err(value_ref_mismatch(node, type_name, value_ref)),
+        _ => Ok(value_ref.to_string()),
     }
 }
 
@@ -336,13 +342,15 @@ fn collect_data_types(node: Node<'_, '_>, data_types: &mut HashSet<String>) {
     }
 }
 
-/// `after_data_composite` is per member list: set once a `<field>` of a
-/// composite in `data_types` has been seen.
+/// `owner_since` is the version that added the member list: the newest of the
+/// message and the groups around it. `after_data_composite` is per member list:
+/// set once a `<field>` of a composite in `data_types` has been seen.
 pub(crate) fn parse_message_child(
     node: Node<'_, '_>,
+    owner_since: u16,
     registry: &TypeRegistry,
     tokens: &mut Vec<Token>,
-    warn_state: &WarnState,
+    doc: &SchemaDoc,
     data_types: &HashSet<String>,
     after_data_composite: &mut bool,
 ) -> Result<(), Fault> {
@@ -352,8 +360,21 @@ pub(crate) fn parse_message_child(
             let field_name = string_attr(node, "name", "field @name")?;
             let type_name = string_attr(node, "type", "field @type")?;
             let id = u16_attr(node, "id", "field @id")?;
-            let since_version = opt_u16_attr(node, "sinceVersion", "sinceVersion")?.unwrap_or(0);
+            let mut since_version =
+                opt_u16_attr(node, "sinceVersion", "sinceVersion")?.unwrap_or(0);
+            let type_token = registry.registry.get(&type_name).and_then(|t| t.first());
+            // A field is as new as its type (sbe-tool `IrGenerator`), unless its
+            // message or group is as new, so that every frame has it. A shared type
+            // counts versions of its own schema, not this one's.
+            if let Some(type_since) = type_token.map(|t| t.encoding.since_version)
+                && type_since > owner_since
+                && !registry.shared.contains(&type_name)
+            {
+                since_version = since_version.max(type_since);
+            }
             let type_encoding = registry.encodings.get(&type_name);
+            // A field of a `<type>` is as new as it too.
+            since_version = since_version.max(type_encoding.map_or(0, |e| e.since_version));
             // Inherit epoch/timeUnit/deprecated from the referenced type when not
             // explicitly set on the field (Gaps 11, 12).
             let explicit_epoch = node.grammar_attr("epoch");
@@ -377,21 +398,20 @@ pub(crate) fn parse_message_child(
                 // (sbe-tool `Message.getPresence`).
                 type_encoding
                     .map(|e| e.presence)
-                    .or_else(|| {
-                        let tokens = registry.registry.get(&type_name)?;
-                        Some(tokens.first()?.encoding.own_presence)
-                    })
+                    .or_else(|| type_token.map(|t| t.encoding.own_presence))
                     .unwrap_or(Presence::Required)
             };
-            if node.grammar_attr("nullValue").is_some() && presence != Presence::Optional {
-                warn_once(
-                    &format!(
-                        "warning: nullValue specified on non-optional field '{field_name}' \
-                         \u{2014} nullValue is only meaningful for optional fields"
-                    ),
-                    Some(node),
-                    warn_state,
-                );
+            // sbe-tool ignores them too.
+            for attribute in ["nullValue", "minValue", "maxValue", "length"] {
+                if node.grammar_attr(attribute).is_some() {
+                    doc.warn(
+                        &format!(
+                            "warning: `{attribute}` on field '{field_name}' has no effect; \
+                             declare it on the field's type"
+                        ),
+                        node,
+                    );
+                }
             }
             let value_ref = node.grammar_attr("valueRef");
             if let Some(value_ref) = value_ref {
@@ -444,7 +464,7 @@ pub(crate) fn parse_message_child(
                 Some(id),
                 registry,
                 since_version,
-                Some(node.range()),
+                Some(doc.span(node)),
                 field_description,
             ) {
                 let mut inlined = resolved;
@@ -545,7 +565,7 @@ pub(crate) fn parse_message_child(
                     offset: group_block_length,
                     ..Encoding::default()
                 },
-                span: None,
+                span: Some(doc.span(node)),
                 extensions: extension_content(node),
             });
 
@@ -553,7 +573,13 @@ pub(crate) fn parse_message_child(
                 validate_dimension_composite(node, dimension_type, dim_tokens)?;
                 tokens.extend(dim_tokens.clone());
             } else {
-                return Err(Fault::invalid(node, "group dimensionType", dimension_type));
+                let members = "blockLength and numInGroup";
+                return Err(registry.missing_composite(
+                    node,
+                    dimension_type,
+                    members,
+                    "dimensionType",
+                ));
             }
 
             let scope = format!("group '{group_name}'");
@@ -563,20 +589,17 @@ pub(crate) fn parse_message_child(
             for child in element_children(node) {
                 parse_message_child(
                     child,
+                    owner_since.max(since_version),
                     registry,
                     tokens,
-                    warn_state,
+                    doc,
                     data_types,
                     &mut after_data_composite,
                 )?;
                 check_member(child, &mut seen_names, &mut seen_ids, &scope)?;
             }
 
-            tokens.push(structural(
-                &group_name,
-                Signal::EndGroup,
-                Some(node.range()),
-            ));
+            tokens.push(structural(&group_name, Signal::EndGroup, doc.span(node)));
         }
         "data" => {
             reject_unknown_attrs(node, "data", schema_attrs::FIELD_LIKE)?;
@@ -615,7 +638,7 @@ pub(crate) fn parse_message_child(
                     character_encoding: node.grammar_attr("characterEncoding").map(str::to_string),
                     ..Encoding::default()
                 },
-                span: None,
+                span: Some(doc.span(node)),
                 extensions: extension_content(node),
             });
 
@@ -645,6 +668,7 @@ pub(crate) fn parse_message_child(
                         "data length type",
                         format!("{type_name}.length must be a primitive unsigned integer"),
                     )
+                    .at(length)
                 })?;
                 if !matches!(
                     length_primitive,
@@ -662,7 +686,8 @@ pub(crate) fn parse_message_child(
                         format!(
                             "{type_name}.length must be a required scalar unsigned integer at offset 0"
                         ),
-                    ));
+                    )
+                    .at(length));
                 }
 
                 let var_data = members[1];
@@ -683,7 +708,8 @@ pub(crate) fn parse_message_child(
                         format!(
                             "{type_name}.varData must be required variable-length octets immediately after length"
                         ),
-                    ));
+                    )
+                    .at(var_data));
                 }
 
                 // `varData` is marked variable-length once every message is parsed.
@@ -701,11 +727,7 @@ pub(crate) fn parse_message_child(
                 return Err(Fault::invalid(node, "data type", type_name));
             }
 
-            tokens.push(structural(
-                &data_name,
-                Signal::EndVarData,
-                Some(node.range()),
-            ));
+            tokens.push(structural(&data_name, Signal::EndVarData, doc.span(node)));
         }
         other => {
             return Err(Fault::invalid(
@@ -749,7 +771,8 @@ fn validate_dimension_member(
             node,
             format!("group dimensionType {qualified}"),
             "must be a required scalar unsigned integer",
-        ));
+        )
+        .at(token));
     }
     Ok(())
 }
@@ -792,6 +815,7 @@ fn validate_dimension_composite(
                 format!("group dimensionType {dimension_type}.{}", field.name),
                 format!("offset {offset} is out of bounds"),
             )
+            .at(field)
         })?;
         for (other, start, other_end) in &occupied {
             if offset < *other_end && end > *start {
@@ -799,7 +823,8 @@ fn validate_dimension_composite(
                     node,
                     format!("group dimensionType {dimension_type}.{}", field.name),
                     format!("overlaps {other} at [{start}, {other_end})"),
-                ));
+                )
+                .at(field));
             }
         }
         occupied.push((field.name.as_str(), offset, end));

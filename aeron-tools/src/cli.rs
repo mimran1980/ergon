@@ -90,10 +90,15 @@ pub struct Args {
     )]
     pub tab: Option<String>,
     /// Terminal UI: open on this stream's messages. An ids-only tap prefers a local publication to an image of the same session.
-    #[arg(long, value_name = "STREAM_ID")]
+    #[arg(long, value_name = "STREAM_ID", allow_negative_numbers = true)]
     pub stream: Option<i32>,
     /// Terminal UI: with --stream, this session of it.
-    #[arg(long, value_name = "SESSION_ID", requires = "stream")]
+    #[arg(
+        long,
+        value_name = "SESSION_ID",
+        requires = "stream",
+        allow_negative_numbers = true
+    )]
     pub session: Option<i32>,
     /// Terminal UI, embedded mode: join --stream on this channel URI.
     #[arg(long, value_name = "URI", requires = "stream")]
@@ -244,7 +249,7 @@ pub enum Command {
         #[arg(long = "type", value_name = "TYPE_ID")]
         type_id: Option<i32>,
         /// Only stream counters of this stream id.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         stream: Option<i32>,
         /// Only stream counters whose channel contains this text.
         #[arg(long)]
@@ -275,10 +280,10 @@ pub enum Command {
     /// header (`LogInspector`). Mode: PASSIVE.
     Log {
         /// The stream id (default: the only stream on the driver).
-        #[arg(long, conflicts_with = "file")]
+        #[arg(long, conflicts_with = "file", allow_negative_numbers = true)]
         stream: Option<i32>,
         /// The session id, when the stream has several.
-        #[arg(long, conflicts_with = "file")]
+        #[arg(long, conflicts_with = "file", allow_negative_numbers = true)]
         session: Option<i32>,
         /// A log file to read instead, with no driver (a copy, say).
         #[arg(long, value_name = "PATH")]
@@ -307,10 +312,10 @@ pub enum Command {
     /// EMBEDDED with --embedded --channel (it can slow a publisher).
     Messages {
         /// The stream id (default: the only stream on the driver).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         stream: Option<i32>,
         /// The session id, when the stream has several.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         session: Option<i32>,
         /// Embedded mode: join the stream on this channel URI as a receiver
         /// (needs --embedded, --stream and --follow; `fc=min` is refused).
@@ -321,10 +326,11 @@ pub enum Command {
             conflicts_with = "counts"
         )]
         channel: Option<String>,
-        /// Keep reading new messages until interrupted.
+        /// Keep reading new messages until interrupted, the stream closes or
+        /// the driver is gone (exit 1).
         #[arg(long)]
         follow: bool,
-        /// Print the count, rate and size per message type instead (C6).
+        /// Print the count and average size per message type instead.
         #[arg(long, conflicts_with = "follow")]
         counts: bool,
         /// Show up to 256 bytes per message in hex and ASCII.
@@ -340,7 +346,7 @@ pub enum Command {
         #[arg(long, requires = "stream")]
         channel: Option<String>,
         /// Only recordings of this stream (needs --channel; `aeron:` matches every channel).
-        #[arg(long, requires = "channel")]
+        #[arg(long, requires = "channel", allow_negative_numbers = true)]
         stream: Option<i32>,
         /// The first recording id listed.
         #[arg(long, default_value_t = 0)]
@@ -581,9 +587,15 @@ pub fn report(message: impl std::fmt::Display) {
     );
 }
 
+/// Say on standard error when the driver `s` was read from is gone: what is
+/// printed is then what it left, not live, and the exit status is 1.
+pub(crate) fn report_gone(s: &Snapshot) -> bool {
+    driver_liveness(s).map_err(report).is_err()
+}
+
 /// Run `command` against the driver in the aeron directory, writing to `out`.
 ///
-/// Returns 0 on success, 1 for a `health` ALARM or a passive driver tab
+/// Returns 0 on success, 1 for a `health` ALARM or a passive read of a driver
 /// with a cleared or expired heartbeat, and 2 when the driver
 /// cannot be read or the arguments do not fit the command. Most commands
 /// end quietly with 0 when the pipe closes, including `archive-dir verify`.
@@ -709,7 +721,12 @@ fn library_refusal(args: &Args, command: &Command) -> Option<String> {
     if matches!(command, Command::K8s(_)) {
         return Some("Kubernetes snapshots use the ergo-aeron-tools binary".into());
     }
-    safe_mode_refusal(args, Some(command))
+    safe_mode_refusal(args, Some(command)).or_else(|| {
+        // Dropped, it would show another stream than the one asked for.
+        args.stream.map(|_| {
+            "--stream, --session and --channel go after the command (before it they are the terminal UI's)".into()
+        })
+    })
 }
 
 /// [`run`], remembering what was used in `history` (spec 8.8).
@@ -1002,11 +1019,13 @@ fn log<W: Write>(
         report("log prints --format table or json, once (no --watch)");
         return Ok(2);
     }
+    let mut gone = false;
     let opened = match source {
         LogSource::File(path) => Log::open(path).map_err(|e| e.to_string()),
         LogSource::Stream(stream, session) => read(dir, now_ms())
             .map_err(|e| e.to_string())
             .and_then(|s| {
+                gone = report_gone(&s);
                 let stream = pick(&s, stream)?;
                 Log::of_stream(dir, &s, stream, session).map_err(|e| e.to_string())
             }),
@@ -1057,7 +1076,7 @@ fn log<W: Write>(
         }
     }
     out.flush()?;
-    Ok(0)
+    Ok(i32::from(gone))
 }
 
 /// One line of `log --format json` after the metadata.
@@ -1429,6 +1448,9 @@ fn url(_builder: CatalogueBuilder, url: &str) -> Result<CatalogueBuilder, String
 /// without `--follow` stops: longer than the tap's wait on a zero frame.
 const STALL_POLLS: u32 = 50;
 
+/// How often an idle `messages --follow` looks at the driver's heartbeat.
+const FOLLOW_PULSE: Duration = Duration::from_secs(1);
+
 /// What `messages` was asked for.
 struct Query<'a> {
     stream: Option<i32>,
@@ -1562,6 +1584,59 @@ impl Reader {
         }
     }
 
+    fn position(&self) -> i64 {
+        match self {
+            Self::Tap(t) => t.position(),
+            Self::Viewer(_) => 0,
+        }
+    }
+
+    /// Whether the attached driver in `dir` is gone, looked at every
+    /// [`FOLLOW_PULSE`] since `pulsed` and said once: a killed driver leaves
+    /// its files, so its stream never closes.
+    fn driver_gone(&mut self, dir: &Path, pulsed: &mut Instant) -> bool {
+        if matches!(self, Self::Viewer(_)) || pulsed.elapsed() < FOLLOW_PULSE {
+            return false;
+        }
+        *pulsed = Instant::now();
+        let Some(why) = pulse(dir).ok().and_then(|p| p.liveness(now_ms()).err()) else {
+            return false;
+        };
+        self.release();
+        report(why);
+        true
+    }
+
+    /// Whether the attached driver in `dir` closed the stream by shutting down,
+    /// said once. It frees the stream first and clears its heartbeat last, so this
+    /// waits for that, or for the next heartbeat of a driver that lives on.
+    fn closed_by_driver(&self, dir: &Path) -> bool {
+        let Self::Tap(tap) = self else {
+            return false;
+        };
+        let since = Instant::now();
+        let mut first = None;
+        let why = loop {
+            let Ok(p) = pulse(dir) else {
+                break "the driver's cnc.dat cannot be read any more: driver gone".to_owned();
+            };
+            if p.start_ms != tap.driver_start_ms() {
+                break "another driver has started in its directory: driver gone".to_owned();
+            }
+            if let Err(why) = p.liveness(now_ms()) {
+                break why.to_string();
+            }
+            if *first.get_or_insert(p.heartbeat_ms) != p.heartbeat_ms
+                || since.elapsed() > 2 * FOLLOW_PULSE
+            {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        report(why);
+        true
+    }
+
     fn poll(&mut self, max: usize) -> Result<crate::tap::Batch, TapError> {
         match self {
             Self::Tap(t) => t.poll(max),
@@ -1616,14 +1691,16 @@ fn pick(s: &Snapshot, asked: Option<i32>) -> Result<i32, String> {
 /// `messages`: read the stream's retained messages (and, with `--follow`,
 /// new ones until interrupted) and print them, or their counts per type.
 /// Open the reader `q` asks for, and remember it (with `schemas`) in
-/// `history`; the reason, reported, when it cannot be opened.
+/// `history`; the reason, reported, when it cannot be opened. With it,
+/// whether the attached driver is already gone.
 fn open_reader(
     args: &Args,
     q: &Query<'_>,
     dir: &std::path::Path,
     history: &mut History,
     partial: &mut Vec<String>,
-) -> Result<Reader, Option<TapError>> {
+) -> Result<(Reader, bool), Option<TapError>> {
+    let mut gone = false;
     let (reader, kind, value, stream) = if let Some((uri, own)) = q.channel {
         let Some(stream) = q.stream else {
             report("a channel needs --stream N");
@@ -1642,6 +1719,7 @@ fn open_reader(
             report(hinted(args, e));
             None
         })?;
+        gone = report_gone(&s);
         partial.extend(
             s.notes
                 .drain(..)
@@ -1702,7 +1780,7 @@ fn open_reader(
         schemas: args.schema.clone(),
         at_ms: now_ms(),
     });
-    Ok(reader)
+    Ok((reader, gone))
 }
 
 /// The rules that say what messages mean: a converters file or a schema that
@@ -1750,15 +1828,15 @@ fn messages<W: Write>(
     let opened = open_reader(args, q, dir, history, &mut partial);
     let notes: Vec<_> = partial.iter().map(String::as_str).collect();
     report_partial(out, Some(format), &notes)?;
-    let mut reader = match opened {
-        Ok(reader) => reader,
+    let (mut reader, mut gone) = match opened {
+        Ok(opened) => opened,
         Err(Some(error)) => return tap_error(out, format, &error),
         Err(None) => return Ok(2),
     };
     // Remembered now: a --follow run ends by interrupt or a closed pipe.
     history.save();
-    held.rate(now_ms());
     let mut header = true;
+    let mut pulsed = Instant::now();
     let mut losses = Losses {
         receiver: q.channel.is_some(),
         ..Losses::default()
@@ -1776,13 +1854,9 @@ fn messages<W: Write>(
         },
         Reader::Viewer(_) => i64::MAX,
     };
-    let position = |r: &Reader| match r {
-        Reader::Tap(t) => t.position(),
-        Reader::Viewer(_) => 0,
-    };
     let mut still = 0;
     while !crate::embedded::interrupted() {
-        let before = position(&reader);
+        let before = reader.position();
         let batch = match reader.poll(1 << 20) {
             Ok(b) => b,
             // A report may block on a stalled standard error: the driver's
@@ -1790,6 +1864,7 @@ fn messages<W: Write>(
             Err(TapError::Gone) => {
                 reader.release();
                 report("the stream has closed");
+                gone = gone || reader.closed_by_driver(dir);
                 break;
             }
             Err(e) => {
@@ -1798,7 +1873,7 @@ fn messages<W: Write>(
             }
         };
         let idle = batch.is_empty();
-        still = if position(&reader) == before {
+        still = if reader.position() == before {
             still + 1
         } else {
             0
@@ -1815,20 +1890,23 @@ fn messages<W: Write>(
             print_batch(what, batch.messages, (format, q.raw), &mut header, out)?;
         }
         out.flush()?;
-        if !q.follow && (position(&reader) >= end || still >= STALL_POLLS) {
+        if !q.follow && (reader.position() >= end || still >= STALL_POLLS) {
             break;
         }
         if idle {
+            gone = gone || reader.driver_gone(dir, &mut pulsed);
+            if gone && still >= STALL_POLLS {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
     }
     // The totals are written with nothing of the driver's held open.
     reader.release();
     if q.counts {
-        held.rate(now_ms());
         print_counts(&held, format, args.look(), out)?;
     }
-    Ok(0)
+    Ok(i32::from(gone))
 }
 
 fn tap_error(out: &mut impl Write, format: Format, error: &TapError) -> io::Result<i32> {
@@ -1864,8 +1942,16 @@ fn print_counts<W: Write>(
             let v: serde_json::Map<String, serde_json::Value> = t
                 .columns
                 .iter()
+                .zip(&t.numeric)
                 .zip(row)
-                .map(|(c, v)| ((*c).to_owned(), json!(v)))
+                .map(|((c, &numeric), v)| {
+                    let v = if numeric {
+                        json!(v.parse::<u64>().ok())
+                    } else {
+                        json!(v)
+                    };
+                    ((*c).to_owned(), v)
+                })
                 .collect();
             writeln!(out, "{}", serde_json::Value::Object(v))?;
         }
@@ -2043,7 +2129,17 @@ fn print<W: Write>(
             built,
         );
         match format {
-            Format::Json => writeln!(out, "{}", json!(health))?,
+            Format::Json => writeln!(
+                out,
+                "{}",
+                json!({
+                    "verdict": health.verdict,
+                    "reasons": health.reasons,
+                    "dir": now.driver.dir,
+                    "pid": now.driver.pid,
+                    "heartbeat_age_ms": now.heartbeat_age_ms(),
+                })
+            )?,
             // Refused above: compact, pretty and raw are for messages.
             Format::Table | Format::Compact | Format::Pretty | Format::Raw => {
                 writeln!(out, "{}", health_text(&health, &args.look()))?;
@@ -2060,10 +2156,7 @@ fn print<W: Write>(
         // A snapshot carries its own health verdict. A standalone tab prints
         // the rows the dead driver left (the post-mortem), says so on stderr
         // and ends with exit 1, even under --watch.
-        let gone = command.tab().and_then(|_| driver_liveness(&read).err());
-        if let Some(reason) = &gone {
-            report(reason);
-        }
+        let gone = command.tab().is_some() && report_gone(&read);
         let whole = explained_read(command, &read);
         let now = filter(command, read);
         write_sample(
@@ -2075,7 +2168,7 @@ fn print<W: Write>(
             whole.as_ref(),
             built,
         )?;
-        if gone.is_some() {
+        if gone {
             return Ok(1);
         }
         let Some(seconds) = args.watch else {
@@ -2159,5 +2252,11 @@ fn write_sample(
         .chain(output_note.as_deref())
         .collect();
     report_partial(out, tab.map(|_| format), &notes)?;
+    if data.clipped.get() {
+        report(format_args!(
+            "text over {} characters ends in …; --format json prints it whole",
+            crate::budget::DISPLAY_WIDTH
+        ));
+    }
     out.flush()
 }

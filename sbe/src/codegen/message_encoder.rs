@@ -13,9 +13,9 @@ use crate::ir::{ByteOrder, Presence};
 use crate::structured_ir::*;
 
 use super::conversion_helpers::{
-    ENCODER_RESERVED, FixedArrayTextKind, encoder_helper_ident, encoder_inherent_names,
-    field_has_conversion_free, fixed_array_text_kind, free_name, named_accessor_ident,
-    owner_accessor_names, resolve_field_ident, tail_accessor_ident,
+    ENCODER_RESERVED, FixedArrayTextKind, bool_accessor_ident, encoder_helper_ident,
+    encoder_inherent_names, field_has_conversion_free, fixed_array_text_kind, free_name,
+    named_accessor_ident, owner_accessor_names, resolve_field_ident, tail_accessor_ident,
 };
 use super::encoded_length;
 use super::field_type::field_type_ident;
@@ -630,6 +630,15 @@ pub(crate) fn generate_message_encoder(
         }
     }
 
+    let first_tail = msg.groups.first().map(|g| g.name.as_str());
+    let first_tail = first_tail.or_else(|| msg.var_data.first().map(|vd| vd.name.as_str()));
+    let taken_setters = owner_accessor_names(
+        &msg.fields,
+        conversions,
+        domain_types,
+        ENCODER_RESERVED,
+        first_tail,
+    );
     // Placement utils live only on EncoderMetadata via get_metadata(); see
     // ENCODER_RESERVED in conversion_helpers (inherent methods only).
     for f in &msg.fields {
@@ -898,8 +907,10 @@ pub(crate) fn generate_message_encoder(
                     }
                 });
                 // Boolean fields get an additional setter that accepts bool directly
-                if crate::structured_ir::is_bool_enum(elements, enum_name) {
-                    let f_name_bool = syn::Ident::new(&format!("{}_bool", f_name), span);
+                if let Some(f_name_bool) = elements
+                    .bool_enum(enum_name)
+                    .and_then(|b| bool_accessor_ident(&b, &f_name, &taken_setters))
+                {
                     let bool_setter = quote::quote! {
                         #[inline]
                         pub fn #f_name_bool(&mut self, val: bool) -> &mut Self {
@@ -1381,11 +1392,8 @@ pub(crate) fn generate_message_encoder(
             let count_max =
                 super::group_encoder::count_max_tokens(elements, &g.dimension_type, &count_ty);
             // The unchecked tier trusts a fixed-size group's count, as it trusts its extent.
-            let count_max_check = super::group_encoder::count_max_check(
-                elements,
-                &g.dimension_type,
-                g.has_fixed_stride(),
-            );
+            let count_max_check =
+                super::group_encoder::count_max_check(elements, g, g.has_fixed_stride());
             // A fixed-stride group's whole extent is known from its count: check it
             // once, before anything is written, then hand the group exactly that region.
             // Only a fixed-stride group has an unchecked tier; a group whose entries
@@ -1403,24 +1411,25 @@ pub(crate) fn generate_message_encoder(
             let (extent_check, attach_known, count_check, group_ty) = if g.has_fixed_stride() {
                 (
                     quote::quote! {
-                        let __end = if CHECKED {
-                            sbe_rt::group_extent(
-                                self.buf.len(),
-                                self.offset + #dim_size_lit,
-                                #extent_count,
-                                #g_pascal_enc::ENTRY_BLOCK_LENGTH,
-                            )?
+                        let extent = sbe_rt::group_extent(
+                            self.buf.len(),
+                            self.offset + #dim_size_lit,
+                            #extent_count,
+                            #g_pascal_enc::ENTRY_BLOCK_LENGTH,
+                        );
+                        if CHECKED {
+                            extent?;
                         } else {
-                            sbe_rt::group_extent_trusted(
-                                self.buf.len(),
-                                self.offset + #dim_size_lit,
-                                count as usize,
-                                #g_pascal_enc::ENTRY_BLOCK_LENGTH,
-                            )
-                        };
+                            debug_assert!(
+                                extent.is_ok(),
+                                "unchecked group: the buffer is shorter than the declared entries"
+                            );
+                        }
                     },
+                    // SAFETY (in the output): `extent` above, or the promise of the
+                    // caller of `wrap_*_unchecked`, puts the entries within the buffer.
                     quote::quote! {
-                        #g_pascal_enc::attach_to(&mut *self.buf, self.offset + #dim_size_lit, __end, count)
+                        unsafe { #g_pascal_enc::attach_to(&mut *self.buf, self.offset + #dim_size_lit, count) }
                     },
                     quote::quote! {
                         if CHECKED {
@@ -1431,6 +1440,8 @@ pub(crate) fn generate_message_encoder(
                                 "unchecked group: fewer entries added than declared"
                             );
                         }
+                        // From the count, which both tiers now know to be the entries written.
+                        self.offset + #dim_size_lit + count as usize * #g_pascal_enc::ENTRY_BLOCK_LENGTH
                     },
                     quote::quote! { #g_pascal_enc<'b, sbe_rt::Attached, CHECKED> },
                 )
@@ -1440,7 +1451,10 @@ pub(crate) fn generate_message_encoder(
                     quote::quote! {
                         #g_pascal_enc::attach(&mut *self.buf, self.offset + #dim_size_lit, count)
                     },
-                    count_mismatch,
+                    quote::quote! {
+                        #count_mismatch
+                        group.cursor()
+                    },
                     quote::quote! { #g_pascal_enc<'b> },
                 )
             };
@@ -1474,6 +1488,7 @@ pub(crate) fn generate_message_encoder(
             };
             let g_from = if tail_from_ident(&to_snake_case(&g.name), tail_idx).is_some() {
                 super::group_encoder::group_from_method(&super::group_encoder::GroupFromSpec {
+                    name: g.name.clone(),
                     snake: to_snake_case(&g.name),
                     scoped: scoped_enc.clone(),
                     count_max: count_max.clone(),
@@ -1523,7 +1538,6 @@ pub(crate) fn generate_message_encoder(
                             f(&mut group)?;
                             let written = group.written();
                             #count_check
-                            group.cursor()
                         };
                         Ok(#next_stage {
                             buf: self.buf,
@@ -1658,24 +1672,10 @@ pub(crate) fn generate_message_encoder(
                 let max_lit = syn::LitInt::new(&max.to_string(), span);
                 let vd_name_str = &vd.name;
                 max_check.extend(quote::quote! {
-                    if data.len() > #max_lit {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::EncodeError::VarDataTooLong {
-                            field: #vd_name_str,
-                            max_length: #max_lit,
-                            actual: data.len(),
-                        });
-                    }
+                    sbe_rt::check_var_data(#vd_name_str, #max_lit, data.len())?;
                 });
                 with_checked_body.extend(quote::quote! {
-                    if exact_len > #max_lit {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::EncodeError::VarDataTooLong {
-                            field: #vd_name_str,
-                            max_length: #max_lit,
-                            actual: exact_len,
-                        }.into());
-                    }
+                    sbe_rt::check_var_data(#vd_name_str, #max_lit, exact_len)?;
                 });
             }
 
@@ -1715,14 +1715,12 @@ pub(crate) fn generate_message_encoder(
                                 available: self.buf.len().saturating_sub(self.offset),
                             });
                         }
-                        let wire_length = <#len_rust_type>::try_from(data.len()).map_err(|_| {
-                            sbe_rt::EncodeError::VarDataTooLong {
-                                field: stringify!(#vd_snake),
-                                max_length: <#len_rust_type>::MAX as usize,
-                                actual: data.len(),
-                            }
-                        })?;
-                        let len_bytes = wire_length.#to_endian();
+                        sbe_rt::check_var_data(
+                            stringify!(#vd_snake),
+                            #len_rust_type::MAX as usize,
+                            data.len(),
+                        )?;
+                        let len_bytes = (data.len() as #len_rust_type).#to_endian();
                         self.buf[self.offset..self.offset + #prefix_size_lit]
                             .copy_from_slice(&len_bytes);
                         let start = self.offset + #prefix_size_lit;
@@ -1774,14 +1772,12 @@ pub(crate) fn generate_message_encoder(
                             exact_len,
                             stringify!(#vd_snake),
                         )?;
-                        let wire_length = <#len_rust_type>::try_from(exact_len).map_err(|_| {
-                            sbe_rt::EncodeError::VarDataTooLong {
-                                field: stringify!(#vd_snake),
-                                max_length: <#len_rust_type>::MAX as usize,
-                                actual: exact_len,
-                            }
-                        })?;
-                        let len_bytes = wire_length.#to_endian();
+                        sbe_rt::check_var_data(
+                            stringify!(#vd_snake),
+                            #len_rust_type::MAX as usize,
+                            exact_len,
+                        )?;
+                        let len_bytes = (exact_len as #len_rust_type).#to_endian();
                         self.buf[self.offset..self.offset + #prefix_size_lit]
                             .copy_from_slice(&len_bytes);
                         let start = self.offset + #prefix_size_lit;

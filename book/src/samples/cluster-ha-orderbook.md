@@ -23,6 +23,8 @@ from the old term cannot restore it.
   recovery, sends old-term frames through the new leader, and checks they are
   rejected before a new-term snapshot restores the reference image (requires
   the Java harness).
+- Refusal test (`ha_refused_for_good`): a closed session and a book too deep for
+  one claim are errors, not dropped messages (requires the Java harness).
 
 <div class="ergon-anim" data-anim="ha-book-never-stale" data-title="HA order book: never serve a stale price across a leader change"></div>
 
@@ -42,6 +44,17 @@ rejected the same way, and the book goes on serving. On the wire path
 the epoch comes from the message. Epochs, sequences and the levels before the
 failover are illustrative; the outcomes follow `ha_book.rs`. This sample has no
 recorded timings.
+
+The book never works out by itself that the session is lost. The caller tells
+it, as soon as the client leaves `Connected` or `on_new_leader` runs, and
+calls `on_session_up` with `leadership_term_id()` once the client is
+`Connected` again. `poll_once` in the kill-leader test shows both.
+
+`publish_snapshot` returns `Dropped` when the cluster refuses an image for now
+(back pressure, or no leader): the next image carries everything the dropped
+one did. It returns an error for a refusal that will not clear, such as a
+closed session or a book too deep for one claim. Connect again, or send a
+shallower book.
 
 Source: [`samples/cluster-ha-orderbook/src/`](https://github.com/mimran1980/ergon/tree/main/samples/cluster-ha-orderbook/src)
 

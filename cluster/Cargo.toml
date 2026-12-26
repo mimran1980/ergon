@@ -9,6 +9,7 @@ categories = ["network-programming"]
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/mimran1980/ergon"
+homepage = "https://mimran1980.github.io/ergon/cluster/overview.html"
 # Published package = product code only. Tests, benches, examples, and the
 # reference sbe-tool tree are repo-only. The Java ClusterLauncher lives in
 # the unpublished `ergo-aeron-cluster-test-harness` crate.

@@ -1,30 +1,30 @@
 // Codegen pipeline: from schema XML to the generated Rust module.
 //
 // Sources:
-//   sbe/src/build.rs:121            generate() = parse, Schema::from_ir, Generator::generate
-//   sbe/src/xml/entry.rs:87         with_xsd_validation(): opt-in, root document only
-//   sbe/src/xml/entry.rs:170        xsd_check runs on the raw text before roxmltree
-//   sbe/src/xsd.rs:112              validate_against_sbe_xsd
-//   sbe/src/xml/entry.rs:263        roxmltree Document, then parse_schema (xml/schema.rs:61)
-//   sbe/src/ir.rs:195               Token { signal, name, id, encoding }; ir.rs:211 Ir
-//   sbe/src/xml/entry.rs:299        resolve_schema runs inside parse, on the token Ir in place
-//   sbe/src/resolve.rs:165          resolve_schema: duplicate ids, sinceVersion, defaults, offsets
-//   sbe/src/resolve.rs:206          null/min/max defaults per primitive
-//   sbe/src/resolve.rs:425          message field offsets; :450 message blockLength; :524 group's
-//   sbe/src/schema.rs:73            Schema::from_ir only wraps the Ir
-//   sbe/src/codegen/mod.rs:578      config validated before anything is emitted
-//   sbe/src/codegen/mod.rs:1176     partition_tokens (structured_ir.rs:18)
-//   sbe/src/structured_ir.rs:377    parse_message_structure
-//   sbe/src/codegen/message_decoder.rs:38    decoder; staged at :1850 (tail_stages.rs:966),
-//                                            memoized at :1896 (memoized_decoder.rs:36)
-//   sbe/src/codegen/tail_stages.rs:1039      ordered lane (ordered_lane.rs:37)
-//   sbe/src/codegen/message_encoder.rs:26    encoder; encoded_length::generate at :64
-//   sbe/src/codegen/mod.rs:1511     syn parse, then prettyplease::unparse
-//   sbe/src/build.rs:136            write_to_out_dir; all-or-none write at build.rs:205
-//   sbe/src/build.rs:438            sbe_mod!: include!(concat!(env!("OUT_DIR"), ...))
-//   sbe/src/xml/message.rs:394      undefined field type -> ParseError::Invalid
-//   sbe/src/xml/error.rs:73         code ergo_sbe::schema_parse::invalid
-//   sbe/src/config.rs:717, :1087    with_external_sbe_rt, with_shared_module
+//   sbe/src/build.rs            generate() = parse, Schema::from_ir, Generator::generate
+//   sbe/src/xml/entry.rs         with_xsd_validation(): opt-in, root document only
+//   sbe/src/xml/entry.rs        xsd_check runs on the raw text before roxmltree
+//   sbe/src/xsd.rs              validate_against_sbe_xsd
+//   sbe/src/xml/entry.rs        roxmltree Document, then parse_schema (sbe/src/xml/schema.rs)
+//   sbe/src/ir.rs               Token { signal, name, id, encoding }; Ir
+//   sbe/src/xml/entry.rs        resolve_schema runs inside parse, on the token Ir in place
+//   sbe/src/resolve.rs          resolve_schema: duplicate ids, sinceVersion, defaults, offsets
+//   sbe/src/resolve.rs          null/min/max defaults per primitive
+//   sbe/src/resolve.rs          message field offsets, message blockLength, then the group's
+//   sbe/src/schema.rs            Schema::from_ir only wraps the Ir
+//   sbe/src/codegen/mod.rs      config validated before anything is emitted
+//   sbe/src/codegen/mod.rs     partition_tokens (structured_ir.rs)
+//   sbe/src/structured_ir.rs    parse_message_structure
+//   sbe/src/codegen/message_decoder.rs    decoder, with the staged lane (tail_stages.rs)
+//   sbe/src/codegen/memoized_decoder.rs   the opt-in memoized lane
+//   sbe/src/codegen/tail_stages.rs      ordered lane (sbe/src/codegen/ordered_lane.rs)
+//   sbe/src/codegen/message_encoder.rs    encoder; it calls encoded_length::generate
+//   sbe/src/codegen/mod.rs     syn parse, then prettyplease::unparse
+//   sbe/src/build.rs            write_to_out_dir; every module is written, or none
+//   sbe/src/build.rs            sbe_mod!: include!(concat!(env!("OUT_DIR"), ...))
+//   sbe/src/xml/message.rs      undefined field type -> ParseError::Invalid
+//   sbe/src/xml/error.rs         code ergo_sbe::schema_parse::invalid
+//   sbe/src/config.rs    with_external_sbe_rt, with_shared_module
 //
 // The schema is illustrative. The token count (46), offsets, block lengths
 // and generated names below were read from ergo-sbe's output for exactly
@@ -396,6 +396,7 @@ Anim.register('codegen-pipeline', (stage, api) => {
         { t: 'ergo_sbe::schema_parse::invalid', hot: true },
         '',
         '  × invalid type for field \'price\': Price',
+        '  │ (schema.xml:20:5)',
         '    ╭─[schema.xml:20:5]',
         ' 19 │   <message name="Quote" id="1">',
         { t: ' 20 │     <field name="price" id="1" type="Price"/>', hot: true },

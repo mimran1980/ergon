@@ -217,7 +217,7 @@ sbe_rt::enum EncodeError::DomainConversionFailed(field: & 'static str, reason: &
 sbe_rt::enum EncodeError::EncodedLengthOverflow
 sbe_rt::enum EncodeError::FixedArrayTooLong(field: & 'static str, max_length: usize, actual: usize)
 sbe_rt::enum EncodeError::GroupCountMismatch(declared: u32, actual: u32)
-sbe_rt::enum EncodeError::GroupCountOverflow(maximum: u32, actual: u32)
+sbe_rt::enum EncodeError::GroupCountOverflow(group: & 'static str, maximum: u32, actual: u32)
 sbe_rt::enum EncodeError::GroupFull(declared: u32, attempted: u32)
 sbe_rt::enum EncodeError::InvalidAscii(field: & 'static str)
 sbe_rt::enum EncodeError::MissingRequiredField(at: FieldPath)

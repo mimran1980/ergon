@@ -3,7 +3,7 @@ name = "cluster-rfq"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "RFQ protocol examples, moved from cluster/examples/"
+description = "RFQ and auction clients of an Aeron Cluster"
 
 [[example]]
 name = "rfq_client"
@@ -28,6 +28,9 @@ ergo-aeron = "0.1.1"
 [features]
 default = []
 test-harness = ["dep:ergo-aeron-cluster-test-harness"]
+
+[dev-dependencies]
+ergo-aeron = { version = "0.1.1", features = ["media-driver"] }
 
 [build-dependencies]
 ergo-sbe = { path = "../../sbe" }

@@ -1,24 +1,24 @@
 // Trust boundary: a lying numInGroup in a fixed-stride group is caught before any entry.
 //
 // Sources:
-//   sbe/src/codegen/message_decoder.rs:444  try_decode: header + fixed body proof, Err when short
-//   sbe/src/codegen/message_decoder.rs:489  decode: same identity checks, panics when short (wrap)
-//   sbe/src/codegen/message_decoder.rs:525  decode_unchecked: unchecked extent (UB if short)
-//   sbe/src/codegen/group_decoder.rs:340    group wrap: the only public group constructor, returns Result
-//   sbe/src/codegen/group_decoder.rs:228    wrap_with_parent: header fits, dimensions, then extent
-//   sbe/src/codegen/tail_stages.rs:524      staged into_<group> reaches the group through wrap_with_parent
-//   sbe/src/codegen/runtime.rs:886          checked_group_count: numInGroup <= u32::MAX
-//   sbe/src/codegen/runtime.rs:903          checked_group_dimensions: short-block rule (count > 0, block < min_fixed)
-//   sbe/src/codegen/group_decoder.rs:92     fixed_extent_validation: count.checked_mul(block) vs bytes left
-//   sbe/src/codegen/group_decoder.rs:137    dynamic groups: per-entry acting_block_length proof instead
-//   sbe/src/codegen/tail_cache.rs:122       a later tail, fixed stride: one count.checked_mul(block) vs bytes left
-//   sbe/src/codegen/tail_cache.rs:175       the walk's header check and the same short-block rule
-//   sbe/src/codegen/tail_cache.rs:206       tail_offset_k: random access to a later tail walks the earlier ones
-//   sbe/src/codegen/message_decoder.rs:1560 verify, fixed-stride group: count.checked_mul, MessageTooShort
-//   sbe/src/codegen/group_decoder.rs:393    wrap_trusted: pub(crate) unsafe, internal (nested groups only)
-//   sbe/src/codegen/group_decoder.rs:1746   fixed entry skip: block_len vs bytes left, per entry
-//   sbe/tests/soundness_hostile_constructors_test.rs:177  count 2 with 0 or 1 entries present: wrap is Err
-//   sbe/tests/hostile_input_replay_test.rs:92             blockLength {0,1,MAX} x count {0,1,MAX}: no panic
+//   sbe/src/codegen/message_decoder.rs  try_decode: header + fixed body proof, Err when short
+//   sbe/src/codegen/message_decoder.rs  decode: same identity checks, panics when short (wrap)
+//   sbe/src/codegen/message_decoder.rs  decode_unchecked: unchecked extent (UB if short)
+//   sbe/src/codegen/group_decoder.rs  group wrap: the only public group constructor, returns Result
+//   sbe/src/codegen/group_decoder.rs  wrap_with_parent: header fits, dimensions, then extent
+//   sbe/src/codegen/tail_stages.rs  staged into_<group> reaches the group through wrap_with_parent
+//   sbe/src/codegen/runtime.rs  checked_group_count: numInGroup <= u32::MAX
+//   sbe/src/codegen/runtime.rs  checked_group_dimensions: short-block rule (count > 0, block < min_fixed)
+//   sbe/src/codegen/group_decoder.rs  fixed_extent_validation: count.checked_mul(block) vs bytes left
+//   sbe/src/codegen/group_decoder.rs  dynamic groups: per-entry acting_block_length proof instead
+//   sbe/src/codegen/tail_cache.rs  a later tail, fixed stride: one count.checked_mul(block) vs bytes left
+//   sbe/src/codegen/tail_cache.rs  the walk's header check and the same short-block rule
+//   sbe/src/codegen/tail_cache.rs  tail_offset_k: random access to a later tail walks the earlier ones
+//   sbe/src/codegen/message_decoder.rs  verify, fixed-stride group: count.checked_mul, MessageTooShort
+//   sbe/src/codegen/group_decoder.rs  wrap_trusted: pub(crate) unsafe, internal (nested groups only)
+//   sbe/src/codegen/group_decoder.rs  fixed entry skip: block_len vs bytes left, per entry
+//   sbe/tests/soundness_hostile_constructors_test.rs  count 2 with 0 or 1 entries present: wrap is Err
+//   sbe/tests/hostile_input_replay_test.rs  blockLength {0,1,MAX} x count {0,1,MAX}: no panic
 // No harness times the group checks (checked_unchecked_parity_test.rs times message/encoder constructors only).
 // The frame is illustrative: 8-byte header, 16-byte fixed block, then a
 // fixed-stride group whose entries need 17 bytes (min_readable_fixed_extent 17).

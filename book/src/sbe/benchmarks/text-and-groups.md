@@ -14,6 +14,7 @@ when several readers share one message whose group entries hold strings.
 | Every entry of a fixed-size group as values | `bulk_decode_into(&mut vec)` | One length test for the group, and the `Vec` is reused |
 | To write entries you already hold as structs | `bulk_add(&entries)` | One copy per entry. With a one-composite entry, 13.7 ns for 20 against 19.7 for `add_struct` in a loop |
 | To write entries you build from your own types | `add` in a loop, or `<group>_from(iter)` | [Within 3 ns of hand-written code](#every-way-to-write-a-group) for 20 entries |
+| To write entries that end in strings | `add_struct(&FillsEntry { .. })` | One buffer test for the whole entry. [18 % fewer instructions](../design-notes/generated-speed.md) than `add` with three strings, and [9 % less time](../design-notes/generated-speed.md#in-time) |
 | A symbol from a `char[N]` field | `symbol_as_str()` | Finds the padding a word at a time and validates ASCII once |
 | Less generated code | `GenerationConfig::lean(..)` | No `Display`, `Debug` or dispatch. The Car codec is 11 % smaller in source and builds alone in 0.86 s, not 1.01 s (Graviton3) |
 
@@ -197,6 +198,8 @@ Graviton3 (c7g.4xlarge, isolated core, 2026-12-22), 20 runs per row, pooled.
   compares two counters per entry: the blocks left and the iterator. That is how
   an iterator that yields more than its `len()` becomes `GroupFull`. The unchecked
   tier trusts `len()` and compares one.
+- Later generators write `levels_from` in 230 instructions, the holder in 239 and
+  `levels_unknown_size` in 252 on Graviton; the times are still those of this run.
 - `add`, `add_struct` and `bulk_add` were given the constant count 20, which lets
   the compiler unroll the loop. `_from` and the holder take the count from the
   iterator at run time.

@@ -1,9 +1,8 @@
 # Trust boundary
 
-Every SBE buffer crossing a process boundary must be validated. This page
-is the only full statement of the three constructor tiers. The
-[feature tour](../feature-tour/trust-boundaries.md) shows the calls on a
-buffer and does not repeat these tables.
+Bytes from another process can be short, or wrong. Every constructor of a generated
+codec comes in three tiers, by what it does with a bad buffer. If you are not sure,
+use the first.
 
 | Tier | Prefix | Behaviour on bad buffer | Use case |
 |------|--------|------------------------|----------|
@@ -20,14 +19,6 @@ flowchart LR
     Z --> G["typed getters / setters"]
     U["*_unchecked: skip the proof"] -.->|"UB on OOB, not the default"| W
 ```
-
-`try_*` returns `Result::Err`; bare names panic after the same extent
-proof; `decode` is the hybrid above. `*_unchecked` is not shipped as a
-default path; use it only after an independent extent proof.
-
-Wire layout follows official SBE offsets and order for the shapes under
-test ([compatibility profile](https://github.com/mimran1980/ergon/blob/main/docs/SBE_COMPATIBILITY.md));
-official SBE wire compatibility outranks API convenience.
 
 **The trusted tier is safe Rust.** Bare constructors run the same buffer
 extent proof as `try_*`, then panic on failure. `try_*` also rejects a declared
@@ -64,7 +55,8 @@ when the acting version is the current schema version or a newer one
 agree on which frames are acceptable. An older frame can therefore have a
 shorter fixed block than the local schema. The floor counts required fields
 only: an optional field the block does not reach reads as absent (`None`,
-`NullVal`, the empty set, the composite's null image or a zero-filled array),
+`NullVal`, the empty set, the composite's null image, the type's null in each
+element of a number array, or empty text),
 never past the block. The `*_bool` getter of an optional boolean without `sinceVersion` returns `Err(InvalidBoolean)` instead, so a domain DTO rejects such a frame.
 A compatible newer frame can have an unknown fixed suffix, which the
 decoder skips before reaching the existing tails. This does not make arbitrary
@@ -206,9 +198,8 @@ bytes to be valid in the field's encoding, which neither check tests. Use
 
 ### Why `decode` returns `Result` but still panics
 
-Bare `decode` keeps a freeze-friendly hybrid so feed handlers can `?` on
-`WrongTemplate` / `WrongSchema` after demux, while short buffers remain a
-trusted-tier panic (same extent proof as `wrap`). Prefer `try_decode` when
+A feed handler can use `?` on `WrongTemplate` and `WrongSchema`, while a short buffer
+stays a panic, as in `wrap`. Prefer `try_decode` when
 every failure, including short buffers, must be a `Result`.
 
 See [Trust boundaries (feature tour)](../feature-tour/trust-boundaries.md) for

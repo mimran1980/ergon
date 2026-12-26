@@ -35,13 +35,9 @@ close. The line beneath the tap status lists its clients, such as
 `1002 (orders)  pub 7 md-writer | subs 9 recorder, 3`: each client's id, with
 its name when it gave one.
 
-The example driver of the [overview](overview.md) carries a car-schema
-message every 20 ms on stream 1002:
-
-The fixture driver starts a real media driver and **deletes the directory it is
-given when it starts and when it stops**. Give it a path that does not exist
-yet, never an existing driver's or archive's directory, and only with the
-owner's permission.
+To try it from a checkout, the example driver of the [overview](overview.md)
+carries a car message every 20 ms on stream 1002. It **deletes the directory it is
+given when it starts and when it stops**, so give it a path that does not exist yet.
 
 ```sh
 cargo run -p ergo-aeron-tools --example fixture_driver -- target/fixture-aeron-1

@@ -278,8 +278,9 @@ impl CatalogueBuilder {
     }
 
     /// Load a schema file, or every `*.xml` under a directory (walked in
-    /// sorted order, at most 16 levels deep). In a directory, a file that is
-    /// not an SBE schema is skipped and listed; a file named directly must load.
+    /// sorted order, at most 16 levels deep, without the `..*` entries of a
+    /// Kubernetes volume). In a directory, a file that is not an SBE schema is
+    /// skipped and listed; a file named directly must load.
     ///
     /// # Errors
     ///
@@ -497,7 +498,11 @@ impl CatalogueBuilder {
             path: dir.to_path_buf(),
             source,
         })?;
-        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|e| !directory::is_volume_copy(&e.file_name()))
+            .map(|e| e.path())
+            .collect();
         paths.sort();
         for path in paths {
             if path.is_dir() {

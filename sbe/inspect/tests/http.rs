@@ -413,8 +413,11 @@ fn the_filter_fetches_a_schema_url() -> TestResult {
             .stderr(Stdio::piped())
             .spawn()?;
         let mut stdin = child.stdin.take().ok_or("no stdin")?;
-        stdin.write_all(&car_sample()?.bytes)?;
-        drop(stdin);
+        // A run that refuses its arguments can end before it reads its input.
+        match stdin.write_all(&car_sample()?.bytes) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+            _ => drop(stdin),
+        }
         Ok(child.wait_with_output()?)
     };
     let refused = run(&[&url])?;

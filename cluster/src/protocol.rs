@@ -1,4 +1,4 @@
-//! Connect-protocol decisions shared by the blocking and polled handshakes.
+//! The decisions of the connect protocol, free of I/O.
 //!
 //! These match the Java client: protocol version 0.3.0, a new-leader timeout
 //! taken from the leader heartbeat when the caller did not set one, and the

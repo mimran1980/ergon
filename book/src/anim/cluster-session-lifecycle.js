@@ -1,31 +1,31 @@
 // Cluster client session: connect, keep alive, fail over, close.
 //
 // Sources:
-//   cluster/src/state.rs:5         SessionState: Connected, AwaitingNewLeader, PendingClose, Closed
-//   cluster/src/client.rs:32       keep_alive_interval_ms = (message_timeout / 4).clamp(50, 1000)
-//   cluster/src/client.rs:176      note_session_fragment tracks the latest term and close source
-//   cluster/src/client.rs:230      dispatch_polled consumes the failing message and defers later messages
-//   cluster/src/client.rs:405      ConnectAttempt::offer sends the pending request or challenge response once
-//   cluster/src/client.rs:435      on_challenge mints a new correlation id
-//   cluster/src/client.rs:796      unconnected starts in Closed with session id -1
-//   cluster/src/client.rs:829      connect_single shares one deadline across transport adds and handshake
-//   cluster/src/client.rs:982      handshake handles redirects and moves Established to Connected
-//   cluster/src/client.rs:1182     send_keep_alive uses a 24-byte stack buffer and up to three offers
-//   cluster/src/client.rs:1224     keep_alive_if_due sends only while Connected
-//   cluster/src/client.rs:1335     close attempts a SessionCloseRequest if the session and ingress are connected
-//   cluster/src/client.rs:267      apply_ingress_failure moves to PendingClose on MaxPositionExceeded
-//   cluster/src/config.rs:90       message_timeout_ms default 5000, so the keep-alive interval is 1000 ms
-//   cluster/src/client.rs:1550     apply_polled closes directly if CLOSED matches the latest leader
-//   cluster/src/client.rs:1572     on_new_leader_event queues ingress, binds egress and restarts the clock
-//   cluster/src/client.rs:1609     poll_pending_ingress adopts connected ingress within the deadline with egress open
-//   cluster/src/client.rs:1798     poll_state uses message_timeout for pending ingress, new_leader_timeout otherwise
-//   cluster/src/client.rs:1930     apply_state_transition handles leader loss, timeouts and PendingClose
-//   cluster/src/protocol.rs:49     conclude_new_leader_timeout_ms uses the setting or twice the leader heartbeat
-//   cluster/src/protocol.rs:63     ingress_failure_state maps NotConnected/Closed to AwaitingNewLeader
-//   cluster/src/poller.rs:61       parse_event; :129 parse_leader_endpoint picks leader_member_id
-//   cluster/src/fragment.rs:24     Fragment: SessionEvent, NewLeader, Challenge
-//   cluster/src/endpoints.rs:23    parse_ingress_endpoints: "id=host:port,..." ordered by member id
-//   cluster/schemas/aeron-cluster-codecs.xml:181  SessionKeepAlive: 8-byte SBE header + two int64 (16-byte block)
+//   cluster/src/state.rs         SessionState: Connected, AwaitingNewLeader, PendingClose, Closed
+//   cluster/src/client.rs       keep_alive_interval_ms = (message_timeout / 4).clamp(50, 1000)
+//   cluster/src/client.rs      note_session_fragment tracks the latest term and close source
+//   cluster/src/client.rs      dispatch_polled consumes the failing message and defers later messages
+//   cluster/src/client.rs      ConnectAttempt::offer lands the connect request once, then only a challenge response
+//   cluster/src/client.rs      ConnectAttempt::on_challenge mints a new correlation id
+//   cluster/src/client.rs      unconnected starts in Closed with session id -1
+//   cluster/src/client.rs      AsyncClusterConnect::poll shares one deadline across transport adds and handshake
+//   cluster/src/client.rs      poll_response handles redirects; finish gives the Connected client
+//   cluster/src/client.rs     send_keep_alive uses a 24-byte stack buffer and up to three offers
+//   cluster/src/client.rs     keep_alive_if_due sends only while Connected
+//   cluster/src/client.rs     close attempts a SessionCloseRequest if the session and ingress are connected
+//   cluster/src/client.rs      apply_ingress_failure moves to PendingClose on MaxPositionExceeded
+//   cluster/src/config.rs       message_timeout_ms default 5000, so the keep-alive interval is 1000 ms
+//   cluster/src/client.rs     apply_polled closes directly if CLOSED matches the latest leader
+//   cluster/src/client.rs     on_new_leader_event queues ingress, binds egress and restarts the clock
+//   cluster/src/client.rs     poll_pending_ingress adopts connected ingress within the deadline with egress open
+//   cluster/src/client.rs     poll_state uses message_timeout for pending ingress, new_leader_timeout otherwise
+//   cluster/src/client.rs     apply_state_transition handles leader loss, timeouts and PendingClose
+//   cluster/src/protocol.rs     conclude_new_leader_timeout_ms uses the setting or twice the leader heartbeat
+//   cluster/src/protocol.rs     ingress_failure_state maps NotConnected/Closed to AwaitingNewLeader
+//   cluster/src/poller.rs       parse_event; parse_leader_endpoint picks leader_member_id
+//   cluster/src/fragment.rs     Fragment: SessionEvent, NewLeader, Challenge
+//   cluster/src/endpoints.rs    parse_ingress_endpoints: "id=host:port,..." ordered by member id
+//   cluster/schemas/aeron-cluster-codecs.xml  SessionKeepAlive: 8-byte SBE header + two int64 (16-byte block)
 // Endpoints (m0:9002 ...) and the S / T / T' field values are illustrative.
 // Timeouts are configuration and are shown symbolically; this book records no
 // cluster timings, so none are shown.
@@ -242,7 +242,7 @@ Anim.register('cluster-session-lifecycle', (stage, api) => {
       leader: 0, ingressTo: 0, egressFrom: 0, state: 'closed', fields: F0, hotMember: 0,
       token: { dir: 'in', member: 0, label: 'Connect' }, wire: 'SessionConnectRequest(correlation C1)',
       deadline: { label: `connect deadline: ${MT}`, from: 0, to: 0.3 },
-      caption: 'connect() resolves the egress response channel, mints correlation id C1 and offers a SessionConnectRequest until it lands once. With a single ingress channel, transport registration, the handshake and redirects share one message_timeout.',
+      caption: 'connect() resolves the egress response channel, mints correlation id C1 and offers a SessionConnectRequest until it lands once. The transport adds, the handshake and redirects share one message_timeout.',
     },
     {
       ms: 4500, lane: '1 · Challenge (if authenticating)', call: 'HandshakeEvent::Challenge',
@@ -265,11 +265,11 @@ Anim.register('cluster-session-lifecycle', (stage, api) => {
       caption: 'SessionEvent(OK) echoing C2: the client stores session id, term and leader, binds the egress image that delivered it, and fixes new_leader_timeout (the configured value, else twice the leader heartbeat in the OK). State: Connected.',
     },
     {
-      ms: 6500, lane: '2 · Keep alive', call: 'client.keep_alive_if_due()?',
+      ms: 6500, lane: '2 · Keep alive', call: 'client.keep_alive_if_due()',
       leader: 0, ingressTo: 0, egressFrom: 0, state: 'connected', fields: F1, hotMember: 0, hotWire: 'in',
       token: { dir: 'in', member: 0, label: 'KeepAlive' }, wire: 'SessionKeepAlive(term T, session S): 24 bytes',
       deadline: { label: 'default message_timeout 5 s: keep-alive every 1 s', from: 0, to: 1, ticks: true },
-      caption: 'poll() never sends keep-alives: call keep_alive_if_due() from the same loop. While Connected and the interval (message_timeout/4, clamped to 50-1000 ms: 1000 ms with the default 5 s, as the ticks show) has passed, it offers a 24-byte SessionKeepAlive from a stack buffer, up to 3 tries if back-pressured. Otherwise it is one clock read and a compare.',
+      caption: 'poll() never sends keep-alives: call keep_alive_if_due() from the same loop. While Connected and the interval (message_timeout/4, clamped to 50-1000 ms: 1000 ms with the default 5 s, as the ticks show) has passed, it offers a 24-byte SessionKeepAlive from a stack buffer, up to 3 tries if back-pressured. Otherwise it is one clock read and a compare; keep_alive_if_due_at(now) takes your loop\'s time instead. A retryable error from either is back pressure or a lost leader, not the end: keep polling.',
     },
     {
       ms: 6500, lane: '3 · Leader lost', call: 'client.poll(&mut listener, limit)',
@@ -310,7 +310,7 @@ Anim.register('cluster-session-lifecycle', (stage, api) => {
     {
       ms: 8000, lane: 'Takeaway', call: 'Connected sends; the other states wait',
       leader: 1, dead: 0, ingressTo: 1, egressFrom: 1, state: null, fields: F2,
-      wire: 'per message +32 B header · keep-alive 24 B · send path: no heap',
+      wire: '+32 B a message · keep-alive 24 B · no heap',
       caption: 'Each application message carries a 32-byte session header. While awaiting a new leader, offers return NotConnected. A decode or callback error consumes the failing egress message and leaves later messages for another poll. Once the session closes, later polls return zero.',
     },
   ];

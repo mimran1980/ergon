@@ -38,16 +38,19 @@ pub(super) static DOCS: [Doc; 46] = [
         .w("Flat while the peers say they are sending.")
         .s("Compare the per-second change with the sender's 'Bytes sent'; a gap is loss or a blocked path (see 'NAKs sent' and the Loss tab)."),
     sys(2, "RECEIVER_PROXY_FAILS", "receiver proxy fails", Kind::Total, "Failed offers to the receiver proxy.")
+        .flat()
         .m("Times the driver could not hand a command to the receiver agent because its command queue was full.")
         .n("0.")
         .w("Any rise: the receiver agent is not draining its queue.")
         .s("Check the receiver's max cycle time and its 'exceeded' counter; see whether the receiver thread is starved of CPU."),
     sys(3, "SENDER_PROXY_FAILS", "sender proxy fails", Kind::Total, "Failed offers to the sender proxy.")
+        .flat()
         .m("Times the driver could not hand a command to the sender agent because its command queue was full.")
         .n("0.")
         .w("Any rise: the sender agent is not draining its queue.")
         .s("Check the sender's max cycle time and its 'exceeded' counter; see whether the sender thread is starved of CPU."),
     sys(4, "CONDUCTOR_PROXY_FAILS", "conductor proxy fails", Kind::Total, "Failed offers to the conductor proxy.")
+        .flat()
         .m("Times the driver could not hand a command to the conductor agent because its command queue was full.")
         .n("0.")
         .w("Any rise: the conductor agent is not draining its queue.")
@@ -98,14 +101,17 @@ pub(super) static DOCS: [Doc; 46] = [
         .w("A rise: a sender is sending past the window the receiver advertised.")
         .s("Check the receiver window and the sender's flow-control settings, and the subscribers' lag on the Streams tab."),
     sys(14, "INVALID_PACKETS", "invalid packets", Kind::Total, "Invalid packets received.")
+        .flat()
         .m("Packets the driver discarded because they did not parse as Aeron frames.")
         .n("0.")
         .w("Any rise: something is sending non-Aeron or corrupted traffic to a port the driver listens on.")
         .s("Find the sender with a packet capture on the endpoint port, and check the Errors tab at the same time."),
     sys(15, "ERRORS", "errors", Kind::Errors, "Errors observed by the driver and an indication to read the distinct error log.")
+        .flat()
         .m("Number of errors the driver logged; each distinct error is in the driver's error log.")
         .s("Open the Errors tab: it lists each distinct error with its count and first and last time. Read the newest first."),
     sys(16, "SHORT_SENDS", "short sends", Kind::Total, "Socket send operations which resulted in less than the packet length being sent.")
+        .flat()
         .m("Times the operating system sent fewer bytes than the packet's length.")
         .n("0.")
         .w("Any rise: the socket send path is under pressure.")
@@ -116,16 +122,19 @@ pub(super) static DOCS: [Doc; 46] = [
         .w("A rise that does not stop: clients keep resources the driver wants back.")
         .s("Find clients that hold on to closed publications or images (see the client heartbeats on the Counters tab)."),
     sys(18, "SENDER_FLOW_CONTROL_LIMITS", "sender flow control limits", Kind::Total, "The times a sender has entered the state of being back-pressured when it could have sent faster.")
+        .flat()
         .m("Back-pressure events: times the sender reached the limit flow control gave it while it could have sent more.")
         .n("0, or flat on a stream whose receivers keep up.")
         .w("A rise: receivers are not consuming or acknowledging fast enough for the sender.")
         .s("Open the Streams tab and look at the slowest subscriber and the publisher's headroom; see the per-stream 'snd-bpe' counter for which stream."),
     sys(19, "UNBLOCKED_PUBLICATIONS", "unblocked publications", Kind::Total, "The times a publication has been unblocked after a client failed to complete an offer within a timeout.")
+        .flat()
         .m("Times the driver forced a publication forward because a client started an offer and did not finish it in time.")
         .n("0.")
         .w("Any rise: a publishing client stalled or died in the middle of an offer.")
         .s("Find the publishing client that stalled around the time of the rise; the timeout is aeron.publication.unblock.timeout."),
     sys(20, "UNBLOCKED_COMMANDS", "unblocked commands", Kind::Total, "The times a command has been unblocked after a client failed to complete an offer within a timeout.")
+        .flat()
         .m("Times the driver skipped a client command whose write to the command buffer was never completed.")
         .n("0.")
         .w("Any rise: a client stalled or died while sending a command to the driver.")
@@ -146,6 +155,7 @@ pub(super) static DOCS: [Doc; 46] = [
         .w("Any rise: data in those gaps was dropped on purpose and never delivered.")
         .s("Check the channel's loss handling (unicast NAK disabled, or a multicast loss generator) and the Loss tab."),
     sys(24, "CLIENT_TIMEOUTS", "client timeouts", Kind::Total, "The Aeron clients that have timed out without a graceful close.")
+        .flat()
         .m("Clients the driver dropped because their heartbeat stopped for longer than the client liveness timeout.")
         .n("0.")
         .w("Any rise: a client process died, hung or was starved of CPU long enough to miss its heartbeats.")
@@ -156,14 +166,17 @@ pub(super) static DOCS: [Doc; 46] = [
         .w("A rise that was not planned: DNS answers are changing under the driver.")
         .s("Check the name service for the endpoints involved."),
     sys(26, "CONDUCTOR_MAX_CYCLE_TIME", "conductor max cycle time", Kind::Max, "The maximum time spent by the conductor between work cycles.")
+        .gauge()
         .n(CYCLE_NORMAL),
-    sys(27, "CONDUCTOR_CYCLE_TIME_THRESHOLD_EXCEEDED", "conductor cycle threshold exceeded", Kind::Exceeded, "The number of times the cycle time threshold has been exceeded by the conductor in its work cycle."),
+    sys(27, "CONDUCTOR_CYCLE_TIME_THRESHOLD_EXCEEDED", "conductor cycle threshold exceeded", Kind::Exceeded, "The number of times the cycle time threshold has been exceeded by the conductor in its work cycle.").flat(),
     sys(28, "SENDER_MAX_CYCLE_TIME", "sender max cycle time", Kind::Max, "The maximum time spent by the sender between work cycles.")
+        .gauge()
         .n(CYCLE_NORMAL),
-    sys(29, "SENDER_CYCLE_TIME_THRESHOLD_EXCEEDED", "sender cycle threshold exceeded", Kind::Exceeded, "The number of times the cycle time threshold has been exceeded by the sender in its work cycle."),
+    sys(29, "SENDER_CYCLE_TIME_THRESHOLD_EXCEEDED", "sender cycle threshold exceeded", Kind::Exceeded, "The number of times the cycle time threshold has been exceeded by the sender in its work cycle.").flat(),
     sys(30, "RECEIVER_MAX_CYCLE_TIME", "receiver max cycle time", Kind::Max, "The maximum time spent by the receiver between work cycles.")
+        .gauge()
         .n(CYCLE_NORMAL),
-    sys(31, "RECEIVER_CYCLE_TIME_THRESHOLD_EXCEEDED", "receiver cycle threshold exceeded", Kind::Exceeded, "The number of times the cycle time threshold has been exceeded by the receiver in its work cycle."),
+    sys(31, "RECEIVER_CYCLE_TIME_THRESHOLD_EXCEEDED", "receiver cycle threshold exceeded", Kind::Exceeded, "The number of times the cycle time threshold has been exceeded by the receiver in its work cycle.").flat(),
     sys(32, "NAME_RESOLVER_MAX_TIME", "name resolver max time", Kind::Max, "The maximum time spent by the NameResolver in one of its operations.")
         .m("The longest a single name resolution took, in nanoseconds.")
         .n("Small: resolution is normally quick.")
@@ -188,11 +201,13 @@ pub(super) static DOCS: [Doc; 46] = [
         .w("A steady rise: a receiver keeps losing data.")
         .s("Read it with 'Retransmits sent' and 'NAKs received'; compare with 'Bytes sent' to see the share of traffic that is repair."),
     sys(37, "RETRANSMIT_OVERFLOW", "retransmit overflow", Kind::Total, "The number of times that the retransmit pool has been overflowed.")
+        .flat()
         .m("Times a retransmit could not be queued because the sender's retransmit pool was full.")
         .n("0.")
         .w("Any rise: more retransmits were wanted than the sender can handle at once.")
         .s("Look for heavy loss on the path (NAKs received, Loss tab); repair of that loss is being refused."),
     sys(38, "ERROR_FRAMES_RECEIVED", "error frames received", Kind::Total, "The number of error frames received by this driver.")
+        .flat()
         .m("Error frames this driver received from a peer.")
         .n("0.")
         .w("Any rise: a peer is rejecting this driver's traffic.")
@@ -213,6 +228,7 @@ pub(super) static DOCS: [Doc; 46] = [
         .w("Any rise you did not cause.")
         .s("Read it with 'publications revoked' on the publishing host."),
     sys(42, "IMAGES_REJECTED", "images rejected", Kind::Total, "The number of images that have been rejected.")
+        .flat()
         .m("Images a subscriber rejected.")
         .n("0 unless rejecting is part of your operation.")
         .w("Any rise you did not cause.")
@@ -228,6 +244,7 @@ pub(super) static DOCS: [Doc; 46] = [
         .w("Any rise: a receiver is sending status messages for a different or confused position.")
         .s("Check the receivers of the stream and the sender position on the Streams tab; read the error logs on both ends."),
     sys(45, "NATIVE_RESOURCE_AGENT_PROXY_FAILS", "native resource agent proxy fails", Kind::Total, "Failed offers to the native resource agent proxy (since 1.51.0).")
+        .flat()
         .m("Times the driver could not hand a command to its native resource agent because its queue was full.")
         .n("0.")
         .w("Any rise: that agent is not draining its queue.")

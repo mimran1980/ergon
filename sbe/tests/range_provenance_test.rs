@@ -107,7 +107,7 @@ fn composite_member_ranges_record_each_declared_bound() -> Result<(), Box<dyn st
 fn resolving_again_keeps_the_provenance() -> Result<(), Box<dyn std::error::Error>> {
     let mut ir = parse(SchemaSource::xml(SCHEMA))?;
     let before = ir.clone();
-    resolve_schema(&mut ir, None)?;
+    resolve_schema(&mut ir)?;
     assert_eq!(ir, before, "resolve_schema is idempotent, flags included");
     assert_eq!(
         field_range(&ir, "plain"),

@@ -1,5 +1,6 @@
 //! Conversion and DTO helper functions shared by codegen paths.
 
+use super::conversion_traits::BuiltInType;
 use super::runtime::to_snake_case;
 use crate::Schema;
 use crate::ir::{Presence, PrimitiveType};
@@ -161,10 +162,8 @@ pub(crate) fn message_field_infos(
             let domain_ty = match &f.field_type {
                 FieldType::Enum {
                     name: enum_name, ..
-                } if elements
-                    .is_some_and(|el| crate::structured_ir::is_bool_enum(el, enum_name)) =>
-                {
-                    Some("bool")
+                } if elements.is_some_and(|el| el.declares_bool(enum_name)) => {
+                    Some(BuiltInType::Bool.path())
                 }
                 _ => elements.and_then(|el| dto_domain_type(f, domain_types, el)),
             };
@@ -501,6 +500,17 @@ pub(crate) fn named_accessor_ident(name: &str, taken: &[String]) -> Option<syn::
         .then(|| syn::Ident::new(name, proc_macro2::Span::call_site()))
 }
 
+/// Name of the `bool` getter or setter of a field of enum `b`. An undeclared
+/// boolean's is only a convenience, so it is left out where `taken` holds it. A
+/// declared boolean's stays, because the field's DTO calls it.
+pub(crate) fn bool_accessor_ident(
+    b: &crate::structured_ir::BoolEnum<'_>,
+    field_snake: &str,
+    taken: &[String],
+) -> Option<syn::Ident> {
+    tail_accessor_ident(field_snake, "bool", if b.declared { &[] } else { taken })
+}
+
 /// `acting_version()` / `acting_block_length()` for one type, each omitted when
 /// `taken` (the names that type already defines) owns it.
 ///
@@ -617,7 +627,7 @@ pub(crate) const fn selector_rank(sel: &crate::ConversionSelector) -> u8 {
 }
 
 /// Highest-precedence entry whose selector matches `field`.
-fn best_match<'a, T>(
+pub(crate) fn best_match<'a, T>(
     field: &MessageField,
     entries: &'a [(crate::ConversionSelector, T)],
 ) -> Option<&'a (crate::ConversionSelector, T)> {
@@ -639,26 +649,6 @@ pub(crate) fn find_domain_type<'a>(
     domain_types: &'a [(crate::ConversionSelector, String)],
 ) -> Option<&'a str> {
     best_match(field, domain_types).map(|(_, ty)| ty.as_str())
-}
-
-/// The wire type the built-in jiff conversion serves `field` with: a scalar
-/// `uint64` or `int64` whose winning selector maps to `jiff::Timestamp`, not
-/// through a manual impl. Validation (which rejects such a field that is no
-/// `UTCTimestamp`), impl emission and the `timeUnit` rescale all ask here, so
-/// a 64-bit accessor never lacks its impl.
-pub(crate) fn builtin_timestamp_wire(
-    field: &MessageField,
-    domain_types: &[(crate::ConversionSelector, String)],
-    manual_selectors: &[crate::ConversionSelector],
-) -> Option<PrimitiveType> {
-    let FieldType::Primitive(wire @ (PrimitiveType::UInt64 | PrimitiveType::Int64), None) =
-        field.field_type
-    else {
-        return None;
-    };
-    best_match(field, domain_types)
-        .filter(|(sel, ty)| ty == "jiff::Timestamp" && !manual_selectors.contains(sel))
-        .map(|_| wire)
 }
 
 /// Same match as [`find_domain_type`], but returns the matched selector
@@ -705,7 +695,7 @@ pub(crate) fn dto_domain_type<'a>(
             find_domain_type(field, domain_types)
         }
         FieldType::Enum { name, .. } => {
-            if crate::structured_ir::is_bool_enum(elements, name) {
+            if elements.declares_bool(name) {
                 None
             } else {
                 find_domain_type(field, domain_types)

@@ -77,8 +77,9 @@ the tool sent read requests only and the archive's files did not change.
 ## Release path
 
 Before tagging, run `./scripts/check-book-diagrams.sh`. It names each
-diagram in `book/diagrams.tsv` whose verified sources changed since its stamp. For each one, re-check every label and number against
-the code, update the diagram, then run
+diagram and animation in `book/diagrams.tsv` whose verified sources changed
+since its stamp. For each one, re-check every label and number against the code,
+update it, then run
 `./scripts/check-book-diagrams.sh --restamp <diagram>`. Step 8/9 runs the same
 check and fails on any diagram left stale.
 
@@ -95,7 +96,7 @@ it again before it tags:
 | 5/8 | bench gates with `--noplot` (gates read only the JSON estimates). The parity and cluster gates reject estimates from another run id; `bench-historic` deletes earlier historic estimates first |
 | 8/9 | `_release-check-extras`: coverage, book checks, publish dry runs, packaged checks. `just release-check` is `just test` plus this |
 | 8b/9 | `just test-fix-sbe-conformance`: the FIX SBE conformance suite at its pinned commit and the Java RLValidator over ergo-sbe's responses (also weekly in `nightly.yml`). Not in `release-check`, which the hosted release workflow runs on Java 25 |
-| 8c/9 | `just test-nri-published`: installs the published `ergon-shared-cpus` chart and image into a throwaway kind cluster ([Latency pods](../deploy/latency-pods.md)). Needs Docker with 6 CPUs, which a hosted runner lacks. Last run on kind: chart `0.1.6`, in the 0.1.43 release |
+| 8c/9 | `just test-nri-published`: installs the published `ergon-shared-cpus` chart and image into a throwaway kind cluster ([Latency pods](../deploy/latency-pods.md)). Needs Docker with 6 CPUs, which a hosted runner lacks. Last run on kind: chart `0.1.7`, in the 0.1.47 release |
 
 `check-publish-set.sh` fails if `_release-pre` stops running `just test`, if
 a release recipe skips `_release-pre`, or if either path stops reaching the

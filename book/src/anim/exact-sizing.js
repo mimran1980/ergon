@@ -1,22 +1,22 @@
 // Exact sizing: the staged length builder counts the same shape encode_book writes.
 //
 // Sources:
-//   sbe/src/codegen/message_encoder.rs:314  compute_length() -> {Msg}EncodedLength::new()
-//   sbe/src/codegen/encoded_length.rs:91    {Msg}EncodedLength::new: Accumulator::new(BLOCK_LENGTH)
-//   sbe/src/codegen/encoded_length.rs:865   Accumulator::new: len starts at the fixed block
-//   sbe/src/codegen/encoded_length.rs:911   enter_group: + dim, then + count x entry block in one multiply
-//   sbe/src/codegen/encoded_length.rs:510   *_ragged: entry blocks pre-counted, so add() adds 0 bytes
-//   sbe/src/codegen/encoded_length.rs:516   add() count != declared count -> GroupCountMismatch
-//   sbe/src/codegen/encoded_length.rs:1026  group_ragged (orders(..)): + nested dim
-//   sbe/src/codegen/encoded_length.rs:1092  uniform(n): n x 17 in one multiply
-//   sbe/src/codegen/encoded_length.rs:621   symbol(len): + length prefix + bytes
-//   sbe/src/codegen/encoded_length.rs:652   encoded_length_with_header: + header, added last
-//   samples/l3-book/src/lib.rs:59           book_encoded_length
-//   samples/l3-book/src/lib.rs:133          encode_book: header, fixed, bids, asks, symbol in wire order
-//   samples/l3-book/tests/l3_tests.rs:996   fixture: bids 2/1/3 orders, asks 1/2, "BTCUSDT"
-//   samples/l3-book/tests/l3_tests.rs:1015  assert_eq!(len, actual)
-//   samples/l3-book/tests/l3_tests.rs:1016  a buffer one byte short is an error, not a truncation
-//   samples/l3-book/schemas/l3-book.xml:30  L3Book: fixed block, bids, asks, symbol
+//   sbe/src/codegen/message_encoder.rs  compute_length() -> {Msg}EncodedLength::new()
+//   sbe/src/codegen/encoded_length.rs    {Msg}EncodedLength::new: Accumulator::new(BLOCK_LENGTH)
+//   sbe/src/codegen/encoded_length.rs   Accumulator::new: len starts at the fixed block
+//   sbe/src/codegen/encoded_length.rs   enter_group: + dim, then + count x entry block in one multiply
+//   sbe/src/codegen/encoded_length.rs   *_ragged: entry blocks pre-counted, so add() adds 0 bytes
+//   sbe/src/codegen/encoded_length.rs   add() count != declared count -> GroupCountMismatch
+//   sbe/src/codegen/encoded_length.rs  group_ragged (orders(..)): + nested dim
+//   sbe/src/codegen/encoded_length.rs  uniform(n): n x 17 in one multiply
+//   sbe/src/codegen/encoded_length.rs   symbol(len): + length prefix + bytes
+//   sbe/src/codegen/encoded_length.rs   encoded_length_with_header: + header, added last
+//   samples/l3-book/src/lib.rs           book_encoded_length
+//   samples/l3-book/src/lib.rs          encode_book: header, fixed, bids, asks, symbol in wire order
+//   samples/l3-book/tests/l3_tests.rs   fixture: bids 2/1/3 orders, asks 1/2, "BTCUSDT"
+//   samples/l3-book/tests/l3_tests.rs  assert_eq!(len, actual)
+//   samples/l3-book/tests/l3_tests.rs  a buffer one byte short is an error, not a truncation
+//   samples/l3-book/schemas/l3-book.xml  L3Book: fixed block, bids, asks, symbol
 // Sizes from the generated codec: header 8, fixed block 17, level 18, order 17,
 // group header 4, var-data length 4; book_encoded_length(fixture) = 307.
 // Costs shown are counts from the code (levels, orders, bytes); cache-line

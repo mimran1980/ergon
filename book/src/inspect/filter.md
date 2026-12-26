@@ -1,10 +1,15 @@
 # The `sbe-inspect` filter
 
-`sbe-inspect` decodes the SBE messages in its input with the schemas named on
-its command line, and passes through, byte for byte, whatever it cannot
-decode. It is [`ergo-sbe-inspect`](overview.md) as a pipe filter, in the
-manner of `c++filt`: put it in any pipeline and only what it recognises
-changes.
+`sbe-inspect` decodes the SBE messages in its input with the schemas you name, and
+passes everything else through, byte for byte. Put it in any pipeline: only what it
+recognises changes.
+
+```sh
+sbe-inspect schemas/ < capture.bin           # a binary capture
+grep payload app.log | sbe-inspect schemas/  # hex or base64 inside log lines
+```
+
+## Install
 
 Each [release](https://github.com/mimran1980/ergon/releases) has ready-built
 binaries for Linux (x86_64 and arm64) and macOS (arm64), with the `http`
@@ -49,8 +54,8 @@ needs the OpenSSL headers to build.
 ## Binary input
 
 A capture of length-prefixed records, two car messages around a record that
-is not SBE, decoded with the car schema. The passthrough bytes include NULs,
-so the output goes through `cat -v`:
+is not SBE, decoded with the car schema. The paths are in a checkout of the repository. The bytes
+passed through include NULs, so the output goes through `cat -v`:
 
 ```sh
 sbe-inspect sbe/tests/fixtures/schemas/car.xml --format compact \
@@ -72,6 +77,10 @@ check byte for byte.
 |---|---|---|
 | Recognised: an `Exact`, complete message (or a run of them) that explains every byte of its record, and whose decoded text shows every byte the walk read | The decoded text in `--format` | The same |
 | Anything else: `TemplateOnly` and `Inferred` guesses, text, unknown bytes, a record cut short, a message whose block holds bytes no decoded field shows (a writer whose block is longer than the schema's, or an older writer with bytes under fields newer than its version, zeros included) | The input bytes, unchanged | The reading: labelled guesses, text or hex, every control character escaped |
+
+A message of a newer schema version is the usual case of such extra bytes. When
+it comes out unchanged, one line on standard error at the end of the input says how
+many there were and their version on the wire. Load the newer schema to decode them.
 
 `--format` defaults to `pretty` on a terminal and `compact` elsewhere; `json`
 writes one object per message. Zero padding counts as recognised, and is
@@ -96,6 +105,12 @@ through unchanged.
 framing is printed with ([Framing detection](framing.md)): `--framing
 aeron-frame` for a term buffer or an archive segment, `--framing
 'length-prefix u32 little-endian payload-only'` for the capture above.
+
+A message read from an Aeron frame, in binary input or in a log line, also
+carries the frame header's ids with `--format json`, such as
+`"frame":{"session_id":7,"stream_id":1001,"term_id":0,"term_offset":0}`. A
+reassembled message has those of its first fragment. `compact` and `pretty`
+do not show them.
 
 ## Streaming
 
@@ -208,11 +223,11 @@ files on stderr in path order.
 
 The scan requires regular, self-contained files. It follows a child symlink only
 while its target stays inside the scanned directory, as in a Kubernetes
-`ConfigMap` mount, and never descends into a linked directory. It caps traversal
-at 16 levels and 4,096 entries. XML discovery
-reads at most 4 MiB per file and 32 MiB across the scan. Files with a
-`messageSchema` root count toward a separate limit of 64 schemas and 8 MiB of
-schema text. Each schema has its own 8 MiB estimated type expansion budget
+`ConfigMap` mount. The one linked directory it enters is a mount's own subfolder
+(a link into `..data`, made for `items` paths). It caps traversal at 16 levels
+and 4,096 entries. XML discovery reads at most 4 MiB per file and 32 MiB across
+the scan. Files with a `messageSchema` root count toward a separate limit of
+64 schemas and 8 MiB of schema text. Each schema has its own 8 MiB estimated type expansion budget
 and limits on XML nodes and nesting. Exceeding the depth or entry limit
 rejects the scan. An invalid or oversized candidate stops a strict scan.
 At the 65th SBE schema, strict mode fails and lenient mode reports the limit

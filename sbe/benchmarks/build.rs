@@ -89,6 +89,7 @@ fn generate_fast_groups(manifest: &Path) -> Result<(), Box<dyn std::error::Error
         ("l2-depth", "l2_depth_bench"),
         ("trades", "trades_bench"),
         ("book-ticker", "book_ticker_bench"),
+        ("order-update", "order_update_bench"),
     ] {
         write(
             &manifest.join(format!("schemas/{file}.xml")),

@@ -16,6 +16,7 @@
 //! | [`demo_car_random_access`] | Random-access lane (any-order dynamic getters) |
 //! | [`demo_car_domain_dto`] | Owned `CarDomain` DTO + re-encode round-trip |
 //! | [`demo_any_message`] | Multi-template `AnyMessage` dispatch |
+//! | [`demo_decode_frame`] | `AnyMessage::decode_frame`: skip a message the schema does not have |
 //! | [`demo_try_vs_trusted`] | `try_decode` / `try_from` / `wrap` + full-tail `verify` |
 //! | [`demo_display_debug`] | Diagnostic `Display` / `Debug` (not a wire format) |
 //! | [`demo_conversion_only`] | **`with_conversion` only**: generic `price_as` / `price_from` (no domain type on field) |
@@ -27,6 +28,7 @@
 //! | [`demo_group_from_closure`] | `fuel_figures_from(iter, f)`: entries that carry var-data |
 //! | [`demo_lazy_var_data`] | `sbe_rt::Lazy`: var-data written straight into the frame |
 //! | [`demo_partial_read`] | Header, then two fixed fields, with no tail walked |
+//! | [`demo_seen_before`] | Drop a repeated message by its id alone |
 //! | [`demo_decode_unchecked`] | Prove a frame once, then `unsafe decode_unchecked` |
 //! | [`demo_unknown_enum`] | `try_from_raw` tells an undeclared value from the null |
 //! | [`run_all`] | Runs every demo; used by `main` and tests |
@@ -527,11 +529,19 @@ pub fn demo_car_random_access(wire: &[u8]) -> Result<(), Box<dyn std::error::Err
     // here because random access rescan preceding tails.
     assert_eq!(car.manufacturer_as_str()?, "Honda");
     assert_eq!(car.serial_number(), 1234);
+    // An entry that holds text or a group of its own is a `Result`.
     let mut speeds = Vec::new();
     for entry in car.fuel_figures()? {
         speeds.push(entry?.speed());
     }
     assert_eq!(speeds, vec![30, 60]);
+    // An entry of a fixed size, such as one of `acceleration`, is a plain value.
+    for figure in car.performance_figures()? {
+        let figure = figure?;
+        for run in figure.acceleration()? {
+            assert!(run.mph() > 0);
+        }
+    }
     assert_eq!(car.model_as_str()?, "Civic VTi");
     Ok(())
 }
@@ -614,15 +624,29 @@ pub fn demo_any_message() -> Result<(), Box<dyn std::error::Error>> {
             AnyMessage::Car(_) => return Err("unexpected Car in this demo stream".into()),
             AnyMessage::Quote(_) => return Err("unexpected Quote in this demo stream".into()),
             AnyMessage::Depth(_) => return Err("unexpected Depth in this demo stream".into()),
-            AnyMessage::Unknown { .. } => {
-                return Err("unexpected Unknown template".into());
-            }
+            // For an unknown id `try_decode` is an `Err`: only `decode_frame` gives this.
+            AnyMessage::Unknown { .. } => return Err("unexpected Unknown".into()),
         }
     }
     assert!(saw_heartbeat && saw_note);
     Ok(())
 }
 // ANCHOR_END: demo_any_message
+
+/// Read one frame of a feed. The frame's length is known, so a message this
+/// schema does not have is skipped.
+// ANCHOR: demo_decode_frame
+pub fn demo_decode_frame(frame: &[u8]) -> Result<(), sbe_rt::DecodeError> {
+    match AnyMessage::decode_frame(frame, 0, frame.len())?.message {
+        AnyMessage::Heartbeat(d) => println!("   heartbeat {}", d.sequence()),
+        AnyMessage::Unknown { header, .. } => {
+            println!("   skipped a message with id {}", header.template_id());
+        }
+        _ => println!("   another message of this schema"),
+    }
+    Ok(())
+}
+// ANCHOR_END: demo_decode_frame
 
 // ─── 6. Checked constructors + verify ───────────────────────────────────────
 
@@ -674,6 +698,19 @@ pub fn demo_partial_read(frame: &[u8]) -> Result<Option<(u64, u16)>, Box<dyn std
     Ok(Some((car.serial_number(), car.model_year())))
 }
 // ANCHOR_END: demo_partial_read
+
+/// After a reconnect or a replay a message can arrive again: drop it by its id.
+// ANCHOR: demo_seen_before
+pub fn demo_seen_before(frame: &[u8], last: &mut u64) -> Result<bool, sbe_rt::DecodeError> {
+    // Tests the ids and the block length, then reads eight bytes. No group or string is walked.
+    let id = CarDecoder::try_decode(frame, 0)?.serial_number();
+    if id <= *last {
+        return Ok(true);
+    }
+    *last = id;
+    Ok(false)
+}
+// ANCHOR_END: demo_seen_before
 
 /// `decode_unchecked` checks nothing, so prove the frame where it enters the process.
 // ANCHOR: demo_decode_unchecked
@@ -784,7 +821,7 @@ impl TryFromSbe<Decimal> for Rd {
                 0,
             )
         };
-        Ok(Rd::from_i128_with_scale(mantissa, scale))
+        Rd::try_from_i128_with_scale(mantissa, scale).map_err(|_| "Decimal overflow")
     }
 }
 
@@ -877,8 +914,8 @@ pub fn demo_conversion_only() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 
 // App-supplied conversion for `ManualDecimal` (see build.rs). This is a
 // straight copy-paste of the doc comment on `manual_price` in the
-// generated module. DomainImpl::Manual gives you that snippet as a
-// starting point precisely so you don't have to write this from scratch.
+// generated module, which is there so you don't have to write this from
+// scratch.
 impl TryFromSbe<ManualDecimal> for Rd {
     type Error = &'static str;
 
@@ -897,9 +934,7 @@ impl TryFromSbe<ManualDecimal> for Rd {
                 .ok_or("Decimal mantissa overflow")?;
             (scaled, 0)
         };
-        Rd::from_i128_with_scale(mantissa, scale)
-            .try_into()
-            .map_err(|_| "Decimal overflow")
+        Rd::try_from_i128_with_scale(mantissa, scale).map_err(|_| "Decimal overflow")
     }
 }
 
@@ -917,7 +952,7 @@ impl TryToSbe<ManualDecimal> for Rd {
 
 /// `with_manual_domain_type(ManualDecimal, "rust_decimal::Decimal")`
 /// (see `build.rs`). Same concrete `manual_price(...)?` / `manual_price()?`
-/// signatures as `DomainImpl::Generated` gives `Decimal64`-style fields
+/// signatures as `with_domain_type` gives `Decimal64`-style fields
 /// elsewhere. The difference is entirely in who writes the two `impl`
 /// blocks above.
 ///
@@ -975,6 +1010,11 @@ pub fn run_all() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("5) AnyMessage multi-template dispatch");
     demo_any_message()?;
+    let mut frame = demo_fixed_heartbeat()?;
+    demo_decode_frame(&frame)?;
+    frame[2..4].copy_from_slice(&999u16.to_le_bytes()); // an id the schema does not have
+    assert!(AnyMessage::try_decode(&frame, 0).is_err());
+    demo_decode_frame(&frame)?;
     println!("   ok\n");
 
     println!("6) checked decode / wrap / verify (trust boundary)");

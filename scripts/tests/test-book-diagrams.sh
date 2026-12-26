@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # check-book-diagrams.sh must pass a freshly stamped fixture and fail, naming
 # the diagram, for each way a diagram can go stale or escape the check: a
-# changed source, a missing source, a missing diagram, an unlisted diagram and
-# a malformed row. --restamp must refuse a diagram with no rows, and must
+# changed source, a missing source, a missing diagram, an unlisted diagram or
+# animation and a malformed row. --restamp must refuse a diagram with no rows, and must
 # restamp only the diagram it names.
 set -euo pipefail
 
@@ -66,6 +66,22 @@ make_root "$fixture/nested"
 mkdir -p "$fixture/nested/book/src/diagrams/sub"
 printf '<div>four</div>\n' > "$fixture/nested/book/src/diagrams/sub/four.html"
 expect_fail nested 'book/src/diagrams/sub/four.html: no rows in book/diagrams.tsv'
+
+# Every file an animation names needs its row; the runtime is no animation.
+make_root "$fixture/animation"
+mkdir -p "$fixture/animation/book/src/anim"
+printf '// The runtime.\n' > "$fixture/animation/book/src/anim/anim.js"
+bash "$checker" "$fixture/animation" >/dev/null
+printf '//Sources:\n// src/a.rs  what it shows, with src/b.rs.\nAnim.register("demo", () => ({}));\n' > "$fixture/animation/book/src/anim/demo.js"
+expect_fail animation 'book/src/anim/demo.js: no rows in book/diagrams.tsv'
+printf 'book/src/anim/demo.js\tsrc/a.rs\t%s\n' "$zero" >> "$fixture/animation/book/diagrams.tsv"
+bash "$checker" --restamp book/src/anim/demo.js "$fixture/animation" >/dev/null
+expect_fail animation 'book/src/anim/demo.js names src/b.rs but has no row for it'
+printf 'book/src/anim/demo.js\tsrc/b.rs\t%s\n' "$zero" >> "$fixture/animation/book/diagrams.tsv"
+bash "$checker" --restamp book/src/anim/demo.js "$fixture/animation" >/dev/null
+bash "$checker" "$fixture/animation" >/dev/null
+printf '// edited\n' >> "$fixture/animation/src/a.rs"
+expect_fail animation 'book/src/anim/demo.js: src/a.rs changed since the diagram was verified'
 
 make_root "$fixture/malformed"
 printf 'book/src/diagrams/one.html\tsrc/a.rs\n' >> "$fixture/malformed/book/diagrams.tsv"

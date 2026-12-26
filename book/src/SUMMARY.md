@@ -4,12 +4,12 @@
 
 # ergo-sbe: start here
 
-- [What changed in 0.1.47](./sbe/whats-new.md)
 - [Getting started](./sbe/getting-started.md)
   - [Depend on the generator](./sbe/getting-started/depend.md)
   - [Generate in build.rs](./sbe/getting-started/generate.md)
   - [Include generated code](./sbe/getting-started/include.md)
   - [Encode and decode](./sbe/getting-started/encode-decode.md)
+  - [Change a schema](./sbe/getting-started/change-schema.md)
   - [Method chaining](./sbe/getting-started/method-chaining.md)
   - [Multi-schema patterns](./sbe/getting-started/multi-schema.md)
   - [Coming from sbe-tool](./sbe/getting-started/from-sbe-tool.md)
@@ -46,6 +46,7 @@
   - [App types on composites](./sbe/recipes/app-types-composites.md)
   - [Timestamp conversions](./sbe/recipes/timestamps.md)
 - [Design notes](./sbe/design-notes.md)
+  - [How close generated code gets to hand-written code](./sbe/design-notes/generated-speed.md)
   - [Type-state and runtime cost](./sbe/design-notes/type-state.md)
   - [API freeze decisions](./sbe/design-notes/api-freeze.md)
   - [Why NullVal instead of Option](./sbe/design-notes/nullval.md)
@@ -154,3 +155,7 @@
 - [Road to 1.0](./project/road-to-1.0.md)
 - [External schema pilot](./project/external-pilot.md)
 - [Package scope](./project/package-scope.md)
+
+---
+
+[For LLMs and AI agents](./llms.md)

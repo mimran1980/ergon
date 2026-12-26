@@ -1,35 +1,37 @@
 # Include generated code
 
-Product crates should depend on `ergo-sbe` at build time only, with no runtime link.
-Generated codecs embed `sbe_rt`, so plain `include!` is enough:
+| Written with | Include it with |
+|---|---|
+| `.write_to_out_dir()` | `include!`, or `ergo_sbe::sbe_mod!` |
+| `.write_to("src/generated")` | `#[path]` |
+
+`include!` needs only the build dependency:
 
 ```rust,ignore
-{{#include ../../../../samples/sbe-feature-tour/src/lib.rs:include_build_dep_only}}
-```
-*(From `sbe-feature-tour/src/lib.rs`: the `#[path]` pattern used by every sample crate. The feature tour's `cargo build` checks that it compiles.)*
-
-or via `include!`:
-
-```rust,ignore
+#[allow(unused, clippy::all)]
 mod messages {
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 }
 use messages::*;
 ```
 
-Give the generated file a module of its own, with no hand-written code in it.
-The decoders read their fields without bounds checks, trusting the offsets
-their checked constructors proved. Code in the same module could reach their
-private fields and build or move one past the buffer.
-
-`sbe_mod!` is optional and needs `ergo-sbe` as a normal dependency
-(for macro expansion only, not for encode or decode):
+`sbe_mod!` expands to that module and turns off the lints generated code trips.
+It needs `ergo-sbe` in `[dependencies]` as well, for the macro only:
 
 ```rust,ignore
-// Cargo.toml: [dependencies] ergo-sbe = "0.1"
 ergo_sbe::sbe_mod!(messages);
 use messages::*;
 ```
 
-See [Samples](../../samples/overview.md)
-for which crates use which pattern.
+`#[path]` is what every sample crate uses, so that an editor can open the
+generated file:
+
+```rust,ignore
+{{#include ../../../../samples/sbe-feature-tour/src/lib.rs:include_build_dep_only}}
+```
+*(From `sbe-feature-tour/src/lib.rs`.)*
+
+**Give the generated file a module of its own, with no hand-written code in
+it.** The decoders read their fields without bounds checks, trusting the offsets
+their checked constructors proved. Code in the same module could reach their
+private fields and build or move one past the buffer.

@@ -136,12 +136,35 @@ fn is_extension(child: roxmltree::Node<'_, '_>) -> bool {
 pub fn validate_against_sbe_xsd(xml: &str) -> Result<(), XsdValidationError> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| XsdValidationError::MalformedXml(e.to_string()))?;
+    validate_document(&doc).map_err(|refusal| refusal.error)
+}
+
+/// What the XSD refuses, and the byte range of the element it refuses.
+pub(crate) struct Refusal {
+    pub(crate) error: XsdValidationError,
+    pub(crate) at: std::ops::Range<usize>,
+}
+
+fn refuse(at: roxmltree::Node<'_, '_>, error: XsdValidationError) -> Result<(), Refusal> {
+    let at = at.range();
+    Err(Refusal { error, at })
+}
+
+fn unexpected(at: roxmltree::Node<'_, '_>, parent: &str, element: &str) -> Result<(), Refusal> {
+    let (parent, element) = (parent.into(), element.into());
+    refuse(
+        at,
+        XsdValidationError::UnexpectedElement { parent, element },
+    )
+}
+
+/// [`validate_against_sbe_xsd`] on parsed XML.
+pub(crate) fn validate_document(doc: &roxmltree::Document<'_>) -> Result<(), Refusal> {
     let root = doc.root_element();
     let root_name = local_name(root.tag_name().name());
     if root_name != "messageSchema" {
-        return Err(XsdValidationError::BadRoot {
-            found: root_name.to_string(),
-        });
+        let found = root_name.to_string();
+        return refuse(root, XsdValidationError::BadRoot { found });
     }
 
     // `id` is required: without it there is no schema identity to encode.
@@ -158,7 +181,7 @@ pub fn validate_against_sbe_xsd(xml: &str) -> Result<(), XsdValidationError> {
         .attributes()
         .any(|a| a.namespace().is_none() && a.name() == "id")
     {
-        return Err(XsdValidationError::MissingAttribute { attr: "id" });
+        return refuse(root, XsdValidationError::MissingAttribute { attr: "id" });
     }
     check_attrs("messageSchema", root, crate::schema_attrs::MESSAGE_SCHEMA)?;
 
@@ -173,10 +196,7 @@ pub fn validate_against_sbe_xsd(xml: &str) -> Result<(), XsdValidationError> {
             // XInclude is outside the stock XSD but supported by both tools.
             "include" => {}
             other => {
-                return Err(XsdValidationError::UnexpectedElement {
-                    parent: "messageSchema".into(),
-                    element: other.into(),
-                });
+                return unexpected(child, "messageSchema", other);
             }
         }
     }
@@ -187,7 +207,7 @@ fn check_attrs(
     element: &str,
     node: roxmltree::Node<'_, '_>,
     allowed: &[&str],
-) -> Result<(), XsdValidationError> {
+) -> Result<(), Refusal> {
     for attr in node.attributes() {
         // Any namespaced attribute is outside the SBE grammar: `xsi:*`,
         // `xi:*`, and vendor extensions such as `mbx:exponent`.
@@ -201,16 +221,17 @@ fn check_attrs(
             continue;
         }
         if !allowed.contains(&name) {
-            return Err(XsdValidationError::UnexpectedAttribute {
+            let error = XsdValidationError::UnexpectedAttribute {
                 element: element.into(),
                 attr: name.into(),
-            });
+            };
+            return refuse(node, error);
         }
     }
     Ok(())
 }
 
-fn validate_types(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError> {
+fn validate_types(node: roxmltree::Node<'_, '_>) -> Result<(), Refusal> {
     // `package` on <types> is not in the published XSD but sbe-tool emits and
     // accepts it (it scopes generated types for that block).
     check_attrs("types", node, &["package"])?;
@@ -248,17 +269,14 @@ fn validate_types(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationErro
             "enum" => validate_enum(child)?,
             "set" => validate_set(child)?,
             other => {
-                return Err(XsdValidationError::UnexpectedElement {
-                    parent: "types".into(),
-                    element: other.into(),
-                });
+                return unexpected(child, "types", other);
             }
         }
     }
     Ok(())
 }
 
-fn validate_composite(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError> {
+fn validate_composite(node: roxmltree::Node<'_, '_>) -> Result<(), Refusal> {
     check_attrs(
         "composite",
         node,
@@ -282,17 +300,14 @@ fn validate_composite(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidation
             "type" | "enum" | "set" | "ref" | "composite" => {}
             "description" | "comment" => {}
             other => {
-                return Err(XsdValidationError::UnexpectedElement {
-                    parent: "composite".into(),
-                    element: other.into(),
-                });
+                return unexpected(child, "composite", other);
             }
         }
     }
     Ok(())
 }
 
-fn validate_enum(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError> {
+fn validate_enum(node: roxmltree::Node<'_, '_>) -> Result<(), Refusal> {
     check_attrs("enum", node, crate::schema_attrs::ENUM)?;
     for child in node.children().filter(|n| n.is_element()) {
         if is_extension(child) {
@@ -314,17 +329,14 @@ fn validate_enum(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError
             )?,
             "description" | "comment" => {}
             other => {
-                return Err(XsdValidationError::UnexpectedElement {
-                    parent: "enum".into(),
-                    element: other.into(),
-                });
+                return unexpected(child, "enum", other);
             }
         }
     }
     Ok(())
 }
 
-fn validate_set(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError> {
+fn validate_set(node: roxmltree::Node<'_, '_>) -> Result<(), Refusal> {
     check_attrs(
         "set",
         node,
@@ -361,17 +373,14 @@ fn validate_set(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError>
             )?,
             "description" | "comment" => {}
             other => {
-                return Err(XsdValidationError::UnexpectedElement {
-                    parent: "set".into(),
-                    element: other.into(),
-                });
+                return unexpected(child, "set", other);
             }
         }
     }
     Ok(())
 }
 
-fn validate_message(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError> {
+fn validate_message(node: roxmltree::Node<'_, '_>) -> Result<(), Refusal> {
     check_attrs("message", node, crate::schema_attrs::MESSAGE)?;
     for child in node.children().filter(|n| n.is_element()) {
         if is_extension(child) {
@@ -384,17 +393,14 @@ fn validate_message(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationEr
             "data" => check_attrs("data", child, crate::schema_attrs::FIELD_LIKE)?,
             "description" | "comment" => {}
             other => {
-                return Err(XsdValidationError::UnexpectedElement {
-                    parent: "message".into(),
-                    element: other.into(),
-                });
+                return unexpected(child, "message", other);
             }
         }
     }
     Ok(())
 }
 
-fn validate_group(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationError> {
+fn validate_group(node: roxmltree::Node<'_, '_>) -> Result<(), Refusal> {
     check_attrs("group", node, crate::schema_attrs::GROUP)?;
     for child in node.children().filter(|n| n.is_element()) {
         if is_extension(child) {
@@ -404,10 +410,7 @@ fn validate_group(node: roxmltree::Node<'_, '_>) -> Result<(), XsdValidationErro
         match name {
             "field" | "group" | "data" | "description" | "comment" => {}
             other => {
-                return Err(XsdValidationError::UnexpectedElement {
-                    parent: "group".into(),
-                    element: other.into(),
-                });
+                return unexpected(child, "group", other);
             }
         }
     }

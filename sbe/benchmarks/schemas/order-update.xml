@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messageSchema package="bench.orderupdate" id="723" version="1" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+    <composite name="varString8">
+      <type name="length" primitiveType="uint8"/>
+      <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
+    </composite>
+    <enum name="Side" encodingType="uint8">
+      <validValue name="Buy">0</validValue>
+      <validValue name="Sell">1</validValue>
+      <validValue name="NonRepresentable">254</validValue>
+    </enum>
+    <enum name="OrderStatus" encodingType="uint8">
+      <validValue name="New">0</validValue>
+      <validValue name="PartiallyFilled">1</validValue>
+      <validValue name="Filled">2</validValue>
+      <validValue name="Canceled">3</validValue>
+      <validValue name="Rejected">5</validValue>
+      <validValue name="NonRepresentable">254</validValue>
+    </enum>
+  </types>
+
+  <!-- An exchange's order update: required fields, then optional ones, two added in version 1. -->
+  <message name="OrderUpdate" id="1">
+    <field name="updateId" id="1" type="int64"/>
+    <field name="orderId" id="2" type="int64"/>
+    <field name="price" id="3" type="int64"/>
+    <field name="lastPrice" id="4" type="int64"/>
+    <field name="lastQty" id="5" type="int64"/>
+    <field name="side" id="6" type="Side"/>
+    <field name="status" id="7" type="OrderStatus"/>
+    <field name="tradeId" id="8" type="int64" presence="optional"/>
+    <field name="stopPrice" id="9" type="int64" presence="optional"/>
+    <field name="trailingDelta" id="10" type="int64" presence="optional"/>
+    <field name="trailingTime" id="11" type="int64" presence="optional"/>
+    <field name="icebergQty" id="12" type="int64" presence="optional"/>
+    <field name="strategyId" id="13" type="int64" presence="optional"/>
+    <field name="strategyType" id="14" type="int32" presence="optional"/>
+    <field name="counterOrderId" id="15" type="int64" presence="optional"/>
+    <field name="peggedPrice" id="16" type="int64" presence="optional" sinceVersion="1"/>
+    <field name="pegOffset" id="17" type="int32" presence="optional" sinceVersion="1"/>
+    <data name="symbol" id="18" type="varString8"/>
+    <data name="clientOrderId" id="19" type="varString8"/>
+  </message>
+</messageSchema>

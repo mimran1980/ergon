@@ -1,75 +1,33 @@
 # ergon-tune
 
-ergon-tune checks a Linux host's low-latency settings. Each finding says what
-is wrong, the exact fix, and its evidence: an archived A/B where one exists
-([evidence](#evidence-per-check)), otherwise the kernel's, Kubernetes', Aeron's
-or a vendor's documentation and "not measured here".
-It changes nothing. Call the checks from your own process, or run the
-`ergon-tune` command on the node ([where](#where-the-checks-run)).
+`ergon-tune` checks a Linux host's low-latency settings and changes nothing. Each
+finding says what is wrong, the exact fix, and its evidence
+([which of it was measured here](#evidence-per-check)).
 
 > AI assistance: like the rest of ergon, this crate was written with heavy
 > AI assistance ([disclosure](../project/ai-assistance.md)). It is not
 > production-ready.
 
-```toml
-[dependencies]
-ergon-tune = { version = "0.1", features = ["nic"] }   # `nic` adds N1–N5
+## Check a node first: the `ergon-tune` command
+
+Run it on the node before you deploy, and fix what it reports. Here the
+application's busy threads run on CPUs 2 to 7 and its traffic on `ens6`:
+
+```sh
+cargo install ergon-tune
+ergon-tune --hot 2-7 --nic ens6
 ```
 
-## Glossary
+It prints one line per finding, `WARN`, `info` or `UNKNOWN`, with its fix, then a
+summary. Run it again after each fix, until no `WARN` is left.
 
-In brackets: the check (T1–N4). Times are in µs.
-
-| term | what it is | pros / cons, or when it matters |
-|---|---|---|
-| [check](#what-it-checks), [finding](#read-a-finding) | A check tests one host (T1–T37, K1–K8) or NIC (N1–N5) setting. A finding is a check that fired, with its fix. | Data it cannot read gives *unknown*, never a warning. |
-| busy-spinning thread | A thread that loops on one CPU and never sleeps. | Never waits to wake up, but takes a whole CPU. Anything else that runs there pauses it. |
-| [hot, housekeeping CPU](../deploy/hosts.md#cpu-layout) | Hot: a CPU a thread busy-spins on. Housekeeping: any other CPU. | Move the kernel's work and interrupts to housekeeping CPUs. |
-| p50, p99, p99.9, p99.99, max | The median; the slowest 1 in 100, 1,000 or 10,000; the slowest of all. The high ones are the *tail*. | Host noise shows in the tail and max; the p50 often hardly moves. |
-| loop gap | A pause seen by a loop that only reads the clock (the TSC, the CPU's time-stamp counter). | Shows how often something took the CPU, and for how long. |
-| interrupt (IRQ) | A device or timer stops the CPU to run a kernel handler. | On a hot CPU, the loop waits for the handler. |
-| timer tick | The kernel's regular timer interrupt, `CONFIG_HZ` times a second. | `nohz_full` stops nearly all of it on hot CPUs (T1). |
-| [`isolcpus`](../deploy/hosts.md#kernel-command-line) | A boot option that keeps other tasks off the listed CPUs. | Alone, the tick stays on. |
-| [`nohz_full`](../deploy/hosts.md#kernel-command-line) | A boot option that stops nearly all timer ticks on the listed CPUs while one task runs there. | Use it with `isolcpus` (T1). |
-| [`rcu_nocbs`](../deploy/hosts.md#kernel-command-line) | A boot option that moves RCU callbacks (the kernel's deferred clean-up work) off the listed CPUs. | Part of T1's boot line. Not measured alone. |
-| [IRQ affinity](../deploy/hosts.md#interrupts-and-the-nic) | The CPUs an interrupt may run on. `irqaffinity` sets the boot default; `/proc/irq/<n>/smp_affinity_list` sets one interrupt's. | NIC interrupts on the loop's CPU cost the tail (T2). |
-| [SMT siblings](../deploy/hosts.md#cpu-layout) (hyperthreads) | Two hardware threads that share one core. | A busy sibling, such as an `io_uring` SQPOLL thread, shares the loop's core (T10). Graviton, AWS's Arm CPU, has no SMT. |
-| real-time scheduling (`SCHED_FIFO`, `SCHED_RR`) | Runs a thread ahead of all normal ones. RT throttling caps it at 0.95 s a second by default. | Its CPU's tick stays on; the latency A/B was inconclusive (T7). |
-| [CPU quota (CFS quota)](../deploy/kubernetes.md#latency-checklist) | A cgroup's CPU limit: its threads may run for the quota in each period (100 ms by default). Kubernetes sets one from a container's CPU limit, `docker run --cpus` too. | A busy-spinning thread runs at the cap: when the cgroup's threads use the quota up, the kernel stops all of them until the period ends (T9). |
-| throttled, `nr_throttled` | A cgroup stopped because its quota ran out. `nr_throttled` in its `cpu.stat` counts the periods it happened in. | Should not grow for a busy-spinning container. `cpu.stat.local` also counts a parent's (a pod's) quota (T9). |
-| [CPU idle states (C-states), frequency](../deploy/hosts.md#c-states) | How deeply an idle CPU sleeps, and how fast it runs. | Deeper sleep saves power but wakes later. Idle depth is checked for the IRQ CPUs and a hot CPU that sleeps (T20), the frequency governor for every CPU (T25). |
-| [transparent hugepages (THP)](../deploy/hosts.md#memory) | The kernel's own 2 MiB pages: `always`, or where the app asks (`madvise`). `khugepaged` builds them in the background. | `khugepaged` works in the background, under `madvise` too (on the regions that asked). Not measured with archived data (T3). |
-| Aeron directory | Where Aeron, the messaging library, keeps its buffers as memory-mapped files. | On a disk filesystem, the kernel writes them back to disk (T4). |
-| media driver | Aeron's process that moves messages between the network and the applications, through the Aeron directory. | A media driver should run these checks before it starts (`Component::Md`). |
-| tmpfs, [hugetlbfs](../deploy/hosts.md#memory) | Filesystems held in memory. `/dev/shm` is tmpfs; hugetlbfs uses reserved 2 MiB pages. | T4 wants the Aeron directory on one: nothing is written back to disk. |
-| NUMA node | A group of CPUs and the memory nearest them. Large hosts have several. | A NIC on another node makes every packet cross between nodes (T6). Not measured. |
-| automatic NUMA balancing | The kernel unmaps pages to see which CPU uses them, and moves them closer. | Each unmap gives a pinned thread a page fault: a stop to map the page back (T5). Not measured. |
-| kernel UDP | UDP through the kernel's network stack and sockets. *Plain*: interrupt-driven, no busy polling. | No setup. |
-| interrupt-driven | Packets reach the socket through the NIC's interrupt, not busy polling. | Each packet waits for an interrupt (and any moderation delay: N1). |
-| [NIC receive queue](../deploy/hosts.md#interrupts-and-the-nic) | A lane the NIC puts arriving packets on. Each has its own interrupt. | After every reset, ENA puts queue *i*'s interrupt on CPU *i*, isolated CPUs included (T2). |
-| [interrupt moderation](../deploy/hosts.md#interrupts-and-the-nic) (`rx-usecs`) | The NIC waits up to `rx-usecs` µs so one interrupt covers several packets. | Fewer interrupts, later packets (N1). |
-| adaptive RX moderation | The driver re-tunes that wait by itself, from a kernel worker. | It runs on the CPU that polls the queue: a busy-polling loop's own CPU (N1). |
-| [busy polling](../deploy/hosts.md#interrupts-and-the-nic) | A socket read polls the NIC queue itself instead of sleeping until an interrupt. | Per socket with `SO_BUSY_POLL`; the global sysctls reach every socket on the host. |
-| deferred interrupts (`napi_defer_hard_irqs`, `gro_flush_timeout`) | The kernel keeps the NIC's interrupts off and polls from a timer instead, so a busy poller can take the packets. | With no busy poller, packets wait for the timer (N2). |
-| [RX ring](../deploy/hosts.md#interrupts-and-the-nic) | The NIC's buffer for arriving packets: how many it can hold. | Too small drops bursts (N4). |
-| NIC reset | The driver restarts the NIC: a device reset, `ethtool -G` or `-L`, a NIC back from DPDK. | On ENA it undoes T2 and N1: re-apply at each link-up. Checks re-run when `carrier_changes` moves. |
-| ENA | AWS's virtual NIC (Elastic Network Adapter) and its Linux driver. | N1 checks its adaptive moderation. |
-| `ethtool` | Linux's tool for NIC settings: `-C` moderation, `-G` ring sizes, `-L` queue counts. | N1, N4 and N5 read the same settings over netlink (a kernel socket API), without root. |
-| virtual function (VF) | A slice of the physical NIC given to a VM (SR-IOV), so traffic bypasses the hypervisor's software path. | Without it, traffic takes the hypervisor's slower software path (N3). |
-| DPDK | A library that drives the NIC from user space, skipping the kernel. | Its process needs the NIC pair (T24) and its own isolated cores. |
-| SQPOLL thread | An io_uring kernel thread that runs the ring's requests, so the loop makes no system calls. Pin it to a CPU of its own. | It spins, so its CPU is hot: T1 and T8 check it. |
-| sysfs, `/proc` | Files under `/sys` and `/proc` where the kernel shows its settings. | Most checks only read these, so they also run on a copied tree (`Host::at`). |
-| NAK | An Aeron receiver's request to resend lost data. | NAKs in bursts with kernel busy polling: check the RX ring (N4). |
-| open loop | Each message is timed from when it was due, not when it was sent. | A stall counts against every message it delays. |
-| `CLOCK_REALTIME` | The kernel's wall clock: UTC stamps, kernel and NIC timestamps. A time daemon disciplines it. | A pod shares the node's: fix time sync on the node (T11). |
-| PTP hardware clock (PHC) | A NIC's or hypervisor's clock (`/dev/ptp0`, or ENA's `ptp_ena`) that chrony can lock `CLOCK_REALTIME` to (`refclock PHC`). | Tighter than NTP over the network; needs the device on the node (T11). |
-| unbound workqueue | Kernel work not tied to one CPU (writeback, reclaim, driver work), run by `kworker/u` threads on the CPUs in `/sys/devices/virtual/workqueue/cpumask`. | On a hot CPU it pauses the loop (T13). |
-| memory compaction | The kernel moves pages to make large free blocks: on demand, or in the background (`kcompactd`, `vm.compaction_proactiveness`). | A moved page faults on its next touch, locked pages too unless `vm.compact_unevictable_allowed` is 0 (T14). |
-| kprobe, ftrace hook, BPF program | Code the kernel runs at a function or event: a probe's handler, a tracer, a loaded BPF program. | Runs on whichever CPU calls the function, hot ones included (T16). |
-| KSM | Kernel same-page merging: `ksmd` merges identical pages of memory that asked for it. | A write to a merged page takes a copy-on-write fault (T17). |
-| steal | Time the hypervisor ran something else while a vCPU had work (`/proc/stat`). | The loop stands still; the fix is outside the guest (T18). |
-| page fault | The thread touched a page the kernel has not mapped: *minor* (no I/O) or *major* (waits for I/O). | Each stops the thread; a warmed, locked loop takes none (T19, `FaultWatch`). |
-| clock source | The counter the kernel keeps time with (`current_clocksource`): `tsc`, `arch_sys_counter`, or `hpet`, `acpi_pm`. | Only the counter (or a hypervisor's view of it) is read without a system call (T12). |
+| Next | Where |
+|---|---|
+| Every flag, exit codes, pods, CI | [Using ergon-tune](usage.md) |
+| A `WARN` you want explained | [What it checks](#what-it-checks), by its id |
+| A symptom, and no idea of the cause | [Symptom, check, fix](#symptom-check-fix) |
+| The checks inside your own program | [Call them yourself](#call-them-yourself) |
+| A word you do not know | [Glossary](#glossary) |
 
 ## Why check the host
 
@@ -107,9 +65,9 @@ In brackets: the check (T1–N4). Times are in µs.
 | T21 | TCP autocorking | `net.ipv4.tcp_autocorking` in the process's network namespace. On: a small send waits for the previous one's transmit to complete, `TCP_NODELAY` or not. A warning for latency-sensitive TCP, info otherwise. Unknown under `ergon-tune --root`: the tree's `/proc/sys/net` need not be the application's namespace. |
 | T22 | Aeron affinity names | Aeron's affinity settings named as before 1.54 (`AERON_DRIVER_CPUSET_AFFINITY`, `AERON_DRIVER_CPUSET_WARNINGS_AS_ERRORS`) in the environment. Aeron 1.54 ignores them: rename to `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` and `AERON_THREAD_AFFINITY_FAIL_ON_VALIDATION_ERRORS`. |
 | T23 | Aeron on 2 MiB pages | `AERON_DIR` on hugetlbfs without `AERON_FILE_PAGE_SIZE=2097152` and `AERON_TERM_BUFFER_SPARSE_FILE=false`. The shared-CPU plugin sets both from `hugepages.ergon.io/<container>: "2M"`. The process still sets `AERON_DIR`. Address, gateway and PCI stay unset. |
-| T24 | a DPDK NIC pair | For a caller on DPDK, which needs a NIC device plugin, not shipped here, to inject the pair: `RUSTERON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}` missing, empty or unparsable, warn with the exact keys. All three set: the finding prints the copy lines built from them (copied, never guessed). Not on DPDK, or no pair granted: ok: no device plugin granted a pair, not a guessed address. Reads only: it exports nothing, binds no NIC, sets no `AERON_DIR`, and is never unknown. |
+| T24 | a DPDK NIC pair | For a caller on DPDK, which needs a NIC device plugin, not shipped here, to inject the pair: `ERGON_DPDK_SENDER_{PCI,IPV4_CIDR,GATEWAY}` missing, empty or unparsable, warn with the exact keys. All three set: the finding prints the copy lines built from them (copied, never guessed). Not on DPDK, or no pair granted: ok: no device plugin granted a pair, not a guessed address. Reads only: it exports nothing, binds no NIC, sets no `AERON_DIR`, and is never unknown. |
 | T25 | the CPU frequency governor | `cpufreq/scaling_governor` on every online CPU that has one. Another governor than `performance` drops the frequency between bursts, so a hot core's next busy-spin pays the ramp. Warn. Fix (node): `cpupower frequency-set -g performance` or `cpufreq.default_governor=performance`. No cpufreq on arm64 (Graviton): ok; on x86: unknown. |
-| T26 | the instance family's CPU layout | With `--family` (`c7i`, `c7a`, `c8g`, `c9g`): the host's vendor and threads per core match the family, the pinning map's CPUs are online, and no two of its busy threads share a physical core. A map built for another family measures slow instead of failing, so a mismatch warns and an unreadable vendor or layout is unknown; both stop `require`. Fix: one CPU per physical core (named in the finding), `ThreadsPerCore: 1` on c7i; on Kubernetes the kubelet's `full-pcpus-only` (node) and whole-core requests (pod spec). |
+| T26 | the instance family's CPU layout | With `--family` (`c7i`, `m8g`): the host is of that family (on EC2, by its instance type; for `c7i`, `c7a`, `c8g` and `c9g` also by CPU vendor and threads per core), the pinning map's CPUs are online, and no two of its busy threads share a physical core. A map built for another family measures slow instead of failing, so a mismatch warns, and an unreadable vendor or layout, or a family that cannot be checked, is unknown; both stop `require`. Fix: one CPU per physical core (named in the finding), `ThreadsPerCore: 1` on c7i; on Kubernetes the kubelet's `full-pcpus-only` (node) and whole-core requests (pod spec). |
 | T27 | the listen ports vs the kernel's ephemeral port range | A caller whose application listens on ports declares them (`t27_ephemeral_overlap(host, listen)`). A listen range that overlaps `net.ipv4.ip_local_port_range` and is not covered by `net.ipv4.ip_local_reserved_ports` warns: the kernel can hand a listen port to an outgoing connection, so the listening app then fails with `Address already in use`. Fix: move the listen range below the ephemeral range, or reserve the overlap (`sysctl -w net.ipv4.ip_local_reserved_ports=<reserved-line>`). Like T24, the caller feeds it and the `ergon-tune` command does not run it. A listen range that ends before it starts, or a sysctl it cannot read, is unknown, never a warning. |
 | T28 | `net.core.rmem_max`, `wmem_max` against Aeron's socket buffers | The kernel cuts a larger `SO_RCVBUF` or `SO_SNDBUF` down without an error; the driver warns only when less than half is granted. Reads `AERON_SOCKET_SO_RCVBUF` and `AERON_SOCKET_SO_SNDBUF` from the environment it is given, else Aeron's defaults; a channel's `so-rcvbuf`/`so-sndbuf`, sizes set in code and a driver properties file are not seen. An ok line says when a default was assumed. Also warns where the driver would refuse to start: its initial window (`AERON_RCV_INITIAL_WINDOW_LENGTH`, default 128 KiB) above the `SO_RCVBUF` it reads back (the kernel doubles what it grants), or `AERON_MTU_LENGTH` above `SO_SNDBUF`; a buffer of 0 is not checked this way. Warn. A sysctl that cannot be read is unknown. Fix (node): raise the sysctl where the kernel cuts the buffer down. Where the driver would refuse to start, the sysctl alone is enough if the cap is what binds (the kernel doubles what it grants, so `rmem_max` of half the initial window, rounded up to a whole byte, is enough when the size asked reaches it). If the size asked is itself too small, change the driver's environment in the pod spec or service configuration: raise `AERON_SOCKET_SO_RCVBUF`/`AERON_SOCKET_SO_SNDBUF` or lower `AERON_RCV_INITIAL_WINDOW_LENGTH`/`AERON_MTU_LENGTH`. |
 | T29 | UDP receive-buffer errors | `RcvbufErrors` in `/proc/net/snmp` and `snmp6`: datagrams dropped on a full socket buffer, for every socket of the network namespace since it was made. Info: a total, not a rate. A pod without `hostNetwork` sees only its own sockets. |
@@ -120,7 +78,7 @@ In brackets: the check (T1–N4). Times are in µs.
 | T34 | fair-server runtime | A nonzero runtime can keep the scheduler tick running on an isolated CPU. Info. |
 | T35 | `vm.stat_interval` | The node updates VM statistics more frequently than the 120-second target. Info. |
 | T36 | [stalls on isolated CPUs](stalls.md) | A stopped `osnoise` trace shows gaps without guest interference on a hot CPU. Info. |
-| T37 | two hot CPUs stopping at the same moments (on request: `--shared-stops`) | A thread spins on each of the first two hot CPUs for a second and notes every gap over 1 µs. When at least ten overlap, more than half of each CPU's, they are reported with their count, spacing and length. Such stops need not show as steal (T18). No cause is named: the finding says whether the interrupts the guest counted meanwhile could be them (the kernel's own tick is one, on a CPU that is not `nohz_full`). Unknown with fewer than two hot CPUs, under `--root`, when a probe thread starts over 10 ms late, gets less than 90% of its CPU or cannot run there, for a real-time caller with RT throttling off, or when gaps overlap but most on one CPU are its own (too noisy to tell from chance). Another task that takes under 10% of a CPU is not noticed. It takes CPU time: run it before the loops start. Info. |
+| T37 | two hot CPUs stopping at the same moments (on request: `--shared-stops`) | A thread spins on each of the first two hot CPUs for a second and notes every gap over 1 µs. When at least ten overlap, more than half of each CPU's, they are reported with their count, spacing and length. Such stops need not show as steal (T18). The finding counts the interrupts each CPU took meanwhile. Stops beyond those are not the kernel's own work: its timer tick is ruled out, and no setting in it removes them ([the evidence and the fix](stalls.md#a-stop-that-repeats)). Unknown with fewer than two hot CPUs, under `--root`, when a probe thread starts over 10 ms late, gets less than 90% of its CPU or cannot run there, for a real-time caller with RT throttling off, or when gaps overlap but most on one CPU are its own (too noisy to tell from chance). Another task that takes under 10% of a CPU is not noticed. It takes CPU time: run it before the loops start. Info. |
 | K8 | the pod's data NIC is virtual | The NIC the caller names (`Needs::with_nic`) has no device, on it or below it: a CNI's veth, an ipvlan or macvlan, or a tunnel. Its packets pass through the kernel's virtual device, and the NIC's settings cannot be seen or set through it. Warn. Fix (pod spec): `hostNetwork: true`, or a NIC or VF of the pod's own; where the pod already sees an interface with a device, send on that one and name it. |
 | K1 | the pod's `QoS` class | Anything but Guaranteed gets a CPU limit and shares CPUs; the loop runs at the cap or with a neighbour. Fix (pod spec): `resources.requests` = `resources.limits`. |
 | K2 | exclusive CPUs | The shared pool means other pods land on the loop's CPU. Fix (node): kubelet `cpuManagerPolicy: static` (with `full-pcpus-only` on x86); fix (pod spec): whole-CPU requests in a Guaranteed pod. |
@@ -162,17 +120,17 @@ Not checked: the idle depth of CPUs other than the IRQ CPUs and a hot CPU that s
 | `kworker/u` threads on the loop's CPU | T13 | on the node: `echo <housekeeping mask> > /sys/devices/virtual/workqueue/cpumask`, or boot with `nohz_full` |
 | page faults on a pinned, locked thread | T14, T17, T19 | on the node: `sysctl -w vm.compaction_proactiveness=0 vm.compact_unevictable_allowed=0`; `echo 2 > /sys/kernel/mm/ksm/run`; in the process: `mlockall` and touch every buffer before the loop |
 | another program's threads on the loop's CPU | T15 | boot with `isolcpus=domain,<hot>`; systemd `CPUAffinity=<housekeeping>`; `taskset -apc <housekeeping> <pid>`; kubelet `reservedSystemCPUs` |
-| interrupt-driven receive slow at low rates on Intel ; `intel_idle` | T20 | per IRQ CPU `echo 1 > /sys/devices/system/cpu/cpu<N>/cpuidle/state<i>/disable` for each state past C1, or `echo 1 > …/cpu<N>/power/pm_qos_resume_latency_us`; at boot `intel_idle.max_cstate=1` (every CPU). Node settings: a pod cannot write `/sys`, and holds `/dev/cpu_dma_latency` only privileged |
+| interrupt-driven receive slow at low rates on Intel (`intel_idle`) | T20 | per IRQ CPU `echo 1 > /sys/devices/system/cpu/cpu<N>/cpuidle/state<i>/disable` for each state past C1, or `echo 1 > …/cpu<N>/power/pm_qos_resume_latency_us`; at boot `intel_idle.max_cstate=1` (every CPU). Node settings: a pod cannot write `/sys`, and holds `/dev/cpu_dma_latency` only privileged |
 | small TCP sends late though `TCP_NODELAY` is set; nstat `TcpExt TCPAutoCorking` grows | T21 | `sysctl -w net.ipv4.tcp_autocorking=0` in the sender's network namespace: a pod's `securityContext.sysctls` (an unsafe sysctl: kubelet `--allowed-unsafe-sysctls`), the node for `hostNetwork` |
 | the first larger TCP send after an idle gap takes longer | T33 | on the host, run `sysctl -w net.ipv4.tcp_slow_start_after_idle=0`. For a pod with its own network namespace, set `net.ipv4.tcp_slow_start_after_idle` to `"0"` in `securityContext.sysctls`. If the kubelet treats it as unsafe, allow it in `allowedUnsafeSysctls`. For `hostNetwork`, set it on the node. |
-| a DPDK process starts without the NIC pair, or with an unparsable one | T24 | the NIC device plugin (not shipped here) must inject the three `RUSTERON_DPDK_SENDER_*` keys; the finding prints the copy lines built from them |
+| a DPDK process starts without the NIC pair, or with an unparsable one | T24 | the NIC device plugin (not shipped here) must inject the three `ERGON_DPDK_SENDER_*` keys; the finding prints the copy lines built from them |
 | a listening app fails to bind with `Address already in use` though the port is not in use | T27 | move the listen range below `net.ipv4.ip_local_port_range`, or reserve the overlap: `sysctl -w net.ipv4.ip_local_reserved_ports=<reserved-line>` |
 | UDP loss and NAKs; `RcvbufErrors` in `/proc/net/snmp` grows | T28, T29 | on the node: `sysctl -w net.core.rmem_max=<bytes>`, then `AERON_SOCKET_SO_RCVBUF=<bytes>` on the driver |
 | an interrupt moved back onto a hot CPU while the host runs | T30 | on the node: `systemctl disable --now irqbalance` |
 | AWS: loss or latency under load with an `*_allowance_exceeded` counter growing | T31 | send less or smaller bursts, spread the flows, or use an instance size with a higher allowance |
 | full-size datagrams lost more often than small ones | T32 | `AERON_MTU_LENGTH` at most the interface's MTU less 28, on the whole path |
 | a pod's NIC checks all unknown; packets go through a veth | K8 | pod spec: `hostNetwork: true`, or a NIC or VF of the pod's own; if it has one, send on it |
-| stalls no host setting explains | T16, T18, [T36](stalls.md), T37 | `bpftool prog show` and `/sys/kernel/debug/kprobes/list` (root) for the owners of instrumentation; for steal, an instance whose vCPUs are not shared, or bare metal; for shared stops the guest did not count, compare on bare metal, or accept them |
+| stalls no host setting explains | T16, T18, [T36](stalls.md), T37 | `bpftool prog show` and `/sys/kernel/debug/kprobes/list` (root) for the owners of instrumentation; for steal, an instance whose vCPUs are not shared, or bare metal; for shared stops beyond the interrupts the guest counted, bare metal, or accept them ([why no setting helps](stalls.md#a-stop-that-repeats)) |
 
 Each finding carries the fix for that host, with its real CPU lists and IRQ
 numbers. T1 with the loop on CPU 2 of 8:
@@ -211,8 +169,7 @@ the nri-shared-cpus lab saw `khugepaged`'s kworker on an isolated CPU.
 
 ## Where the checks run
 
-The callers are not in this repository: each row is what that kind of
-caller should run.
+What each kind of program should run, and when:
 
 | caller | checks | when |
 |---|---|---|
@@ -240,8 +197,8 @@ pass those checks exist to stop. An unknown of a check whose subsystem the
 node may not have (`memory.high`, a NUMA node, a NIC knob, THP) is
 printed and allowed through: that is a real host, and refusing there would
 stop every start on it. `unknown_stops_require(id)` says which: T3, T4, T5,
-T6, T11, T13-T21, T25, T28-T37, K6, K7, N1-N5 and M4 do not block; every other
-id does, a caller's own included.
+T6, T11, T13-T21, T25, T28-T37, K6, K7, N1-N5 and `M4` (an id left for callers) do not block.
+Every other id does, a caller's own included.
 
 Three consequences under `require`:
 
@@ -279,38 +236,12 @@ Limits:
   `ThrottleWatch` reads.
 - **In CI**, run them on a captured `/sys` and `/proc` tree: `Host::at(dir)`.
 
-## Check a node first: the `ergon-tune` command
-
-Before deploying, run the checks on the node, or in a pod that mounts the
-node's root, and fix what they report:
-
-```sh
-cargo install ergon-tune
-ergon-tune --hot 2-7 --nic ens6 --tcp           # on the node
-ergon-tune --root /host --hot 2-7 --require     # a pod with the node's / at /host
-```
-
-| Option | Meaning |
-|---|---|
-| `--hot CPUS` | the busy-spinning CPUs; default the node's isolated ones |
-| `--nic NAME\|PCI` | a data NIC (`ens6`) or DPDK port (`0000:00:06.0`): adds T2, T6, T20, and for an interface T31 and T32; the first one is also K7's and K8's; repeatable |
-| `--family NAME` | the instance family (`c7i`, `c7a`, `c8g`, `c9g`): adds T26, which checks the layout and the `--hot` map against it |
-| `--tcp` | the app sends latency-sensitive TCP. T21 and T33 warn when their settings are enabled. Without this flag, they report info. |
-| `--busy-poll` | sockets busy-poll: K5 asks for `CAP_NET_ADMIN` |
-| `--component io\|md\|rt` | who spins, for T3's severity (default `md`) |
-| `--shared-stops` | adds T37, which spins on the first two hot CPUs for a second. Run it only while nothing else runs there. Unknown under `--root` |
-| `--root DIR` | check a mounted tree instead of `/`; T9 (CPU quota) is not checked there, since `/proc/self` is ergon-tune itself: the app checks its own quota at start. T21, T29, T31 and T33 are not checked either: a mounted tree's `/proc/sys/net` and `/proc/net` answer for ergon-tune's own network namespace, a captured tree's for the one it was captured in, and `ethtool` never reads a tree. T28 is checked: its two limits are one value for the whole kernel (Linux 7.2), unlike T21's |
-| `--all` | print the checks that passed too |
-| `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start, or when there are no hot CPUs to check |
-
-The command [does not run every check](usage.md#what-the-command-does-not-run):
-N1 to N5 and T11 are among those your process calls.
-
-Each line is a finding (`WARN`, `info`, `UNKNOWN`, `ok`) with its evidence and
-its fix; a summary line ends the output. Exit status: 0 reported, 1 refused
-(`--require`), 2 usage.
-
 ## Call them yourself
+
+```toml
+[dependencies]
+ergon-tune = { version = "0.1", features = ["nic"] }   # `nic` adds N1 to N5
+```
 
 The checks are plain functions. They read files and allocate: call them before
 the loop or from housekeeping, never inside the loop.
@@ -380,7 +311,7 @@ too.
 
 | field | meaning |
 |---|---|
-| `id` | the check, a string: `"T4"`, `"K2"`, `"M1"`, or a caller's own |
+| `id` | the check, a string: `"T4"`, `"K2"`, or a caller's own |
 | `status` | `Finding`: it fired. `Ok`: fine, or it does not apply here. `Unknown(reason)`: the data could not be read. |
 | `severity` | `Warn` or `Info`: how to log a `Finding` |
 | `message` | what was found, its effect, and the fix |
@@ -432,3 +363,58 @@ too.
 
 How to apply each setting on AWS, x86 and Graviton:
 [Hosts](../deploy/hosts.md).
+
+## Glossary
+
+In brackets: the check that reads it. Times are in µs.
+
+| term | what it is | pros / cons, or when it matters |
+|---|---|---|
+| [check](#what-it-checks), [finding](#read-a-finding) | A check tests one host (T1–T37, K1–K8) or NIC (N1–N5) setting. A finding is a check that fired, with its fix. | Data it cannot read gives *unknown*, never a warning. |
+| busy-spinning thread | A thread that loops on one CPU and never sleeps. | Never waits to wake up, but takes a whole CPU. Anything else that runs there pauses it. |
+| [hot, housekeeping CPU](../deploy/hosts.md#cpu-layout) | Hot: a CPU a thread busy-spins on. Housekeeping: any other CPU. | Move the kernel's work and interrupts to housekeeping CPUs. |
+| p50, p99, p99.9, p99.99, max | The median; the slowest 1 in 100, 1,000 or 10,000; the slowest of all. The high ones are the *tail*. | Host noise shows in the tail and max; the p50 often hardly moves. |
+| loop gap | A pause seen by a loop that only reads the clock (the TSC, the CPU's time-stamp counter). | Shows how often something took the CPU, and for how long. |
+| interrupt (IRQ) | A device or timer stops the CPU to run a kernel handler. | On a hot CPU, the loop waits for the handler. |
+| timer tick | The kernel's regular timer interrupt, `CONFIG_HZ` times a second. | `nohz_full` stops nearly all of it on hot CPUs (T1). |
+| [`isolcpus`](../deploy/hosts.md#kernel-command-line) | A boot option that keeps other tasks off the listed CPUs. | Alone, the tick stays on. |
+| [`nohz_full`](../deploy/hosts.md#kernel-command-line) | A boot option that stops nearly all timer ticks on the listed CPUs while one task runs there. | Use it with `isolcpus` (T1). |
+| [`rcu_nocbs`](../deploy/hosts.md#kernel-command-line) | A boot option that moves RCU callbacks (the kernel's deferred clean-up work) off the listed CPUs. | Part of T1's boot line. Not measured alone. |
+| [IRQ affinity](../deploy/hosts.md#interrupts-and-the-nic) | The CPUs an interrupt may run on. `irqaffinity` sets the boot default; `/proc/irq/<n>/smp_affinity_list` sets one interrupt's. | NIC interrupts on the loop's CPU cost the tail (T2). |
+| [SMT siblings](../deploy/hosts.md#cpu-layout) (hyperthreads) | Two hardware threads that share one core. | A busy sibling, such as an `io_uring` SQPOLL thread, shares the loop's core (T10). Graviton, AWS's Arm CPU, has no SMT. |
+| real-time scheduling (`SCHED_FIFO`, `SCHED_RR`) | Runs a thread ahead of all normal ones. RT throttling caps it at 0.95 s a second by default. | Its CPU's tick stays on; the latency A/B was inconclusive (T7). |
+| [CPU quota (CFS quota)](../deploy/kubernetes.md#latency-checklist) | A cgroup's CPU limit: its threads may run for the quota in each period (100 ms by default). Kubernetes sets one from a container's CPU limit, `docker run --cpus` too. | A busy-spinning thread runs at the cap: when the cgroup's threads use the quota up, the kernel stops all of them until the period ends (T9). |
+| throttled, `nr_throttled` | A cgroup stopped because its quota ran out. `nr_throttled` in its `cpu.stat` counts the periods it happened in. | Should not grow for a busy-spinning container. `cpu.stat.local` also counts a parent's (a pod's) quota (T9). |
+| [CPU idle states (C-states), frequency](../deploy/hosts.md#c-states) | How deeply an idle CPU sleeps, and how fast it runs. | Deeper sleep saves power but wakes later. Idle depth is checked for the IRQ CPUs and a hot CPU that sleeps (T20), the frequency governor for every CPU (T25). |
+| [transparent hugepages (THP)](../deploy/hosts.md#memory) | The kernel's own 2 MiB pages: `always`, or where the app asks (`madvise`). `khugepaged` builds them in the background. | `khugepaged` works in the background, under `madvise` too (on the regions that asked). Not measured with archived data (T3). |
+| Aeron directory | Where Aeron, the messaging library, keeps its buffers as memory-mapped files. | On a disk filesystem, the kernel writes them back to disk (T4). |
+| media driver | Aeron's process that moves messages between the network and the applications, through the Aeron directory. | A media driver should run these checks before it starts (`Component::Md`). |
+| tmpfs, [hugetlbfs](../deploy/hosts.md#memory) | Filesystems held in memory. `/dev/shm` is tmpfs; hugetlbfs uses reserved 2 MiB pages. | T4 wants the Aeron directory on one: nothing is written back to disk. |
+| NUMA node | A group of CPUs and the memory nearest them. Large hosts have several. | A NIC on another node makes every packet cross between nodes (T6). Not measured. |
+| automatic NUMA balancing | The kernel unmaps pages to see which CPU uses them, and moves them closer. | Each unmap gives a pinned thread a page fault: a stop to map the page back (T5). Not measured. |
+| kernel UDP | UDP through the kernel's network stack and sockets. *Plain*: interrupt-driven, no busy polling. | No setup. |
+| interrupt-driven | Packets reach the socket through the NIC's interrupt, not busy polling. | Each packet waits for an interrupt (and any moderation delay: N1). |
+| [NIC receive queue](../deploy/hosts.md#interrupts-and-the-nic) | A lane the NIC puts arriving packets on. Each has its own interrupt. | After every reset, ENA puts queue *i*'s interrupt on CPU *i*, isolated CPUs included (T2). |
+| [interrupt moderation](../deploy/hosts.md#interrupts-and-the-nic) (`rx-usecs`) | The NIC waits up to `rx-usecs` µs so one interrupt covers several packets. | Fewer interrupts, later packets (N1). |
+| adaptive RX moderation | The driver re-tunes that wait by itself, from a kernel worker. | It runs on the CPU that polls the queue: a busy-polling loop's own CPU (N1). |
+| [busy polling](../deploy/hosts.md#interrupts-and-the-nic) | A socket read polls the NIC queue itself instead of sleeping until an interrupt. | Per socket with `SO_BUSY_POLL`; the global sysctls reach every socket on the host. |
+| deferred interrupts (`napi_defer_hard_irqs`, `gro_flush_timeout`) | The kernel keeps the NIC's interrupts off and polls from a timer instead, so a busy poller can take the packets. | With no busy poller, packets wait for the timer (N2). |
+| [RX ring](../deploy/hosts.md#interrupts-and-the-nic) | The NIC's buffer for arriving packets: how many it can hold. | Too small drops bursts (N4). |
+| NIC reset | The driver restarts the NIC: a device reset, `ethtool -G` or `-L`, a NIC back from DPDK. | On ENA it undoes T2 and N1: re-apply at each link-up. Checks re-run when `carrier_changes` moves. |
+| ENA | AWS's virtual NIC (Elastic Network Adapter) and its Linux driver. | N1 checks its adaptive moderation. |
+| `ethtool` | Linux's tool for NIC settings: `-C` moderation, `-G` ring sizes, `-L` queue counts. | N1, N4 and N5 read the same settings over netlink (a kernel socket API), without root. |
+| virtual function (VF) | A slice of the physical NIC given to a VM (SR-IOV), so traffic bypasses the hypervisor's software path. | Without it, traffic takes the hypervisor's slower software path (N3). |
+| DPDK | A library that drives the NIC from user space, skipping the kernel. | Its process needs the NIC pair (T24) and its own isolated cores. |
+| SQPOLL thread | An io_uring kernel thread that runs the ring's requests, so the loop makes no system calls. Pin it to a CPU of its own. | It spins, so its CPU is hot: T1 and T8 check it. |
+| sysfs, `/proc` | Files under `/sys` and `/proc` where the kernel shows its settings. | Most checks only read these, so they also run on a copied tree (`Host::at`). |
+| NAK | An Aeron receiver's request to resend lost data. | NAKs in bursts with kernel busy polling: check the RX ring (N4). |
+| open loop | Each message is timed from when it was due, not when it was sent. | A stall counts against every message it delays. |
+| `CLOCK_REALTIME` | The kernel's wall clock: UTC stamps, kernel and NIC timestamps. A time daemon disciplines it. | A pod shares the node's: fix time sync on the node (T11). |
+| PTP hardware clock (PHC) | A NIC's or hypervisor's clock (`/dev/ptp0`, or ENA's `ptp_ena`) that chrony can lock `CLOCK_REALTIME` to (`refclock PHC`). | Tighter than NTP over the network; needs the device on the node (T11). |
+| unbound workqueue | Kernel work not tied to one CPU (writeback, reclaim, driver work), run by `kworker/u` threads on the CPUs in `/sys/devices/virtual/workqueue/cpumask`. | On a hot CPU it pauses the loop (T13). |
+| memory compaction | The kernel moves pages to make large free blocks: on demand, or in the background (`kcompactd`, `vm.compaction_proactiveness`). | A moved page faults on its next touch, locked pages too unless `vm.compact_unevictable_allowed` is 0 (T14). |
+| kprobe, ftrace hook, BPF program | Code the kernel runs at a function or event: a probe's handler, a tracer, a loaded BPF program. | Runs on whichever CPU calls the function, hot ones included (T16). |
+| KSM | Kernel same-page merging: `ksmd` merges identical pages of memory that asked for it. | A write to a merged page takes a copy-on-write fault (T17). |
+| steal | Time the hypervisor ran something else while a vCPU had work (`/proc/stat`). | The loop stands still; the fix is outside the guest (T18). |
+| page fault | The thread touched a page the kernel has not mapped: *minor* (no I/O) or *major* (waits for I/O). | Each stops the thread; a warmed, locked loop takes none (T19, `FaultWatch`). |
+| clock source | The counter the kernel keeps time with (`current_clocksource`): `tsc`, `arch_sys_counter`, or `hpet`, `acpi_pm`. | Only the counter (or a hypervisor's view of it) is read without a system call (T12). |
