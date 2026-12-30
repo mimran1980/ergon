@@ -34,8 +34,8 @@ Use a dedicated node pool, tainted so only latency pods land there
 
 **Pod:**
 
-7. Guaranteed QoS: requests equal limits for every resource, in every
-   container.
+7. For Guaranteed quality of service (QoS), set CPU and memory requests
+   and matching limits for both in every container.
 8. A whole-number CPU request on every busy-spinning container. With SMT
    off, one CPU is one core.
 9. Each busy thread pinned to its own core from the pod's cpuset, under
@@ -90,7 +90,11 @@ spec:
   limit. The kubelet drops the quota itself on a container with exclusive
   CPUs ([No CPU quota](#no-cpu-quota)).
 
-What the node needs before the kubelet starts:
+Set the boot options once. Repeat the second row before the node agent (kubelet)
+starts. `nosmt` removes sibling threads. THP makes large pages automatically.
+The separate hugetlbfs mount uses reserved pages. KSM merges identical pages and
+NUMA balancing moves pages between memory nodes. `rmem_max` and `wmem_max` cap
+receive and send buffers.
 
 | when | what |
 |---|---|
@@ -113,6 +117,10 @@ the core's execution resources: a pod with `cpu: 1` shares a core with its
 twin, and its latency follows what the twin does. Turn SMT off on x86 latency nodes, so
 one Kubernetes CPU is one physical core, as on Graviton, which has no SMT.
 
+On Amazon EC2, choose the launch template for a virtual machine and kernel
+settings for a physical host. `CoreCount` counts cores. `ThreadsPerCore` counts
+hardware threads on each. `nosmt` turns off simultaneous multithreading at boot.
+
 | where | how |
 |---|---|
 | EC2, virtual machine | the node group's launch template: `CpuOptions` with `CoreCount` (the type's default core count) and `ThreadsPerCore: 1`. Both fields are required; there is no extra charge. Not on bare metal (EC2 takes no CPU options there). EC2 will not change threads per core on T2, C7a, M7a, R7a, Apple silicon Mac or Graviton. C7a, M7a, R7a and Graviton already run one thread per core |
@@ -127,8 +135,9 @@ one Kubernetes CPU is one physical core, as on Graviton, which has no SMT.
 
 ## Pods
 
-- **Guaranteed QoS with whole cores:** requests equal to limits on every
-  resource, and a whole-number CPU request.
+- **Guaranteed QoS with whole cores.** Set CPU and memory requests and
+  matching limits in every container. Ask for a whole number of CPUs on
+  the container that spins.
 - **Pin each busy thread to its own core from the pod's cpuset.** Read it from
   `Cpus_allowed_list` in `/proc/self/status`; in a privileged container
   `/sys/fs/cgroup/cpuset.cpus.effective` lists every host CPU. One logical
@@ -170,7 +179,7 @@ fractional sidecar can run on the reserved CPUs. `strict-cpu-reservation:
 when nothing but the system (and threads you pin there yourself) may use
 them: it breaks anything that needs the shared pool by default, such as a
 fractional sidecar in a latency pod or a helper thread left on the shared pool. The
-shared-CPU NRI plugin (`ghcr.io/mimran1980/ergon-shared-cpus:0.1.8`; chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.8`)
+shared-CPU NRI plugin (`ghcr.io/mimran1980/ergon-shared-cpus:0.1.9`; chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.9`)
 lends shared CPUs from `reservedSystemCPUs` to a pod's helper threads and expects the
 default, so leave `strict-cpu-reservation` off while using it.
 
@@ -187,7 +196,10 @@ default, so leave `strict-cpu-reservation` off while using it.
 
 {{#include ../diagrams/cpu-quota.html}}
 
-What the kubelet writes:
+Read `cpu.max` as quota then period, both in microseconds. `max` means no quota
+at that level. Check both levels. A helper container (sidecar) can still hit its
+own limit while the pod has none. Keep the node default and check the actual
+files.
 
 | case | container `cpu.max` | pod `cpu.max` |
 |---|---|---|
@@ -219,7 +231,7 @@ cpuManagerPolicyOptions:
   full-pcpus-only: "true"
 reservedSystemCPUs: "0"     # the housekeeping cores (one CPU is one core)
 topologyManagerPolicy: single-numa-node
-# cpuCFSQuota is not set: it stays true, so every pod keeps its CPU limit.
+# Keep cpuCFSQuota true for containers without exclusive CPUs.
 ```
 
 **EKS, Amazon Linux 2023:** nodeadm writes its defaults to

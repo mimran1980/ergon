@@ -58,7 +58,8 @@ pub fn poll_connect_until_done(
             if !connect.poll()? {
                 return Ok(false);
             }
-            if work == 0 && connect.step() == step {
+            // Other sessions' messages on a shared stream are ahead of the reply.
+            if work == 0 && !connect.read_fragment && connect.step() == step {
                 return Ok(true);
             }
             idle.reset();

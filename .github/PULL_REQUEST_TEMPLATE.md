@@ -17,7 +17,7 @@
 
 ## AI-assisted contributions
 
-Per [AI-ASSISTANCE.md's AI-assisted contributions section](../book/src/project/ai-assistance/ai-assisted-contributions.md):
+Per the [AI-assisted contributions section](https://mimran1980.github.io/ergon/project/ai-assistance.html#ai-assisted-contributions):
 AI assistance is not disqualifying, but you must be able to explain the SBE
 or Cluster protocol invariant this change relies on, and what evidence would
 fail if it were wrong. "The agent's tests passed" is not sufficient

@@ -15,8 +15,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use common::TestResult;
 use common::driver::Fixture;
@@ -121,7 +120,7 @@ fn bad_end(out: &std::process::Output) -> Option<String> {
 
 /// Run `command` against `file` under every [`Change`], and name the runs
 /// that ended badly.
-fn survives(file: &Path, command: impl Fn() -> Command) -> Result<Vec<String>, std::io::Error> {
+fn survives(file: &Path, command: impl Fn() -> Command + Sync) -> std::io::Result<Vec<String>> {
     let original = std::fs::read(file)?;
     let mut bad = Vec::new();
     for change in changes(original.len()) {
@@ -135,17 +134,33 @@ fn survives(file: &Path, command: impl Fn() -> Command) -> Result<Vec<String>, s
             );
             std::thread::spawn(move || churn(&file, &change, &original, &stop))
         };
-        let until = Instant::now() + Duration::from_secs(3);
-        for _ in 0..25 {
-            if Instant::now() >= until {
-                break;
+        // Health reads twice, one second apart. Give each reader at most
+        // three runs so all 25 fit in three rounds without cutting the
+        // interval or dropping trials on a busy host.
+        let mut trials = [const { Ok(None) }; 25];
+        std::thread::scope(|scope| {
+            for (reader, runs) in trials.chunks_mut(3).enumerate() {
+                let home = common::state_home().join(reader.to_string());
+                let command = &command;
+                scope.spawn(move || {
+                    for run in runs {
+                        *run = command()
+                            .env("XDG_STATE_HOME", &home)
+                            .output()
+                            .map(|out| bad_end(&out));
+                    }
+                });
             }
-            if let Some(why) = command().output().ok().as_ref().and_then(bad_end) {
+        });
+        stop.store(true, Ordering::Relaxed);
+        churner
+            .join()
+            .map_err(|_| std::io::Error::other("file churner panicked"))?;
+        for run in trials {
+            if let Some(why) = run? {
                 bad.push(format!("{change:?}: {why}"));
             }
         }
-        stop.store(true, Ordering::Relaxed);
-        let _ = churner.join();
     }
     // Whatever the changes left, the file is as it was.
     assert_eq!(
@@ -161,6 +176,24 @@ fn tool(dir: &Path, args: &[&str]) -> Command {
     let mut command = common::ergo_aeron_tools();
     command.arg("--aeron-dir").arg(dir).args(args);
     command
+}
+
+#[test]
+fn a_reader_that_cannot_start_is_not_a_successful_trial() -> TestResult {
+    let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("change-launch");
+    std::fs::write(&file, b"original")?;
+    let attempts = AtomicUsize::new(0);
+    let result = survives(&file, || {
+        if attempts.fetch_add(1, Ordering::Relaxed) == 24 {
+            Command::new(file.join("missing"))
+        } else {
+            Command::new("true")
+        }
+    });
+    assert_eq!(std::fs::read(&file)?, b"original");
+    assert_eq!(attempts.load(Ordering::Relaxed), 25);
+    assert!(result.is_err(), "the last reader never ran");
+    Ok(())
 }
 
 #[test]

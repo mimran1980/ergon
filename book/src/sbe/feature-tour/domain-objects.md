@@ -1,7 +1,7 @@
 # Domain objects (DTOs)
 
-`with_domain_objects` generates an owned struct per message, `CarDomain` for `Car`,
-which outlives the buffer.
+`with_domain_objects` generates an owned data transfer object (DTO) for each
+message. Use `CarDomain` for `Car` when values must outlive the input buffer.
 
 > **Not for the hot path.** Decoding one allocates (`Vec`, `String`) and copies
 > every field. Use it for tools, logs and offline work.
@@ -14,7 +14,8 @@ Borrowed view versus owned snapshot:
 Which groups re-encode in bulk from the DTO, and the encode/decode recipe:
 [Domain DTOs](../recipes/domain-dtos.md).
 
-This fixture uses `DomainVarData::Strings`:
+Choose `DomainVarData::Strings` as here for checked UTF-8 text. Choose
+`DomainVarData::Bytes` to preserve arbitrary bytes.
 
 ```rust,no_run
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:demo_car_domain_dto}}

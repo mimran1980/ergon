@@ -3,6 +3,10 @@
 Small crates you can run from a checkout of the repository. They show the APIs. They
 are not production code.
 
+Start at 1 and choose either 2a or 2b. A DTO owns decoded values. IPC carries
+messages on one host. L3 tracks orders, L2 price levels. HA means high
+availability across a leader change. RFQ means request for quote.
+
 | Step | Sample | Why |
 |------|--------|-----|
 | 1 | [SBE feature tour](sbe-feature-tour.md) | Every feature on one schema: stages, EncodedLength, checked constructors + verify, Display, DTO with `DomainVarData::Strings`, all three conversion styles |
@@ -26,6 +30,11 @@ cargo test --manifest-path samples/exchange-example/Cargo.toml
 (`with_domain_type` *or* `with_conversion`, not both for the same selector).
 
 ## Conversion: which sample uses what
+
+Read from the generator settings to the calls they produce. `dec` reads and
+`enc` writes. `T` is the caller's type. Choose generated conversion for one
+known type, generic conversion for several or manual conversion for one type
+with application rules.
 
 | Sample | Config | Decode / encode surface |
 |--------|--------|-------------------------|

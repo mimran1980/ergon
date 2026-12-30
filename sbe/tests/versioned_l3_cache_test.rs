@@ -822,8 +822,16 @@ fn snapshot_encoder_matches_encode_version_filter() -> Result<(), Box<dyn std::e
         }
         let a = encode_snap()?;
         let b = encode_filt()?;
-        assert_eq!(a.len(), b.len());
-        assert_eq!(a, b);
+        // The v1 schema declares blockLength 20. The v3 one declares 24 and the
+        // projected frame keeps it, as in sbe-tool: 4 bytes of padding.
+        assert_eq!((&a[..2], &b[..2]), (&[20, 0][..], &[24, 0][..]));
+        assert_eq!(a[2..28], b[2..28]);
+        assert_eq!(b[28..32], [0; 4]);
+        assert_eq!(a[28..], b[32..]);
+        let old = snap_v1::L3BookDecoder::try_decode(&b, 0)?;
+        assert_eq!(old.epoch(), Some(33));
+        assert_eq!(old.bids()?.count(), 1);
+        assert_eq!(old.symbol()?, b"IBM");
         let la = a.len();
         assert_eq!(snap_v1::L3BookEncoder::SCHEMA_VERSION, 1);
         assert_eq!(filt_v1::L3BookEncoder::SCHEMA_VERSION, 1);

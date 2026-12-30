@@ -1,12 +1,12 @@
 # Multi-schema patterns
 
-SBE schemas often share types (`messageHeader`, `groupSizeEncoding`,
-composites, enums, sets). ergo-sbe supports two approaches:
+Share headers (`messageHeader`), group dimensions (`groupSizeEncoding`),
+composites, enums and sets through XML files or a parsed schema (`Ir`).
 
 | Approach | When | Method |
 |----------|------|--------|
-| `xi:include` (standard) | Schema files live together; official SBE portability matters | `<include href="common-types.xml"/>`; `parse(SchemaSource::file(..))` resolves includes relative to the file |
-| Shared `Ir` (programmatic) | Schemas are parsed from strings, generated, or live in separate repos | `SchemaSource::file(..).with_shared(&common)` seeds one parse from another's resolved types |
+| `xi:include` (XML file inclusion) | Keep schemas portable across SBE tools when files live together | `<xi:include href="common-types.xml"/>` with the XInclude namespace declared. `parse(SchemaSource::file(..))` resolves the path relative to the including file |
+| Shared `Ir` (intermediate representation) | Share types when schemas come from strings, generated inputs or separate repositories | `SchemaSource::file(..).with_shared(&common)` starts with the resolved types from the parsed schema `common` |
 
 `Ir` is the parsed schema. Use `<include>` when the files must also work with
 other SBE tools.

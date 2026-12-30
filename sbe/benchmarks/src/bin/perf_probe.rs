@@ -180,6 +180,20 @@ const PROBES: &[Probe] = &[
         run: run_tool_encode_scalar_header_and_body,
     },
     Probe {
+        symbol: "ergo_probe_encode_header_only",
+        arm: Arm::Ergon,
+        pair: "encode_header_only",
+        topic: "encode",
+        run: run_ergo_encode_header_only,
+    },
+    Probe {
+        symbol: "tool_probe_encode_header_only",
+        arm: Arm::SbeTool,
+        pair: "encode_header_only",
+        topic: "encode",
+        run: run_tool_encode_header_only,
+    },
+    Probe {
         symbol: "ergo_probe_encode_throughput",
         arm: Arm::Ergon,
         pair: "encode_throughput_10k",
@@ -649,6 +663,47 @@ fn run_ergo_encode_scalar_header_and_body() -> u64 {
 fn run_tool_encode_scalar_header_and_body() -> u64 {
     let mut buf = [0_u8; SCALAR_FRAME];
     tool_probe_encode_scalar_header_and_body(&mut buf)
+}
+
+// ─── Probes: header alone ──────────────────────────────────────────────────
+
+/// The checked constructor: one length test for header and block, and one 8-byte store.
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn ergo_probe_encode_header_only(buf: &mut [u8]) -> u64 {
+    let mut checksum = 0_u64;
+    for _ in 0..OPERATIONS {
+        CarEncoder::wrap_and_apply_header(black_box(&mut *buf), 0);
+        checksum = checksum.wrapping_add(u64::from(buf[0]));
+    }
+    black_box(checksum)
+}
+
+/// sbe-tool tests the length and stores once for each of the header's four fields.
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn tool_probe_encode_header_only(buf: &mut [u8]) -> u64 {
+    use ergo_sbe_benchmarks::sbe_tool_car::sbe_tool::{
+        WriteBuf, car_codec::encoder::CarEncoder as ToolCarEncoder,
+    };
+    let mut checksum = 0_u64;
+    for _ in 0..OPERATIONS {
+        ToolCarEncoder::default()
+            .wrap(WriteBuf::new(black_box(&mut *buf)), 8)
+            .header(0);
+        checksum = checksum.wrapping_add(u64::from(buf[0]));
+    }
+    black_box(checksum)
+}
+
+fn run_ergo_encode_header_only() -> u64 {
+    let mut buf = [0_u8; SCALAR_FRAME];
+    ergo_probe_encode_header_only(&mut buf)
+}
+
+fn run_tool_encode_header_only() -> u64 {
+    let mut buf = [0_u8; SCALAR_FRAME];
+    tool_probe_encode_header_only(&mut buf)
 }
 
 // ─── Probes: encode throughput ─────────────────────────────────────────────

@@ -82,6 +82,11 @@ prints the retained path when it exits.
 
 ### Limits
 
+For a `k8s` snapshot these are upper bounds unless marked as a minimum. MiB
+measures bytes in binary megabytes. An exec runs a command in the selected
+container. `tar` bundles files. `--yes` accepts the larger transfer up to the
+hard cap. `--refresh` sets the interval in seconds.
+
 | What | Limit |
 |---|---|
 | Counters copied | the 8,192 slots a read scans (4 MiB) |
@@ -102,6 +107,11 @@ Run `ergo-aeron-tools` in a pod on a node to see what its media driver is
 publishing. It reads the driver's directory through a **read-only** mount, starts
 no Aeron client and adds no subscription ([why](passive-tap.md)). The files are
 in [`k8s/ergo-aeron-tools`](https://github.com/mimran1980/ergon/tree/main/k8s/ergo-aeron-tools).
+
+Choose by volume. A `hostPath` exposes a node directory to the viewer on each
+node (DaemonSet). An `emptyDir` belongs to one pod. Add a sidecar there for
+repeated reads or use a debug container for one inspection. A uid identifies a
+user.
 
 | The driver's directory is | Use |
 |---|---|
@@ -151,7 +161,8 @@ seconds later if it is stuck writing. A bare `kubectl exec` has no such bound;
 `kubectl -n ergo-aeron-tools delete pod POD` clears what is left.
 Listing the pods gives up after 30 seconds.
 
-Schemas reach the pod either way:
+Use a ConfigMap to distribute schemas or copy one file for a temporary test.
+`POD` names the viewer. Give `--schema` a path inside that pod.
 
 | Way | `--schema` |
 |---|---|
@@ -169,6 +180,11 @@ node-b   driver2  OK           1       1      0    0    0 B
 
 Every node with a viewer pod, and on it every directory beside `AERON_DIR`
 (under the mounted parent): each is taken to be a driver's.
+
+Read each `NODE` and `DRIVER` pair separately. `OK` means no alert, `WARN` needs
+investigation, `ALARM` indicates a fault and `UNREADABLE` means the check
+failed. More lag or new errors merit attention. Stream and client counts depend
+on load. The last column names the source command.
 
 | Column | Is | From |
 |---|---|---|
@@ -202,6 +218,10 @@ Every node with a viewer pod, and on it every directory beside `AERON_DIR`
 `kubectl aeron` runs `ergo-aeron-tools` with `ERGO_AERON_SAFE=1` in the pod, and
 refuses `--write`, `driver terminate`, `--embedded`, `--control` (and
 `--control-*`) and `replay` before any `kubectl exec`, when any of these holds:
+
+A context selects the cluster. A production name match can apply to all nodes or
+one. Use `ERGO_AERON_SAFE=1` to require read-only operation or `ERGO_AERON_PROD`
+to give a reason. Any one trigger suffices.
 
 | Safe mode is on when | Notes |
 |---|---|
@@ -248,6 +268,10 @@ goes round the plugin, and can set the variables it likes. Control who may
 
 ## From another machine
 
+Run the terminal remotely with `-t` if the tools live on `SERVER`. For local
+tools, `-N` runs no remote command and `-L` forwards a local port to the
+server's loopback address. `NODE` is the Kubernetes node to inspect.
+
 | From your machine | Needs |
 |---|---|
 | `ssh -t SERVER 'kubectl aeron tui NODE'` | `kubectl`, the plugin and a kubeconfig on `SERVER`, all found by a non-interactive ssh command. `-t` gives the terminal UI its terminal |
@@ -268,14 +292,14 @@ KUBECONFIG=kind.kubeconfig kubectl aeron tui NODE
 
 ## What goes in the pod and on the node
 
-| | Setting | Why |
+| Where to configure it | Setting | Why |
 |---|---|---|
 | Pod | `hostPath` of the **parent** of the driver's directory, `readOnly: true`; `AERON_DIR` names the driver's directory under it | a driver that deletes and recreates its directory (`aeron.dir.delete.on.start`) leaves a mount of the directory itself pointing at the deleted one |
 | Pod | `hostPath` `type: Directory` | `DirectoryOrCreate` would create it owned by root, which a non-root driver cannot write |
 | Pod | CPU request without a matching limit: QoS `Burstable` | it runs on the [shared CPUs](../deploy/shared-cpus.md) and takes no exclusive CPU |
 | Pod | non-root, `drop: [ALL]`, read-only root filesystem | reading needs nothing else |
 | Driver pod | its `aeron.dir` inside a `hostPath` shared with this DaemonSet | another pod cannot see an `emptyDir` |
-| Node | the parent directory exists and the driver's uid can write it | |
+| Node | the parent directory exists and the driver's uid can write it | The viewer mounts an existing path and the driver must create files there |
 | Node | `nodeSelector` in the DaemonSet picks the driver nodes | on a node without the directory the pod stays `ContainerCreating` |
 
 **Never mount `/dev/shm` itself as the parent.** Aeron's default directory,
@@ -298,6 +322,10 @@ to restrict who can run it.
 
 Aeron's C driver creates its files through its umask. The viewer must be able
 to read them:
+
+The octal mask removes permissions at file creation. Match the viewer's group id
+(`DRIVER_GID`) for group access or user id (`DRIVER_UID`) for owner access. Keep
+the viewer mount read-only in each case.
 
 | Driver umask | Files others can read | The viewer needs |
 |---|---|---|
@@ -372,6 +400,11 @@ kubectl exec -it DRIVER_POD -c ergo-aeron-tools -- env TERM="$TERM" ergo-aeron-t
 
 What it takes to read `/proc/1/root`, for a driver container that adds no
 capabilities:
+
+Read down the column for the driver's user. A uid identifies a user and a gid a
+group. `SYS_PTRACE` permits process inspection. A dash gives no result for that
+combination. A successful read here gives access through the driver's
+filesystem, without a read-only mount.
 
 | Debug container runs as | Driver not root | Driver root |
 |---|---|---|

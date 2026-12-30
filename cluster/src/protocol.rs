@@ -137,8 +137,8 @@ pub enum HandshakeEvent {
     },
     /// The cluster rejected the credentials.
     AuthRejected { detail: String },
-    /// Follow the leader at `endpoint`.
-    Redirect { endpoint: String },
+    /// Follow the leader at `endpoint`, one of the members in `endpoints`.
+    Redirect { endpoint: String, endpoints: String },
     /// Answer this challenge, then wait for an OK carrying the new correlation.
     Challenge {
         cluster_session_id: i64,
@@ -193,7 +193,10 @@ pub fn classify_handshake(
                                 ),
                             }
                         })?;
-                    Ok(HandshakeEvent::Redirect { endpoint })
+                    Ok(HandshakeEvent::Redirect {
+                        endpoint,
+                        endpoints: detail,
+                    })
                 }
                 _ => Ok(HandshakeEvent::Ignore),
             }

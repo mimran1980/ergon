@@ -1,8 +1,9 @@
 # Buffer sizing
 
-The generated code tells you a message's exact length before you write it. An Aeron
-`try_claim` needs that, and a buffer of your own need not be guessed. Give it the
-shape, the group counts and text lengths:
+Choose a sizing call by message shape. `{Msg}` is the message name. Reserve
+`len` bytes including the header in a buffer or with Aeron `try_claim` (a
+writable slot in a publication). Count variable-length data (var-data) in
+bytes, even for text. A `const` size is known at compile time.
 
 | Message shape | Generated sizing | Prefer |
 |---------------|------------------|--------|

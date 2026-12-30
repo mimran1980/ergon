@@ -25,7 +25,9 @@ needs:
 Run [`ergon-tune`](../../../../tune/README.md) on the node first: it reads the
 host and names each finding with its fix.
 
-A pod labelled `ergon.io/latency: hot` is also checked at create: every
+In a pod labelled `ergon.io/latency: hot`, each container with a whole-CPU
+request is also checked at create (a fraction of a CPU or none is the shared
+pool, not checked): every
 exclusive CPU in `isolcpus`, no shared CPU isolated or in `nohz_full`,
 `cpuCFSQuota` not false, and NIC IRQs on `reservedSystemCPUs` minus
 `sharedCpus`. A miss refuses that create. The check reads the kubelet file
@@ -33,7 +35,7 @@ merged with its drop-in directory when `kubeletConfigDir` is set.
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.8 \
+  --version 0.1.9 \
   --namespace ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set 'config.namespaces={trading}' \
@@ -49,7 +51,7 @@ kubelet with `--config-dir` on that directory:
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.8 \
+  --version 0.1.9 \
   --namespace ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set 'config.namespaces={trading}' \

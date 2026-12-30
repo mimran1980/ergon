@@ -657,8 +657,8 @@ fn group_entry_reads_are_stable_and_independent_per_entry() -> Res<()> {
     let dec = L3BookDecoder::try_decode(&wire, 0)?;
     let bids = dec.bids()?;
 
-    // Entry decoders carry a one-shot extent cache (filled by the iterator
-    // computing the entry end to advance). It has no debug instrumentation, so
+    // Entry decoders keep where each tail is (found by the iterator on its way
+    // to the next entry). That has no debug instrumentation, so
     // what is asserted here is the observable contract: repeated reads of the
     // same entry agree, and entries do not contaminate each other.
     let first = bids.scan_entry_at(0)?;

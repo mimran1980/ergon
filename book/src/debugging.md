@@ -9,6 +9,13 @@ printed, though some are excerpts or from an earlier run. Paths, process ids,
 session ids, offsets, payloads and times differ on every run. A statement about
 a case that was not run says "by the source". `...` marks output left out.
 
+Use `sbe-inspect` for Simple Binary Encoding files and `ergo-aeron-tools` for a
+driver. `bin` reads bytes, `single` expects one frame and `--strict` rejects
+unrecognised input. JSON gives named fields. `--safe` or `ERGO_AERON_SAFE=1`
+blocks active operations. `--no-history` disables local history. Replace `N`
+with the stream id. Type 201 with `--explain` identifies the node's role, only
+one part of cluster health.
+
 | Question | Start with |
 |---|---|
 | [Is my schema valid?](#is-my-schema-valid) | `sbe-inspect schema.xml --input bin < /dev/null` |
@@ -67,6 +74,10 @@ ergo-aeron-tools help messages
 ```
 
 `ergo-aeron-tools` has three operating modes ([details](ergo-aeron-tools/modes.md)).
+
+Start with PASSIVE for inspection. CLIENT sends requests to an archive. EMBEDDED
+joins a stream and can slow its publisher. The list covers reads with default
+options. A write such as `driver terminate` changes state.
 
 | Mode | What it touches | Commands |
 |---|---|---|
@@ -200,6 +211,10 @@ sbe-inspect sbe/tests/fixtures/schemas/car.xml --input bin --framing single \
 
 The object also holds `schema`, `evidence` and `fields`. What `Exact` and
 `--strict` do and do not prove:
+
+`Exact` describes the header match. `complete` describes the layout. A null
+`truncated` or `trailing` means no shortfall or surplus was reported. Check
+`evidence` separately for values that count against the match.
 
 | Proves | Does not prove |
 |---|---|
@@ -352,6 +367,11 @@ is also a version 0 frame). There is no command that compares two schema files.
 
 These build code, so run them in a development or CI checkout.
 
+Use the golden file (saved generated Rust) for source changes, the oracle
+(generated decoders) for values and wire parity for byte equality. `--check`
+compares saved references without updating them. The acting version is the one
+the sender put in the header.
+
 | Question | Command | Needs |
 |---|---|---|
 | Is the checked-in generated source current? | `just check-golden` | Rust, `just` |
@@ -406,6 +426,10 @@ ergo-aeron-tools --safe --no-history --aeron-dir "$AERON_DIR" health --format js
 `WARN` is what the fixture driver is built to show. The reasons left out above
 are cycle-time gauges, which are normal on a desktop
 ([what to make of them](ergo-aeron-tools/driver.md#health)).
+
+Read the process status of `health` together with its reasons. IPC is local
+transport. A publisher at its limit has no room to advance. Exit 0 alone cannot
+rule this out.
 
 | Exit | Meaning |
 |---|---|
@@ -532,6 +556,11 @@ is on stderr in JSON and at the end of stdout in table mode. `--type`,
 `--channel` a piece of the channel text; both can be given. `--type 0` lists
 the driver's own counters.
 Counters worth reading when a stream stalls:
+
+These are system counter ids within type 0. In a pair, the labels follow id
+order. Compare changes over the same interval. A negative acknowledgement (NAK)
+requests missing data. Status messages advertise receiver progress. Rising
+retries, errors or overflows warrant investigation even if traffic still flows.
 
 | Id | Label |
 |---|---|
@@ -687,10 +716,15 @@ ergo-aeron-tools --safe --no-history --aeron-dir "$AERON_DIR" recording-lag --fo
 The second line is the second run. `recorded` rose from 704 to 832 with
 `source`, and `lag` is 0, so the recording keeps up.
 
+Compare the same session twice. `source` is the stream position in bytes,
+`recorded` the archive position and `lag` the byte gap. Smaller is better. Zero
+means caught up at that read. A flat pair alone cannot tell you whether more
+data will arrive.
+
 | You see | It means |
 |---|---|
 | `recorded` flat while `source` rises, or `lag` grows | The recorder is behind or stopped |
-| `lag` above 0, `recorded` and `source` both flat | The recorder has stopped short. `health` warns of it; no command here says why, so check the archive's process |
+| `lag` above 0, `recorded` and `source` both flat | The recording stayed behind during the sample. `health` warns of it. Check the archive process to find out why. |
 | `lag` null | No stream to compare with. Read `note`. If that is null too, check that the driver carries the row's `stream_id` and `session_id` (`streams`) |
 | No rows, exit 0 | Use `archive-dir` to tell the cases apart. `--format json` prints nothing and `--format table` prints the column header |
 | Exit 2 | The driver cannot be read, or the sample was partial |
@@ -709,6 +743,11 @@ By the source the archive's counters have type ids 100 to 117 (114 to 117
 belong to persistent subscriptions). `counters --type 100
 --explain` shows each recording's position with the archive's other counters
 beside it. Worth reading:
+
+Select a family with `--type`. Positions and totals count bytes. Check whether
+the position advances under load. High cycle or write times and a rising count
+of threshold breaches suggest stalls. Compare active session counts with the
+clients, recordings and replays you expect.
 
 | Type id | Name |
 |---|---|
@@ -764,6 +803,11 @@ cannot show a position that rises. Use `recording-lag` for that.
 The subcommands below each exit 0 on the fixture. They print JSON in a pipe and
 bare numbers or a table on a terminal. Add `--format json` to get the JSON shown
 here:
+
+Here `VALID` is a catalogue state, `1` selects a recording, `capacity` counts
+catalogue bytes and `pid` identifies the archive process. `--between MS` sets
+the sampling interval in milliseconds. `--limit 2` caps the frame dump. These
+values describe the example files.
 
 | Command | Prints with `--format json` |
 |---|---|
@@ -894,6 +938,11 @@ counter 70: Cluster node role - clusterId=0
 documentation in the tool's source, checked against that one-member run; no
 run covered a cluster of several members.
 
+Select the family with `--type`. Type 202 at 1 means neutral (ready for a
+command). Commit position counts bytes agreed by the cluster. The term id labels
+a period of leadership. Election counts and term ids can change on a healthy
+cluster. Look for new errors and timeouts.
+
 | Type id | Counter | Values on the healthy node |
 |---|---|---|
 | 200 | consensus module state | 1, `ACTIVE` |
@@ -919,6 +968,10 @@ A driver with no cluster counters prints no row for `--type 201` and exits 0
 (`--format table` still prints the column header).
 
 ## Exit codes
+
+Read the exit status for the command in the first column. A dash means no
+separate outcome here. Check standard error for incomplete reads even on
+success. `--safe` refuses archive client operations.
 
 | Command | 0 | 1 | 2 |
 |---|---|---|---|

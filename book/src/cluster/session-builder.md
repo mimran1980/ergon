@@ -21,9 +21,9 @@ fn main() -> Result<(), ergo_aeron_cluster::ClusterError> {
 }
 ```
 
-| Setting | Is |
+| Session setting | When to use it |
 |---|---|
-| `ingress_channel` | where the cluster's leader listens. Leader not known: [`ingress_endpoints`](#multi-member-ingress-ingress_endpoints) |
+| `ingress_channel` | send requests to a known leader here. For several possible leaders use the [member map (`ingress_endpoints`)](#multi-member-ingress-ingress_endpoints) |
 | `egress_channel` | an address of this host that the cluster can reach: the answers come here |
 | `credentials` | only for a cluster that authenticates its clients |
 | the argument of `connect` | the directory of the media driver on this host |
@@ -52,7 +52,10 @@ multicast channels stay as they are), so the limits hold across failover.
 
 ## Multi-member ingress: `ingress_endpoints`
 
-When you do not know which member leads, name them all. Use `ingress_endpoints`
+When you do not know which member leads, name them all. Do it as well when no
+message may be lost to a leader change during the connect: with one unicast
+`ingress_channel`, messages sent before the next poll can go to the old leader
+([Limitations](compatibility.md#limitations)). Use `ingress_endpoints`
 instead of `ingress_channel`, or beside it:
 
 ```rust,ignore
@@ -62,7 +65,8 @@ let session = SessionBuilder::default()
 ```
 
 Write `member_id=host:port` pairs separated by commas, with no `aeron:` prefix.
-Member ids need not be sorted or contiguous. A missing `=`, a non-numeric id, an
+Use the cluster's own member ids: an OK from a leader the map does not name ends
+the connect. They need not be sorted or contiguous. A missing `=`, a non-numeric id, an
 empty endpoint, an empty map or a duplicate id fails at this call, not at
 `validate()` or the first `poll()`.
 

@@ -1,0 +1,2 @@
+label	arm	rep	cpu	samples	p50_ns	p90_ns	p99_ns	p999_ns	p9999_ns	max_ns	max_end_ns	gaps	dropped	nvcsw	nivcsw	start_ns	end_ns	minflt	majflt
+pin-idle-1-pin	pin	1	2	10000	5823	5951	6271	8063	15231	36687	1798629998640247984	4	0	19999	0	1798629998640194259	1798629998758148135	3	0

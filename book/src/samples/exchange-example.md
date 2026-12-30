@@ -31,9 +31,9 @@ get a concrete `price() -> rust_decimal::Decimal`; that requires
 
 | Sample | Config |
 |--------|--------|
-| **This crate** | `with_conversion` only |
-| [L3 order book](l3-book.md) | `with_domain_type` only |
-| [SBE feature tour](sbe-feature-tour.md) | both (`demo_conversion_only` is conversion-only) |
+| **This crate** | `with_conversion` for a type chosen at the call site |
+| [L3 order book](l3-book.md) | `with_domain_type` for one fixed return type |
+| [SBE feature tour](sbe-feature-tour.md) | compare both on different selectors, plus manual conversion to one type |
 
 ## Run
 
@@ -79,6 +79,11 @@ the generic API only, keyed on that schema's own attribute names:
 `ext_recipes` is ergo-sbe's venue-neutral example-hook file
 (`sbe/tests/common/ext_recipes.rs`), included with `#[path]`. The other two
 sample schemas carry no marks, so their generated code does not change.
+
+A mark is an XML attribute the generation hook reads. Use `jsonValue` for a
+label and `exponent` to pair a whole number with its decimal power. `i64` and
+`i8` are signed integer widths in bits. The JSON path, default and omit-null
+marks become text constants for application code.
 
 | Mark | Generated |
 |---|---|

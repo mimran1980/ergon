@@ -118,6 +118,19 @@ skip names what was kept. Conflicting wire definitions still reject the schema.
 [filter chapter](https://mimran1980.github.io/ergon/inspect/filter.html) covers
 framing, log lines, streaming and schema URLs.
 
+## Compare two schema versions
+
+`sbe-inspect compat old.xml new.xml` reads two local schemas and prints
+changes to stdout. It matches templates and fields by ID within their
+parent, so renaming a field or spelling out its computed offset is fine.
+An appended fixed field must have a `sinceVersion` newer than the old
+schema. This works in group entries too.
+
+Exit 0 means compatible under the [wire checks](../../docs/SBE_COMPATIBILITY.md#comparing-schema-versions).
+Exit 1 means a break, such as a removed, moved or retyped field.
+Exit 2 means the result is unknown or the command failed. Errors go to
+stderr. The comparison never reads message bytes from stdin.
+
 ## As a library
 
 ```toml

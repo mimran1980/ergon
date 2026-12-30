@@ -480,6 +480,7 @@ fn text_trades_src(s: &TradesSrc) -> TextTradesSrc {
     TextTradesSrc { seq: s.seq, trades }
 }
 
+// ANCHOR: trades_add_text
 #[inline(never)]
 fn trades_add_text(buf: &mut [u8], s: &TextTradesSrc) -> usize {
     tr::TradesEncoder::wrap_and_apply_header(buf, 0)
@@ -496,6 +497,7 @@ fn trades_add_text(buf: &mut [u8], s: &TextTradesSrc) -> usize {
         .unwrap()
         .encoded_length_with_header()
 }
+// ANCHOR_END: trades_add_text
 
 /// The same entries, each as one value: one buffer test an entry.
 #[inline(never)]
@@ -568,6 +570,7 @@ macro_rules! ob_encode {
     };
 }
 
+// ANCHOR: ob_add
 ob_encode!(ob_add, ob_add_unchecked, |stage, s| stage.levels(
     LEVELS as u16,
     |g| {
@@ -580,6 +583,7 @@ ob_encode!(ob_add, ob_add_unchecked, |stage, s| stage.levels(
         Ok(())
     }
 ));
+// ANCHOR_END: ob_add
 // The count from the source, as an application has it: the compiler cannot tell that
 // the loop makes as many entries as the group declares.
 ob_encode!(ob_add_counted, ob_add_counted_unchecked, |stage, s| stage
@@ -895,6 +899,7 @@ fn ob_sum(acc: u64, price: i64, qty: i64, num_orders: u32) -> u64 {
         .wrapping_add(u64::from(num_orders))
 }
 
+// ANCHOR: ob_decode_random
 #[inline(never)]
 fn ob_decode_random(buf: &[u8]) -> u64 {
     let d = ob::BookSnapshotDecoder::try_decode(buf, 0).unwrap();
@@ -904,6 +909,7 @@ fn ob_decode_random(buf: &[u8]) -> u64 {
     }
     acc
 }
+// ANCHOR_END: ob_decode_random
 
 #[inline(never)]
 fn ob_decode_into_chain(buf: &[u8]) -> u64 {
@@ -963,6 +969,7 @@ fn ob_decode_sbe_tool(buf: &[u8]) -> u64 {
     acc
 }
 
+// ANCHOR: ob_bulk_decode
 /// Every primitive-group entry into a caller-owned `Vec`.
 #[inline(never)]
 fn ob_bulk_decode(buf: &[u8], dst: &mut Vec<ob::LevelsEntry>) -> usize {
@@ -973,6 +980,7 @@ fn ob_bulk_decode(buf: &[u8], dst: &mut Vec<ob::LevelsEntry>) -> usize {
         .bulk_decode_into(dst)
         .unwrap()
 }
+// ANCHOR_END: ob_bulk_decode
 
 /// The floor for `ob_bulk_decode`: one length test, then fixed-size chunks.
 #[inline(never)]
@@ -1085,6 +1093,7 @@ fn trades_entry_sum(acc: u64, e: &tr::FillsEntryDecoder<'_>) -> u64 {
     )
 }
 
+// ANCHOR: trades_decode_accessors
 /// Random-access var-data accessors: each call finds its field again.
 #[inline(never)]
 fn trades_decode_accessors(buf: &[u8]) -> u64 {
@@ -1095,6 +1104,7 @@ fn trades_decode_accessors(buf: &[u8]) -> u64 {
     }
     acc
 }
+// ANCHOR_END: trades_decode_accessors
 
 /// The same accessors behind the memoised decoder (entries are not memoised).
 #[inline(never)]
@@ -1177,6 +1187,7 @@ trades_handlers!(
     tr_ids_mz
 );
 
+// ANCHOR: trades_shared_random
 #[inline(never)]
 fn trades_shared_random(buf: &[u8]) -> FourResults {
     let d = tr::TradesDecoder::try_decode(buf, 0).unwrap();
@@ -1187,6 +1198,7 @@ fn trades_shared_random(buf: &[u8]) -> FourResults {
         tr_ids_ra(&d),
     ]
 }
+// ANCHOR_END: trades_shared_random
 
 #[inline(never)]
 fn trades_shared_memoized(buf: &[u8]) -> FourResults {
@@ -1477,6 +1489,10 @@ trait Runner {
 }
 
 /// Encode arm: bytes must equal `reference` before any timing.
+///
+/// Not inlined, nor are the other arm helpers below: in the one large function of all arms, a
+/// change to any arm can move a spill into another's loop and add an instruction to its count.
+#[inline(never)]
 fn encode_arm<R: Runner, S>(
     r: &mut R,
     name: &str,
@@ -1569,6 +1585,7 @@ fn random_text_arm<R: Runner>(r: &mut R, name: &str, lengths: std::ops::RangeInc
 }
 
 /// Names of 3 to 12 bytes in a 16-byte zero-padded field: `*_str` writes, `*_as_str` reads.
+#[inline(never)]
 fn fixed_text_arms<R: Runner>(r: &mut R) {
     let messages = random_texts(3..=12);
     let texts: Vec<&str> = messages
@@ -1596,7 +1613,13 @@ fn fixed_text_arms<R: Runner>(r: &mut R) {
         i = (i + 1) % fields.len();
         read_text16(black_box(&fields[i]), false).len() as u64
     });
+    fixed_text_write_arm(r, &texts);
+}
+
+#[inline(never)]
+fn fixed_text_write_arm<R: Runner>(r: &mut R, texts: &[&str]) {
     let mut slot = [0u8; 16];
+    let mut i = 0;
     r.arm("text/fixed16/write_ascii", || {
         i = (i + 1) % texts.len();
         write_text16(black_box(&mut slot), black_box(texts[i]));
@@ -1606,6 +1629,7 @@ fn fixed_text_arms<R: Runner>(r: &mut R) {
 }
 
 /// Bulk decode arm: the entries must equal `expected` before any timing.
+#[inline(never)]
 fn bulk_arm<R: Runner, T: PartialEq + std::fmt::Debug>(
     r: &mut R,
     name: &str,
@@ -2427,6 +2451,7 @@ impl Runner for Percentiles {
         }
         // Picoseconds per operation, so a 20 ns operation keeps three digits.
         let mut h = Histogram::<u64>::new_with_bounds(1, 1_000_000_000_000, 3).unwrap();
+        // ANCHOR: percentile_loop
         for _ in 0..self.samples {
             ordering_fence();
             let start = self.clock.raw();
@@ -2438,6 +2463,7 @@ impl Runner for Percentiles {
             let ns = self.clock.delta_as_nanos(start, self.clock.raw());
             h.saturating_record(ns * 1_000 / self.batch);
         }
+        // ANCHOR_END: percentile_loop
         self.rows.push((name.to_string(), h));
     }
 }

@@ -6,12 +6,15 @@ a date.
 
 ## Breaking changes on 0.x
 
+Separate the Rust application interface (API) from the wire format, the bytes
+peers exchange. Check the changelog before updating even a patch release.
+
 | Rule | 0.x |
 |---|---|
 | API breaks | Allowed in any release |
 | Deprecation period | None: an item is removed or changed in place |
 | Record | `CHANGELOG.md` lists every break |
-| Wire format | Not covered: official SBE wire compatibility still holds |
+| Wire format | The 0.x API policy does not waive the [SBE wire requirements](https://github.com/mimran1980/ergon/blob/main/docs/SBE_COMPATIBILITY.md) |
 
 ## ergo-sbe (reaches 1.0 first)
 
@@ -73,6 +76,12 @@ Cluster may remain `0.x` after sbe 1.0.
 A claimed 1.0 streak tag must be an ancestor of `main`
 (`git merge-base --is-ancestor <tag> main`), not merely a GitHub Release.
 `git describe --tags` is not the check.
+
+`ergo-sbe` remains experimental. Open items still block 1.0. Performance parity
+compares generated code with sbe-tool both with and without link-time
+optimisation. Wire parity checks identical bytes. Fuzzing tries unusual inputs
+and Miri checks for undefined behaviour. P0 marks a blocking issue. Cluster has
+its own release criteria.
 
 | Criterion | Status |
 |-----------|--------|

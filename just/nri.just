@@ -7,6 +7,7 @@
 # gofmt, go vet, go test -race and a static build for amd64 and arm64, then the cgroup kernel lane (needs Docker)
 check-nri:
     bash k8s/nri-latency-pods/test/admission_assert.sh
+    bash k8s/nri-latency-pods/test/irq_affinity_assert.sh
     bash k8s/nri-shared-cpus/scripts/check.sh
 
 # The unit lane on the host, with the Go toolchain on PATH (CI)
@@ -39,7 +40,7 @@ build-nri-image-multiarch:
 # The lab's quiet-settings functions and the probe's unit tests
 test-nri-lab:
     bash k8s/nri-shared-cpus/lab/test/test-lib.sh
-    cargo test --manifest-path k8s/nri-shared-cpus/lab/gapprobe/Cargo.toml
+    cargo test --manifest-path k8s/nri-shared-cpus/lab/gapprobe/Cargo.toml -- --test-threads=1
 
 # The full local gate before anything is published: units, cgroup lane, chart, image
 check-nri-all: check-nri check-nri-chart build-nri-image

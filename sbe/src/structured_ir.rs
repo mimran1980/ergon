@@ -127,10 +127,13 @@ fn is_falsy_name(s: &str) -> bool {
 pub(crate) struct MessageStructure {
     pub(crate) name: String,
     pub(crate) id: u16,
+    pub(crate) since_version: u16,
     pub(crate) description: Option<String>,
     /// Root fixed-block length in bytes (schema `blockLength` when declared and
     /// larger than the tight field packing, else the computed field span).
     pub(crate) block_length: usize,
+    /// The schema's own `blockLength`, or 0.
+    pub(crate) declared_block_length: usize,
     pub(crate) fields: Vec<MessageField>,
     pub(crate) groups: Vec<MessageGroup>,
     pub(crate) var_data: Vec<MessageVarData>,
@@ -237,45 +240,43 @@ pub(crate) struct MessageGroup {
     pub(crate) groups: Vec<MessageGroup>,
     pub(crate) var_data: Vec<MessageVarData>,
     pub(crate) block_length: usize,
+    /// The schema's own `blockLength`, or 0.
+    pub(crate) declared_block_length: usize,
     /// Extension content of the `<group>` element.
     pub(crate) extensions: Extensions,
 }
 
-/// End of the last fixed field that takes wire space. A constant field takes
-/// none, even when its type (not the field) declares the constant.
+/// End of the last fixed field. A constant takes no space, even when its type
+/// (not the field) declares it, so it ends at its own offset, as in sbe-tool.
 pub(crate) fn fixed_extent(fields: &[MessageField]) -> usize {
-    fields
-        .iter()
-        .filter(|f| f.presence != Presence::Constant)
-        .map(|f| f.offset + f.field_type.size())
-        .max()
-        .unwrap_or(0)
+    let size = |f: &MessageField| match f.presence {
+        Presence::Constant => 0,
+        Presence::Required | Presence::Optional => f.field_type.size(),
+    };
+    fields.iter().map(|f| f.offset + size(f)).max().unwrap_or(0)
 }
 
 /// Block length for an encoder projected to an older acting version.
 ///
-/// The retained fields' tight extent plus whatever trailing padding the schema
-/// declares beyond *every* field. Padding the historical schema declared and
-/// the current one does not cannot be recovered; see
-/// [`with_encode_version`](crate::GenerationConfig::with_encode_version).
-fn projected_block_length(
-    all: &[MessageField],
-    retained: &[MessageField],
-    declared: usize,
-) -> usize {
-    let full = fixed_extent(all);
-    if full == fixed_extent(retained) {
-        // Nothing fixed was dropped: keep the schema's own blockLength.
-        return declared.max(full);
+/// The schema's `blockLength` when it declares one (`declared` is 0 when not): a
+/// codec built at that version refuses a shorter block. Otherwise the end of the
+/// last retained field.
+fn projected_block_length(retained: &[MessageField], declared: usize) -> usize {
+    fixed_extent(retained).max(declared)
+}
+
+/// The `blockLength` a resolved message or group token declares, or 0.
+fn declared_block_length(token: &Token) -> usize {
+    if token.encoding.offset_computed {
+        return 0;
     }
-    fixed_extent(retained) + declared.saturating_sub(full)
+    token.encoding.offset.unwrap_or(0)
 }
 
 impl MessageGroup {
     /// Encoder view at `encode_version`: drop members with `sinceVersion`
-    /// above that version (they occupy zero bytes on the older wire) and
-    /// shrink `blockLength` when later fixed fields were the only reason
-    /// for the compiled span.
+    /// above that version (they occupy zero bytes on the older wire). A
+    /// declared `blockLength` stays; see [`projected_block_length`].
     pub(crate) fn for_encode(&self, encode_version: u16) -> Self {
         let fields: Vec<MessageField> = self
             .fields
@@ -296,7 +297,7 @@ impl MessageGroup {
             .cloned()
             .collect();
         Self {
-            block_length: projected_block_length(&self.fields, &fields, self.block_length),
+            block_length: projected_block_length(&fields, self.declared_block_length),
             fields,
             groups,
             var_data,
@@ -346,7 +347,7 @@ impl MessageStructure {
             .cloned()
             .collect();
         Self {
-            block_length: projected_block_length(&self.fields, &fields, self.block_length),
+            block_length: projected_block_length(&fields, self.declared_block_length),
             fields,
             groups,
             var_data,
@@ -435,8 +436,10 @@ pub(crate) fn parse_message_structure(
     MessageStructure {
         name,
         id,
+        since_version: begin_token.encoding.since_version,
         description,
         block_length,
+        declared_block_length: declared_block_length(begin_token),
         fields,
         groups,
         var_data,
@@ -611,6 +614,7 @@ pub(crate) fn parse_group_structure(tokens: &[Token], elements: &SchemaElements)
         groups,
         var_data,
         block_length,
+        declared_block_length: declared_block_length(begin),
         extensions: begin.extensions.clone(),
     }
 }
@@ -1032,6 +1036,22 @@ pub(crate) fn var_data_after_short_block<'g>(
         .filter(|vd| g.groups.is_empty() && vd.since_version == 0 && block_length_size <= 2)
 }
 
+/// Size of the group header or length prefix that always follows an entry's
+/// block, when `offset + block length + size` cannot overflow: see
+/// [`var_data_after_short_block`].
+pub(crate) fn header_after_short_block(
+    g: &MessageGroup,
+    elements: &SchemaElements,
+) -> Option<usize> {
+    let Some(nested) = g.groups.first() else {
+        let vd = var_data_after_short_block(g, elements)?;
+        return Some(get_vardata_info(elements, &vd.type_name).1);
+    };
+    let (_, block_length_size, _) = get_dim_block_layout(elements, &g.dimension_type);
+    (nested.since_version == 0 && block_length_size <= 2)
+        .then(|| get_dimension_info(elements, &nested.dimension_type).1)
+}
+
 /// One tail group component of an owner (message or entry), resolved for codegen.
 pub(crate) struct OwnerTailGroup {
     pub(crate) name: String,
@@ -1116,13 +1136,13 @@ mod tests {
         // 4 bytes of declared padding (blockLength 16 > extent 12).
         let all = vec![fixed_field(0, 8, 0), fixed_field(8, 4, 2)];
         // Nothing dropped: the schema's own blockLength wins.
-        assert_eq!(projected_block_length(&all, &all, 16), 16);
-        // v1 encoder: the v2 field goes, the declared padding stays.
+        assert_eq!(projected_block_length(&all, 16), 16);
+        // v1 encoder: the v2 field goes, the declared length stays, as in sbe-tool.
         let retained = vec![all[0].clone()];
-        assert_eq!(projected_block_length(&all, &retained, 16), 12);
-        // No declared padding: the retained fields' tight extent, which is what
-        // the genuine v1 schema declares.
-        assert_eq!(projected_block_length(&all, &retained, 12), 8);
+        assert_eq!(projected_block_length(&retained, 16), 16);
+        assert_eq!(projected_block_length(&retained, 12), 12);
+        // None declared: the retained fields' tight extent.
+        assert_eq!(projected_block_length(&retained, 0), 8);
     }
 
     #[test]

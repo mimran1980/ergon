@@ -160,7 +160,7 @@ const T1_EVIDENCE: &str = "Linux \
 struct T1<'a> {
     cpus: &'a HotSet,
     spinning: CpuSet,
-    /// The spinning CPUs asked to be `nohz_full`: all but those that hold
+    /// The spinning CPUs T1 looks for in `nohz_full`: all but those that hold
     /// only an `io_uring` SQPOLL thread (`nohz_full` there is not measured
     /// here).
     tickless: CpuSet,
@@ -227,13 +227,29 @@ impl T1<'_> {
             },
             |n| (self.tickless.difference(n), "", self.boot.clone()),
         );
-        for cpu in missing.iter() {
+        let syscalls = self.cpus.syscalls();
+        for cpu in missing.difference(syscalls).iter() {
             out.push(Self::finding(format!(
                 "{} is not nohz_full: {kernel}its scheduler tick keeps firing, CONFIG_HZ times a \
                  second, and each local-timer interrupt pauses the loop; isolcpus alone leaves \
                  it on. Fix: {fix}",
                 self.cpus.describe(cpu)
             )));
+        }
+        for cpu in missing.intersection(syscalls).iter() {
+            out.push(Finding::found(
+                "T1",
+                Severity::Info,
+                T1_EVIDENCE,
+                format!(
+                    "{} is not nohz_full, and its loop makes system calls: the scheduler tick \
+                     pauses it CONFIG_HZ times a second, but nohz_full makes every system call \
+                     dearer (no_hz.rst: more work at each user/kernel transition). Measure both \
+                     before adding it (not measured here). Without it: {}",
+                    self.cpus.describe(cpu),
+                    self.boot
+                ),
+            ));
         }
     }
 
@@ -303,7 +319,9 @@ impl T1<'_> {
 /// Isolation and `nohz_full` are reported separately, per CPU: `isolcpus`
 /// alone left the tick running. A CPU that holds only an `io_uring` SQPOLL
 /// thread ([`Role::SqPoll`]) is not asked to be `nohz_full` (not measured
-/// here).
+/// here). One whose loop makes system calls ([`HotSet::makes_syscalls`])
+/// gives information, not a warning, and a boot line without `nohz_full` for
+/// it.
 #[must_use]
 pub fn t1_isolation(host: &Host, cpus: &HotSet) -> Vec<Finding> {
     let spinning = cpus.spinning();
@@ -322,19 +340,30 @@ pub fn t1_isolation(host: &Host, cpus: &HotSet) -> Vec<Finding> {
             .transpose()
     });
     let none = CpuSet::new();
+    let nohz_now = nohz.as_ref().ok().and_then(Option::as_ref).unwrap_or(&none);
     let target = spinning
         .union(isolated.as_ref().unwrap_or(&none))
-        .union(nohz.as_ref().ok().and_then(Option::as_ref).unwrap_or(&none));
+        .union(nohz_now);
     let hk = housekeeping(host, &target);
-    let boot = format!(
-        "boot with `isolcpus=nohz,domain,managed_irq,{target} nohz_full={target} \
-         rcu_nocbs={target} irqaffinity={hk}`"
-    );
-    let tickless = cpus
+    let tickless: CpuSet = cpus
         .iter()
         .filter(|h| h.role.spins() && h.role != Role::SqPoll)
         .map(|h| h.cpu)
         .collect();
+    let quiet = if cpus.syscalls().is_empty() {
+        target.clone()
+    } else {
+        tickless.union(nohz_now).difference(cpus.syscalls())
+    };
+    let ticks = if quiet == target {
+        format!("isolcpus=nohz,domain,managed_irq,{target} nohz_full={quiet}")
+    } else if quiet.is_empty() {
+        format!("isolcpus=domain,managed_irq,{target}")
+    } else {
+        // `isolcpus=nohz` must name the same CPUs as `nohz_full`.
+        format!("isolcpus=domain,managed_irq,{target} nohz_full={quiet}")
+    };
+    let boot = format!("boot with `{ticks} rcu_nocbs={target} irqaffinity={hk}`");
     let t1 = T1 {
         cpus,
         all: cpus.describe_all(&spinning),

@@ -35,7 +35,9 @@ while IFS='=' read -r jar sha256; do
     got=
     for repo in $repos; do
         url=$repo/io/aeron/$artifact/$version/$jar
-        if curl -fsSL --retry 3 -o "$tmp" "$url" && curl -fsSL --retry 3 -o "$tmp.sha1" "$url.sha1"; then
+        # The -f tests: macOS curl 8.14.1 exits 0 when a file:// URL fails under --retry.
+        if curl -fsSL --retry 3 -o "$tmp" "$url" && curl -fsSL --retry 3 -o "$tmp.sha1" "$url.sha1" &&
+            [[ -f $tmp && -f $tmp.sha1 ]]; then
             got=$url
             break
         fi

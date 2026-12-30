@@ -1,7 +1,9 @@
 # Why the viewer is passive
 
-A program that subscribes to a stream only to look at it is still a
-subscriber, and Aeron makes publishers wait for their subscribers:
+A subscriber can slow a publisher by limiting how far it can write. IPC is local
+transport. A spy reads a local network publication. An image is the receiver's
+copy of an incoming stream. The window is a byte allowance beyond the position
+that controls the limit.
 
 | Stream | What holds the publisher back |
 |---|---|
@@ -14,13 +16,18 @@ nobody reads) holds the publisher at its limit. `tether=false` only bounds the
 hold: an untethered subscriber that falls behind still counts until the
 driver's untethered window timeout passes.
 
-`ergo-aeron-tools` does not subscribe. Its tap reads the stream's log file, the file
+In attached mode the passive tap reads the stream's log file, the file
 the driver itself writes the stream into, and the counters that say how far
 the stream has gone:
 
 {{#include passive-tap.html}}
 
 ## What the tap reads
+
+Use a publication for local sends, including same-host IPC, and an image for
+incoming traffic. The registration id selects the file. The counter type selects
+the upper byte position for that read. A higher position means more progress in
+that session.
 
 | Stream | Log file | Read up to |
 |---|---|---|
@@ -36,6 +43,11 @@ has since written over is never taken for the one the tap wanted.
 
 The driver cleans a log behind its slowest reader, and the tap is not one of
 its readers:
+
+A term is one reusable section of the log. The second column shows how far the
+driver can clear old bytes. A local IPC reader, a spy on a network send and a
+subscriber to an incoming image protect different amounts of history. The
+passive tap protects none.
 
 | Stream | Cleaned up to |
 |---|---|

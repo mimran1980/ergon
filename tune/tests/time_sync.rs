@@ -246,6 +246,32 @@ fn chronyd_on_an_ntp_server_warns_with_the_bound_and_the_fix() -> R {
     Ok(())
 }
 
+/// Without the placement group a supported instance shows no clock at all, so
+/// it comes first; `/dev/ptp_ena` is a udev link that not every image has.
+#[test]
+fn the_aws_fix_names_the_placement_group_and_the_device_found() -> R {
+    let none = verdict_finding(&judge(linux(
+        Some(synced(2_000)),
+        &[TimeDaemon::Chronyd],
+        ntp_server(),
+        vec![],
+    )))?;
+    let at = |part: &str| {
+        none.message
+            .find(part)
+            .ok_or_else(|| format!("no {part:?}: {none}"))
+    };
+    assert!(at("precision-time")? < at("PhcSupport")?, "{none}");
+    let ena = verdict_finding(&judge(linux(
+        Some(synced(2_000)),
+        &[TimeDaemon::Chronyd],
+        ntp_server(),
+        vec![ptp("ptp1", "ena-ptp-05")],
+    )))?;
+    assert!(ena.message.contains("/dev/ptp1 where"), "{ena}");
+    Ok(())
+}
+
 /// chronyd that reports itself synchronised but never adjusts this kernel's
 /// clock (`chronyd -x`: the kernel's `maxerror` stays at its 16 s limit) is
 /// not disciplining `CLOCK_REALTIME`: unsynchronised, never PTP-grade.

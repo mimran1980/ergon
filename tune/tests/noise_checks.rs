@@ -9,7 +9,7 @@ use common::{Fixture, c9g_tuned, debian_default};
 use ergon_tune::{
     CpuSteal, FaultWatch, Faults, HostCheckPolicy, HotSet, Role, Severity, Status, Thread,
     cpu_steal, t13_workqueue_cpumask, t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm,
-    t18_steal, unknown_stops_require,
+    t18_steal, t40_swap, unknown_stops_require,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -149,6 +149,61 @@ fn t14_is_ok_when_off_or_absent_and_unknown_when_unreadable() -> R {
     Ok(())
 }
 
+// ---------------------------------------------------------------- T40
+
+const SWAPS_HEADER: &str = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+
+#[test]
+fn t40_informs_when_swap_is_on_and_swappiness_is_above_0() -> R {
+    let f = debian_default("t40-on")?;
+    f.file(
+        "/proc/swaps",
+        &format!("{SWAPS_HEADER}/swapfile file 4194300 1024 -2\n"),
+    )?
+    .file("/proc/sys/vm/swappiness", "60\n")?;
+    let v = t40_swap(&f.host());
+    assert_eq!(v.id, "T40");
+    assert!(v.is_finding(), "{v}");
+    assert_eq!(v.severity, Severity::Info);
+    for part in [
+        "/swapfile",
+        "vm.swappiness 60",
+        "/dev/shm",
+        // The safe setting first; removing swap only where nothing can die.
+        "Fix (node, root): `sysctl -w vm.swappiness=0`",
+        "`swapoff -a` only on a drained node",
+        "kills a process",
+        "mlockall",
+    ] {
+        assert!(v.message.contains(part), "{part:?} not in {v}");
+    }
+    Ok(())
+}
+
+#[test]
+fn t40_is_ok_without_swap_or_at_swappiness_0_and_unknown_when_unreadable() -> R {
+    let f = c9g_tuned("t40-ok")?;
+    f.file("/proc/swaps", SWAPS_HEADER)?;
+    let v = t40_swap(&f.host());
+    assert_eq!(v.status, Status::Ok, "{v}");
+    assert!(v.message.contains("no swap"), "{v}");
+    f.file(
+        "/proc/swaps",
+        &format!("{SWAPS_HEADER}/dev/zram0 partition 8388604 0 100\n"),
+    )?
+    .file("/proc/sys/vm/swappiness", "0\n")?;
+    let v = t40_swap(&f.host());
+    assert_eq!(v.status, Status::Ok, "{v}");
+    assert!(v.message.contains("/dev/zram0"), "{v}");
+    f.file("/proc/sys/vm/swappiness", "low\n")?;
+    assert!(t40_swap(&f.host()).is_unknown());
+    f.remove("/proc/swaps")?;
+    let v = t40_swap(&f.host());
+    assert!(v.is_unknown(), "{v}");
+    assert!(!unknown_stops_require("T40"));
+    Ok(())
+}
+
 // ---------------------------------------------------------------- T15
 
 /// A host's `/proc` with this process (4242), kthreadd, a per-CPU kernel
@@ -169,6 +224,7 @@ fn tasks(name: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
 #[test]
 fn t15_warns_for_another_processs_task_allowed_on_a_hot_cpu() -> R {
     let f = tasks("t15-warn")?;
+    f.file("/sys/devices/system/cpu/isolated", "\n")?;
     task(&f, 700, 700, "systemd-journal", 0, "0-7")?;
     task(&f, 900, 900, "app", 0, "0")?;
     task(&f, 900, 901, "app worker", 0, "2-4")?;
@@ -190,6 +246,67 @@ fn t15_warns_for_another_processs_task_allowed_on_a_hot_cpu() -> R {
     for name in ["ergon-helper", "kworker", "ksoftirqd", "sshd"] {
         assert!(!v.message.contains(name), "{name:?} in {v}");
     }
+    Ok(())
+}
+
+/// runc gives a container with no cpuset of its own every CPU. With
+/// `isolcpus=domain` the scheduler still never puts it on the hot CPU.
+#[test]
+fn t15_ignores_a_task_the_scheduler_keeps_off_a_boot_isolated_cpu() -> R {
+    let f = tasks("t15-isolated")?;
+    task(&f, 700, 700, "pause", 0, "0-7")?;
+    let v = t15_host_tasks(&f.host(), &loop_on(3));
+    assert_eq!(v.status, Status::Ok, "{v}");
+    // One that may run on isolated CPUs only is there or beside it.
+    task(&f, 900, 900, "app", 0, "2-4")?;
+    let v = t15_host_tasks(&f.host(), &loop_on(3));
+    assert!(v.is_warning(), "{v}");
+    assert!(v.message.contains("app (pid 900)"), "{v}");
+    assert!(!v.message.contains("pause"), "{v}");
+    // A hot CPU outside the isolated list keeps the plain rule.
+    f.file("/sys/devices/system/cpu/isolated", "4-7\n")?;
+    let v = t15_host_tasks(&f.host(), &loop_on(3));
+    assert!(v.message.contains("pause (pid 700)"), "{v}");
+    Ok(())
+}
+
+/// `kubectl exec` starts on any CPU of the cpuset, an isolated one included,
+/// and with no scheduler domain nothing moves the task off it.
+#[test]
+fn t15_warns_for_a_task_that_last_ran_on_an_isolated_hot_cpu() -> R {
+    let f = tasks("t15-last-cpu")?;
+    task(&f, 700, 700, "sh", 0, "0,2-3")?;
+    let stat = |last: &str| {
+        let line = stat_line(700, "sh", 'S', 0, 0, 0);
+        let mut fields: Vec<&str> = line.split_whitespace().collect();
+        fields[38] = last; // field 39, processor
+        fields.join(" ")
+    };
+    f.file("/proc/700/task/700/stat", &stat("3"))?;
+    let v = t15_host_tasks(&f.host(), &loop_on(3));
+    assert!(v.is_warning(), "{v}");
+    assert!(v.message.contains("sh (pid 700) on CPU 3 (loop)"), "{v}");
+    // Only the hot CPU it is on, and none when that is another CPU.
+    let hot = loop_on(2).with(3, Role::Loop);
+    let v = t15_host_tasks(&f.host(), &hot);
+    assert!(v.message.contains("sh (pid 700) on CPU 3 (loop). "), "{v}");
+    f.file("/proc/700/task/700/stat", &stat("0"))?;
+    let v = t15_host_tasks(&f.host(), &hot);
+    assert_eq!(v.status, Status::Ok, "{v}");
+    Ok(())
+}
+
+/// A sleeping task moved by a new affinity keeps its old CPU in `stat`. It
+/// wakes on whichever CPU of the new set the scheduler falls back to.
+#[test]
+fn t15_warns_for_a_task_moved_off_the_cpu_it_last_ran_on() -> R {
+    let f = tasks("t15-moved")?;
+    f.file("/sys/devices/system/cpu/isolated", "2-3\n")?;
+    // `stat` says CPU 0; the task may now run on 2 and 4 only.
+    task(&f, 700, 700, "svc", 0, "2,4")?;
+    let v = t15_host_tasks(&f.host(), &loop_on(2));
+    assert!(v.is_warning(), "{v}");
+    assert!(v.message.contains("svc (pid 700) on CPU 2 (loop)"), "{v}");
     Ok(())
 }
 
@@ -227,6 +344,7 @@ fn t15_is_unknown_in_a_pid_namespace_or_when_proc_cannot_be_read() -> R {
         "{v}"
     );
     // But one it can see still fires.
+    f.file("/sys/devices/system/cpu/isolated", "\n")?;
     task(&f, 9, 9, "sidecar", 0, "0-7")?;
     assert!(t15_host_tasks(&f.host(), &loop_on(3)).is_warning());
     let f = Fixture::empty("t15-noproc")?;

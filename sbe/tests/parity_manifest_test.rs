@@ -5,6 +5,47 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod common;
+#[path = "common/value_parity.rs"]
+mod value_parity;
+
+const VALUE_PARITY_TEST: &str = stringify!(reference_message_decoders_agree_on_field_values);
+
+#[test]
+fn reference_message_decoders_agree_on_field_values()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let manifest = toml::from_str::<toml::Value>(include_str!("parity-cases.toml"))?;
+    let cases = manifest["case"].as_array().ok_or("missing parity cases")?;
+    let mut schemas = Vec::new();
+    for case in cases {
+        let tests = case["cross_decode"]
+            .as_array()
+            .ok_or("missing cross_decode")?;
+        if tests
+            .iter()
+            .any(|name| name.as_str() == Some(VALUE_PARITY_TEST))
+        {
+            let key = case["key"].as_str().ok_or("missing parity key")?;
+            let schema = case
+                .get("schema")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| format!("missing schema for {key}"))?;
+            schemas.push((key, schema));
+        }
+    }
+    assert!(
+        !schemas.is_empty(),
+        "no cases refer to the value comparison"
+    );
+    for result in common::parallel_map(&schemas, |_, &(key, schema)| {
+        value_parity::compare_decoded_values(key, &common::Paths::sbe_tool_test_resource(schema))
+            .map_err(|error| format!("{key} ({schema}): {error}"))
+    }) {
+        result?;
+    }
+    Ok(())
+}
+
 fn strings<'a>(
     table: &'a toml::value::Table,
     key: &str,
@@ -95,7 +136,19 @@ fn parity_manifest_covers_every_reference_crate_and_supported_feature()
                 !tests.is_empty(),
                 "reference case {key} has no {category} test"
             );
+            if category == "cross_decode" {
+                assert_eq!(
+                    tests.contains(&VALUE_PARITY_TEST),
+                    case.contains_key("schema"),
+                    "reference case {key} must declare a schema if and only if it uses {VALUE_PARITY_TEST}"
+                );
+            }
             for test in tests {
+                assert!(
+                    category != "cross_decode"
+                        || test != "all_reference_message_headers_follow_schema_byte_order",
+                    "reference case {key} must compare decoded message values"
+                );
                 assert!(
                     symbols.contains(test),
                     "reference case {key} names missing test {test}"

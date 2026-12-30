@@ -158,6 +158,11 @@ because Aeron already supplies the fragment boundary.
 
 ## Metadata
 
+Use `buffer()` to keep the original bytes and `message_offset()` to locate the
+frame. Offsets count bytes from zero. The acting block is the fixed part at the
+sender's version. Use `limit()` or `remaining()` to find its end. Consume any
+groups and variable fields before you treat that point as a frame boundary.
+
 Every message decoder exposes `get_metadata()`, which returns its
 `<Message>DecoderMetadata` view (`CarDecoderMetadata` for `Car`):
 

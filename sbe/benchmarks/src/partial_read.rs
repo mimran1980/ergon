@@ -1,7 +1,7 @@
 //! Reads shared by the Criterion and Callgrind parity arms.
 
 use crate::{
-    ergo_car::{CarDecoder, MessageHeader, sbe_rt::DecodeError},
+    ergo_car::{self, CarDecoder, sbe_rt::DecodeError},
     parity_group_with_data::{TestMessage1Decoder, TestMessage1Encoder, TestMessage1FixedFields},
     sbe_tool_car::sbe_tool::{ReadBuf, message_header_codec::MessageHeaderDecoder},
     sbe_tool_car_body_decoder,
@@ -22,9 +22,14 @@ pub fn header_prefix(frame: &[u8]) -> Result<&[u8; HEADER_LENGTH], DecodeError> 
 }
 
 /// Read template ID, schema ID and version with the generated ergo-sbe header.
+///
+/// Through the view over the frame, as sbe-tool's arm and the book's example read it. The value
+/// `MessageHeader(*bytes)` is one 8-byte load that is then split into fields, which costs more
+/// instructions once the caller puts the fields together again.
 #[inline]
 pub fn ergo_header(bytes: &[u8; HEADER_LENGTH]) -> (u16, u16, u16) {
-    let header = MessageHeader(*bytes);
+    // SAFETY: `bytes` is exactly one header long.
+    let header = unsafe { ergo_car::MessageHeaderDecoder::wrap_unchecked(bytes, 0) };
     (header.template_id(), header.schema_id(), header.version())
 }
 

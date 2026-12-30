@@ -1245,6 +1245,7 @@ fn parses_message_header_composite_and_message_fields() -> Result<(), Box<dyn st
         name: "Car".to_string(),
         signal: Signal::BeginMessage,
         encoding: Encoding {
+            offset: Some(11),
             since_version: 0,
             description: None,
             semantic_type: Some(String::new()),

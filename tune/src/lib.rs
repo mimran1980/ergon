@@ -24,7 +24,8 @@
 //! ```
 //!
 //! Before deploying, run the same checks on a node with the `ergon-tune`
-//! command (`cargo install ergon-tune`). Feature `nic` adds N1-N5.
+//! command (`cargo install ergon-tune`). Feature `nic` (on by default) adds
+//! N1-N6.
 //!
 //! # Documentation
 //!
@@ -76,6 +77,10 @@
 //! | T35 | [`t35_stat_interval`] (info) | a node check on VM statistics updates |
 //! | T36 | [`t36_host_stalls`] (info) | io, md, rt with a stopped osnoise capture |
 //! | T37 | [`t37_shared_stops`] (info; spins on two hot CPUs for a second) | io, md, rt, before their loops start |
+//! | T38 | [`t38_busy_steal`] (spins on every hot CPU for as long as asked) | io, md, rt, before their loops start |
+//! | T39 | [`t39_busy_poll`] (info) | io, md (kernel sockets that set no `SO_BUSY_POLL`) |
+//! | T40 | [`t40_swap`] (info) | a node check on swap |
+//! | T41 | [`t41_mce_poll`] (info) | a node check on the x86 machine-check polling timer |
 //! | K1-K6 | [`k8s_checks`] (with T7 and T9), inside a pod only | io |
 //! | K7, K8 | [`k8s_checks`] with [`Needs::with_nic`] | a caller that names its NIC |
 //! | N1 (`nic`) | `n1_adaptive_rx` | io, md (kernel sockets) |
@@ -83,6 +88,7 @@
 //! | N3 (`nic`) | `n3_azure_vf` | io |
 //! | N4 (`nic`) | `n4_rx_ring` | md (socket transport with busy polling) |
 //! | N5 (`nic`) | `n5_irq_headroom` | io, md (kernel sockets, with N1's setting) |
+//! | N6 (`nic`) | `n6_fixed_rx_delay` | io, md (kernel sockets, with N1's setting) |
 //!
 //! - **Callers** ([`Component`]): io is a busy-spinning network I/O layer,
 //!   md an Aeron media driver, rt an application's busy-spinning runtime.
@@ -90,16 +96,17 @@
 //! - **Results**: each is a [`Finding`]. Its [`Status`] says whether the check
 //!   fired; its [`Severity`] says how to log it.
 //! - **Cost**: file reads and allocations. T7 reads `/proc/thread-self` (no
-//!   system call); T2 reads one directory and two files per interrupt; N1 and
-//!   N4 make one netlink exchange per interface per reset (plus one family
+//!   system call); T2 reads one directory and two files per interrupt; N1 (or
+//!   N5, N6: they share the answer) and N4 make one netlink exchange per interface per reset (plus one family
 //!   lookup on first use), each with 100 ms send and receive timeouts.
 //!   [`ThrottleWatch::check`] reads one open file (`cpu.stat` too once
 //!   throttling shows) and allocates only when it reports. T11 scans
 //!   `/proc` and waits at most 50 ms for chronyd; [`ClockWatch::check`]
 //!   never waits and allocates only when a finding changes. T15 reads two
 //!   files per task on the host; [`FaultWatch::check`] reads one open file
-//!   and allocates only when it reports. T37 alone takes CPU time: a second
-//!   of two threads spinning on two hot CPUs.
+//!   and allocates only when it reports. Only T37 and T38 take CPU time: T37
+//!   a second of two threads spinning on two hot CPUs, T38 a thread spinning
+//!   on each hot CPU for the time the caller gives.
 //! - **Evidence**: each finding's `evidence` names its source: the
 //!   kernel's, Kubernetes' or a vendor's documentation, marked "not
 //!   measured here".
@@ -155,15 +162,17 @@ pub use mem::{FsMagic, fs_magic, t3_thp, t4_aeron_dir, t4_from, t5_numa_balancin
 pub use net::{
     BusyPoll, Nic, NicIrq, busy_poll_sysctls, carrier_changes, nic_irqs, t2_nic_irqs, t6_nic_node,
 };
-pub use netstack::{t28_socket_buffers, t29_udp_rcvbuf_errors, t31_ena_allowance, t32_mtu};
+pub use netstack::{
+    t28_socket_buffers, t29_udp_rcvbuf_errors, t31_ena_allowance, t32_mtu, t39_busy_poll,
+};
 #[cfg(feature = "nic")]
 pub use nic::{
     Coalesce, Ethtool, EthtoolCache, EthtoolError, Netlink, Rings, n1_adaptive_rx,
-    n2_deferred_irqs, n3_azure_vf, n4_rx_ring, n5_irq_headroom,
+    n2_deferred_irqs, n3_azure_vf, n4_rx_ring, n5_irq_headroom, n6_fixed_rx_delay,
 };
 pub use noise::{
     CpuSteal, cpu_steal, t13_workqueue_cpumask, t14_compaction, t15_host_tasks,
-    t16_instrumentation, t17_ksm, t18_steal, t30_irqbalance,
+    t16_instrumentation, t17_ksm, t18_steal, t30_irqbalance, t40_swap,
 };
 pub use platform::{Arch, Cloud, Platform, Vendor};
 pub use ports::{ip_local_port_range, ip_local_reserved_ports, t27_ephemeral_overlap};
@@ -174,8 +183,8 @@ pub use report::{
     HOST_CHECKS_ENV, HostCheckError, HostCheckPolicy, SILENCE, host_check_line,
     unknown_stops_require, warn_line,
 };
-pub use stalls::{t34_fair_server, t35_stat_interval, t36_host_stalls};
-pub use stops::t37_shared_stops;
+pub use stalls::{t34_fair_server, t35_stat_interval, t36_host_stalls, t41_mce_poll};
+pub use stops::{t37_shared_stops, t38_busy_steal};
 pub use tcp::{t21_tcp_autocorking, t33_tcp_slow_start_after_idle};
 pub use time::{
     Bound, BoundSource, ChronyAnswer, ChronyError, ChronyReference, ChronyTracking,

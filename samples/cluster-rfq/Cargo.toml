@@ -23,14 +23,14 @@ required-features = ["test-harness"]
 [dependencies]
 ergo-aeron-cluster = { path = "../../cluster" }
 ergo-aeron-cluster-test-harness = { path = "../../cluster-test-harness", optional = true }
-ergo-aeron = "0.1.1"
+ergo-aeron = "0.1.2"
 
 [features]
 default = []
 test-harness = ["dep:ergo-aeron-cluster-test-harness"]
 
 [dev-dependencies]
-ergo-aeron = { version = "0.1.1", features = ["media-driver"] }
+ergo-aeron = { version = "0.1.2", features = ["media-driver"] }
 
 [build-dependencies]
 ergo-sbe = { path = "../../sbe" }

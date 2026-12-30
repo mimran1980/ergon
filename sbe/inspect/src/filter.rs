@@ -36,8 +36,9 @@ pub enum Format {
 /// How the input is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
-    /// `Lines` when the first line (within 4 KiB) is text holding a character
-    /// that is not white space, else `Bin`.
+    /// `Lines` when the first line (within 4 KiB; the whole input when it ends
+    /// before a newline) is text holding a character that is not white space,
+    /// else `Bin`.
     Auto,
     /// Raw bytes; the framing is detected (or fixed by [`Options::framing`]).
     Bin,
@@ -93,6 +94,41 @@ pub struct Outcome {
     pub unrecognised: u64,
     /// Those of them that are messages of a loaded schema.
     pub undescribed: Undescribed,
+    /// Nothing was decoded and a line reads as a hex dump (`Lines` mode).
+    pub hex_dump: bool,
+}
+
+/// An `xxd` row: eight hex digits of offset, `: `, groups of whole bytes one
+/// space apart, then two spaces and the ASCII column. With `-g 0` or `-g 8`
+/// its groups would decode.
+fn is_xxd_row(line: &[u8]) -> bool {
+    line.split_first_chunk::<10>().is_some_and(|(head, rest)| {
+        head.iter().take(8).all(u8::is_ascii_hexdigit)
+            && head.ends_with(b": ")
+            && rest.windows(2).position(|w| w == b"  ").is_some_and(|end| {
+                rest.get(..end)
+                    .unwrap_or(&[])
+                    .split(|&b| b == b' ')
+                    .all(|g| {
+                        !g.is_empty()
+                            && g.len().is_multiple_of(2)
+                            && g.iter().all(u8::is_ascii_hexdigit)
+                    })
+            })
+    })
+}
+
+/// A line of `xxd`, `hexdump` or spaced hex: eight groups of two or four hex
+/// digits in a row.
+fn is_dump_line(line: &[u8]) -> bool {
+    let mut run = 0;
+    line.split(u8::is_ascii_whitespace)
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            let group = matches!(w.len(), 2 | 4) && w.iter().all(u8::is_ascii_hexdigit);
+            run = if group { run + 1 } else { 0 };
+            run == 8
+        })
 }
 
 /// Messages read to their end but written as they came, because they hold
@@ -186,8 +222,9 @@ fn is_log_line(line: &[u8]) -> bool {
 }
 
 /// `Lines` when the input's first line, within its first [`SNIFF`] bytes, is
-/// a log line ([`is_log_line`]) ending in a newline; else `Bin`. Decided on
-/// that line alone, so how the input arrives in reads cannot change it.
+/// a log line ([`is_log_line`]) ending in a newline or at the end of the
+/// input; else `Bin`. Decided on that line alone, so how the input arrives in
+/// reads cannot change it.
 fn sniff<R: Read>(input: &mut R, first: &mut Vec<u8>) -> io::Result<Input> {
     let mut chunk = [0u8; SNIFF];
     while first.len() < SNIFF {
@@ -205,7 +242,11 @@ fn sniff<R: Read>(input: &mut R, first: &mut Vec<u8>) -> io::Result<Input> {
         let room = chunk.get_mut(..SNIFF - first.len()).unwrap_or(&mut []);
         let n = read_some(input, room)?;
         if n == 0 {
-            return Ok(Input::Bin);
+            return Ok(if is_log_line(first) {
+                Input::Lines
+            } else {
+                Input::Bin
+            });
         }
         first.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
     }
@@ -292,6 +333,7 @@ fn binary<R: Read, W: Write>(
                 input: Input::Bin,
                 unrecognised,
                 undescribed,
+                hex_dump: false,
             });
         }
         if held.len() < max {
@@ -672,15 +714,30 @@ fn lines<B: BufRead, W: Write>(
         input: Input::Lines,
         unrecognised: 0,
         undescribed: Undescribed::default(),
+        hex_dump: false,
     };
+    let mut any_decoded = false;
     loop {
         line.clear();
         if (&mut input).take(max).read_until(b'\n', &mut line)? == 0 {
+            outcome.hex_dump &= !any_decoded;
             return Ok(outcome);
         }
-        let (text, decoded) = filter_line(catalogue, options, &line, &mut outcome.undescribed);
-        if !decoded {
+        // Before decoding: text in place of a dump's hex would sit between
+        // its offset and ASCII column, and pass `--strict`.
+        let xxd = is_xxd_row(&line);
+        let (text, decoded) = if xxd {
+            let mut text = Vec::with_capacity(line.len());
+            plain_text(&mut text, &line, options.terminal);
+            (text, false)
+        } else {
+            filter_line(catalogue, options, &line, &mut outcome.undescribed)
+        };
+        if decoded {
+            any_decoded = true;
+        } else {
             outcome.unrecognised += 1;
+            outcome.hex_dump |= xxd || is_dump_line(&line);
         }
         out.write_all(&text)?;
         out.flush()?;

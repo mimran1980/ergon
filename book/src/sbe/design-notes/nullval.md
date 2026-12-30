@@ -55,7 +55,7 @@ pub enum EventCode {
 
 ```mermaid
 flowchart TD
-    W["one wire byte, the schema null"] --> N["default: a NullVal variant on the enum"]
+    W["schema null on the wire"] --> N["default: a NullVal variant on the enum"]
     W --> O["opt-in with_null_as_option: None"]
     N --> U["use the value, or compare with NullVal"]
     O --> M["match Option"]
@@ -81,10 +81,10 @@ instead of using `FixedFields`. See
 
 ## Opting into `Option<T>` with `with_null_as_option`
 
-The `NullVal` is the right default, but some codebases prefer `Option`
-throughout. Use `with_null_as_option` to make generated enum accessors
-return `Option<Enum>`: `NullVal` maps to `None`, all other values to
-`Some(v)`. Wire bytes are identical either way.
+Choose `with_null_as_option` for a named enum or `with_all_enums_as_option`
+for the whole schema. `NullVal` becomes `None`, including unknown values
+folded into `NullVal`. Known non-null variants become `Some(v)`. The wire
+bytes stay the same. Use `try_from_raw` to distinguish unknowns from nulls.
 
 ```rust,ignore
 use ergo_sbe::{ConversionSelector, GenerationConfig};
@@ -126,8 +126,8 @@ pub fn available_bool(&self) -> Result<bool, DecodeError> { … }
 
 // A `sinceVersion > 0` field can also be absent, so its getter adds the
 // `Option` layer, at message and group level. The null of an optional field
-// is Ok(None) too; an undeclared value is Err (Ok(None) under
-// `with_null_as_option` or `with_all_enums_as_option`):
+// is Ok(None) too, and so is any null under `with_null_as_option` or
+// `with_all_enums_as_option`. An undeclared value is Err:
 pub fn added_later_bool(&self) -> Result<Option<bool>, DecodeError> { … }
 ```
 

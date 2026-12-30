@@ -28,6 +28,10 @@ message is marked truncated with the rule, the group or var data it stopped at
 prints as `cut` (or as the entries read, of the count on the wire), and the
 bytes after the cut follow as unknown bytes.
 
+H1–H6 name mandatory checks. `blockLength` counts fixed bytes, `numInGroup`
+counts entries and a variable-data prefix gives the following byte count. H6
+limits work even when many entries fit in zero bytes.
+
 | Rule | Check |
 |---|---|
 | H1 | The header fits in the bytes |
@@ -41,6 +45,11 @@ bytes after the cut follow as unknown bytes.
 
 Evidence is counted and shown, never fatal. `pretty` prints evidence for with
 `+` and against with `-`, with the field it concerns.
+
+Read the columns independently. An enum selects one named value. A set can
+select several bits. A null marks an optional value as missing. Evidence against
+can lower a candidate's rank. Positive evidence helps the reader but adds no
+score.
 
 | Against | For |
 |---|---|
@@ -58,6 +67,11 @@ encoding the inspector does not decode is shown as bytes too, and never read
 again as SBE.
 
 ## The comparison order
+
+Compare candidates for the same bytes from the top down. Stop at the first
+difference. `Exact` matches both header ids, `TemplateOnly` the message id alone
+and `Inferred` a body without a usable header. Version distance ranks the writer
+as equal, older or newer regardless of the size of the version gap.
 
 | Order | Evidence | Better is |
 |---|---|---|
@@ -82,6 +96,11 @@ again as SBE.
 Schemas and payloads are both untrusted. For any bytes and any schema that
 parses, `inspect` does not panic, does not loop without bound and returns a
 reading.
+
+These are ceilings per inspection. Depth counts nesting, input size is in binary
+megabytes (MiB), candidates are tied results shown, walks are attempts to read a
+layout and skip counts leading bytes. Raising a ceiling can increase work or
+memory use.
 
 | `Limits` field | Default | Past it |
 |---|---|---|

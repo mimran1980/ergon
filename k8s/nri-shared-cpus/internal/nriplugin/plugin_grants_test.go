@@ -172,6 +172,7 @@ func TestCreateHugepageWithoutLimitRefused(t *testing.T) {
 func TestCreateCpuPartitionInjectsHookAndEnv(t *testing.T) {
 	p := testPlugin(t, "0,4")
 	c := withCgroupsPath(ctr("ctr-1", "1,5", nil, map[string]string{
+		names.MilliAnnotation:            "500",
 		names.CpuPartitionPrefix + "app": names.CpuPartitionValue,
 	}), "kubepods/pod-1/ctr-1")
 	adj, _, err := p.CreateContainer(context.Background(), pod(), c)
@@ -210,43 +211,22 @@ func TestCreateCpuPartitionInjectsHookAndEnv(t *testing.T) {
 	}
 }
 
+// The partition takes every exclusive CPU from the container's own cgroup, and
+// the kernel gives an empty one its parent's CPUs: other pods' CPUs too. So the
+// grant needs a shared CPU for the threads that start outside the partition.
 func TestCreateCpuPartitionWithoutSharedOptIn(t *testing.T) {
 	p := testPlugin(t, "0,4")
-	// No millicpu marker: the partition grant stands alone on a Guaranteed
-	// integer-CPU container. The exclusive set is two whole cores (1,5 and
-	// 2,6 under n/n+4 SMT): a core whose other thread is unmanaged is refused,
-	// which is the point of the core-layout rule.
 	c := withCgroupsPath(ctr("ctr-1", "1,2,5,6", nil, map[string]string{
 		names.CpuPartitionPrefix + "app": names.CpuPartitionValue,
 	}), "kubepods/pod-1/ctr-1")
-	adj, _, err := p.CreateContainer(context.Background(), pod(), c)
-	if err != nil {
-		t.Fatal(err)
+	_, _, err := p.CreateContainer(context.Background(), pod(), c)
+	if err == nil {
+		t.Fatal("a partition with no shared CPU must be refused")
 	}
-	if adj == nil {
-		t.Fatal("no adjustment")
-	}
-	// The cpuset is not widened: only the shared-CPU opt-in widens it.
-	if cpu := adj.GetLinux().GetResources().GetCpu(); cpu != nil && cpu.GetCpus() != "" {
-		t.Errorf("cpuset was widened to %q; a partition-only container keeps the kubelet's", cpu.GetCpus())
-	}
-	env := adjEnv(adj)
-	if !strings.HasSuffix(env[names.EnvIsolatedCgroup], "/"+names.CpuPartitionChild) {
-		t.Errorf("%s = %q, want the ergon-isolated child", names.EnvIsolatedCgroup, env[names.EnvIsolatedCgroup])
-	}
-	hooks := adj.GetHooks()
-	if hooks == nil || len(hooks.GetCreateRuntime()) != 1 {
-		t.Fatalf("hooks are %v, want one createRuntime hook", hooks)
-	}
-	args := hooks.GetCreateRuntime()[0].GetArgs()
-	if !strings.Contains(strings.Join(args, " "), "--isolated 1,2,5,6") {
-		t.Errorf("hook args %v must name the exclusive CPUs 1,2,5,6", args)
-	}
-	if len(hooks.GetPoststop()) != 1 {
-		t.Fatalf("poststop hooks are %v, want one to release the partition", hooks.GetPoststop())
-	}
-	if !strings.Contains(strings.Join(hooks.GetPoststop()[0].GetArgs(), " "), "--release-child") {
-		t.Errorf("poststop args %v must carry --release-child", hooks.GetPoststop()[0].GetArgs())
+	for _, want := range []string{names.CpuPartitionPrefix + "app", names.Resource} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q must name %s", err, want)
+		}
 	}
 }
 

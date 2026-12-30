@@ -10,7 +10,9 @@ just fetch-aeron-jars
 cargo run --manifest-path samples/cluster-tutorial/Cargo.toml
 ```
 
-What to read:
+The one-node run checks three replies. Use the three-node test for the separate
+case of a lost answer during a leader change. Neither gives a recovery time or a
+guarantee of one delivery per command.
 
 - [`src/main.rs`](https://github.com/mimran1980/ergon/blob/main/samples/cluster-tutorial/src/main.rs):
   connect, send, close.

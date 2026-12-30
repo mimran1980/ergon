@@ -12,6 +12,7 @@ use common::{azure, c7i_tuned, c9g_tuned, debian_default, pod};
 use ergon_tune::{
     Coalesce, Ethtool, EthtoolCache, EthtoolError, Finding, Host, HotSet, Netlink, Rings, Role,
     Severity, Status, n1_adaptive_rx, n2_deferred_irqs, n3_azure_vf, n4_rx_ring, n5_irq_headroom,
+    n6_fixed_rx_delay,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -156,6 +157,62 @@ fn n1_is_unknown_without_a_device_or_an_answer() -> R {
         matches!(&v.status, Status::Unknown(r) if r.contains("not the running host")),
         "{v:?}"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------- N6
+
+/// Adaptive moderation off leaves ENA's fixed delay, 20 µs from Linux 6.12.
+#[test]
+fn n6_warns_while_a_fixed_rx_delay_is_left_on() -> R {
+    let f = c9g_tuned("n6-fixed")?;
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Ok(adaptive(false)));
+    });
+    let v = n6_fixed_rx_delay(&f.host(), "ens6", &mut cache);
+    assert_eq!(v.id, "N6");
+    assert!(v.is_warning(), "{v:?}");
+    for part in [
+        "20 µs",
+        "ethtool -C ens6 adaptive-rx off rx-usecs 0 tx-usecs 0",
+        "every reset",
+    ] {
+        assert!(v.message.contains(part), "{part:?} not in {v}");
+    }
+    // N1's own line points at it.
+    let n1 = n1_adaptive_rx(&f.host(), "ens6", &mut cache);
+    assert!(n1.message.contains("N6"), "{n1}");
+    Ok(())
+}
+
+#[test]
+fn n6_is_ok_without_a_fixed_delay_and_leaves_adaptive_to_n1() -> R {
+    let f = c9g_tuned("n6-ok")?;
+    for (adaptive_rx, rx_usecs) in [
+        (Some(false), Some(0)),
+        (Some(true), Some(20)),
+        (None, Some(0)),
+        (None, None),
+    ] {
+        let mut cache = cache_with(|k| {
+            k.coalesce.insert(
+                3,
+                Ok(Coalesce {
+                    use_adaptive_rx: adaptive_rx,
+                    rx_usecs,
+                }),
+            );
+        });
+        let v = n6_fixed_rx_delay(&f.host(), "ens6", &mut cache);
+        assert_eq!(v.status, Status::Ok, "{v:?}");
+    }
+    let mut cache = cache_with(|k| {
+        k.coalesce.insert(3, Err(EthtoolError::Timeout));
+    });
+    assert!(n6_fixed_rx_delay(&f.host(), "ens6", &mut cache).is_unknown());
+    let a = azure("n6-azure")?;
+    let v = n6_fixed_rx_delay(&a.host(), "eth1", &mut cache);
+    assert!(v.status == Status::Ok && v.message.contains("ENA"), "{v:?}");
     Ok(())
 }
 

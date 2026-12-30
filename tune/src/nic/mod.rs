@@ -1,8 +1,9 @@
 //! The NIC checks (feature `nic`): N1 ENA adaptive RX moderation, N2
 //! deferred interrupts without a busy poller, N3 the accelerated-networking
-//! VF, N4 the kernel RX ring, N5 IRQ-CPU headroom with moderation off.
+//! VF, N4 the kernel RX ring, N5 IRQ-CPU headroom with moderation off, N6
+//! ENA's fixed RX delay with adaptive moderation off.
 //!
-//! N1, N4 and N5 ask the kernel through [`Ethtool`]: [`Netlink`] sends
+//! N1, N4, N5 and N6 ask the kernel through [`Ethtool`]: [`Netlink`] sends
 //! ethtool's generic-netlink `COALESCE_GET` and `RINGS_GET`, which need no
 //! privilege and work from any network namespace. [`EthtoolCache`], owned
 //! by the caller, keeps the answers per (interface index, `carrier_changes`),
@@ -453,7 +454,8 @@ pub fn n1_adaptive_rx<E: Ethtool>(
                     "{interface}: adaptive RX interrupt moderation is on: the driver re-tunes \
                      the interrupt delay from a kernel worker on the CPU that polls the queue, \
                      which for a busy-polling loop is the loop's own CPU (not measured \
-                     here).{platform} Fix: `ethtool -C {interface} adaptive-rx off rx-usecs 0`; ENA \
+                     here).{platform} Fix: `ethtool -C {interface} adaptive-rx off rx-usecs 0 \
+                     tx-usecs 0`; ENA \
                      turns adaptive moderation back on at every reset, so apply it again after one \
                      (when carrier_changes moves)"
                 ),
@@ -468,7 +470,7 @@ pub fn n1_adaptive_rx<E: Ethtool>(
             N1_EVIDENCE,
             format!(
                 "{interface}: adaptive RX moderation is off{}",
-                rx_usecs.map_or_else(String::new, |u| format!(" (rx-usecs {u})"))
+                rx_usecs.map_or_else(String::new, |u| format!(" (rx-usecs {u}, which N6 checks)"))
             ),
         ),
         Ok(Coalesce {
@@ -913,5 +915,65 @@ pub fn n5_irq_headroom<E: Ethtool>(
             ),
         ),
         Err(e) => Finding::unknown(id, sev, N5_EVIDENCE, format!("cannot tell {what}"), e),
+    }
+}
+
+const N6_EVIDENCE: &str = "Linux drivers/net/ethernet/amazon/ena/ena_netdev.c and \
+     ena_com.h (ENA_INTR_INITIAL_RX_INTERVAL_USECS: 0 up to Linux 6.8, 20 from 6.12; TX 64); not \
+     measured here";
+
+/// N6: with adaptive RX moderation off, `interface` waits no fixed delay
+/// before an RX interrupt (`rx-usecs` 0).
+///
+/// `ethtool -C <if> adaptive-rx off` alone leaves ENA's default delay, 20 µs
+/// from Linux 6.12. While adaptive moderation is on the finding is N1's.
+/// Other drivers are not checked.
+#[must_use]
+pub fn n6_fixed_rx_delay<E: Ethtool>(
+    host: &Host,
+    interface: &str,
+    cache: &mut EthtoolCache<E>,
+) -> Finding {
+    let id = "N6";
+    let sev = Severity::Warn;
+    let what = format!("whether {interface} delays its RX interrupts");
+    let driver = match driver_of(host, interface, id, N6_EVIDENCE, &what) {
+        Ok(d) => d,
+        Err(f) => return f,
+    };
+    if driver != "ena" {
+        return Finding::ok(
+            id,
+            sev,
+            N6_EVIDENCE,
+            format!("{interface}'s driver is {driver}: N6 is for AWS's ENA"),
+        );
+    }
+    let ok = |message| Finding::ok(id, sev, N6_EVIDENCE, message);
+    match cache.coalesce(host, interface) {
+        Ok(Coalesce {
+            use_adaptive_rx: Some(true),
+            ..
+        }) => ok(format!(
+            "{interface}: adaptive RX moderation is on: N1 warns"
+        )),
+        Ok(Coalesce {
+            rx_usecs: Some(usecs @ 1..),
+            ..
+        }) => Finding::found(
+            id,
+            sev,
+            N6_EVIDENCE,
+            format!(
+                "{interface}: adaptive RX moderation is off but a fixed delay is left on \
+                 (rx-usecs {usecs}): an RX interrupt may come up to {usecs} µs after its packet. \
+                 Fix: `ethtool -C {interface} adaptive-rx off rx-usecs 0 tx-usecs 0`, again after \
+                 every reset (when carrier_changes moves)"
+            ),
+        ),
+        Ok(_) | Err(EthtoolError::Kernel(EOPNOTSUPP)) => {
+            ok(format!("{interface}: no fixed RX interrupt delay"))
+        }
+        Err(e) => Finding::unknown(id, sev, N6_EVIDENCE, format!("cannot tell {what}"), e),
     }
 }

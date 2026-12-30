@@ -1,8 +1,9 @@
 # Deployment
 
-A busy-spinning thread is only as fast as its host. Start with
-[Kubernetes HFT tuning](hft.md): one table of every setting, where it goes
-(node or pod) and its evidence.
+Start with [Kubernetes tuning for high-frequency trading (HFT)](hft.md)
+to see each node or pod setting and the evidence for it. For a
+single change, choose the page by task. VM means virtual machine, SMT means
+hardware threads sharing a core and JVM means Java virtual machine.
 
 | page | for |
 |---|---|
@@ -16,7 +17,10 @@ A busy-spinning thread is only as fast as its host. Start with
 
 ## Glossary
 
-Host, Kubernetes and Java terms:
+Use the last column to decide when a setting matters. IRQ means interrupt, NIC
+means network card and PHC is its precision clock. Times use seconds (s),
+milliseconds (ms) or microseconds (µs). Tuning values here are settings or
+thresholds.
 
 | term | what it is | pros / cons, when it matters |
 |---|---|---|
@@ -31,7 +35,7 @@ Host, Kubernetes and Java terms:
 | `clocksource=tsc`, `tsc=reliable` | boot options: the kernel keeps time with the CPU counter, and `tsc=reliable` turns its runtime checks off | it turns the kernel's TSC checks off: bare metal only, after measuring the TSC against a PTP/PHC reference, never on a VM ([Kubernetes](kubernetes.md#nodes)) |
 | [wall clock, NTP, PTP](clocks.md#set-up-time-sync) | the time of day (UTC), kept right by chrony over the network (NTP) or from a hardware clock (PTP) | pro: matches other hosts and NIC stamps. Con: a correction can step it back; time intervals with quanta or `Instant` |
 | [kubelet](kubernetes.md#nodes) | the agent on each Kubernetes node that starts pods and gives them CPUs, memory and devices | it must be told to give whole cores |
-| Guaranteed QoS | a pod whose requests equal its limits on every resource | only these, with whole CPUs, get cores of their own from the static CPU manager |
+| Guaranteed QoS (quality of service) | each container requests CPU and memory and has matching limits for both | only these pods can get exclusive CPUs from the static CPU manager, with whole-number CPU requests |
 | [SMT (hyper-threading)](kubernetes.md#smt-off) | two logical CPUs on one physical core, sharing its execution resources | a pod with `cpu: 1` shares the core with its twin. Turn SMT off on x86 latency nodes: one CPU is then one core, as on Graviton |
 | [CPU quota (CFS quota)](kubernetes.md#no-cpu-quota) | a container's CPU limit as the kernel applies it: at most the quota of CPU time in each 100 ms period | a busy-spinning thread runs at the cap; when it is used up the kernel stops the whole container until the period ends. On kubelet 1.33+ the quota goes away by itself for a container with exclusive CPUs; do not turn it off for the whole node |
 | static CPU manager, topology manager | kubelet policies: whole cores for Guaranteed pods; a pod's CPUs and devices on one NUMA node | with `full-pcpus-only`, no hyperthread is shared with another pod |

@@ -11,6 +11,10 @@ Terms: [deployment glossary](overview.md#glossary).
 
 ## Which Java
 
+For Aeron 1.54.4, use a Java runtime (JRE) to run the services and a development
+kit (JDK) to build them. LTS means long-term support. GA means generally
+available. The versions describe compatibility, not timing.
+
 | Use | Java | Why |
 |---|---|---|
 | Run Archive and Cluster | **25**: Eclipse Temurin 25 (LTS) | The newest LTS in Aeron 1.54.4's CI (17, 21, 25); ergon's cluster harness runs on it in CI. `eclipse-temurin:25-jre` covers amd64 and arm64 (Graviton); Debian 13 ships `openjdk-25-jre-headless`. |
@@ -61,18 +65,28 @@ Linux has.
 
 ### The JVM options
 
+These switches configure the Java virtual machine (JVM). `--add-opens` permits
+library access and `-D` sets a property. `-Xms` and `-Xmx` set initial and
+maximum heap sizes. GC reclaims unused objects. The source column identifies
+where the choice came from. The start-up test gives no latency comparison.
+
 | Option | Why | Source |
 |---|---|---|
 | `--add-opens java.base/jdk.internal.misc=ALL-UNNAMED` | Required. Agrona 2.x reaches `jdk.internal.misc.Unsafe`; without this option the JVM fails with `IllegalAccessError`. | Aeron's scripts and `build.gradle` |
 | `--add-opens java.base/java.util.zip=ALL-UNNAMED` | Required once Archive checksums are on (`aeron.archive.record.checksum`); without it they throw `InaccessibleObjectException`. | Aeron's scripts and `build.gradle` |
 | `-XX:+UseParallelGC` | Archive, Cluster and the driver allocate nothing in steady state. The choice is convention, not a measured collector A/B: every Aeron script uses it. | every Aeron script |
 | `-Xms` = `-Xmx`, `-XX:+AlwaysPreTouch` | The heap never grows, and every page is faulted in at start rather than on the hot path. | benchmarks |
-| `-XX:MaxMetaspaceSize=1g`, `-XX:ReservedCodeCacheSize=1g` | Code-cache pressure never deoptimises hot code. | benchmarks |
+| `-XX:MaxMetaspaceSize=1g`, `-XX:ReservedCodeCacheSize=1g` | Reserve space for class metadata and compiled code (`g` means GiB). Check the memory budget before using these sizes. | benchmarks |
 | `-Xlog:async`, `-Xlog:gc*,safepoint=info,...` | Every pause and safepoint is logged with its cause, by a background thread, to tmpfs. | benchmarks (to `/dev/shm`); `-Xlog:async` is ergon's addition |
 | `-Djava.net.preferIPv4Stack=true` | The Java driver uses IPv4 UDP sockets. | benchmarks, wiki, `build.gradle` |
 | `-Dagrona.disable.bounds.checks=true` | Turns off the bounds checks in Agrona's buffers. It is read once, when the class loads, so it belongs on the command line. | `low-latency.properties`, benchmarks |
 
 ### The Aeron properties
+
+The first column shows the low-latency settings. Keep backoff on a shared CPU so
+an idle thread can yield or sleep. Use `spin` or `noop` on dedicated cores to
+poll continuously. A lower threshold in milliseconds (ms) counts shorter stalls
+too.
 
 | Property | Default | Why |
 |---|---|---|

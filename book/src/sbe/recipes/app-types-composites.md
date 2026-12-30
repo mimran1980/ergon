@@ -9,7 +9,7 @@ You implement the trait for any app type. One wire type, many app types.
 
 Option B, concrete mapping (`with_domain_type`): the generated codec
 emits `price(rust_decimal::Decimal)?` and `price()? -> rust_decimal::Decimal`.
-Exactly one Rust type per wire type. The trait impls are generated for you.
+One type per selected field. Built-in mappings supply the trait implementations.
 
 Option C, generated mapping (`with_enum_mapping`, `with_composite_mapping`):
 for an enum or composite whose application counterpart has the same shape,
@@ -102,11 +102,15 @@ warns about the field. With it, map the composite to an `Option`:
 {{#include ../../../examples/conversion-config.rs:optional_decimal}}
 ```
 
-| Mapped to | `stop_price()` of an absent price |
+The same wire value has a null mantissa in each row. Choose `Option` if absence
+is valid, a plain decimal if it is an error, or the wire composite for direct
+access. A DTO is an owned data transfer object.
+
+| Application mapping | Result of `stop_price()` when the mantissa is null |
 |---|---|
 | `Option<rust_decimal::Decimal>` | `Ok(None)`. The setter and the DTO take the `Option` too |
 | `rust_decimal::Decimal` | `Err("null Decimal mantissa")`, and a DTO refuses the message with that reason |
-| nothing | an `OptionalDecimal`, whose `mantissa()` is `None` |
+| No mapping | An `OptionalDecimal` whose `mantissa()` is `None` |
 
 A price that is the schema's null value is refused, because it would read back as absent.
 

@@ -23,7 +23,7 @@ test-harness = [
 ergo-sbe = { path = "../../sbe" }
 
 [dependencies.ergo-aeron]
-version = "0.1.1"
+version = "0.1.2"
 features = ["media-driver"]
 optional = true
 

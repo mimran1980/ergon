@@ -25,8 +25,8 @@ let ts: jiff::Timestamp = dec.exchange_timestamp()?;
 
 | Need | Use |
 |------|-----|
-| Concrete `price() -> Decimal` | This sample (`with_domain_type`) |
-| Generic `price_as::<T>()` / app adapters | [Exchange Example](exchange-example.md) (`with_conversion`) |
+| Concrete `price() -> Decimal` | This sample fixes the Rust type at generation with `with_domain_type` |
+| Generic `price_as::<T>()` / app adapters | [Exchange Example](exchange-example.md) uses `with_conversion` so each caller can choose `T` |
 | Side-by-side both styles | [SBE Feature Tour](sbe-feature-tour.md) |
 
 ## Encoding: size exactly, then write
@@ -192,6 +192,11 @@ pins the same property for generated decode under a counting allocator.
 
 ### Which one
 
+A lane is a way to read the same bytes. A tail is a group or variable-length
+field after the fixed block. `Sync` permits sharing a reference across threads.
+Memoisation saves the locations of tails already found. `EntryInfo` identifies
+the current group entry. Choose by access pattern.
+
 | You are doing | Lane |
 |---------------|------|
 | Reading a couple of fields, or one tail | random access (smallest, `Sync`) |
@@ -203,6 +208,10 @@ Full comparison, including how each differs from sbe-tool's single `limit`
 cursor: [Decoder lanes](../sbe/feature-tour/decode-stages.md).
 
 ## Layout
+
+Start with the XML for the wire layout or `src/main.rs` to run the example. The
+build script generates the codec. `EncodedLength` computes buffer sizes in
+bytes. Round-trip tests read back what the encoder wrote.
 
 | Path | Role |
 |------|------|

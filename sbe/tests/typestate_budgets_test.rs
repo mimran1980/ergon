@@ -141,7 +141,7 @@ fn size_of_send_sync_stage_budgets() -> Result<(), Box<dyn Error>> {
             "default decoder larger than its carrier: {dec} > {carrier}"
         );
         assert_send_sync::<CarDecoder<'_>>();
-        // Entry decoders with tails keep the one-shot extent cache in every
+        // Entry decoders with tails keep the places the iterator found in every
         // lane, so they are `Send` and never `Sync`. The base message decoder
         // carries no cache at all, so it stays `Sync`.
         fn assert_send<T: Send>() {}

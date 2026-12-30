@@ -2,7 +2,10 @@
 //! and listener dispatch.
 
 use crate::codecs::session::sbe_rt::DecodeError;
-use crate::codecs::session::{AdminRequestType, AdminResponseCode, AnyMessage, EventCode, SessionMessageHeaderEncoder};
+use crate::codecs::session::{
+    AdminRequestType, AdminResponseCode, AnyMessage, EventCode, SessionMessageHeaderDecoder,
+    SessionMessageHeaderEncoder,
+};
 use crate::error::ClusterError;
 
 /// Every SBE frame begins with an 8-byte message header (blockLength,
@@ -81,7 +84,25 @@ impl<'a> Fragment<'a> {
     /// schema, which is not an error because the cluster may send messages
     /// outside our schema. Returns `Err` for a malformed frame (including one
     /// shorter than the 8-byte SBE header), invalid text or a buffer overrun.
+    #[inline]
     pub(crate) fn decode(data: &'a [u8]) -> Result<Option<Self>, ClusterError> {
+        // Nearly every fragment is an application message, so it skips the
+        // dispatch over the schema's other templates.
+        SessionMessageHeaderDecoder::try_decode(data, 0)
+            .map_or_else(|_| Self::decode_any(data), |decoder| Ok(Some(Self::message(&decoder))))
+    }
+
+    #[inline]
+    fn message(decoder: &SessionMessageHeaderDecoder<'a>) -> Self {
+        Self::Message {
+            cluster_session_id: decoder.cluster_session_id(),
+            timestamp: decoder.timestamp(),
+            payload: decoder.get_metadata().remaining(),
+        }
+    }
+
+    #[inline(never)]
+    fn decode_any(data: &'a [u8]) -> Result<Option<Self>, ClusterError> {
         if data.len() < SBE_MESSAGE_HEADER_LENGTH {
             return Err(protocol_error(format_args!(
                 "frame too short for SBE header: {} bytes (need at least {})",
@@ -106,12 +127,7 @@ impl<'a> Fragment<'a> {
                 if data.len() < SessionMessageHeaderEncoder::ENCODED_LENGTH {
                     return Err(protocol_error(format_args!("session message too short")));
                 }
-                let payload = decoder.get_metadata().remaining();
-                Self::Message {
-                    cluster_session_id: decoder.cluster_session_id(),
-                    timestamp: decoder.timestamp(),
-                    payload,
-                }
+                Self::message(&decoder)
             }
             AnyMessage::SessionEvent(decoder) => {
                 let correlation_id = decoder.correlation_id();

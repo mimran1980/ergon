@@ -17,16 +17,17 @@ plugin and the pod can read them (the NIC's node and PHC name among them). The t
 | kernel | `>= 6.2` (cgroup v2) | keeps a thread's requested affinity across cpuset changes | `uname -r`; `stat -fc %T /sys/fs/cgroup` |
 | cgroup v2 | mounted | the plugin refuses cgroup v1 | `test -f /sys/fs/cgroup/cgroup.controllers` |
 | `net.core.rmem_max` / `wmem_max` | at least Aeron's `AERON_SOCKET_SO_RCVBUF` / `SNDBUF` (16 MiB on the EKS node) | the media driver refuses to start when its receive window is larger than the `SO_RCVBUF` the kernel granted (`aeron_driver.c`, Aeron 1.54.4); Aeron's default buffer is 128 KiB | `sysctl net.core.rmem_max net.core.wmem_max` |
-| `net.core.busy_poll` / `busy_read` | `0` (unset) | global: every blocking read on the host would spin. Not measured from committed data; busy-poll per socket instead (`SO_BUSY_POLL`) | `sysctl net.core.busy_poll net.core.busy_read` |
+| `net.core.busy_poll` / `busy_read` | `0` (unset) | global: every blocking read on the host would spin. Not measured from committed data; busy-poll per socket instead (`SO_BUSY_POLL`). Aeron's drivers set none: `ergon-tune` T39 | `sysctl net.core.busy_poll net.core.busy_read` |
 | `kernel.numa_balancing` | `0` | no automatic page migration under a latency pod; matters only with several NUMA nodes; not measured | `sysctl kernel.numa_balancing` |
 | hugepages | boot `hugepagesz=2M hugepages=256` | `AERON_DIR` on hugetlbfs removes 4 KiB page faults | `grep HugePages /proc/meminfo` |
 | `transparent_hugepage` | `never` | `khugepaged` (it runs under `madvise` too) calls `lru_add_drain_all`, which ran a kworker on an isolated CPU ([evidence](../nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix)) | `cat /sys/kernel/mm/transparent_hugepage/enabled` |
 | fair server | `runtime` 0 on each isolated CPU, at every boot (debugfs, kernel 6.12+); only where nothing real-time runs there | its 1 s timer IPIs isolated CPUs and keeps their tick on ([evidence](../nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix)) | `cat /sys/kernel/debug/sched/fair_server/cpu<N>/runtime` |
-| `nohz_full` | every non-reserved CPU | keeps the tick off the loop's core | `cat /sys/devices/system/cpu/nohz_full` |
+| `nohz_full` | every non-reserved CPU, when the loops there make no system calls | keeps the tick off the loop's core, but makes each system call dearer: leave it out for loops on kernel sockets unless it measures better | `cat /sys/devices/system/cpu/nohz_full` |
 | `rcu_nocbs` | every non-reserved CPU | RCU callbacks off the hot cores | `cat /sys/devices/system/cpu/rcu_nocbs 2>/dev/null` or `grep rcu_nocbs /proc/cmdline` |
 | `isolcpus=managed_irq,domain,<cpus>` | every non-reserved CPU | no stray IRQ and no other task on the loop's core. Without `domain` the plugin refuses hot pods | `grep isolcpus /proc/cmdline` |
 | `irqaffinity` | the reserved CPUs | NIC IRQs on the kept CPU, never the loop's | `grep irqaffinity /proc/cmdline`; `grep eth0 /proc/interrupts` |
 | NIC IRQ CPU | CPU 1 (kept), **not** a shared CPU | IRQs on a core of their own, not the loop's ([settings](https://mimran1980.github.io/ergon/deploy/hft.html#settings)); not measured here | `grep . /proc/irq/*/smp_affinity_list` |
+| NIC interrupt delays | adaptive RX off, `rx-usecs` 0, `tx-usecs` 0 | each delays an interrupt; ENA's default is adaptive on, and a fixed 20 µs once it is off (Linux 6.12 and later). `node/irq-affinity.service` keeps this row and the one above after a NIC reset | `ethtool -c <dev>` |
 | `gro_flush_timeout`, `napi_defer_hard_irqs` | node unit writes `/sys/class/net/<dev>/…` | per-netdev sysfs, not a sysctl | `cat /sys/class/net/eth0/gro_flush_timeout` |
 | `/dev/ptp*` | present or not | a clock source only; ENA has no hardware packet stamps | `ls /dev/ptp*` |
 | chrony | running, synced | pods read the node's `CLOCK_REALTIME`; chrony on the node keeps it on the PHC ([Clocks](https://mimran1980.github.io/ergon/deploy/clocks.html)) | `chronyc tracking` |
@@ -55,7 +56,7 @@ a node setting.
 
 ## The facts file
 
-A systemd unit (EKS: from user data, next to the IRQ watcher) writes
+A systemd unit (EKS: from user data, next to `irq-affinity.service`) writes
 `/run/ergon/node.json`:
 
 ```json

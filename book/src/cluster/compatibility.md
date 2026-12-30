@@ -2,17 +2,27 @@
 
 ## Supported stacks
 
+Match the driver (transport) and the Java service to the release pins. The Rust
+bindings call Aeron C. The generator builds the message readers and writers. CI
+means automated checks, MSRV the minimum supported Rust version. `+` indicates a
+minimum and `x` allows a patch version.
+
 | Component | Version | Notes |
 |-----------|---------|-------|
 | Aeron Java/C media driver | 1.54.4 | Maven Central release jars pinned in `.upstream-pins`; archive + consensus module |
 | Aeron Cluster Java | 1.54.4 | clustered service container |
-| ergo-aeron (Rust bindings) | 0.1.1 (workspace `Cargo.toml`) | bundles Aeron C 1.54.4. Aeron's C is linked statically, so a binary runs without a `libaeron` beside it. On the five [supported targets](https://docs.rs/ergo-aeron) the default build links prebuilt libraries, with no CMake or C compiler; `ERGO_AERON_SYS_FROM_SOURCE=1` compiles them with CMake 3.30+, C and C++ compilers and `make`. No Java or Gradle is needed to build |
-| ergo-sbe (codec generator) | 0.1.x | schema 111 session + mark codecs |
+| ergo-aeron (Rust bindings) | 0.1.2 (workspace `Cargo.toml`) | bundles Aeron C 1.54.4. Aeron's C is linked statically, so a binary runs without a `libaeron` beside it. On the five [supported targets](https://docs.rs/ergo-aeron) the default build links prebuilt libraries, with no CMake or C compiler; `ERGO_AERON_SYS_FROM_SOURCE=1` compiles them with CMake 3.30+, C and C++ compilers and `make`. No Java or Gradle is needed to build |
+| ergo-sbe (codec generator) | 0.1.x | schema 111 for session messages and 110 for the mark file |
 | Rust | 1.99+ | the workspace `rust-version` (the cluster `Cargo.toml` declares none); edition 2024. CI builds the cluster crate with 1.99.0; the MSRV job checks `ergo-sbe` only |
 | OS | Linux x86-64 and arm64 | CI runs the cluster unit tests on `ubuntu-24.04` and `ubuntu-24.04-arm`, and the live-cluster harness on `ubuntu-24.04` only. macOS is not run in CI |
 | Java | 25 (17+) | Archive and Cluster; the test harness runs Temurin 25 in CI (21 for the Aeron 1.46.8 compatibility job). [Java for Archive and Cluster](../deploy/java.md) |
 
 ## Schema identities
+
+Use Session for traffic and Mark for the cluster's mark file. The Simple Binary
+Encoding (SBE) header gives the schema id and wire `version`. `semanticVersion`
+is the release label in the schema file. The same label can cover different
+layouts.
 
 | Schema | Id | SBE `version` | `semanticVersion` |
 |--------|----|--------------|-------------------|
@@ -25,14 +35,20 @@ client, not the `cluster_codec_types` module directly.
 
 ## Failure modes
 
-The client handles these documented transitions:
+Ingress carries requests to the leader. Egress carries replies on an image (one
+incoming stream session). A term identifies a leadership period. The maximum
+transmission unit (MTU) limits one network frame. IPC carries data on the same
+host. Read each event on the left against the client's next action or error on
+the right.
 
 | Trigger | Expected behaviour |
 |---------|-------------------|
 | Leader loss (the session's egress image closes / publication CLOSED) | Session moves to `AwaitingNewLeader` and polls for `NewLeaderEvent` |
-| `NewLeaderEvent` with a higher term | Bind to the egress image that delivered it and start the async ingress add. A poll adopts connected ingress only before `message_timeout` expires and while the egress image is open. If that image closes while ingress is pending, start a fresh `new_leader_timeout` wait. If the current wait expires, return `ClusterError::Disconnected` and close the session. |
+| The same leader answers again before an election, after 5 s or more of silence | The session is lost, as in Java: nothing tells that leader from one that was replaced meanwhile. Offers are refused until the cluster closes the session or `new_leader_timeout` ends it |
+| `NewLeaderEvent` with a higher term, or the first one with the term of the connect's OK | Bind to the egress image that delivered it and start the async ingress add. A poll adopts connected ingress only before `message_timeout` expires and while the egress image is open. If that image closes while ingress is pending, start a fresh `new_leader_timeout` wait. If the current wait expires, return `ClusterError::Disconnected` and close the session. One with the OK's term keeps an ingress that the connect moved to that leader: the cluster ends a session once the ingress image of its first keep-alive is gone. |
 | `SessionEvent(CLOSED)` | An accepted close moves the session directly to `Closed` and clears pending ingress. A newer term can close before announcing itself. A close in the tracked term must match the tracked egress image when known. A higher-term announcement later in the same poll supersedes the close. |
 | Redirect during connect | Follow `leader_endpoints` to the new leader |
+| OK from another leader than the member that has the request | With `ingress_endpoints`, or after a REDIRECT, connect that leader's ingress before the session is `Connected`; `ConnectFailed` if the map does not name it. With one unicast `ingress_channel` and no REDIRECT, messages can be lost: see [Limitations](#limitations) |
 | A member's publication cannot be added (`ingress_endpoints`) | Skip the member, as Java does. The add's error once no member is left, or when a REDIRECT names a leader that cannot be added; a connect that times out names the skipped members |
 | The driver is still closing an endpoint that an add needs ("temporarily unavailable"), or a command buffer is full | Add again until the connect or failover deadline |
 | Handshake event larger than one MTU | Reassembled before it is parsed, as Java's `EgressPoller` does |
@@ -67,6 +83,11 @@ the harness, `sbe/src/`, a manifest, `Cargo.lock`, the toolchain pin, the
 Aeron jar pins or fetch script, or the recipes it runs change;
 `scripts/check-workflow-paths.sh` fails if its filter drops one).
 
+Use these files in `cluster-test-harness/tests/` to find the check for each
+event. A redirect points the client at the leader. Failover replaces a lost
+leader. A timeout tests a deadline in seconds, without measuring typical
+recovery time.
+
 | Covered | Test file |
 |---|---|
 | 3-node connect, leader failover, redirect | `failover.rs`, `failover_own_driver.rs`, `client_parity.rs`, `nonblocking.rs` |
@@ -75,6 +96,8 @@ Aeron jar pins or fetch script, or the recipes it runs change;
 | Ingress channel settings kept across failover and redirect | `ingress_channel_settings.rs` |
 | Fragmented egress reassembled by `poll` | `egress_fragmentation.rs` |
 | `poll` with `fragment_limit` 0 reads nothing but finishes a failover | `nonblocking.rs` |
+| Leader frozen for 7 s and resumed: nothing more is sent to it | `leader_freeze.rs` |
+| Leader lost during connect: the first message goes to the next one | `leader_freeze.rs`, `nonblocking.rs` |
 | Restart, reconnect, quorum loss, log recovery | `restart.rs` |
 | Null, simple and empty credentials; a challenge answered correctly; wrong credentials and a wrong challenge answer rejected with `ClusterError::AuthRejected` | `auth.rs` |
 | Cluster closes a session that sends no keep-alives; keep-alives hold one open | `client_parity.rs` |
@@ -102,7 +125,15 @@ and that connect and failover add again while the driver closes an endpoint.
   its raw publication or subscription.
 - After leader loss the old ingress publication stays open until the new
   leader's replaces it or the client is dropped (Java closes it at once);
-  offers are refused by state meanwhile.
+  offers are refused by state meanwhile. If the leader lives but its ingress
+  stays down, it closes the session only at the cluster's session timeout (10 s
+  by default), so a new connect can start later than with Java.
+- With one unicast `ingress_channel`, a leader change during the connect can
+  lose messages. The channel does not say which member it reaches, so when the
+  next leader sends the OK, the session is `Connected` with its ingress still on
+  the old leader. An offer can then succeed and be dropped, until a poll reads
+  the `NewLeaderEvent` that follows the OK. `ingress_endpoints` closes this gap,
+  and a REDIRECT does too. Java's client has the gap in every case.
 - `clientInfo` is `name=<client name> ergo-aeron-cluster <version>`, and the
   default client name is `cluster-client` (Java: `name=<name> version=<v>
   commit=<sha>`, default name empty).

@@ -2,7 +2,7 @@
 //! below the guest kernel. Nothing here starts a tracer or spins on a CPU.
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 
 use crate::cpu::isolated_cpus;
 use crate::finding::{Finding, HotSet, Severity};
@@ -15,6 +15,9 @@ const T35_EVIDENCE: &str = "Linux Documentation/admin-guide/sysctl/vm.rst (stat_
 const T36_EVIDENCE: &str = "Linux Documentation/trace/osnoise-tracer.rst (HW interference), \
      kernel/trace/trace_osnoise.c (run_osnoise) and k8s/nri-shared-cpus/BENCHMARKS.md \
      (The floor: below the guest kernel)";
+const T41_EVIDENCE: &str = "Linux arch/x86/kernel/cpu/mce/core.c (mce_timer_fn, TIMER_PINNED; \
+     mce_start_timer), mce/threshold.c (cmci_storm_begin) and Documentation/ABI/testing/sysfs-mce \
+     (check_interval, ignore_ce); not measured here";
 
 fn number(host: &Host, path: &str) -> Result<u64, ReadError> {
     host.read(path)?
@@ -114,6 +117,84 @@ pub fn t35_stat_interval(host: &Host) -> Finding {
             ),
         ),
     }
+}
+
+/// T41: no CPU polls its machine-check banks from a periodic timer (x86).
+///
+/// The kernel pins one such timer to each CPU, so isolation does not move
+/// it. Information: turning it off gives up the corrected errors that only
+/// polling finds. Ok with periodic polling off, or with no machine-check
+/// directory (arm64, or `mce=off`). At `check_interval` 0 a storm of
+/// corrected errors (CMCI storm) can still start the timer.
+#[must_use]
+pub fn t41_mce_poll(host: &Host) -> Finding {
+    const PARENT: &str = "/sys/devices/system";
+    let (id, sev) = ("T41", Severity::Info);
+    let ok = |message: String| Finding::ok(id, sev, T41_EVIDENCE, message);
+    let unknown = |reason: ReadError| {
+        Finding::unknown(
+            id,
+            sev,
+            T41_EVIDENCE,
+            "cannot tell whether a timer polls for machine-check errors".to_owned(),
+            reason,
+        )
+    };
+    let dir = format!("{PARENT}/machinecheck");
+    let names = match host.list(&dir) {
+        Ok(names) => names,
+        Err(ReadError::Io {
+            kind: ErrorKind::NotFound,
+            ..
+        }) if host.is_dir(PARENT) => {
+            return ok("the kernel has no x86 machine-check polling".to_owned());
+        }
+        Err(e) => return unknown(e),
+    };
+    // One directory per online CPU, all showing the same two variables.
+    let Some(cpu) = names.iter().find(|n| n.starts_with("machinecheck")) else {
+        return unknown(ReadError::Malformed {
+            path: dir,
+            detail: "no CPU's directory in it",
+        });
+    };
+    let path = format!("{dir}/{cpu}/check_interval");
+    let secs = match number(host, &path) {
+        Err(e) => return unknown(e),
+        Ok(0) => {
+            return ok(
+                "periodic machine-check polling is off (check_interval 0); where CMCI is enabled, \
+                 a storm of corrected errors (CMCI storm) can still start the timer"
+                    .to_owned(),
+            );
+        }
+        Ok(n) => n,
+    };
+    match number(host, &format!("{dir}/{cpu}/ignore_ce")) {
+        Ok(0)
+        | Err(ReadError::Io {
+            kind: ErrorKind::NotFound,
+            ..
+        }) => {}
+        Ok(_) => return ok("machine-check polling is off (ignore_ce is set)".to_owned()),
+        Err(e) => return unknown(e),
+    }
+    Finding::found(
+        id,
+        sev,
+        T41_EVIDENCE,
+        format!(
+            "a timer pinned to each CPU polls for machine-check errors every {secs} s (more often \
+             while it finds errors). It runs on isolated CPUs (isolcpus and nohz_full do not move \
+             it) and on CPUs taking NIC interrupts. Fix (node, root): `echo 0 > {path}` turns \
+             periodic polling off on every CPU; repeat it after each boot. The cost: corrected \
+             hardware errors that only polling finds are no longer logged; where CMCI is already \
+             enabled (the hardware has it and the boot line has no mce=no_cmci), its interrupts \
+             still report corrected errors, and a storm of corrected errors (CMCI storm) can \
+             still start the timer. Booting with `mce=ignore_ce` stops the timer too, but also \
+             turns CMCI off"
+        ),
+    )
 }
 
 const TRACING: &str = "/sys/kernel/tracing/tracing_on";

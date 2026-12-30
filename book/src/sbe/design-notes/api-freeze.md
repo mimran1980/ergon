@@ -7,7 +7,10 @@ is the artifact for API shape review.
 
 ## 1. `wrap` takes message start (not body offset)
 
-| | ergo-sbe | sbe-tool Rust |
+The examples use an 8-byte header. All positions are byte offsets into the
+buffer. `field_offset` is relative to the start of the fixed body.
+
+| Position for a message | ergo-sbe | sbe-tool Rust |
 |---|----------|---------------|
 | `wrap` offset | Message start (first byte of header) | Body offset (usually `message_start + 8`) |
 | Field bytes | at `message_offset + HEADER_LENGTH + field_offset` | at `body_offset + field_offset` |
@@ -46,10 +49,11 @@ for benchmarks only.
 - Default generation exposes the three-tier constructor boundary: `try_*`
   (`Result`), bare `wrap` (panic after extent proof), bare `decode` (panic if
   short, `Err` on wrong template/schema), and `unsafe fn *_unchecked`.
-- Safety contract: validate with `try_decode` / `try_from` / `try_wrap` /
-  `verify` at trust edges; only `*_unchecked` may skip the proof (UB if wrong).
-  What each one asks you to promise is in
-  [Trust boundary](../core-concepts/trust-boundary.md#the-unchecked-encoder).
+- Before `decode_unchecked`, prove the header identifiers and fixed extent
+  with `try_decode`, then the full structure with `verify`. Neither alone
+  covers both. Violating an unchecked contract can cause undefined behaviour.
+  See the [encoder](../core-concepts/trust-boundary.md#the-unchecked-encoder) and
+  [decoder](../core-concepts/trust-boundary.md#the-unchecked-decoder) contracts.
 - Hot loops after validation are an intended use case for the
   unchecked lane. Checked constructors remain the default for untrusted input.
 
@@ -63,7 +67,13 @@ explicitly.
 
 ## 6. `#[non_exhaustive]` policy for generated structs
 
-| Struct | `#[non_exhaustive]` | Rationale |
+`{Msg}`, `{Group}` and `{Composite}` stand for generated type names. `Element`
+is the group or length-prefixed field just processed. `*` stands for a stage
+suffix. **No** means the attribute is absent. Private fields still prevent
+outside construction. **Yes** on an enum means callers in other crates must
+handle future variants, for example with a wildcard arm.
+
+| Type | `#[non_exhaustive]` | How it is used or why the attribute matters |
 |--------|---------------------|-----------|
 | `{Msg}FixedFields` | No (exhaustive) | Schema field additions must surface as compile errors (§2 above) |
 | `{Msg}Encoder` | No (all fields private to the generated module) | Constructed by the generated `wrap` / `wrap_and_apply_header` |
@@ -79,8 +89,11 @@ explicitly.
 | `{Msg}EncodedLength` | No (all fields private to the generated module) | Constructed by `compute_length()` |
 | `{Msg}EncodedLengthAfter*` / `Complete` | No (all fields private to the generated module) | Consuming stages, same as encoder |
 | `{Msg}Schema` | No (unit struct) | Carries only consts |
-| `ConnectStep` | Yes | New async-connect steps must not break exhaustiveness downstream |
+| `AnyMessage` | Yes | Match a decoded message by template and allow for new variants |
+| `ConnectStep` | Yes | Match progress during a cluster client's asynchronous connection and allow for new steps |
 | `GenerateError` | Yes | Future validation variants are additive |
-| `ParseError` | Yes (1.0) | Typed `Io` / `Include` causes; exhaustive matches need a wildcard |
+| `ParseError` | Yes | Handle input failures (`Io`) and errors in included files (`Include`) with a fallback for new errors |
 
-**Decision: private fields, not `#[non_exhaustive]`, on generated structs.** A downstream crate cannot construct one directly, so adding a field is not a breaking change. The fields are private to the generated module, because the getters read, and the setters write, without bounds checks. `#[non_exhaustive]` is reserved for public enums that will gain variants over time (`GenerateError`, `ConnectStep`).
+**Decision.** Keep codec state private so callers cannot invalidate the
+bounds proved by the constructors. Keep `FixedFields` and message holders
+public and exhaustive so a new field breaks incomplete struct literals.

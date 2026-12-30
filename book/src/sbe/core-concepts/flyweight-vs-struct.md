@@ -4,7 +4,7 @@ Use the style that matches how much of the message you touch.
 
 The first decision is ownership: can your work finish while the input buffer
 is borrowed, or must the decoded message outlive that buffer? A flyweight is a
-view into the frame. An owned DTO copies values and owns its dynamic data.
+view into the frame. An owned data transfer object (DTO) copies values and owns its dynamic data.
 `FixedFields` is a convenience for encoding a fixed block, not a DTO containing
 the decoded groups and var-data.
 
@@ -19,11 +19,15 @@ input buffer can be reused. The owned DTO retains its old values independently.
 The animation uses the feature-tour Car with `DomainVarData::Strings`; its
 tiles summarise data rather than show byte offsets.
 
+Choose by task and buffer lifetime. Cost describes copies and allocations.
+Schema evolution describes what happens when fields are added. `*` stands
+for the message name. Var-data means length-prefixed bytes or text.
+
 | Style | Best when | Cost | Schema evolution |
 |-------|-----------|------|------------------|
 | **Flyweight (per-field)** | You only read one or a few fields; hot path | Borrowed frame; no whole-message copy or heap allocation | You can leave new fields unread; version and block-length guards determine field availability |
-| `*FixedFields` + `.fixed(...)` | You always write the entire fixed block | One struct write, still flyweight buffer | Adding a required fixed field to the schema is a compile error until you set it in the struct |
-| `*Domain` DTO (`.with_domain_objects(DomainVarData::…)`) | Whole message as owned data; enum picks `String` vs `Vec<u8>` var-data | Allocates, so never use it on the hot path. Easier app code for tooling, logging, offline processing | Same idea: regenerating after a schema change forces you to fill new struct fields |
+| `*FixedFields` + `.fixed(...)` | You always write the entire fixed block | Writes each field directly into the buffer | Adding a required field breaks a struct literal until you supply it |
+| `*Domain` DTO (`.with_domain_objects(DomainVarData::…)`) | Keep a decoded message for logging or offline use. Choose `Strings` for UTF-8 or `Bytes` for raw bytes | Collecting groups and copying text can allocate | Regenerating after a schema change forces you to fill new struct fields |
 | `*Source` trait (`.with_source_traits(true)`) | Encode your own type, groups and var-data included, without a DTO | No allocation: groups are iterators, var-data is borrowed | A new field is a new trait method: every implementation stops compiling until it provides it |
 
 #### Encode: whole fixed block as a struct

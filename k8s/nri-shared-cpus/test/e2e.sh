@@ -357,7 +357,8 @@ cleanup() {
     printf '%s\n' "$pre_volumes" | sed '/^$/d' | sed 's/^/  /'
     exit $rc
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM # through cleanup, never as a pass
 
 # ---------------------------------------------------------------- diagnostics
 
@@ -1641,7 +1642,7 @@ admission_says() { # admission_says <text>: the pod's server dry-run is rejected
     [[ $out == *"$1"* ]]
 }
 
-# step22_limits: one check for each thing image 0.1.6 did not do.
+# step22_limits: one check for each thing older images did not do.
 step22_limits() {
     step_failed=0
     local msg outside body cfg n out mounts
@@ -1756,6 +1757,24 @@ step22_limits() {
     mounts=$(printf '%s\n' "$out" | grep -A3 -- '- name: limit$' || true)
     printf '%s\n' "$mounts" | sed 's/^/  | /'
     check "the mount is rendered readOnly: false" has_text "$mounts" "readOnly: false"
+
+    say "== 9. a hot pod's shared-pool containers start where a whole-CPU one is refused =="
+    must docker cp "$MANIFESTS/limit-hot-pool.yaml" "$NODE:/root/limit-hot-pool.yaml" || return 1
+    # check 7's policy stays in force for a few seconds after its deletion
+    must wait_for 60 "the hot pod is admitted" kube apply -f /root/limit-hot-pool.yaml || return 1
+    must wait_phase limit-hot-pool "$NS" Running 90 || true
+    check "the hot pod with no whole-CPU container is Running" \
+        test "$(pod_phase limit-hot-pool "$NS")" = "Running"
+    msg=$(pod_refusal hot-enforce) || true
+    say "  $msg"
+    check "the whole-CPU hot pod is refused on the same node" has_text "$msg" "node contract failed"
+    drop_pods limit-hot-pool hot-enforce
+
+    say "== 10. cpu-partition needs ergon.io/shared-millicpus =="
+    msg=$(pod_refusal limit-partition) || true
+    say "  $msg"
+    check "cpu-partition alone is refused" has_text "$msg" "needs ergon.io/shared-millicpus"
+    drop_pods limit-partition
     return $step_failed
 }
 
@@ -1798,7 +1817,7 @@ run_step 18 "plugin outages: detect, NotReady, recover (timed)" step18_outage_cy
 run_step 19 "burst: two device plugins, refusals, restarts, IDs, memory" step19_burst
 run_step 20 "events: off, enforce, warn, token follows the setting" step20_events
 run_step 21 "SMT node contract: whole cores and full-pcpus-only (SKIP without SMT)" step21_smt_contract
-run_step 22 "what image 0.1.6 did not do" step22_limits
+run_step 22 "what older images did not do" step22_limits
 
 say ""
 say "================ summary ================"

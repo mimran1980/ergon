@@ -17,14 +17,14 @@ is one containerd NRI approach; choose whichever fits your cluster.
 
 | item | state |
 |---|---|
-| tag | 0.1.8 (and `latest`) |
-| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.8`. Anyone can pull it; no image pull secret |
-| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.8` |
-| digests | `docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.8` |
+| tag | 0.1.9 (and `latest`) |
+| image | `ghcr.io/mimran1980/ergon-shared-cpus:0.1.9`. Anyone can pull it; no image pull secret |
+| chart | `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` version `0.1.9` |
+| digests | `docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.9` |
 | platforms | `linux/amd64`, `linux/arm64` |
-| checked | The unit lane, the cgroup lane and the kind e2e (`test/e2e.sh`, 23 steps, 0 failed, on an x86 host with SMT and on arm64 without) at the 0.1.8 source (2026-12-26) |
-| verified on EKS | AL2023 `c8g.xlarge`, Kubernetes 1.36, containerd 2.3.5, the same plugin and chart source as published 0.1.2 (`85098f8b`; 0.1.3 to 0.1.5 leave CPU placement unchanged, 0.1.6 adds the shared-burst resource; 0.1.6 to 0.1.8 were not re-run on EKS), built from that source and pushed to the run's ECR (the GHCR image itself not pulled there): NRI socket, nodeadm TOML merge, kubelet drop-in merge, `/opt` writable, `system-node-critical` outside `kube-system` ([RELEASE.md](RELEASE.md)) |
-| measured | one Azure Cobalt VM, helpers on the shared CPU, with the [node settings](#quiet-isolated-cpus): p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs over 3 reps of 60 s, 0 involuntary switches; 3.5 to 5.5 µs is the hypervisor's floor. Shared-CPU scaling as designed ([BENCHMARKS.md](BENCHMARKS.md)) |
+| checked | The unit lane, the cgroup lane and the kind e2e (`test/e2e.sh`, 23 steps, 0 failed) at the 0.1.9 source on arm64 (2026-12-30). On an x86 host with SMT last at 0.1.8 |
+| verified on EKS | the 0.1.9 source on two AL2023 `c8g.xlarge` nodes, Kubernetes 1.36, containerd 2.3.7 (2026-12-30), the image from the run's own registry, not GHCR: install, both resources, refusals and the admission policy ([RELEASE.md](RELEASE.md)) |
+| measured | one Azure Cobalt VM, helpers on the shared CPU, with the [node settings](#quiet-isolated-cpus): p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs over 3 reps of 60 s, 0 involuntary switches; 3.5 to 5.5 µs is the hypervisor's floor. Shared-CPU scaling as designed. On EKS, a helper's wake-up wait on the shared CPU: p50 2.5 to 6.5 µs, max 21.17 ms when the CPU is busy ([BENCHMARKS.md](BENCHMARKS.md)) |
 | not measured | how often node events reach isolated CPUs in production ([BENCHMARKS.md](BENCHMARKS.md#remaining-risk-node-events)) |
 | release gate | [`RELEASE.md`](RELEASE.md) |
 
@@ -58,10 +58,11 @@ admission policy, not another image:
      # kube-system pods and this plugin's own pod while it is down
    ```
 
-   A pod labelled `ergon.io/latency: hot` is checked against the CPU
-   isolation, kubelet and NIC IRQ rows at every create, read from the
-   kubelet file (merged with its drop-in directory when that is set),
-   `/sys` and `/proc`. A miss refuses that create
+   In a pod labelled `ergon.io/latency: hot`, each container that asks for
+   isolated CPUs (a whole-CPU request) is checked at create against the CPU
+   isolation, kubelet and NIC IRQ rows, read from the kubelet file (merged
+   with its drop-in directory when that is set), `/sys` and `/proc`. A miss
+   refuses that create
    (`CreateContainerError`, naming every failed check and its fix:
    [Hot-label refusals](#hot-label-refusals)). Unlabelled pods get the same
    grants without the check.
@@ -75,7 +76,7 @@ admission policy, not another image:
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.8 \
+     --version 0.1.9 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
@@ -99,12 +100,12 @@ admission policy, not another image:
    selector before installing:
 
    ```sh
-   helm template ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus --version 0.1.8 \
+   helm template ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus --version 0.1.9 \
      --set 'nodeSelector.ergon\.io/shared-cpus=null' \
      --set 'nodeSelector.eks\.amazonaws\.com/nodegroup=trading' | grep -A2 'nodeSelector:'
    ```
 
-   <a id="eks-al2023"></a>**EKS AL2023** (verified on EKS 1.36 with the same plugin and chart source as published 0.1.2 (`85098f8b`), built from that source and pushed to the run's ECR). nodeadm writes the base
+   <a id="eks-al2023"></a>**EKS AL2023** (verified on EKS 1.36 with the 0.1.9 source). nodeadm writes the base
    `/etc/kubernetes/kubelet/config.json`, puts the `NodeConfig` kubelet
    settings in `/etc/kubernetes/kubelet/config.json.d/40-nodeadm.conf`, and
    starts the kubelet with `--config-dir` on that directory. The plugin
@@ -112,7 +113,7 @@ admission policy, not another image:
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.8 \
+     --version 0.1.9 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
@@ -193,7 +194,7 @@ admission policy, not another image:
    proves the layout.
 
 **Flux:** `HelmRepository` type `oci`, url `oci://ghcr.io/mimran1980/charts`,
-chart `ergon-shared-cpus` version `0.1.8`, the same values (the three
+chart `ergon-shared-cpus` version `0.1.9`, the same values (the three
 `hostContract` ones included). Copy the two admission files into
 the repo Flux applies. Do not point a Kustomization at all of `admission/`.
 
@@ -442,12 +443,12 @@ rejects unknown keys. `config.*` keys become
 | `config.hotContract.mode` | `enforce` | `enforce` refuses a hot create when the node contract fails. `warn` logs it, counts it, posts an Event, sets the contract gauge to 0 and lets the create go on ([Warn mode](#warn-mode)). With `config.profiles` it is the default of each profile that sets none. `enforce` renders no `hotContract` block, so an older image reads the file |
 | `config.nodeProfileLabel`, `config.profiles` | unset | named layouts, below |
 | `image.repository` | `ghcr.io/mimran1980/ergon-shared-cpus` | |
-| `image.tag` | empty: the chart's `appVersion` (`0.1.8`) | ignored when `image.digest` is set |
+| `image.tag` | empty: the chart's `appVersion` (`0.1.9`) | ignored when `image.digest` is set |
 | `image.digest` | empty | `sha256:…` renders `repository@digest`; empty keeps `repository:tag` |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `layoutRevision` | empty | a ConfigMap edit does not roll the DaemonSet. Drain trading workloads, then set a new revision, before changing `sharedCpus` |
 | `admission.create` | `false` | `false`: a ConfigMap with `data.owner: external`; no policy and no PriorityClasses. `true`: installs `validating-admission-policy.yaml` (policy and binding) and `priority-class.yaml` (`ergon-hot`, `ergon-helper`) |
-| `hostContract.{kubeletConfig,sys,proc}.enabled` | `true` | read-only host facts for the hot-pod check: `--kubelet-config`, `--host-sys`, `--host-proc`. With `kubeletConfig` off, every pod labelled `ergon.io/latency: hot` is refused (`kubelet configuration is not mounted`) |
+| `hostContract.{kubeletConfig,sys,proc}.enabled` | `true` | read-only host facts for the hot-pod check: `--kubelet-config`, `--host-sys`, `--host-proc`. With `kubeletConfig` off, every whole-CPU container of a pod labelled `ergon.io/latency: hot` is refused (`kubelet configuration is not mounted`) |
 | `hostContract.kubeletConfig.path` | `/var/lib/kubelet/config.yaml` | a `File` mount: the plugin pod does not start when it is missing. Never `FileOrCreate` |
 | `hostContract.kubeletConfigDir.enabled`, `.path` | `false`, `/etc/kubernetes/kubelet/config.json.d` | the kubelet's `--config-dir`, a read-only `Directory` mount passed as `--kubelet-config-dir`. Its `*.conf` drop-ins are merged over the kubelet file as the kubelet merges them (lexical order, subdirectories included, JSON merge patch: later fields win, lists replaced, maps merged by key). A missing directory keeps the plugin pod from starting; a drop-in the kubelet would reject (empty, unparsable, not `kubelet.config.k8s.io/v1beta1` `KubeletConfiguration`) refuses hot pods. Set it only when the kubelet runs with `--config-dir` at that path. Needs `kubeletConfig` on |
 | `hostContract.{kubeletConfigZ,kubeletOverrides}.enabled` | `false` | optional: a copy of `/configz` that must agree with the merged kubelet config, or a kubelet argv file (or directory of them) whose checked flags must agree with it. Overrides are a conflict check, not a merge |
@@ -499,8 +500,17 @@ hotContract:               # optional; an empty block or no mode is enforce
 
 ## Hot-label refusals
 
-A pod labelled `ergon.io/latency: hot` is checked against the node at every
-create (the node settings in the [quick start](#quick-start)). A failed check refuses the create with one line: every failed check in
+In a pod labelled `ergon.io/latency: hot`, each container that asks for
+isolated CPUs is checked against the node at create (the node settings in the
+[quick start](#quick-start)). A container asks with a whole-CPU request (`1`,
+`2`, ...), which is what the static CPU manager gives exclusive CPUs for. A
+container with a fraction of a CPU (`500m`, `1500m`) or no CPU request runs on
+the kubelet's shared pool and is not checked: init containers, sidecars and
+other helpers can be sized that way. The optional
+[admission policy](#quick-start) is stricter: it also requires whole CPUs on
+every application container and denies always-restart sidecars.
+
+A failed check refuses the create with one line: every failed check in
 the order to fix them, each with what the node showed, what it needs and the
 fix. The full detail stays in the plugin log.
 
@@ -584,12 +594,19 @@ The same short text is posted as a Warning Event on the pod, so it shows in
 ### NIC discovery
 
 `nic-irq-affinity` reads each network device's interrupts from
-`<device>/msi_irqs`, then `<device>/irq`, then VMBus channels. A device that
-lists none refuses the whole check, and the failure now names every source it
-read and what each returned: the device path and driver, `msi_irqs`,
-`device/irq`, `vmbus channels`, and the `/proc/interrupts` lines that name the
-interface or its driver. The last one is for the reader only; nothing decides
-on it. The full text is in the plugin log and in `explain`.
+`<device>/msi_irqs`, then `<device>/irq`, then VMBus channels. An interrupt with
+no `/proc/irq/<n>` directory is skipped. For ENA, the check reads installed
+handlers from `/sys/kernel/irq/<n>/actions` because a ring resize can leave
+the old affinity files in place after the handlers are removed. It checks
+affinity for the installed handlers and checks again for handler or carrier
+changes before allowing the create. An administratively up ENA NIC needs its
+management handler and at least one handler per RX queue. If the list is
+incomplete or the check detects a change, the kubelet retries the create.
+A device that lists no interrupts refuses the whole check. The failure names
+each source and its result, including the device path and driver, `msi_irqs`,
+`device/irq`, and VMBus channels. For diagnosis it also includes the
+`/proc/interrupts` lines that name the interface or its driver. The full text
+is in the plugin log and in `explain`.
 
 ### Warn mode
 
@@ -706,9 +723,7 @@ again, and only after the plugin's re-widen. Step 18 repeats the outage
 - **AKS**: no supported way to enable containerd NRI plugins and no
   `reservedSystemCPUs`. Not supported.
 - **CRI-O**: use its own `shared_cpuset` / `cpu-shared.crio.io` instead.
-- **Bottlerocket**: whether runc may exec a hook binary that a pod wrote to
-  a host path is not verified (read-only root, SELinux). Use
-  `defaultAffinity: all` and the wrapper until checked.
+- **Bottlerocket** is not supported for shared CPUs.
 - `kubectl exec` and exec probes start on any CPU of the cpuset, exclusive
   ones included. No exec probes or lifecycle exec handlers on hot containers.
   Admission of the Pod does not control a later exec session. Run debug
@@ -727,15 +742,19 @@ again, and only after the plugin's re-widen. Step 18 repeats the outage
   `kubeletConfigZ` with a fresh `/configz` copy to cross-check.
 - Verified on EKS AL2023: the NRI socket, nodeadm TOML merge, the kubelet
   drop-in merge, `/opt` writable, `system-node-critical` outside
-  kube-system. A warm ENI the VPC CNI attached after boot came up with its
-  IRQs on the shared CPU; the plugin refused hot pods until they were
-  re-pinned to the IRQ CPU.
+  kube-system. An ENI the VPC CNI attaches after boot can come up with its
+  IRQs on the shared CPU, and the plugin then refuses whole-CPU hot containers.
+  [`irq-affinity.service`](../nri-latency-pods/node/irq-affinity.service)
+  moves them back to the IRQ CPU.
 - Measured on one Azure Cobalt VM: the exclusive core with the plugin on,
   helpers on the shared CPU and the [node settings](#quiet-isolated-cpus),
   p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs, 0 involuntary switches
   a minute; the hypervisor's floor is 3.5 to 5.5 µs ([BENCHMARKS.md](BENCHMARKS.md)).
   Node events still reach isolated CPUs ([below](#quiet-isolated-cpus)).
-  Not measured: a helper's wake-up wait on a shared CPU.
+- A helper on a shared CPU that other threads keep busy can wait milliseconds
+  for its turn: 21.17 ms was the longest on EKS, 2 to 11 µs is normal
+  ([BENCHMARKS.md](BENCHMARKS.md#eks-c8gxlarge-run-eks-20261230-190610)). Keep
+  work with a shorter deadline off it.
 
 ## Quiet isolated CPUs
 

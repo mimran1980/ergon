@@ -8,7 +8,10 @@ use super::conversion_helpers::{
 use super::conversion_traits::{
     BuiltInImpl, BuiltInType, WireType, built_in_for, manual_impl_snippet,
 };
-use super::runtime::{append_getters, to_pascal_case, to_snake_case};
+use super::runtime::{
+    append_getters, encodable_at, encode_version_cap, to_pascal_case, to_snake_case,
+    with_member_encode_cap,
+};
 use crate::ir::PrimitiveType;
 use crate::structured_ir::{
     FieldType, MessageField, MessageGroup, MessageStructure, SchemaElements, rust_type,
@@ -210,6 +213,7 @@ pub(crate) fn generate_converter_impls(
         if is_constant && !constant_converts(f) {
             continue;
         }
+        let has_setter = !is_constant && encodable_at(f.since_version);
         let wire_type_ident: syn::Type = match &f.field_type {
             FieldType::Composite { name, .. }
             | FieldType::Enum { name, .. }
@@ -303,7 +307,7 @@ pub(crate) fn generate_converter_impls(
             // writes the schema null image for `None`. Wrapping the domain
             // value in `Option` here would not type-check on optional
             // primitives (`self.ts_wire(Option<u64>)` against `ts_wire(u64)`).
-            if !is_constant {
+            if has_setter {
                 encoder_methods.extend(quote::quote! {
                     #manual_impl_doc
                     #[inline]
@@ -346,7 +350,7 @@ pub(crate) fn generate_converter_impls(
                 }
             });
 
-            if !is_constant {
+            if has_setter {
                 encoder_methods.extend(quote::quote! {
                     #[inline]
                     #[must_use]
@@ -386,6 +390,7 @@ pub(crate) fn generate_converter_impls(
             if is_constant && !constant_converts(f) {
                 continue;
             }
+            let has_setter = !is_constant && encodable_at(f.since_version);
             if !field_has_conversion_free(f, conversions) {
                 continue;
             }
@@ -447,7 +452,7 @@ pub(crate) fn generate_converter_impls(
                         }
                     });
                 }
-                if !is_constant {
+                if has_setter {
                     enc_methods.extend(quote::quote! {
                         #[inline]
                         pub fn #set_ident(
@@ -484,7 +489,7 @@ pub(crate) fn generate_converter_impls(
                         }
                     }
                 });
-                if !is_constant {
+                if has_setter {
                     enc_methods.extend(quote::quote! {
                         #[inline]
                         #[must_use]
@@ -499,27 +504,35 @@ pub(crate) fn generate_converter_impls(
             dec_methods = append_getters(earlier, dec_methods, f.deprecated);
         }
         if !dec_methods.is_empty() {
+            // An encoder that drops the group has no entry type to extend.
+            let encoder_impl = encode_version_cap().map(|_| {
+                quote::quote! {
+                    impl<'a> #entry_enc_ident<'a> {
+                        #enc_methods
+                    }
+                }
+            });
             let ts = quote::quote! {
                 impl<'a> #entry_dec_ident<'a> {
                     #dec_methods
                 }
-                impl<'a> #entry_enc_ident<'a> {
-                    #enc_methods
-                }
+                #encoder_impl
             };
             out.push_str(&ts.to_string());
         }
         for ng in &g.groups {
-            emit_group_entry_impls(
-                &scoped,
-                ng,
-                &conversions,
-                domain_types,
-                built_ins,
-                null_as_option,
-                all_enums_as_option,
-                out,
-            );
+            with_member_encode_cap(ng.since_version, || {
+                emit_group_entry_impls(
+                    &scoped,
+                    ng,
+                    &conversions,
+                    domain_types,
+                    built_ins,
+                    null_as_option,
+                    all_enums_as_option,
+                    out,
+                );
+            });
         }
     }
 
@@ -530,16 +543,18 @@ pub(crate) fn generate_converter_impls(
         String::new()
     };
     for g in &msg.groups {
-        emit_group_entry_impls(
-            &group_scope,
-            g,
-            &conversions,
-            domain_types,
-            built_ins,
-            null_as_option,
-            all_enums_as_option,
-            &mut entry_impls,
-        );
+        with_member_encode_cap(g.since_version, || {
+            emit_group_entry_impls(
+                &group_scope,
+                g,
+                &conversions,
+                domain_types,
+                built_ins,
+                null_as_option,
+                all_enums_as_option,
+                &mut entry_impls,
+            );
+        });
     }
 
     if decoder_methods.is_empty() && entry_impls.is_empty() {
@@ -556,16 +571,21 @@ pub(crate) fn generate_converter_impls(
         // resolve them), and the fixed-phase copy is what gives a domain-typed
         // field a route to a terminal method: `fixed()` accepts wire values
         // only, so conversions cannot go through it.
+        let encoder_impls = encode_version_cap().map(|_| {
+            quote::quote! {
+                impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #encoder_ident<'a, H, sbe_rt::FieldsUnfixed, CHECKED> {
+                    #encoder_methods
+                }
+                impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #encoder_ident<'a, H, sbe_rt::FieldsFixed, CHECKED> {
+                    #encoder_methods
+                }
+            }
+        });
         quote::quote! {
             impl<'a> #decoder_ident<'a> {
                 #decoder_methods
             }
-            impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #encoder_ident<'a, H, sbe_rt::FieldsUnfixed, CHECKED> {
-                #encoder_methods
-            }
-            impl<'a, H: sbe_rt::HeaderState, const CHECKED: bool> #encoder_ident<'a, H, sbe_rt::FieldsFixed, CHECKED> {
-                #encoder_methods
-            }
+            #encoder_impls
         }
         .to_string()
     };

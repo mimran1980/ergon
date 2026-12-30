@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Step 22: a hot-labelled pod on a node that fails the hot-node contract. Both
+# containers use the shared pool (no CPU request, half a CPU), so both start.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: limit-hot-pool
+  namespace: ergon-e2e
+  labels:
+    ergon.io/latency: hot
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  initContainers:
+    - name: init
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["true"]
+  containers:
+    - name: helper
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: 500m
+          memory: 32Mi

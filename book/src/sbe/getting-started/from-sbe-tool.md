@@ -7,7 +7,7 @@ The API is not.
 
 ## First trap: the wrap offset
 
-| | sbe-tool Rust | ergo-sbe |
+| Position in bytes (8-byte header here) | sbe-tool Rust | ergo-sbe |
 |---|---------------|----------|
 | `wrap` argument | Body offset (often `8` for a frame at 0) | Message start (often `0`) |
 | Where fields live | `body_offset + field_offset` | `message_offset + HEADER_LENGTH + field_offset` |
@@ -42,11 +42,11 @@ measured ratios are on
 
 ## Header modes
 
-| Mode | ergo-sbe | sbe-tool |
+| What to write for a frame at byte 0 with an 8-byte header | ergo-sbe | sbe-tool Rust |
 |------|----------|----------|
-| Body only | `wrap(buf, 0)` + setters, no apply-header | `wrap(buf, 8)` + setters, no `.header(0)` |
-| Header + body | `wrap_and_apply_header(buf, 0)` + setters | `wrap(buf, 8)` then `header(0).parent()`, then setters |
-| **Header only** | `wrap_and_apply_header` alone | `wrap(buf, 8).header(0)` alone |
+| Body only, when the caller handles the header | `wrap(buf, 0)` + setters, no apply-header | `wrap(buf, 8)` + setters, no `.header(0)` |
+| Header + body for a complete frame | `wrap_and_apply_header(buf, 0)` + setters | `wrap(buf, 8)` then `header(0).parent()`, then setters |
+| **Header only** to compare header work | `wrap_and_apply_header` alone | `wrap(buf, 8).header(0)` alone |
 
 sbe-tool's `encoded_length()` counts the body only. ergo-sbe's
 `encoded_length_with_header()` counts the header too. To compare the two for speed,
@@ -55,7 +55,7 @@ use one row of this table on both sides
 
 ## Groups: closures, not `.parent()`
 
-| sbe-tool | ergo-sbe |
+| sbe-tool group writer | ergo-sbe replacement (`n` counts entries, `e` writes one) |
 |----------|----------|
 | Open group flyweight, fill entries, `.parent()` back | `enc.bids(n, \|bids\| { bids.add(\|e\| { … })?; Ok(()) })?` |
 | `.parent()` once per level | Each closure ends, and the chain goes on in wire order |
@@ -69,25 +69,25 @@ Calls out of schema order do not compile
 
 ## Length APIs
 
-| Concept | sbe-tool | ergo-sbe |
+| Size needed in bytes | sbe-tool | ergo-sbe |
 |---------|----------|----------|
 | Body length after encode | `encoded_length()` | body region only via stage `encoded_length` where exposed |
-| Header + body | add 8 yourself | `encoded_length_with_header()` / `as_bytes_with_header()` |
+| Header + body | Add the header length (8 bytes here) if you wrote it | `encoded_length_with_header()` counts bytes and `as_bytes_with_header()` borrows them |
 | Size the buffer first | your own sum | Exact: const `Encoder::compute_length_with_header()` (stack `[0u8; N]`), `Encoder::try_compute_length_with_header(..)` for var-data and groups of fixed-size entries, or `Encoder::compute_length()` (the staged `*EncodedLength`) when group entries have their own groups or var-data |
 
 More: [Buffer sizing](../core-concepts/buffer-sizing.md).
 
 ## Optional fields: `nullify_optional_fields()` and `apply_nulls()`
 
-Neither generator writes nulls on wrap. ergo-sbe's equivalent of
-`nullify_optional_fields()` is `apply_nulls()`, but usually you can delete the
-call:
+Neither generator initialises optional message fields on wrap. A null image
+is the schema's byte pattern for an absent value. Use `fixed` to write the
+whole block or `apply_nulls()` before individual setters.
 
 | sbe-tool | ergo-sbe |
 |----------|----------|
 | `enc.nullify_optional_fields()` on the message, then set fields | `.fixed(&MsgFixedFields { price: None, … })`; `None` writes the schema null image |
 | `nullify_optional_fields()` on a group entry encoder | nothing to call: every new entry starts as the schema null image for its optional fields |
-| Forgetting the call leaks stale bytes | `fixed()` is the only route to tails and to complete byte views, so the ordinary path cannot leak |
+| Forgetting the call can leave stale values | `fixed()` writes every field before tails. Any padding in a reused buffer still needs separate care |
 
 `apply_nulls()` is for setting fields one at a time, with no `FixedFields` value.
 Two differences from sbe-tool's `nullify_optional_fields()`:
@@ -101,26 +101,26 @@ More: [Optional fields and `apply_nulls`](encode-decode.md#optional-fields-and-a
 
 ## Decode entry
 
-Decoders take the message start too, and `try_decode` reads the header for you:
+Pass the first header byte's offset. `decode` reads the header. With `wrap` you supply the block length and version.
 
 | Need | ergo-sbe |
 |------|----------|
-| Untrusted / network | `try_decode` / `try_wrap` / `try_from` return `Result` (all failures) |
+| Untrusted input | `try_decode` at an offset, `try_from` at byte zero or `try_wrap` with known header values. Each reports errors through `Result` |
 | Known-good buffer | bare `wrap` panics if short; bare `decode` is a hybrid (panics if short, `Err` on wrong template/schema) |
-| A frame already proved whole | `unsafe wrap_unchecked` and `decode_unchecked`, which check nothing |
+| Independently verified input | `unsafe wrap_unchecked` with known header values or `decode_unchecked` for a proven complete frame of this type. Both skip bounds checks |
 
 What each one checks: [Trust boundary](../core-concepts/trust-boundary.md).
 
 ## Decoding: lanes, not one cursor
 
-sbe-tool has one `&mut` decoder with a `limit` cursor. Each group and var-data call
-reads at `limit` and moves it, so your calls must follow the wire order. ergo-sbe
-has a decoder for each way of reading:
+sbe-tool's mutable decoder advances a byte position (`limit`) on each group or
+length-prefixed field (var-data). Use these ergo-sbe alternatives for those tails.
+`Sync` means multiple threads may share a reference to the decoder.
 
 | Your sbe-tool code | Port to |
 |--------------------|---------|
 | Straight-line walk: group, group, var-data, done | staged `into_*` / `skip_*` (one traversal, compile-time tail order) |
-| Re-wrapping the message a second time to read a field you passed | the base decoder, or `decoder.memoized()` if you re-read deep tails |
+| Re-wrapping the message to read a field you passed | Base getters for occasional reads or `decoder.memoized()` to cache positions for repeated reads on one thread |
 | Reading two fixed fields and dropping the rest | the base decoder from `try_decode`: no cursor, `Sync`, nothing to consume |
 
 ```rust,ignore
@@ -155,15 +155,21 @@ What each way costs: [Decoder lanes](../feature-tour/decode-stages.md).
 
 Decoders find the first tail from the block length in the header, so they read
 frames from older and newer writers. A `sinceVersion` field is an `Option`: `None`
-when the writer's version did not have it.
+when the writer's version did not have it. As with sbe-tool, an older reader cannot
+skip a group or var data that a newer version appended: it reads the bytes as the next
+tail it knows ([Change a schema](change-schema.md#what-goes-wrong)).
 
 ## What has no direct equivalent
+
+Match the old operation to its replacement. A tail is a group or length-prefixed
+field after the fixed block. A consuming stage hands the next position to the
+next call. `&mut` requires exclusive access and `&` allows shared reads.
 
 | sbe-tool habit | ergo-sbe |
 |----------------|----------|
 | `.parent()` ownership hop | Encode: nested closures. Decode: consuming stages (a visit closure for dynamic groups, an iterator for fixed-stride ones) |
-| One `&mut` decoder with a `limit` cursor | Lanes: random-access `&Decoder`, staged `into_*`, optional `ordered()` / `.memoized()` ([decoder lanes](../feature-tour/decode-stages.md)) |
+| One `&mut` decoder with a `limit` cursor | Choose `&Decoder` for any order, `into_*` for one pass, `ordered()` for callbacks or `.memoized()` for cached positions ([decoder lanes](../feature-tour/decode-stages.md)) |
 | `_decoder()` returning `(offset, len)` for a second `_slice()` call | Var-data accessors return `&'a [u8]` / `&'a str` directly |
-| `encoded_length()` as full-frame size | Use `*_with_header` when you need the frame |
+| Treating `encoded_length()` as full-frame size | It counts the body in sbe-tool. Use `*_with_header` for the complete frame in ergo-sbe |
 | `nullify_optional_fields()` on group and composite encoders | Every new group entry is written with its optional fields' null image; only the message encoder gets `apply_nulls()` ([above](#optional-fields-nullify_optional_fields-and-apply_nulls)) |
-| Metadata and `Display` always generated | Turn them off for less code: `with_display_debug(false)`, `with_meta_attributes(false)`, `with_dispatch(false)` |
+| Relying on generated metadata and formatting | For less code, disable formatting with `with_display_debug(false)`, field information with `with_meta_attributes(false)` or message routing with `with_dispatch(false)` |

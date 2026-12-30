@@ -119,6 +119,40 @@ func writeIRQ(t *testing.T, root string, irq fixIRQ) {
 	}
 }
 
+func writeIRQAction(t *testing.T, fx fixture, irq int, action string) {
+	t.Helper()
+	dir := filepath.Join(fx.src.SysRoot, "kernel/irq", strconv.Itoa(irq))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "actions"), []byte(action), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func addENAFixture(t *testing.T, fx fixture) string {
+	t.Helper()
+	nic := filepath.Join(fx.src.SysRoot, "class/net/ens7")
+	for _, dir := range []string{"device/msi_irqs", "queues/rx-0", "queues/rx-1", "queues/tx-0"} {
+		if err := os.MkdirAll(filepath.Join(nic, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../../../bus/pci/drivers/ena", filepath.Join(nic, "device/driver")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nic, "carrier_changes"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for irq := 57; irq <= 60; irq++ {
+		if err := os.WriteFile(filepath.Join(nic, "device/msi_irqs", strconv.Itoa(irq)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeIRQAction(t, fx, irq, "")
+	}
+	return nic
+}
+
 func staticKubelet(reserved string, quota string) string {
 	q := ""
 	if quota != "" {
@@ -412,6 +446,150 @@ func TestContractEdges(t *testing.T) {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
+		}
+		rep, err := Evaluate(fx.src, shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Err() == nil || !strings.Contains(rep.Err().Error(), "unreadable affinity mask") {
+			t.Fatalf("err = %v", rep.Err())
+		}
+	})
+	t.Run("NIC never brought up", func(t *testing.T) {
+		// Its vectors are allocated, but none has a handler, so the kernel
+		// made no /proc/irq/<n> for them.
+		fx := tradingFixture(t)
+		msi := filepath.Join(fx.src.SysRoot, "class/net/ens7/device/msi_irqs")
+		if err := os.MkdirAll(msi, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, irq := range []string{"57", "58"} {
+			if err := os.WriteFile(filepath.Join(msi, irq), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rep, err := Evaluate(fx.src, shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Err() != nil {
+			t.Fatalf("a NIC with no interrupt handler refused the node: %v", rep.Err())
+		}
+		// One vector on a helper's CPU still refuses.
+		writeIRQ(t, fx.root, fixIRQ{n: 57, requested: "0\n", effective: "0\n"})
+		if rep, err = Evaluate(fx.src, shared); err != nil {
+			t.Fatal(err)
+		}
+		if rep.Err() == nil || !strings.Contains(rep.Err().Error(), "ens7 irq 57") {
+			t.Fatalf("err = %v", rep.Err())
+		}
+	})
+	t.Run("ENA NIC rebuilding its interrupts", func(t *testing.T) {
+		// A reset allocates the vectors again, then requests them one by one;
+		// the NIC stays up meanwhile. Vector 57 is management, 58 and 59 are
+		// the two queues, 60 is unused.
+		fx := tradingFixture(t)
+		nic := addENAFixture(t, fx)
+		flags := func(v string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(nic, "flags"), []byte(v), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		evaluate := func() error {
+			t.Helper()
+			rep, err := Evaluate(fx.src, shared)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return rep.Err()
+		}
+		flags("0x1003\n")
+		for _, irq := range []int{57, 58} {
+			writeIRQ(t, fx.root, fixIRQ{n: irq, requested: "2\n", effective: "2\n"})
+			writeIRQAction(t, fx, irq, "ena-handler\n")
+			if err := evaluate(); err == nil || !strings.Contains(err.Error(), "NIC ens7: rebuilding") {
+				t.Fatalf("after vector %d: err = %v", irq, err)
+			}
+		}
+		writeIRQ(t, fx.root, fixIRQ{n: 59, requested: "2\n", effective: "2\n"})
+		writeIRQAction(t, fx, 59, "ens7-Tx-Rx-1\n")
+		if err := evaluate(); err != nil {
+			t.Fatalf("every queue has its handler: %v", err)
+		}
+		// An administratively down NIC is not rebuilding.
+		if err := os.RemoveAll(filepath.Join(fx.src.ProcRoot, "irq/59")); err != nil {
+			t.Fatal(err)
+		}
+		writeIRQAction(t, fx, 59, "")
+		flags("0x1002\n")
+		if err := evaluate(); err != nil {
+			t.Fatalf("a down NIC: %v", err)
+		}
+	})
+	t.Run("ENA ring resize retains IRQ descriptors", func(t *testing.T) {
+		fx := tradingFixture(t)
+		nic := addENAFixture(t, fx)
+		if err := os.WriteFile(filepath.Join(nic, "flags"), []byte("0x1003\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, irq := range []int{57, 58, 59} {
+			writeIRQ(t, fx.root, fixIRQ{n: irq, requested: "2\n", effective: "2\n"})
+		}
+		writeIRQAction(t, fx, 57, "ena-mgmnt@pci:0000:00:06.0\n")
+		// Queue handlers are gone, but their /proc/irq entries still have the
+		// old, acceptable masks. IFF_UP is unchanged during the ring resize.
+		rep, err := Evaluate(fx.src, shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Err() == nil || !strings.Contains(rep.Err().Error(), "NIC ens7: rebuilding") {
+			t.Fatalf("during a ring resize: err = %v", rep.Err())
+		}
+
+		writeIRQAction(t, fx, 58, "ens7-Tx-Rx-0\n")
+		writeIRQAction(t, fx, 59, "ens7-Tx-Rx-1\n")
+		writeIRQ(t, fx.root, fixIRQ{n: 59, requested: "2\n", effective: "3\n"})
+		rep, err = Evaluate(fx.src, shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Err() == nil || !strings.Contains(rep.Err().Error(), "ens7 irq 59 requested 2 effective 3") {
+			t.Fatalf("after a resize moved the IRQ: err = %v", rep.Err())
+		}
+
+		writeIRQ(t, fx.root, fixIRQ{n: 59, requested: "2\n", effective: "2\n"})
+		rep, err = Evaluate(fx.src, shared)
+		if err != nil || rep.Err() != nil {
+			t.Fatalf("after re-pinning: err %v refusal %v", err, rep.Err())
+		}
+	})
+	t.Run("ENA carrier cycle preserves handler names", func(t *testing.T) {
+		fx := tradingFixture(t)
+		nic := addENAFixture(t, fx)
+		if err := os.WriteFile(filepath.Join(nic, "flags"), []byte("0x1003\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeIRQAction(t, fx, 57, "ena-mgmnt@pci:0000:00:06.0\n")
+		writeIRQAction(t, fx, 58, "ens7-Tx-Rx-0\n")
+		writeIRQAction(t, fx, 59, "ens7-Tx-Rx-1\n")
+		irqs := []int{57, 58, 59, 60}
+		carrierChanges, before, err := enaIRQSnapshot(fx.src.SysRoot, nic, irqs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nic, "carrier_changes"), []byte("3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkENAHandlers(fx.src.SysRoot, nic, carrierChanges, before); err == nil ||
+			!strings.Contains(err.Error(), "carrier changed during the affinity check") {
+			t.Fatalf("after a carrier cycle with the same handlers: err = %v", err)
+		}
+	})
+	t.Run("no /proc/irq", func(t *testing.T) {
+		fx := tradingFixture(t)
+		if err := os.Rename(filepath.Join(fx.src.ProcRoot, "irq"), filepath.Join(fx.src.ProcRoot, "irq.gone")); err != nil {
+			t.Fatal(err)
 		}
 		rep, err := Evaluate(fx.src, shared)
 		if err != nil {

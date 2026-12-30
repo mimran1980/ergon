@@ -1,0 +1,72 @@
+idle a gaps 69 switches 62969 offset drift ns 1
+     3215.9 us  timer->waking     9.2 us  ran: kubelet 3208
+     2233.2 us  timer->waking  2229.2 us  ran: kubelet 2214
+     2032.2 us  timer->waking     4.2 us  ran: containerd 2026
+     1621.7 us  timer->waking     5.2 us  ran: runc 1614
+     1239.4 us  timer->waking  1229.2 us  ran: kubelet 1217
+     1051.4 us  timer->waking     3.2 us  ran: runc:[0:PARENT] 1046
+     1050.0 us  timer->waking  1044.2 us  ran: containerd 1026, containerd-shim 8
+     1027.0 us  timer->waking     5.2 us  ran: iptables 1017
+      929.8 us  timer->waking     6.2 us  ran: runc 924
+      838.6 us  timer->waking     2.2 us  ran: kubelet 836
+  longest runner over all logged gaps: [('kubelet', 22), ('containerd-shim', 19), ('containerd', 10), ('runc', 6), ('bash', 4), ('ethtool', 2), ('ksoftirqd', 2), ('iptables', 1), ('', 1), ('ergon-shared-cp', 1)]
+node-load a gaps 11 switches 43438 offset drift ns -1
+     9562.3 us  timer->waking     2.4 us  ran: stress-ng-cpu 9561
+     8573.7 us  timer->waking  8569.4 us  ran: stress-ng-cpu 8566
+     7581.8 us  timer->waking  7569.4 us  ran: stress-ng-cpu 7570
+     6588.7 us  timer->waking  6569.4 us  ran: stress-ng-cpu 6573
+     5594.6 us  timer->waking  5569.4 us  ran: stress-ng-cpu 5576
+     4600.2 us  timer->waking  4569.4 us  ran: stress-ng-cpu 4579
+     3605.2 us  timer->waking  3569.4 us  ran: stress-ng-cpu 3582
+     2610.2 us  timer->waking  2569.4 us  ran: stress-ng-cpu 2585
+     1615.4 us  timer->waking  1569.4 us  ran: stress-ng-cpu 1589
+      621.5 us  timer->waking   569.4 us  ran: stress-ng-cpu 594
+  longest runner over all logged gaps: [('stress-ng-cpu', 10), ('containerd-shim', 1)]
+own-helpers a gaps 282 switches 572241 offset drift ns 1
+    19421.5 us  timer->waking  9279.9 us  ran: stress-ng-vm 10042, stress-ng-cpu 9264, gp-udp-src 67, gp-udp-sink 18
+    19277.3 us  timer->waking  9270.9 us  ran: stress-ng-vm 9908, stress-ng-cpu 9257, gp-udp-src 66, gp-udp-sink 19
+    19277.0 us  timer->waking  9263.9 us  ran: stress-ng-vm 9940, stress-ng-cpu 9254, gp-udp-src 45, gp-udp-sink 14
+    18500.2 us  timer->waking  8279.9 us  ran: stress-ng-vm 10042, stress-ng-cpu 8264, gp-udp-src 136, gp-udp-sink 18
+    18356.3 us  timer->waking  8263.9 us  ran: stress-ng-vm 9940, stress-ng-cpu 8254, gp-udp-src 117, gp-udp-sink 14
+    18354.1 us  timer->waking  8270.9 us  ran: stress-ng-vm 9908, stress-ng-cpu 8257, gp-udp-src 133, gp-udp-sink 19
+    17527.4 us  timer->waking  7279.9 us  ran: stress-ng-vm 10042, stress-ng-cpu 7264, gp-udp-src 136, gp-udp-sink 41
+    17383.9 us  timer->waking  7263.9 us  ran: stress-ng-vm 9940, stress-ng-cpu 7254, gp-udp-src 117, gp-udp-sink 37
+    17382.3 us  timer->waking  7270.9 us  ran: stress-ng-vm 9908, stress-ng-cpu 7257, gp-udp-src 133, gp-udp-sink 42
+    17278.9 us  timer->waking     3.9 us  ran: stress-ng-vm 10014, stress-ng-cpu 7258
+  longest runner over all logged gaps: [('stress-ng-vm', 182), ('stress-ng-cpu', 89), ('kworker', 7), ('dnf', 2), ('', 1), ('timeout', 1)]
+idle b gaps 82 switches 65746 offset drift ns -1
+     3623.1 us  timer->waking     2.9 us  ran: kubelet 3615
+     2654.9 us  timer->waking  2649.9 us  ran: kubelet 2615, swapper/0 10
+     2501.9 us  timer->waking     2.9 us  ran: aws-k8s-agent 2494
+     2384.0 us  timer->waking     1.9 us  ran: containerd 2376
+     1662.6 us  timer->waking  1649.9 us  ran: kubelet 1615, swapper/0 12
+     1532.0 us  timer->waking  1526.9 us  ran: aws-k8s-agent 1501
+     1411.4 us  timer->waking  1404.9 us  ran: containerd 1390
+     1274.0 us  timer->waking     3.9 us  ran: kubelet 1270
+     1133.6 us  timer->waking     4.9 us  ran: containerd 1130
+     1033.9 us  timer->waking     3.9 us  ran: runc:[0:PARENT] 1028
+  longest runner over all logged gaps: [('kubelet', 23), ('containerd-shim', 22), ('containerd', 13), ('runc', 8), ('aws-k', 5), ('bash', 5), ('grep', 4), ('systemd-journal', 1), ('coredns', 1)]
+node-load b gaps 56 switches 42163 offset drift ns -1
+    11806.4 us  timer->waking     8.7 us  ran: stress-ng-cpu 11747, kworker/0:3 57
+    10822.1 us  timer->waking 10816.7 us  ran: stress-ng-cpu 10754, kworker/0:3 57
+     9831.7 us  timer->waking  9816.7 us  ran: stress-ng-cpu 9758, kworker/0:3 57
+     9748.9 us  timer->waking     3.7 us  ran: stress-ng-cpu 9748
+     9743.3 us  timer->waking     3.7 us  ran: stress-ng-cpu 9742
+     9742.9 us  timer->waking     2.7 us  ran: stress-ng-cpu 9742
+     9742.3 us  timer->waking     3.7 us  ran: stress-ng-cpu 9742
+     8839.8 us  timer->waking  8816.7 us  ran: stress-ng-cpu 8762, kworker/0:3 57
+     8761.7 us  timer->waking  8756.7 us  ran: stress-ng-cpu 8754
+     8755.7 us  timer->waking  8750.7 us  ran: stress-ng-cpu 8748
+  longest runner over all logged gaps: [('stress-ng-cpu', 52), ('containerd-shim', 2), ('runc', 2)]
+own-helpers b gaps 260 switches 518082 offset drift ns 1
+    20358.2 us  timer->waking 10353.6 us  ran: stress-ng-cpu 10343, stress-ng-vm 9932, gp-udp-src 45, gp-udp-sink 13
+    19444.4 us  timer->waking  9353.6 us  ran: stress-ng-vm 9932, stress-ng-cpu 9343, gp-udp-src 122, gp-udp-sink 13
+    19390.5 us  timer->waking  9354.6 us  ran: stress-ng-vm 9918, stress-ng-cpu 9340, gp-udp-src 78, gp-udp-sink 19, kworker/0:3 7
+    18471.1 us  timer->waking  8353.6 us  ran: stress-ng-vm 9932, stress-ng-cpu 8343, gp-udp-src 122, gp-udp-sink 35
+    18454.4 us  timer->waking  8354.6 us  ran: stress-ng-vm 9918, stress-ng-cpu 8340, gp-udp-src 134, gp-udp-sink 19, kworker/0:3 7
+    18355.6 us  timer->waking  8347.6 us  ran: stress-ng-vm 9916, stress-ng-cpu 8335, gp-udp-src 60, gp-udp-sink 20
+    18341.1 us  timer->waking     3.6 us  ran: stress-ng-cpu 9995, stress-ng-vm 8342
+    18338.3 us  timer->waking  8341.6 us  ran: stress-ng-vm 9936, stress-ng-cpu 8334, gp-udp-src 38, gp-udp-sink 13
+    18333.8 us  timer->waking  8402.6 us  ran: stress-ng-cpu 9932, stress-ng-vm 8342, gp-udp-src 44, gp-udp-sink 8
+    17482.0 us  timer->waking  7353.6 us  ran: stress-ng-vm 9932, stress-ng-cpu 7349, gp-udp-src 122, gp-udp-sink 35
+  longest runner over all logged gaps: [('stress-ng-vm', 160), ('stress-ng-cpu', 100)]

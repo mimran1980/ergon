@@ -463,7 +463,11 @@ func (p *Plugin) publishTable() {
 func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	r := requestFrom(pod, ctr)
 	hot := pod.GetLabels()[names.LatencyLabel] == names.LatencyHot
-	if hot {
+	// Only a whole-CPU request gets exclusive CPUs from the static CPU
+	// manager. A container with a fraction of a CPU, or none, asks for the
+	// shared pool and has no isolated CPU to check.
+	sharedPool := r.Shares != nil && *r.Shares%1024 != 0
+	if hot && !sharedPool {
 		// A copy: a check that was cut off still runs while r is written below.
 		checked := r
 		if err := withinDeadline(ctx, p.hotSlots, func() error { return p.hotContract(checked) }); err != nil {

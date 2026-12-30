@@ -124,10 +124,10 @@ reserved list), so `orders_count` beside a group `orders` stays the field.
 
 ### What does `remaining()` mean?
 
-| Receiver | `remaining()` means |
+| Object you call `remaining()` on | Result and units |
 |----------|---------------------|
 | Group decoder (e.g. `FuelFiguresDecoder`) | Entry count left (`usize`), not bytes |
-| `dec.get_metadata()` | Byte slice after the acting fixed block (`&[u8]`). `enc.get_metadata()` has no `remaining()`: a finished encoder has `into_remaining_mut()` |
+| `dec.get_metadata()` | Borrowed bytes after the sender's fixed block. A finished encoder instead offers `into_remaining_mut()` for unused writable bytes |
 | Schema field named `remaining` | Ordinary field accessor (natural name, no rename) |
 
 Session framing (header then app payload) must use
@@ -167,12 +167,12 @@ meta.message_offset();                 // message start in buffer
 
 ### Metadata limits (tailed messages)
 
-| API | Span | Full Car frame? |
+| Call on decoder `dec` or its metadata `meta` | Byte offset or slice | Includes the full Car message? |
 |-----|------|-----------------|
-| `meta.limit()` | body start + acting block length | No: stops at fixed block end |
+| `meta.limit()` | Byte offset of the body plus the fixed block length in the header | No, use it to locate the first tail |
 | `meta.as_fixed_region_with_header()?` | header + acting fixed block | No |
-| `meta.remaining()` | bytes after that fixed end | May still include unread tails of *this* message |
-| complete stage `as_bytes_with_header()` | header through last var-data | Yes (after walking tails) |
+| `meta.remaining()` | Bytes from that offset to the end of the input | No. Includes this message's tails and may include later messages |
+| Complete stage `as_bytes_with_header()` | Header through the last length-prefixed field | Yes. Use after walking the tails |
 | `dec.as_bytes_with_header()?` (inherent rescan) | same full frame without consuming stages | Yes (rescans tails) |
 
 Do not use `meta.limit()` as the next-message offset in a multi-message

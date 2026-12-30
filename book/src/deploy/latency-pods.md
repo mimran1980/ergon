@@ -3,6 +3,10 @@
 Five things a latency-sensitive pod may need that Kubernetes does not give it. Each
 is opt-in, and none has a measured latency effect here.
 
+Choose by need. A hugetlbfs stores files on reserved large pages. A cpuset
+limits where tasks run. Seccomp filters system calls such as Linux asynchronous
+I/O (`io_uring`). Admission checks a pod before it runs. NIC means network card.
+
 | You need | Grant |
 |---|---|
 | Aeron's directory on 2 MiB pages | [a sized hugetlbfs](#1-the-app-owns-aeron_dir) |
@@ -21,16 +25,22 @@ plugin's install only ([limits](shared-cpus.md#limits-and-what-is-not-verified))
 
 ## The five
 
-Every grant is opt-in by pod annotation. A grant that cannot be given is
-refused: the kubelet shows the text in the pod's events as
+Request a plugin grant by container annotation. Select the admission policy by
+pod label. If the plugin cannot supply a grant, the kubelet shows the reason in
+pod events as
 `CreateContainerError`, and the text names the fix. A pod author names
 kinds and modes only; values come from the plugin config or the node's
 facts.
 
+Match the extension number to the section below. NRI is containerd's plugin
+interface. Replace `<ctr>` with the container name. The last column lists
+environment variables the app can read. A dash means none. PHC is the network
+card's precision clock. CPU QoS controls wake-up latency.
+
 | # | extension | mechanism | pod opt-in | env the app sees |
 |---|---|---|---|---|
 | 1 | sized hugetlbfs for `AERON_DIR` | NRI `AddMount` `type: hugetlbfs` with `pagesize=2M,size=N`, plus `AddLinuxHugepageLimit`; N is the container's `hugepages-2Mi` limit | `hugepages.ergon.io/<ctr>: "2M"` and a `hugepages-2Mi` resource (requests = limits) | `ERGON_HUGEPAGES_DIR`, `ERGON_HUGEPAGE_SIZE`, `AERON_FILE_PAGE_SIZE=2097152`, `AERON_TERM_BUFFER_SPARSE_FILE=false` |
-| 2 | `cpuset.cpus.partition=isolated` on the exclusive CPUs | a `createRuntime` hook makes a threaded **child** cgroup holding only those CPUs, unions them into the ancestors' `cpuset.cpus.exclusive`, then writes `cpuset.cpus.partition=isolated`, and reads every write back. Takes a process, then single threads (see below) | `cpu-partition.ergon.io/<ctr>: "isolated"` | `ERGON_ISOLATED_CGROUP`, `ERGON_ISOLATED_CPUS`, `ERGON_SHARED_CPUS` |
+| 2 | `cpuset.cpus.partition=isolated` on the exclusive CPUs | a `createRuntime` hook makes a threaded **child** cgroup holding only those CPUs, unions them into the ancestors' `cpuset.cpus.exclusive`, then writes `cpuset.cpus.partition=isolated`, and reads every write back. Takes a process, then single threads (see below) | `cpu-partition.ergon.io/<ctr>: "isolated"`, with `ergon.io/shared-millicpus` (refused without it: the threads outside the child would run on other pods' CPUs) | `ERGON_ISOLATED_CGROUP`, `ERGON_ISOLATED_CPUS`, `ERGON_SHARED_CPUS` |
 | 3 | io_uring seccomp profile | (a) NRI `SetLinuxSeccompPolicy`: the request's profile plus the `io_uring_*` allow rules; (b) fallback, pod field `seccompProfile: Localhost` | `seccomp.ergon.io/<ctr>: "io-uring"` (or the Localhost fallback) | `ERGON_SECCOMP` |
 | 4 | no exec probes, no always-restart sidecars | `ValidatingAdmissionPolicy` (CEL, GA 1.30) | pod label `ergon.io/latency: "hot"` | — |
 | 5 | device grants | NRI `AddDevice`, plus a read-only bind of the node facts file | `ptp.ergon.io/<ctr>: "auto"` (the NIC PHC); `cpuqos.ergon.io/<ctr>` (`/dev/cpu_dma_latency`, x86 only) | `ERGON_PTP_DEVICE`, `ERGON_NODE_FACTS`, `ERGON_CPU_DMA_LATENCY` |
@@ -101,6 +111,10 @@ shared CPUs. Latency effect not measured here.
 
 **The child is threaded**, and a threaded child is a legal partition root
 (`k8s/nri-shared-cpus/internal/cpuset/partition.go`). So:
+
+Use the first row for a process with only busy threads. Use the second for mixed
+work. `pid` identifies a process. `cgroup.procs` moves it as a unit and
+`cgroup.threads` moves individual threads.
 
 | app shape | how the exclusive CPUs are used |
 |---|---|
@@ -184,6 +198,10 @@ the `cpuqos` annotation (`k8s/nri-latency-pods/README.md`, item 5).
 
 ## Deliberately not built
 
+These are exclusions. RT means real time. A VF is a virtual device that a card
+can expose through SR-IOV. ENA is the AWS network adapter and ENI its network
+interface. A netns is a network namespace. IRQs are device interrupts.
+
 | item | why |
 |---|---|
 | real-time scheduling (`SCHED_FIFO`) | not measured here. RT throttling (`kernel.sched_rt_runtime_us`, 950,000 of 1,000,000 µs by default, [sched-rt-group](https://docs.kernel.org/scheduler/sched-rt-group.html)) can take the CPU away. `ergon-tune` T7 warns on a real-time policy |
@@ -198,6 +216,11 @@ plugin never changes a scheduler policy, and the e2e asserts PID 1 stays
 ## Node setup
 
 The full check list is `k8s/nri-latency-pods/node-checks.md`. The short version:
+
+Configure the node before asking for grants. `>=` gives a minimum version.
+Reserve separate CPUs for interrupts (IRQs) and helpers. A static manager
+assigns whole CPUs. `nohz_full` suppresses timer ticks and `rcu_nocbs` moves
+deferred kernel work off busy CPUs.
 
 | setting | value |
 |---|---|
@@ -217,7 +240,9 @@ here needs one of those. The target is EKS on AL2023.
 
 ## The two labels
 
-They are different on purpose.
+Set each label on the object shown. Validation can reject a hot pod. Mutation
+changes pod settings in a selected namespace. Neither label substitutes for the
+other.
 
 | label | where | what reads it |
 |---|---|---|

@@ -1,10 +1,15 @@
-//! T37: two busy-spinning CPUs stop at the same moments. A thread spins on
-//! each for a second and notes every time it was not running; stops that make
-//! up most of both CPUs' are reported. `/proc/stat`'s steal (T18) need not
-//! show them.
+//! The checks that spin on the busy-spinning CPUs.
 //!
-//! Unlike every other check it takes CPU time and starts two threads, so a
-//! caller asks for it (`ergon-tune --shared-stops`), before the loops start.
+//! T37: two of them stop at the same moments. A thread spins on each for a
+//! second and notes every time it was not running; stops that make up most of
+//! both CPUs' are reported. `/proc/stat`'s steal (T18) need not show them.
+//!
+//! T38: the hypervisor takes time from one while it is busy. A thread spins on
+//! each for as long as asked, and `/proc/stat`'s steal is read around it.
+//!
+//! Unlike every other check they take CPU time and start threads, so a caller
+//! asks for them (`ergon-tune --shared-stops`, `--steal-probe`), before the
+//! loops start.
 
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -13,6 +18,7 @@ use std::time::Instant;
 use crate::cpu::{SchedPolicy, Thread, thread_policy};
 use crate::finding::{Finding, HotSet, Severity};
 use crate::host::{Host, ReadError};
+use crate::noise::{MS_PER_TICK, cpu_steal};
 
 const ID: &str = "T37";
 const T37_EVIDENCE: &str = "this run's probe and /proc/interrupts; Linux \
@@ -223,22 +229,10 @@ fn report(who: &str, seen: &Shared, taken: Result<(u64, u64), ReadError>) -> Fin
     )
 }
 
-/// Spins on `cpu` for [`RUN`] from `start` and returns the gaps over 1 µs.
+/// Pins the calling thread to `cpu`.
 #[cfg(target_os = "linux")]
-fn watch_cpu(cpu: u32, start: Instant) -> Result<Vec<Gap>, String> {
+fn pin(cpu: u32) -> Result<(), String> {
     use rustix::thread::{CpuSet, sched_setaffinity};
-    use rustix::time::{ClockId, clock_gettime};
-
-    const THRESHOLD: Duration = Duration::from_micros(1);
-    const MAX_GAPS: usize = 1 << 16;
-    let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-    let cpu_time = || {
-        let t = clock_gettime(ClockId::ThreadCPUTime);
-        Duration::new(
-            t.tv_sec.unsigned_abs(),
-            u32::try_from(t.tv_nsec).unwrap_or(0),
-        )
-    };
 
     let mut set = CpuSet::new();
     let index = usize::try_from(cpu)
@@ -248,14 +242,37 @@ fn watch_cpu(cpu: u32, start: Instant) -> Result<Vec<Gap>, String> {
     set.set(index);
     sched_setaffinity(None, &set).map_err(|e| {
         format!("cannot run a thread on CPU {cpu} (outside this process's cpuset?): {e}")
-    })?;
+    })
+}
+
+/// The CPU time the calling thread has had.
+#[cfg(target_os = "linux")]
+fn thread_cpu_time() -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+
+    let t = clock_gettime(ClockId::ThreadCPUTime);
+    Duration::new(
+        t.tv_sec.unsigned_abs(),
+        u32::try_from(t.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// Spins on `cpu` for [`RUN`] from `start` and returns the gaps over 1 µs.
+#[cfg(target_os = "linux")]
+fn watch_cpu(cpu: u32, start: Instant) -> Result<Vec<Gap>, String> {
+    const THRESHOLD: Duration = Duration::from_micros(1);
+    const MAX_GAPS: usize = 1 << 16;
+    let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+
+    pin(cpu)?;
     // Written now, so recording a gap takes no page fault.
     let mut gaps = vec![Gap::default(); MAX_GAPS];
     let mut seen = 0;
     while Instant::now() < start {}
-    let ran_before = cpu_time();
+    let ran_before = thread_cpu_time();
     let mut last = Instant::now();
     let (first, end) = (last, start + RUN);
+    // ANCHOR: watch_loop
     loop {
         let now = Instant::now();
         let len = now - last;
@@ -273,10 +290,11 @@ fn watch_cpu(cpu: u32, start: Instant) -> Result<Vec<Gap>, String> {
             break;
         }
     }
+    // ANCHOR_END: watch_loop
     usable(
         cpu,
         first - start,
-        cpu_time().saturating_sub(ran_before),
+        thread_cpu_time().saturating_sub(ran_before),
         last - first,
     )?;
     if seen == MAX_GAPS {
@@ -310,58 +328,149 @@ fn usable(cpu: u32, late: Duration, ran: Duration, wall: Duration) -> Result<(),
     Ok(())
 }
 
-/// Both CPUs' gaps over the same second. It returns in a few seconds whatever
-/// else runs on those CPUs.
+/// Runs `work` for each of `cpus` at once, each on a thread of its own, and
+/// returns each CPU's answer in their order. It returns soon after `until`
+/// whatever else runs on those CPUs.
 #[cfg(target_os = "linux")]
-fn probe(pair: (u32, u32)) -> Result<(Vec<Gap>, Vec<Gap>), String> {
+fn on_each<T: Send>(
+    cpus: &[u32],
+    until: Instant,
+    work: impl Fn(u32) -> Result<T, String> + Copy + Send,
+) -> Vec<Result<T, String>> {
     use rustix::thread::{CpuSet, gettid, sched_setaffinity};
     use std::sync::mpsc;
 
-    // Late enough for both threads to be on their CPUs.
-    let start = Instant::now() + Duration::from_millis(20);
-    let until = start + RUN + Duration::from_secs(2);
     std::thread::scope(|s| {
-        let spawn = |cpu| {
+        let spawn = |&cpu: &u32| {
             let (tid, tids) = mpsc::channel();
-            let (done, gaps) = mpsc::channel();
+            let (done, answers) = mpsc::channel();
             std::thread::Builder::new()
                 .spawn_scoped(s, move || {
                     let _ = tid.send(gettid());
-                    let _ = done.send(watch_cpu(cpu, start));
+                    let _ = done.send(work(cpu));
                 })
-                .map(|_| (cpu, tids, gaps))
+                .map(|_| (cpu, tids, answers))
                 .map_err(|e| format!("cannot start a probe thread: {e}"))
         };
-        // Each thread that started is waited for, even when the other did not:
+        // Each thread that started is waited for, even when another did not:
         // a return before that would leave the scope to wait for it for good.
-        let workers = [spawn(pair.0), spawn(pair.1)];
-        let [a, b] = workers.map(|worker| {
-            let (cpu, tids, gaps) = worker?;
-            gaps.recv_timeout(until.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|_| {
-                    // Starved, by a real-time thread that never yields, say:
-                    // allowed on every CPU but that one (within its cpuset) it
-                    // ends at once, and the scope can.
-                    if let Ok(tid) = tids.try_recv() {
-                        let mut elsewhere = CpuSet::new();
-                        for i in (0..CpuSet::MAX_CPU).filter(|&i| i != cpu as usize) {
-                            elsewhere.set(i);
+        let workers: Vec<_> = cpus.iter().map(spawn).collect();
+        workers
+            .into_iter()
+            .map(|worker| {
+                let (cpu, tids, answers) = worker?;
+                answers
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|_| {
+                        // Starved, by a real-time thread that never yields, say:
+                        // allowed on every CPU but that one (within its cpuset)
+                        // it ends at once, and the scope can.
+                        if let Ok(tid) = tids.try_recv() {
+                            let mut elsewhere = CpuSet::new();
+                            for i in (0..CpuSet::MAX_CPU).filter(|&i| i != cpu as usize) {
+                                elsewhere.set(i);
+                            }
+                            let _ = sched_setaffinity(Some(tid), &elsewhere);
                         }
-                        let _ = sched_setaffinity(Some(tid), &elsewhere);
-                    }
-                    Err(format!(
-                        "the probe thread could not run on CPU {cpu} (a real-time thread there \
-                         that never yields?)"
-                    ))
-                })
-        });
-        Ok((a?, b?))
+                        Err(format!(
+                            "the probe thread could not run on CPU {cpu} (a real-time thread \
+                             there that never yields?)"
+                        ))
+                    })
+            })
+            .collect()
     })
+}
+
+/// Both CPUs' gaps over the same second.
+#[cfg(target_os = "linux")]
+fn probe(pair: (u32, u32)) -> Result<(Vec<Gap>, Vec<Gap>), String> {
+    // Late enough for both threads to be on their CPUs.
+    let start = Instant::now() + Duration::from_millis(20);
+    let until = start + RUN + Duration::from_secs(2);
+    let cpus: [u32; 2] = pair.into();
+    let gaps: Vec<_> = on_each(&cpus, until, move |cpu| watch_cpu(cpu, start))
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    <[Vec<Gap>; 2]>::try_from(gaps)
+        .map(Into::into)
+        .map_err(|_| "a probe thread gave no answer".to_owned())
 }
 
 #[cfg(not(target_os = "linux"))]
 fn probe(_pair: (u32, u32)) -> Result<(Vec<Gap>, Vec<Gap>), String> {
     Err("not Linux".to_owned())
+}
+
+/// What one busy-spinning CPU's thread saw over its own window.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux spins
+#[derive(Clone, Copy, Debug)]
+struct Spun {
+    /// The CPU's steal ticks in `/proc/stat` as the window starts and ends.
+    before: u64,
+    after: u64,
+    /// The CPU time the thread got in the window.
+    ran: Duration,
+}
+
+/// How long past its window a thread has to get to its CPU.
+#[cfg(target_os = "linux")]
+const GRACE: Duration = Duration::from_secs(2);
+
+/// Keeps each of `cpus` busy, all at once, for `spin_for`.
+#[cfg(target_os = "linux")]
+fn keep_busy(host: &Host, cpus: &[u32], spin_for: Duration) -> Vec<Result<Spun, String>> {
+    spin_each(host, cpus, spin_for, pin, spin)
+}
+
+/// Spins for `spin_for` and returns the CPU time the thread got in it.
+#[cfg(target_os = "linux")]
+fn spin(spin_for: Duration) -> Duration {
+    let ran_before = thread_cpu_time();
+    let began = Instant::now();
+    // No `spin_loop` hint: a hypervisor may take a CPU that pauses in a loop.
+    while began.elapsed() < spin_for {}
+    thread_cpu_time().saturating_sub(ran_before)
+}
+
+/// [`keep_busy`] with the pinning and the spinning passed in. Each of `cpus`
+/// gets a thread, which reads its CPU's steal, spins and reads it again.
+#[cfg(target_os = "linux")]
+fn spin_each(
+    host: &Host,
+    cpus: &[u32],
+    spin_for: Duration,
+    pin: impl Fn(u32) -> Result<(), String> + Sync,
+    spin: impl Fn(Duration) -> Duration + Sync,
+) -> Vec<Result<Spun, String>> {
+    let Some(until) = Instant::now().checked_add(spin_for.saturating_add(GRACE)) else {
+        return cpus
+            .iter()
+            .map(|_| Err("too long a time to spin".to_owned()))
+            .collect();
+    };
+    let (pin, spin) = (&pin, &spin);
+    on_each(cpus, until, move |cpu| {
+        pin(cpu)?;
+        // One that could not finish in time must not start: `on_each` waits for it.
+        if until.saturating_duration_since(Instant::now()) < spin_for {
+            return Err(format!(
+                "the probe thread reached CPU {cpu} too late to spin for the whole time"
+            ));
+        }
+        let before = steal_ticks(host, cpu)?;
+        let ran = spin(spin_for);
+        Ok(Spun {
+            before,
+            after: steal_ticks(host, cpu)?,
+            ran,
+        })
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn keep_busy(_host: &Host, cpus: &[u32], _spin_for: Duration) -> Vec<Result<Spun, String>> {
+    cpus.iter().map(|_| Err("not Linux".to_owned())).collect()
 }
 
 /// Whether the probe's threads, which take the caller's policy, would keep
@@ -370,6 +479,17 @@ fn never_yields(policy: Option<SchedPolicy>, rt_runtime_us: Option<i64>) -> bool
     matches!(policy, Some(SchedPolicy::Fifo | SchedPolicy::RoundRobin))
         && rt_runtime_us.is_none_or(|us| us < 0)
 }
+
+fn caller_never_yields(host: &Host) -> bool {
+    never_yields(
+        thread_policy(host, Thread::Current).ok(),
+        host.read_i64("/proc/sys/kernel/sched_rt_runtime_us").ok(),
+    )
+}
+
+const NEVER_YIELDS: &str = "this is a real-time thread and RT throttling is off \
+     (sched_rt_runtime_us -1), so the probe's threads would not let anything else run on their \
+     CPUs";
 
 /// T37: the first two busy-spinning CPUs of `cpus` do not stop at the same
 /// moments.
@@ -406,15 +526,8 @@ pub fn t37_shared_stops(host: &Host, cpus: &HotSet) -> Finding {
             "it spins on this machine's CPUs, so it cannot check a tree (--root)".to_owned(),
         );
     }
-    if never_yields(
-        thread_policy(host, Thread::Current).ok(),
-        host.read_i64("/proc/sys/kernel/sched_rt_runtime_us").ok(),
-    ) {
-        return not_checked(
-            "this is a real-time thread and RT throttling is off (sched_rt_runtime_us -1), so \
-             the probe's threads would not let anything else run on their CPUs"
-                .to_owned(),
-        );
+    if caller_never_yields(host) {
+        return not_checked(NEVER_YIELDS.to_owned());
     }
     let taken = || {
         const PATH: &str = "/proc/interrupts";
@@ -436,12 +549,434 @@ pub fn t37_shared_stops(host: &Host, cpus: &HotSet) -> Finding {
     report(&who, &compare(&gaps_a, &gaps_b), meanwhile)
 }
 
+const STEAL_ID: &str = "T38";
+const T38_EVIDENCE: &str = "this run's /proc/stat before and after its probe; Linux proc(5) \
+     (steal, in ticks of 10 ms)";
+
+fn steal_unknown(why: String) -> Finding {
+    Finding::unknown(
+        STEAL_ID,
+        Severity::Warn,
+        T38_EVIDENCE,
+        "steal while busy not checked".to_owned(),
+        why,
+    )
+}
+
+/// The steal ticks of `cpu`.
+fn steal_ticks(host: &Host, cpu: u32) -> Result<u64, String> {
+    cpu_steal(host)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .find(|s| s.cpu == cpu)
+        .map(|s| s.steal_ticks)
+        .ok_or_else(|| format!("CPU {cpu} is not in /proc/stat (offline or hidden)"))
+}
+
+/// T38 with the spinning passed in: it answers for each CPU, in their order.
+fn busy_steal(
+    host: &Host,
+    cpus: &HotSet,
+    spin_for: Duration,
+    spin: impl FnOnce(&[u32]) -> Vec<Result<Spun, String>>,
+) -> Finding {
+    let busy: Vec<u32> = cpus.spinning().iter().collect();
+    if busy.is_empty() {
+        return steal_unknown("no busy-spinning CPU to check".to_owned());
+    }
+    // With no CPU's steal to read there is nothing to spin for.
+    if let Some(Err(why)) = busy
+        .iter()
+        .map(|&cpu| steal_ticks(host, cpu))
+        .reduce(Result::or)
+    {
+        return steal_unknown(why);
+    }
+    let ms = |ticks: u64| ticks.saturating_mul(MS_PER_TICK);
+    let (mut lost, mut unchecked, mut earlier) = (Vec::new(), Vec::new(), Vec::new());
+    for (&cpu, window) in busy.iter().zip(spin(&busy)) {
+        let who = cpus.describe(cpu);
+        let window = match window {
+            Ok(window) => window,
+            Err(why) => {
+                unchecked.push(format!("{who}: {why}"));
+                continue;
+            }
+        };
+        let (was, now) = (window.before, window.after);
+        if now > was {
+            lost.push(format!(
+                "{who}: {} ms ({} ms since boot)",
+                ms(now - was),
+                ms(now)
+            ));
+        } else if window.ran.saturating_mul(10) < spin_for.saturating_mul(9) {
+            let got = window.ran.as_micros() * 100 / spin_for.as_micros().max(1);
+            unchecked.push(format!(
+                "{who}: {got}% of the window on it (another task, or a CPU quota)"
+            ));
+        } else if now > 0 {
+            earlier.push(format!("{who}: {} ms since boot", ms(now)));
+        }
+    }
+    let seconds = spin_for.as_secs_f64();
+    let unchecked = unchecked.join("; ");
+    if lost.is_empty() && !unchecked.is_empty() {
+        return steal_unknown(format!("{unchecked}; no steal counted on any CPU checked"));
+    }
+    if lost.is_empty() {
+        let all = cpus.describe_all(&cpus.spinning());
+        let earlier = if earlier.is_empty() {
+            String::new()
+        } else {
+            format!(". Before the probe: {}", earlier.join("; "))
+        };
+        return Finding::ok(
+            STEAL_ID,
+            Severity::Warn,
+            T38_EVIDENCE,
+            format!("no steal counted on {all} while spinning for {seconds} s{earlier}"),
+        );
+    }
+    let unchecked = if unchecked.is_empty() {
+        unchecked
+    } else {
+        format!(" Not checked: {unchecked}.")
+    };
+    Finding::found(
+        STEAL_ID,
+        Severity::Warn,
+        T38_EVIDENCE,
+        format!(
+            "the hypervisor took time from busy CPUs while they spun for {seconds} s: {}.{unchecked} \
+             A loop there stops meanwhile, and no guest setting removes steal. Fix: pin the loop \
+             to another physical core that lost none, stop and start a cloud instance (it usually \
+             moves to another host), or use bare metal",
+            lost.join("; ")
+        ),
+    )
+}
+
+/// T38: the hypervisor takes no time from a busy-spinning CPU of `cpus` while
+/// it is busy.
+///
+/// A thread spins on each such CPU, all at once, for `spin_for` from when it
+/// is there, and reads that CPU's steal in `/proc/stat` before and after. Any
+/// tick counted is a warning with the time lost and each CPU's total since
+/// boot. Unlike T18, which only reads the total, it says the CPU is losing
+/// time now. A loss rarer than `spin_for` is easily missed, so give it a
+/// minute where you can.
+///
+/// A CPU is not checked when it is not in `/proc/stat`, when its thread cannot
+/// run on it (outside the cpuset), does not get there within 2 s, or gets
+/// under 90% of `spin_for` there with no steal counted. The message names each
+/// one; steal counted on the others still warns, and without any the result is
+/// unknown. It is also unknown for a tree, with no busy-spinning CPU, or when
+/// the caller is a real-time thread with RT throttling off.
+///
+/// **It takes CPU time**: call it before the loops start, never beside them.
+/// It returns about `spin_for` later.
+#[must_use]
+pub fn t38_busy_steal(host: &Host, cpus: &HotSet, spin_for: Duration) -> Finding {
+    if !host.is_live() {
+        return steal_unknown(
+            "it spins on this machine's CPUs, so it cannot check a tree (--root)".to_owned(),
+        );
+    }
+    if caller_never_yields(host) {
+        return steal_unknown(NEVER_YIELDS.to_owned());
+    }
+    busy_steal(host, cpus, spin_for, |busy| keep_busy(host, busy, spin_for))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
     use crate::{HostCheckPolicy, Role, Status};
 
     const SECOND: u64 = 1_000_000_000;
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+
+    /// A `/proc/stat` under `root` with CPU 1's and CPU 3's steal ticks.
+    fn proc_stat(root: &Path, one: u64, three: u64) -> std::io::Result<()> {
+        std::fs::create_dir_all(root.join("proc"))?;
+        std::fs::write(
+            root.join("proc/stat"),
+            format!(
+                "cpu  0 0 0 0 0 0 0 0 0 0\n\
+                 cpu1 100 0 50 9000 0 0 0 {one} 0 0\n\
+                 cpu3 100 0 50 9000 0 0 0 {three} 0 0\n"
+            ),
+        )
+    }
+
+    fn tree(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ergon-tune-t38-{name}-{}", std::process::id()))
+    }
+
+    /// A window in which steal went from `before` to `after` ticks and the
+    /// thread had `ran_ms` of CPU time.
+    fn window(before: u64, after: u64, ran_ms: u64) -> Spun {
+        Spun {
+            before,
+            after,
+            ran: Duration::from_millis(ran_ms),
+        }
+    }
+
+    /// The case T18 missed: a CPU whose steal count grows while it spins.
+    #[test]
+    fn steal_counted_while_spinning_warns_with_the_time_and_the_total() -> R {
+        let root = tree("warns");
+        proc_stat(&root, 0, 174)?;
+        let hot = HotSet::new().with(1, Role::Loop).with(3, Role::Sender);
+        let mut spun = Vec::new();
+        let f = busy_steal(&Host::at(&root), &hot, Duration::from_secs(60), |cpus| {
+            spun = cpus.to_vec();
+            vec![Ok(window(0, 0, 60_000)), Ok(window(174, 181, 60_000))]
+        });
+        assert_eq!(spun, [1, 3], "every busy-spinning CPU spins");
+        assert!(f.is_warning(), "{f}");
+        for part in [
+            "CPU 3 (sender): 70 ms",
+            "1810 ms since boot",
+            "60 s",
+            "physical core",
+            "stop and start",
+        ] {
+            assert!(f.message.contains(part), "{part:?} not in {f}");
+        }
+        assert!(!f.message.contains("CPU 1"), "{f}");
+        assert_ne!(f.evidence, "");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A clean window does not hide what the CPU lost before it.
+    #[test]
+    fn no_steal_while_spinning_is_ok_and_still_says_the_total() -> R {
+        let root = tree("quiet");
+        proc_stat(&root, 0, 174)?;
+        let hot = HotSet::new().with(1, Role::Loop).with(3, Role::Sender);
+        let f = busy_steal(&Host::at(&root), &hot, Duration::from_secs(60), |_| {
+            vec![Ok(window(0, 0, 60_000)), Ok(window(174, 174, 60_000))]
+        });
+        assert_eq!(f.status, Status::Ok, "{f}");
+        assert!(
+            f.message.contains("CPU 3 (sender): 1740 ms since boot"),
+            "{f}"
+        );
+        assert!(!f.message.contains("CPU 1 (loop):"), "{f}");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn steal_that_cannot_be_read_is_unknown_and_does_not_stop_a_require_start() -> R {
+        let root = tree("unknown");
+        proc_stat(&root, 0, 0)?;
+        let node = Host::at(&root);
+        let mut spun = false;
+        // CPU 2 is not listed: said before any time is spent spinning.
+        let missing = HotSet::new().with(2, Role::Loop);
+        let f = busy_steal(&node, &missing, Duration::from_secs(60), |_| {
+            spun = true;
+            Vec::new()
+        });
+        assert!(f.is_unknown() && !spun, "{f}");
+        let hot = HotSet::new().with(3, Role::Loop);
+        let f = busy_steal(&node, &hot, Duration::from_secs(60), |_| {
+            vec![Err("cannot run a thread on CPU 3".to_owned())]
+        });
+        assert!(
+            matches!(&f.status, Status::Unknown(why) if why.contains("cannot run")),
+            "{f}"
+        );
+        assert_eq!(HostCheckPolicy::Require.refusal(&[f]), None);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A thread that gets to its CPU late must not find the window over: that
+    /// CPU would never have spun and would read as clean.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_window_starts_once_every_thread_is_on_its_cpu() -> R {
+        let root = tree("late");
+        proc_stat(&root, 0, 0)?;
+        let (late, spin_for) = (Duration::from_millis(300), Duration::from_millis(100));
+        let began = Instant::now();
+        let pin = |cpu| {
+            if cpu == 3 {
+                std::thread::sleep(late);
+            }
+            Ok(())
+        };
+        let windows: Vec<Spun> = spin_each(&Host::at(&root), &[1, 3], spin_for, pin, spin)
+            .into_iter()
+            .collect::<Result<_, _>>()?;
+        assert!(began.elapsed() >= late + spin_for, "{:?}", began.elapsed());
+        assert!(windows.iter().all(|w| !w.ran.is_zero()), "{windows:?}");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Steal counted while a thread is still on its way is not steal from a
+    /// busy CPU.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steal_before_a_thread_is_on_its_cpu_is_not_counted() -> R {
+        let root = tree("baseline");
+        proc_stat(&root, 0, 174)?;
+        let node = Host::at(&root);
+        let hot = HotSet::new().with(1, Role::Loop).with(3, Role::Sender);
+        let spin_for = Duration::from_millis(100);
+        let pin = |cpu| {
+            if cpu == 3 {
+                std::thread::sleep(Duration::from_millis(200));
+                proc_stat(&root, 0, 181).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        // Both threads count as having had their CPU: only the baseline is
+        // under test.
+        let f = busy_steal(&node, &hot, spin_for, |cpus| {
+            spin_each(&node, cpus, spin_for, pin, |asked| asked)
+        });
+        assert_eq!(f.status, Status::Ok, "{f}");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A thread kept off its CPU, from the start or in the middle, leaves it
+    /// idle: no steal there says nothing.
+    #[test]
+    fn a_thread_that_got_no_cpu_is_not_reported_clean() -> R {
+        let root = tree("starved");
+        proc_stat(&root, 0, 174)?;
+        let node = Host::at(&root);
+        let hot = HotSet::new().with(1, Role::Loop).with(3, Role::Sender);
+        let run = |three: Spun| {
+            busy_steal(&node, &hot, Duration::from_secs(1), |_| {
+                vec![Ok(window(0, 0, 1000)), Ok(three)]
+            })
+        };
+        for ran_ms in [0, 899] {
+            let f = run(window(174, 174, ran_ms));
+            let why = format!("CPU 3 (sender): {}%", ran_ms / 10);
+            assert!(
+                matches!(&f.status, Status::Unknown(w) if w.contains(&why)),
+                "{f}"
+            );
+        }
+        let f = run(window(174, 174, 900));
+        assert_eq!(f.status, Status::Ok, "{f}");
+        // Counted steal stands however little the thread ran: stolen time is
+        // not the thread's.
+        let f = run(window(174, 181, 500));
+        assert!(f.is_warning(), "{f}");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_that_does_not_reach_its_cpu_leaves_the_probe_unchecked() -> R {
+        let root = tree("absent");
+        proc_stat(&root, 0, 0)?;
+        let node = Host::at(&root);
+        let spin_for = Duration::from_millis(100);
+        let too_late = |cpu| {
+            if cpu == 3 {
+                std::thread::sleep(GRACE + spin_for * 3);
+            }
+            Ok(())
+        };
+        let windows = spin_each(&node, &[1, 3], spin_for, too_late, spin);
+        assert!(
+            matches!(&windows[..], [Ok(_), Err(why)] if why.contains("CPU 3")),
+            "{windows:?}"
+        );
+        let refused = |cpu| {
+            if cpu == 3 {
+                Err("cannot pin CPU 3".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let windows = spin_each(&node, &[1, 3], spin_for, refused, spin);
+        assert!(
+            matches!(&windows[..], [Ok(_), Err(why)] if why == "cannot pin CPU 3"),
+            "{windows:?}"
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A pod's cpuset may hold only some of the hot CPUs: the ones it does
+    /// hold still count.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cpu_that_cannot_be_pinned_does_not_hide_the_others() -> R {
+        let root = tree("cpuset");
+        proc_stat(&root, 0, 174)?;
+        let node = Host::at(&root);
+        let hot = HotSet::new().with(1, Role::Loop).with(3, Role::Sender);
+        let spin_for = Duration::from_millis(100);
+        let pin = |cpu| {
+            if cpu == 1 {
+                return Err("cannot run a thread on CPU 1".to_owned());
+            }
+            Ok(())
+        };
+        // CPU 3 loses time while it spins.
+        let f = busy_steal(&node, &hot, spin_for, |cpus| {
+            spin_each(&node, cpus, spin_for, pin, |asked| {
+                // A write that fails leaves no steal, which the assert reports.
+                let _ = proc_stat(&root, 0, 181);
+                asked
+            })
+        });
+        assert!(f.is_warning(), "{f}");
+        for part in [
+            "CPU 3 (sender): 70 ms",
+            "CPU 1 (loop): cannot run a thread on CPU 1",
+        ] {
+            assert!(f.message.contains(part), "{part:?} not in {f}");
+        }
+        // With no steal on the CPU it did check, the result is still not clean.
+        let f = busy_steal(&node, &hot, spin_for, |cpus| {
+            spin_each(&node, cpus, spin_for, pin, |asked| asked)
+        });
+        assert!(
+            matches!(&f.status, Status::Unknown(why) if why.contains("CPU 1 (loop)")),
+            "{f}"
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The real spin on the running host: it takes the time asked for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_spins_on_an_allowed_cpu_for_the_time_asked() -> R {
+        let host = Host::system();
+        let allowed = crate::thread_affinity(&host, Thread::Current)?;
+        let cpu = allowed.iter().next().ok_or("no allowed CPU")?;
+        let began = Instant::now();
+        let spin_for = Duration::from_millis(200);
+        let f = t38_busy_steal(&host, &HotSet::new().with(cpu, Role::Loop), spin_for);
+        assert!(began.elapsed() >= spin_for, "{f}");
+        // A loaded machine may give the thread less than 90% of the window.
+        assert!(
+            !matches!(&f.status, Status::Unknown(why) if !why.contains("of the window")),
+            "{f}"
+        );
+        Ok(())
+    }
 
     /// `n` gaps of `len` ns over a second, one at a pseudo-random place in
     /// each of `n` equal slots.

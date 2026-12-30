@@ -86,14 +86,14 @@ fn serde_hook(ctx: &ItemContext) -> Vec<proc_macro2::TokenStream> {
 let config = GenerationConfig::new("msgs").with_hook(serde_hook);
 ```
 
-Each `ItemContext` variant carries the fields, variants, or choices defined in
-the schema; use them to build custom `impl` blocks or trait implementations.
-Hooks fire in registration order; the returned tokens are appended after the
-generated item (so they extend it with `impl`s, not with derives).
+Hooks run in registration order. Each hook adds code after the generated item.
+Match the `ItemContext` variant for the type you want to extend. The table gives
+when the hook runs and which names and lists it receives. A DTO is an owned
+data transfer object for a message or group entry.
 
 ## Contexts
 
-| Context | Fires | Names |
+| `ItemContext` variant | When the hook runs | Data available to the hook |
 |---|---|---|
 | `Enum` / `Set` / `Composite` | after the type | `name`, `variants` / `choices` / `fields` |
 | `MessageDecoder` | after the message decoder | `name` (`QuoteDecoder`), `fields`, `schema_marker` (the `{Name}Schema` type, renamed when a schema type takes the plain name) |
@@ -110,7 +110,7 @@ carries:
 | Field | Value |
 |---|---|
 | `name` / `schema_name` | snake_case Rust name / the name as the schema spells it (`qtyExponent`) |
-| `kind`, `rust_type`, `offset`, `presence`, `since_version`, … | schema metadata |
+| `kind`, `rust_type`, `offset`, `presence`, `since_version` | Fixed field, group or variable data, Rust type, byte offset (`None` for dynamic fields), required/optional/constant status and first schema version (`0` means always present) |
 | `accessor` | decoder contexts only: the decoder method returning the field (`price`, `price_wire` under a conversion, `type_` for a keyword, `wrap_field` for a reserved name, the domain getter under a domain type) |
 | `accessor_type` | its exact return type as Rust source (`i64`, `Option<u32>`, `[u8; 16]`, `Result<QuoteLegsDecoder<'a>, sbe_rt::DecodeError>`), read from the generated decoder; may name the decoder's lifetime `'a`, so emit into `impl<'a> Decoder<'a>` |
 | `extensions` | the element's [extension marks](extension-xml.md) |
@@ -142,9 +142,9 @@ Full runnable example with serde + serde_json round-trip:
 
 ## Extension XML on hook contexts
 
-Every `ItemContext` variant carries the schema extension content of the
-element it was generated from: namespaced attributes and foreign-namespace
-child elements that the SBE grammar does not own.
+Use `extensions` on the context for marks on the enclosing type. Use the
+variant, choice or field records for marks on individual members. Marks include
+extra attributes and child elements from another XML namespace.
 
 | Context | Carries |
 |---|---|

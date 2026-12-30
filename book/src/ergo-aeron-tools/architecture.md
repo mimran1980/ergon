@@ -7,6 +7,10 @@ with no behaviour of its own.
 
 {{#include architecture-layers.html}}
 
+Start with the core for a library, `cli` for command-line output or `tui` for an
+interactive screen. The middle column locates each operation. The last shows
+what belongs elsewhere. A tap reads log bytes without subscribing.
+
 | Layer | Holds | Never holds |
 |---|---|---|
 | Core (no features) | reading the driver (`read`, `Snapshot`); the passive tap (`tap::Tap`) and its reader thread (`tap::Feed`); embedded mode's own driver and guarded viewer (`embedded`); the history file (`history`); decoding messages (`messages`) and what their values mean (`interpret`); the log inspector (`log`), which `Monitor` itself calls to read the open Streams detail's log metadata and last message; each stream's publisher and subscriber clients (for that detail, the stream picker and the Messages tab's clients line); the action table, its write gate and the one run of a write (`actions`), the action log whose intent line the write requires (`action_log`), the terminal UI's writer flow of menu, preview, typed token and result (`writer`), and a heartbeat-only read (`snapshot::pulse`) for waiting on a driver; the archive readers: an archive directory's files (`archive_dir`) and a read-only control session (feature `archive`, on by default), a recording's replay back to the tool (`archive::replay`) plus recording lag and the archive seen in the counters (`archive`), with the archive tabs' reader threads (`archive::ArchiveFeed`); the counter catalogue (`counter_docs`), what a counter links to (`links`) and both as text and JSON (`explain`); every tab as a table and as JSON; health and the version guard; the key table; the list filter and the preview's regex search; the view state of every tab (selection, sort, filter and its matches, detail, preview with its matches, pause, mark, help), changed only by `Monitor::apply` | any terminal, window or command-line type |

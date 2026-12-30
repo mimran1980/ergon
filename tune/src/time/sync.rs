@@ -915,8 +915,9 @@ fn fix(o: &Observed) -> String {
     match (ena, o.ptp_clocks.first()) {
         (Some(p), _) => format!(
             "{NODE} a PTP hardware clock is present ({}: {}); on AWS, {AWS} (keeping \
-             169.254.169.123 as a backup) disciplines CLOCK_REALTIME to it.",
-            p.device, p.name
+             169.254.169.123 as a backup; /dev/{} where udev made no /dev/ptp_ena link) \
+             disciplines CLOCK_REALTIME to it.",
+            p.device, p.name, p.device
         ),
         (None, Some(p)) => {
             // ptp4l and phc2sys serve a NIC's PHC; the `hyperv` clock is fed by the host.
@@ -932,8 +933,10 @@ fn fix(o: &Observed) -> String {
             )
         }
         (None, None) => format!(
-            "{NODE} no PTP hardware clock is present. On AWS: an instance type with PHC support \
-             (EC2 `PhcSupport`), the ENA PHC enabled (the in-tree ENA from Linux 6.17: devlink \
+            "{NODE} no PTP hardware clock is present. On AWS: launch the instance in a placement \
+             group with strategy `precision-time` (at no extra charge; without one only some \
+             Regions and 7th-generation or I8 families have the clock), on an instance type with \
+             PHC support (EC2 `PhcSupport`), with the ENA PHC enabled (the in-tree ENA from Linux 6.17: devlink \
              `enable_phc`; Amazon's driver: `phc_enable=1`) and {AWS}."
         ),
     }

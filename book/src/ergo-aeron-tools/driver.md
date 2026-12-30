@@ -1,26 +1,29 @@
 # Driver tabs and Aeron's own tools
 
-Each driver tab stands in for one of the tools that ship with Aeron 1.54.4,
-reading the same files, so it works wherever those tools do; Messages has no
-Aeron counterpart ([Live messages](messages.md)):
+Use the tab for live inspection or the subcommand for a report. The Aeron column
+names the corresponding 1.54.4 utility. `none` means no direct counterpart. A
+mark starts a local comparison. Headroom is room left to publish. CnC means
+command and control. Listing and replay use an archive client. See [Live
+messages](messages.md) for the passive reader.
 
 {{#include ../../../aeron-tools/tests/book/parity.md}}
 
-Two commands are not tabs: the log inspector, and the one action that
-writes, both from tables in the code:
+Use `log` to inspect a buffer. `driver terminate` writes a stop request.
+`--confirm` identifies the intended process by id and start time in milliseconds
+(`PID@START_MS`). The driver can refuse.
 
 {{#include ../../../aeron-tools/tests/book/tools.md}}
 
-All of them read `cnc.dat` in the driver's directory (and `loss-report.dat`
-for Loss) by offset, never mapped: a file that is cut short, replaced or
+Passive driver checks read `cnc.dat` in the driver's directory (and
+`loss-report.dat` for Loss) by offset. A file that is cut short, replaced or
 overwritten while it is read ends that read with an error the tool reports
 (`the file changed while it was read`), never with a signal. Messages and
 `log` also read the stream's log file the same way, and refuse a log that is
 a symbolic link. `cnc.dat` and `loss-report.dat` are refused too when they are
 a symbolic link or anything but a regular file (a FIFO is not waited for).
-No client is started (in embedded mode only the tool's own driver gets
-one, [Attached or embedded](modes.md)), and nothing is written to a driver
-unless the tool is given `--write` and `driver terminate` is confirmed
+Passive reads start no client. [Embedded mode](modes.md) and an
+[archive control session](archive.md) do. The tool sends a stop request
+only with `--write` and confirmation of `driver terminate`
 ([below](#terminate)).
 
 `ergo-aeron-tools` checks record and buffer lengths in its positioned reads.
@@ -60,6 +63,10 @@ terminal limits its materialized table by bytes, keeping the rows the filter and
 sort ask for, and shows cells up to 512 characters (a clipped cell ends in `…`
 and is not a cut).
 
+A cut means the tool could not include all data. CLI means command line.
+Standard error (stderr) is separate from the rows. A JSON snapshot is one
+object. Read single-tab output through its last line.
+
 | Output | How it reports a cut |
 |---|---|
 | Terminal | `[PARTIAL DATA]` when a read, the table or an enrichment was cut, even if health has another warning |
@@ -93,8 +100,9 @@ outgrows that is not given as whole: `verify` refuses it, and `segments` and
 ## Counters
 
 One row per allocated counter: id, type id, value, change per second since the
-previous read, change since the mark, and label. Counters are running totals,
-so the rate and the mark are what show a test's effect. `Enter` on a row
+previous read, change since the mark, and label. For running totals, use the
+rate or mark to see new events. For a state or position, read the current value.
+`Enter` on a row
 explains the counter and links it to its owner, stream, recording and
 siblings ([What each counter means](counters.md)).
 
@@ -104,6 +112,11 @@ One row per stream: session id, stream id, and the channel's transport and
 endpoint. The publisher's channel is shown; subscribers may have
 written the same channel differently (`aeron:ipc` against
 `aeron:ipc?term-length=65536`) and still count on the same row.
+
+Compare byte positions within one stream session. A limit is the furthest
+permitted position. The high-water mark includes data beyond gaps. Receiver
+position stops at the first gap. Less `behind` and more `headroom %` are better.
+IPC is local transport. A spy reads a local network publication.
 
 | Column | From |
 |---|---|
@@ -134,6 +147,10 @@ registration id, so the same read always names the same subscriber.
 
 In the terminal UI, `Enter` on a row opens its detail (`]` and `[` scroll it):
 
+Use client ids to find the writer and readers. Position, length and lag are in
+bytes. Older heartbeats can indicate a stalled client. The last message's time
+records the read, so it cannot give flight time.
+
 | Detail line | Says |
 |---|---|
 | `publisher` | registration id, client id, client name and Aeron version, position, and the age of the client's heartbeat at that read |
@@ -159,6 +176,9 @@ header fields, and `last message` says it is not read.
 
 `--archive-streams` arranges identified Archive traffic in `streams` and the
 terminal UI. Press `A` on the Streams tab to cycle the modes.
+
+Use `show` for the full list, `bottom` to group archive traffic and `hide` to
+focus on other streams while retaining problem rows. This changes only the view.
 
 | Value | Identified Archive streams |
 |---|---|
@@ -270,7 +290,9 @@ last message and the row's own columns.
 
 ## Terminate
 
-What each write action changes, from the code's action table:
+Only `driver terminate` requests a change. Read across for whether you can undo
+it and what happens to files and live data if the driver stops. The stop can
+lose in-flight data even though it removes no files.
 
 {{#include ../../../aeron-tools/tests/book/writes.md}}
 
@@ -377,6 +399,10 @@ but unreadable.
 ## Health
 
 The line under the status, and the `health` subcommand, give one verdict:
+
+Check `ALARM` first, then `WARN`. A mark starts a local comparison. IPC is local
+messaging. Zero headroom means the publisher reached its byte limit. `OK` covers
+only the checks below. An unreadable driver may give no verdict.
 
 | Verdict | When |
 |---|---|

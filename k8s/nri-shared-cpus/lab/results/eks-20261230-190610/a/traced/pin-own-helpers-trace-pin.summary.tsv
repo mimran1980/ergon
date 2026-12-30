@@ -1,0 +1,2 @@
+label	arm	rep	cpu	samples	p50_ns	p90_ns	p99_ns	p999_ns	p9999_ns	max_ns	max_end_ns	gaps	dropped	nvcsw	nivcsw	start_ns	end_ns	minflt	majflt
+pin-own-helpers-trace-pin	pin	4	2	2000	12031	16127	19199	20735	32777	32777	1798630703295718285	1903	0	3999	0	1798630703295676160	1798630715421309066	3	0

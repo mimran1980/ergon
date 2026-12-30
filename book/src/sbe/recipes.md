@@ -48,10 +48,11 @@ groups also take a closure: see [Iterator groups](feature-tour/iterator-groups.m
 
 ## Unknown enum values
 
-A newer sender can use an enum value your schema does not have. Pick by what
-should happen:
+The discriminant is the number sent for an enum. `NullVal` represents the
+schema's null. With default getters it also represents an unknown number.
+Choose a call by whether you need to keep the number or reject the frame.
 
-| What you want | Use | Behaviour |
+| Task | Call or option | Result for an unknown number |
 |---|---|---|
 | Keep decoding; unknown means "not set" | Typed getter, e.g. `dec.code()` | `from_raw` folds every undeclared discriminant into `NullVal`; the decode continues |
 | See the byte that arrived | `dec.raw_code()` | The raw discriminant unchanged (`u8`, …); schema null and unknown stay distinguishable. The name is the same under a conversion; `code_wire()` is the enum, with an unknown byte already folded into `NullVal` |

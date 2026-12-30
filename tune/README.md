@@ -27,7 +27,7 @@ Checks of a Linux host's low-latency settings, for start-up and housekeeping.
 
 | Check | What it looks at |
 |---|---|
-| T1 | busy-spinning CPUs isolated, `nohz_full`, outside the default IRQ affinity |
+| T1 | busy-spinning CPUs isolated, `nohz_full`, outside the default IRQ affinity. A missing `nohz_full` is info for a loop that makes system calls (`HotSet::makes_syscalls`): it makes each one dearer |
 | T2 | NIC interrupts off those CPUs |
 | T3 | transparent hugepages off |
 | T4 | the Aeron directory on tmpfs or hugetlbfs |
@@ -41,12 +41,12 @@ Checks of a Linux host's low-latency settings, for start-up and housekeeping.
 | T12 | the kernel's clock source: the counter (`tsc`, `arch_sys_counter`) is ok; a hypervisor's view of it (`kvm-clock`, Hyper-V's TSC page) is info; anything else (`hpet`, `acpi_pm`) on x86-64 or 64-bit Arm warns: every `CLOCK_REALTIME` and `CLOCK_MONOTONIC` read is a system call. On another architecture a source other than `tsc` or `arch_sys_counter` is unknown |
 | T13 | the unbound workqueue cpumask (`/sys/devices/virtual/workqueue/cpumask`) leaves out isolated and busy-spinning CPUs |
 | T14 | memory compaction leaves a hot thread's pages in place: `vm.compaction_proactiveness` 0 and `vm.compact_unevictable_allowed` 0 (info) |
-| T15 | no task of another process may run on a busy-spinning CPU (`Cpus_allowed_list` from `/proc`; kernel threads are T1's and T13's) |
+| T15 | no task of another process may run on a busy-spinning CPU (`Cpus_allowed_list` from `/proc`; kernel threads are T1's and T13's). On a CPU isolated at boot, only a task that last ran there or on a CPU it may no longer run on, or that may run on isolated CPUs alone, counts: the scheduler moves no other onto it |
 | T16 | no kprobe, ftrace hook or BPF program loaded (info; unprivileged, usually unknown) |
 | T17 | KSM not running (`/sys/kernel/mm/ksm/run` 0 or 2) |
 | T18 | no steal on the busy-spinning CPUs since boot (`/proc/stat`; info) |
 | T19 | `FaultWatch`: a hot thread takes no page fault while it runs |
-| T20 | the CPUs that take the data NICs' interrupts sleep no deeper than C1 (exit latency 1 µs; cpuidle `disable` and `pm_qos_resume_latency_us` counted). Warns for an IRQ CPU that may enter C1E or C6, with the per-CPU `disable` lines, `intel_idle.max_cstate=1` / `processor.max_cstate=1` and `/dev/cpu_dma_latency` as fixes (node settings on Kubernetes). Info for `acpi_idle` stopping at C1, and for a hot CPU that sleeps (the conductor). No cpuidle driver (Graviton) is ok |
+| T20 | the CPUs that take the data NICs' interrupts sleep no deeper than C1 (exit latency 1 µs, or 2 µs from Haswell to Cascade Lake; cpuidle `disable` and `pm_qos_resume_latency_us` counted). Warns for an IRQ CPU that may enter C1E or C6, with the per-CPU `disable` lines, `intel_idle.max_cstate=1` / `processor.max_cstate=1` and `/dev/cpu_dma_latency` as fixes (node settings on Kubernetes). Info for `acpi_idle` stopping at C1, and for a hot CPU that sleeps (the conductor). No cpuidle driver (Graviton) is ok |
 | T21 | TCP autocorking off (`net.ipv4.tcp_autocorking` 0, in the process's network namespace): on, a small send waits for the previous one's transmit to complete, even with `TCP_NODELAY`. A warning for a caller sending latency-sensitive TCP, info otherwise. Fix `sysctl -w net.ipv4.tcp_autocorking=0`; on Kubernetes in the pod's `securityContext.sysctls` (an unsafe sysctl the kubelet must allow), or on the node for a `hostNetwork` pod. Unknown under `ergon-tune --root`: the tree's `/proc/sys/net` need not be the application's namespace |
 | T22 | No Aeron affinity setting named as before Aeron 1.54 (`AERON_DRIVER_CPUSET_AFFINITY`, `AERON_DRIVER_CPUSET_WARNINGS_AS_ERRORS`): 1.54 ignores those names. Fix: rename to `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` and `AERON_THREAD_AFFINITY_FAIL_ON_VALIDATION_ERRORS` |
 | T23 | `AERON_DIR` on hugetlbfs has `AERON_FILE_PAGE_SIZE=2097152` and `AERON_TERM_BUFFER_SPARSE_FILE=false`. The nri-shared-cpus plugin sets both when `hugepages.ergon.io/<container>` is `2M` and the container has a `hugepages-2Mi` limit. The process still sets `AERON_DIR` to `$ERGON_HUGEPAGES_DIR/aeron`. The address, the gateway and the PCI address are never filled in |
@@ -64,7 +64,11 @@ Checks of a Linux host's low-latency settings, for start-up and housekeeping.
 | T35 | `vm.stat_interval` below the node tuning target of 120 seconds (info) |
 | T36 | host-side stalls inferred from HW gaps in a stopped `osnoise` trace on hot CPUs (info). See [Stalls on isolated CPUs](https://mimran1980.github.io/ergon/tune/stalls.html) |
 | T37 (on request) | two busy-spinning CPUs stopping at the same moments: a thread spins on each for a second, and when at least ten gaps over 1 µs overlap, more than half of each CPU's, they are reported with their count, spacing and length (info). `/proc/stat`'s steal need not show them. The finding counts the interrupts each CPU took meanwhile: stops beyond those are not the kernel's own work, so its timer tick is ruled out and no setting in it removes them ([why](https://mimran1980.github.io/ergon/tune/stalls.html#a-stop-that-repeats)). Unknown with fewer than two such CPUs, under `--root`, when a probe thread starts over 10 ms late, gets less than 90% of its CPU or cannot run there, for a real-time caller with RT throttling off, or when gaps overlap but most on one CPU are its own (too noisy to tell from chance). Another task that takes under 10% of a CPU is not noticed. It takes CPU time, so run it before the loops start |
-| N1-N5 (`nic`) | ENA adaptive RX moderation, deferred interrupts without a busy poller, the Hyper-V accelerated-networking VF, the kernel RX ring, and with ENA's moderation off its interrupts off the busy-spinning CPUs (N5: a warning on Graviton, info elsewhere) |
+| T38 (on request) | the hypervisor taking no time from a busy-spinning CPU while it is busy: a thread spins on each, all at once, for the time given, and any `/proc/stat` steal tick counted meanwhile warns, with the time lost and the CPU's total since boot ([why](https://mimran1980.github.io/ergon/tune/stalls.html#time-lost-below-the-guest)). A loss rarer than the probe is easily missed. A CPU its thread cannot run on, or gets under 90% of the time on with no steal counted, is named as not checked: steal on the others still warns, and without any the result is unknown. It takes CPU time, so run it before the loops start |
+| T39 | kernel busy polling: `net.core.busy_read` 0 is info for sockets that set no `SO_BUSY_POLL` (Aeron's drivers set none). The sysctl reaches every socket on the host; not suggested on Graviton |
+| T40 | swap on with `vm.swappiness` above 0 (info): idle pages, files in `/dev/shm` included, may be swapped out |
+| T41 | the x86 machine-check polling timer (info): pinned to each CPU, isolated ones included, every `check_interval` seconds. With periodic polling off (0), corrected errors that only polling finds are no longer logged, and a storm of corrected errors (CMCI storm) can still start the timer |
+| N1-N6 (`nic`) | ENA adaptive RX moderation and, with it off, the fixed delay left on (N6: 20 µs by default from Linux 6.12), deferred interrupts without a busy poller, the Hyper-V accelerated-networking VF, the kernel RX ring, and with ENA's moderation off its interrupts off the busy-spinning CPUs (N5: a warning on Graviton, info elsewhere) |
 
 A finding names its fix. T1 on a stock host with its loop on CPU 2 of 8
 gives `isolcpus=nohz,domain,managed_irq,2 nohz_full=2 rcu_nocbs=2 irqaffinity=0-1,3-7`.
@@ -89,7 +93,7 @@ pass those checks exist to stop. An unknown of a check whose subsystem the
 node may not have (`memory.high`, a NUMA node, a NIC knob, THP) is
 printed and allowed through: that is a real host, and refusing there would
 stop every start on it. `unknown_stops_require(id)` says which: T3, T4, T5,
-T6, T11, T13-T21, T25, T28-T37, K6, K7, N1-N5 and M4 do not block; every other
+T6, T11, T13-T21, T25, T28-T41, K6, K7, N1-N6 and M4 do not block; every other
 id does, a caller's own included.
 Under `require`, T10 refuses every x86 host with SMT on. In an ordinary pod K1
 and K2 cannot be proven, so `require` refuses it on a good node too: use it on
@@ -114,7 +118,7 @@ CPU in `ERGON_SHARED_CPUS` is the plugin's own. Check the node with
 
 | Use it for | Not for |
 |---|---|
-| start-up, before a latency-sensitive loop | the hot path: checks read files and allocate; N1, N4 and N5 make netlink exchanges with 100 ms send and receive timeouts each, and T37 spins for a second on the hot CPUs |
+| start-up, before a latency-sensitive loop | the hot path: checks read files and allocate; N1, N4, N5 and N6 make netlink exchanges with 100 ms send and receive timeouts each, T37 spins for a second on the hot CPUs and T38 for as long as asked |
 | housekeeping: an ENA reset turns adaptive moderation back on and moves queue interrupts; `ThrottleWatch::check` sees a CPU quota stopping the container; `ClockWatch::check` sees time sync or the clock source change; `FaultWatch::check` sees a hot thread fault | tuning a host: it only reads |
 | CI or review, against a captured or hand-made `/sys` and `/proc` tree | hosts other than Linux: every reader reports unknown |
 
@@ -130,9 +134,10 @@ CPU in `ERGON_SHARED_CPUS` is the plugin's own. Check the node with
   an interface with no device, `hidepid`) gives an unknown result with the
   reason.
 - **Safe before a busy loop.** No statics, thread-locals, atomics or DNS, and
-  it logs nothing. No threads either, except for T37, which a caller asks for.
-  It returns within a few seconds, moving a thread that cannot run on its CPU
-  off that CPU so that both threads end.
+  it logs nothing. No threads either, except for T37 and T38, which a caller
+  asks for. T37 returns within a few seconds and T38 soon after the time given,
+  each moving a thread that cannot run on its CPU off that CPU so that it can
+  end.
 - **One `unsafe` call.** T11's `adjtimex` (`src/time/kernel.rs`): rustix has
   no wrapper for it yet, so the crate declares the C library's function over
   a hand-written `struct timex` (64-bit x86 and Arm Linux only; its size and
@@ -141,7 +146,7 @@ CPU in `ERGON_SHARED_CPUS` is the plugin's own. Check the node with
   safe Rust.
 - **Runs on fixtures.** Every read goes through a `Host`: the running host
   (`Host::system()`) or a tree standing for its `/` (`Host::at`), on any OS.
-  Kernel queries (T4's `statfs`, T11's `adjtimex`, N1's, N4's and N5's ethtool)
+  Kernel queries (T4's `statfs`, T11's `adjtimex`, N1's, N4's, N5's and N6's ethtool)
   reach only the running host; on a tree they report unknown.
 - **Evidence named.** Each finding's `evidence` names its source: kernel,
   driver, Kubernetes or vendor documentation, and "not measured here".
@@ -164,13 +169,15 @@ ergon-tune --root /host --hot 2-7 --require     # a pod with the node's / at /ho
 | Option | Meaning |
 |---|---|
 | `--hot CPUS` | the busy-spinning CPUs; default the node's isolated ones |
-| `--nic NAME\|PCI` | a data NIC (`ens6`) or DPDK port (`0000:00:06.0`): adds T2, T6, T20, and for an interface T31 and T32; the first one is also K7's and K8's; repeatable |
+| `--nic NAME\|PCI` | a data NIC (`ens6`) or DPDK port (`0000:00:06.0`): adds T2, T6, T20, and for an interface T31, T32, N1, N5 and N6; the first one is also K7's and K8's; repeatable |
 | `--family NAME` | the instance family (`c7i`, `m8g`): adds T26, which checks the host and the `--hot` map against it |
+| `--sockets CPUS` | the hot CPUs whose loops read or write kernel sockets: T1 reports a missing `nohz_full` there as info, because it makes each system call dearer |
 | `--tcp` | the app sends latency-sensitive TCP. T21 and T33 warn when their settings are enabled. Without this flag, they report info. |
-| `--busy-poll` | sockets busy-poll: K5 asks for `CAP_NET_ADMIN` |
+| `--busy-poll` | sockets set `SO_BUSY_POLL`: K5 asks for `CAP_NET_ADMIN`. Without it, `--sockets` or a kernel `--nic` adds T39 |
 | `--component io\|md\|rt` | who spins, for T3's severity (default `md`) |
 | `--shared-stops` | adds T37, which spins on the first two hot CPUs for a second. Run it only while nothing else runs there. Unknown under `--root` |
-| `--root DIR` | check a mounted tree instead of `/`; T9 (CPU quota) is not checked there, since `/proc/self` is ergon-tune itself: the app checks its own quota at start. T21, T29, T31 and T33 are not checked either: a mounted tree's `/proc/sys/net` and `/proc/net` answer for ergon-tune's own network namespace, a captured tree's for the one it was captured in, and `ethtool` never reads a tree. T28 is checked: its two limits are one value for the whole kernel (Linux 7.2), unlike T21's |
+| `--steal-probe SECONDS` | adds T38, which spins on every hot CPU for that long and warns when the hypervisor takes time meanwhile. Give it 60. Run it only while nothing else runs there. Unknown under `--root` |
+| `--root DIR` | check a mounted tree instead of `/`; T9 (CPU quota) is not checked there, since `/proc/self` is ergon-tune itself: the app checks its own quota at start. T21, T29, T31, T33, N1, N5 and N6 are not checked either: a mounted tree's `/proc/sys/net` and `/proc/net` answer for ergon-tune's own network namespace, a captured tree's for the one it was captured in, and `ethtool` never reads a tree. T28 is checked: its two limits are one value for the whole kernel (Linux 7.2), unlike T21's |
 | `--all` | print the checks that passed too |
 | `--require` | exit 1 where `ERGON_HOST_CHECKS=require` would refuse a start, or when there are no hot CPUs to check |
 
@@ -182,7 +189,7 @@ its fix; a summary line ends the output. Exit status: 0 reported, 1 refused
 
 ```toml
 [dependencies]
-ergon-tune = "0.1"   # features = ["nic"] for N1-N5
+ergon-tune = "0.1"   # default-features = false leaves out N1-N6
 ```
 
 At start-up, name the CPUs that busy-spin and log what the checks find.
@@ -270,7 +277,7 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-- Feature `nic` adds N1-N5. N1, N4 and N5 ask the kernel over ethtool's generic
+- Feature `nic` (on by default) adds N1-N6. N1, N4, N5 and N6 ask the kernel over ethtool's generic
   netlink, unprivileged.
 - The only dependency is [rustix](https://crates.io/crates/rustix), on Linux.
 

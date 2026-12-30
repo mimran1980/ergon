@@ -14,8 +14,11 @@ use crate::host::{Host, ReadError, first_line};
 use crate::net::{Nic, nic_irqs};
 
 /// The deepest exit latency (µs) T20 accepts on a CPU that takes a data
-/// NIC's interrupts: C1's. On `intel_idle` C1E (2 µs) is the first state
-/// past it.
+/// NIC's interrupts, for a state not named C1.
+///
+/// It is C1's own on `intel_idle` from Ice Lake on, where C1E (2 µs) is the
+/// first state past it. C1 itself is accepted whatever its latency: 2 µs from
+/// Haswell to Cascade Lake.
 pub const T20_MAX_EXIT_LATENCY_US: u64 = 1;
 
 const CPUIDLE: &str = "/sys/devices/system/cpu/cpuidle";
@@ -35,6 +38,13 @@ pub struct IdleState {
     pub exit_latency_us: u64,
     /// Whether it is disabled (`disable` 1): the governor never picks it.
     pub disabled: bool,
+}
+
+impl IdleState {
+    /// `C1_ACPI` is C1 from the ACPI table, under `intel_idle`.
+    fn is_c1(&self) -> bool {
+        matches!(self.name.as_str(), "C1" | "C1_ACPI")
+    }
 }
 
 /// A CPU's resume latency limit (`pm_qos`)
@@ -190,8 +200,9 @@ fn states_text(states: &[&IdleState]) -> String {
         .join(", ")
 }
 
-/// The node-side fixes for CPU `cpu` whose states `deep` are too deep.
-fn fixes(cpu: u32, deep: &[&IdleState], driver: &str) -> String {
+/// The node-side fixes for CPU `cpu` whose states `deep` are too deep; a
+/// latency limit of `c1_us` keeps C1.
+fn fixes(cpu: u32, deep: &[&IdleState], c1_us: u64, driver: &str) -> String {
     let mut per_cpu = deep
         .iter()
         .map(|s| {
@@ -214,10 +225,10 @@ fn fixes(cpu: u32, deep: &[&IdleState], driver: &str) -> String {
         _ => "",
     };
     format!(
-        "Fix (node, root; one of): {per_cpu} (until reboot); `echo {T20_MAX_EXIT_LATENCY_US} > \
+        "Fix (node, root; one of): {per_cpu} (until reboot); `echo {c1_us} > \
          /sys/devices/system/cpu/cpu{cpu}/power/pm_qos_resume_latency_us` (this CPU, until \
          reboot);{boot} or a process holding /dev/cpu_dma_latency open with \
-         {T20_MAX_EXIT_LATENCY_US} written to it (every CPU, while held). Kubernetes: a node \
+         {c1_us} written to it (every CPU, while held). Kubernetes: a node \
          setting, never the pod's (/sys is read-only in a pod): the boot line, or a privileged \
          DaemonSet that writes it; a pod can hold /dev/cpu_dma_latency only privileged, with the \
          device mounted. A process already holding /dev/cpu_dma_latency is not seen here \
@@ -227,8 +238,9 @@ fn fixes(cpu: u32, deep: &[&IdleState], driver: &str) -> String {
 
 /// What T20 found on one CPU.
 enum CpuVerdict {
-    /// States deeper than C1 it may enter.
-    Deep(Vec<IdleState>),
+    /// States deeper than C1 it may enter, and the latency limit (µs) that
+    /// keeps C1 and nothing deeper.
+    Deep(Vec<IdleState>, u64),
     /// None: its deepest usable state, and the `pm_qos` limit if that is what
     /// keeps it there.
     Shallow(Option<IdleState>, ResumeLimit),
@@ -243,7 +255,7 @@ fn judge(host: &Host, cpu: u32) -> Result<CpuVerdict, ReadError> {
         .collect();
     let deep: Vec<IdleState> = usable
         .iter()
-        .filter(|s| s.exit_latency_us > T20_MAX_EXIT_LATENCY_US)
+        .filter(|s| s.exit_latency_us > T20_MAX_EXIT_LATENCY_US && !s.is_c1())
         .map(|s| (*s).clone())
         .collect();
     if deep.is_empty() {
@@ -252,7 +264,11 @@ fn judge(host: &Host, cpu: u32) -> Result<CpuVerdict, ReadError> {
             limit,
         ))
     } else {
-        Ok(CpuVerdict::Deep(deep))
+        let c1_us = states
+            .iter()
+            .find(|s| s.is_c1())
+            .map_or(T20_MAX_EXIT_LATENCY_US, |s| s.exit_latency_us);
+        Ok(CpuVerdict::Deep(deep, c1_us))
     }
 }
 
@@ -312,9 +328,9 @@ fn one_cpu(
         }
     };
     let (deepest, limit) = match verdict {
-        CpuVerdict::Deep(deep) => {
+        CpuVerdict::Deep(deep, c1_us) => {
             let deep: Vec<&IdleState> = deep.iter().collect();
-            let fix = fixes(cpu, &deep, driver);
+            let fix = fixes(cpu, &deep, c1_us, driver);
             let states = states_text(&deep);
             return Ok(Some(if takes.is_some() {
                 Finding::found(
@@ -366,10 +382,11 @@ fn one_cpu(
 }
 
 /// T20: the CPUs that take the data NICs' interrupts may not sleep deeper
-/// than C1 ([`T20_MAX_EXIT_LATENCY_US`]), and a hot CPU that is not
-/// busy-spinning is reported (information) when it may.
+/// than C1, and a hot CPU that is not busy-spinning is reported (information)
+/// when it may.
 ///
-/// An interrupt that finds its CPU in a deep idle state waits for the wake
+/// Deeper is a state not named C1 whose exit latency is above
+/// [`T20_MAX_EXIT_LATENCY_US`]. An interrupt that finds its CPU in a deep idle state waits for the wake
 /// before its handler and softirq run: interrupt-driven receive (no busy
 /// polling, or busy polling that misses) pays that on every packet that
 /// arrives while the CPU sleeps. A CPU's usable states are the enabled ones

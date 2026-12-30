@@ -8,7 +8,10 @@
 #![allow(unused)]
 
 mod common;
-use common::{Paths, compile_and_run, generate_inline};
+use common::{
+    Paths, compile_and_run, compile_and_run_two_modules, compile_fails_with_diagnostics,
+    generate_inline,
+};
 use ergo_sbe::{DomainVarData, GenerationConfig, Generator, Schema, SchemaSource, parse};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -41,6 +44,335 @@ fn refusal(xml: &str) -> String {
         Ok(_) => "accepted".into(),
         Err(error) => error.to_string(),
     }
+}
+
+#[test]
+fn encode_target_excludes_later_templates_but_decodes_them() -> TestResult {
+    let xml = schema(
+        "",
+        r#"<message name="Existing" id="1" sinceVersion="2">
+    <field name="qty" id="1" type="uint32"/>
+  </message>
+  <message name="Newer" id="2" sinceVersion="3">
+    <field name="qty" id="1" type="uint32"/>
+    <group name="fills" id="2"><field name="px" id="3" type="uint32"/></group>
+  </message>"#,
+    );
+    let src = generate_inline(
+        &xml,
+        GenerationConfig::new("encode_target").with_encode_version(2),
+    )?;
+    compile_and_run(
+        "encode_target",
+        &src,
+        r#"
+        use encode_target::prelude::*;
+        let mut bytes = [0; ExistingEncoder::compute_length_with_header()];
+        let len = ExistingEncoder::try_wrap_and_apply_header(&mut bytes, 0)?
+            .fixed(&ExistingFixedFields { qty: 7 })
+            .encoded_length_with_header();
+        assert_eq!(&bytes[..len], &[4, 0, 1, 0, 1, 0, 2, 0, 7, 0, 0, 0]);
+
+        let newer = [4, 0, 2, 0, 1, 0, 3, 0, 9, 0, 0, 0, 4, 0, 1, 0, 5, 0, 0, 0];
+        assert_eq!(NewerDecoder::try_decode(&newer, 0)?.qty(), 9);
+        let dec = AnyMessage::try_decode(&newer, 0)?.into_newer().ok_or("unknown template")?;
+        assert_eq!(dec.qty(), 9);
+        assert_eq!(dec.fills()?.next().ok_or("no fill")?.px(), 5);
+        "#,
+    );
+    compile_fails_with_diagnostics(
+        "encode_target",
+        &src,
+        "use encode_target::prelude::NewerEncoder;",
+        &["unresolved import", "NewerEncoder"],
+    );
+    compile_fails_with_diagnostics(
+        "encode_target",
+        &src,
+        "use encode_target::{NewerEncoder, NewerMessage};",
+        &["unresolved import", "NewerEncoder", "NewerMessage"],
+    );
+    Ok(())
+}
+
+/// Each member newer than the target has a `bool` getter and no `bool` setter.
+#[test]
+fn an_encode_target_keeps_bool_getters_of_later_members() -> TestResult {
+    let xml = schema(
+        r#"<types><enum name="Flag" encodingType="uint8">
+    <validValue name="No">0</validValue>
+    <validValue name="Yes">1</validValue>
+  </enum></types>"#,
+        r#"<message name="Existing" id="1">
+    <field name="live" id="1" type="Flag"/>
+    <field name="late" id="2" type="Flag" sinceVersion="3"/>
+    <group name="legs" id="3">
+      <field name="open" id="4" type="Flag"/>
+      <field name="late" id="5" type="Flag" sinceVersion="3"/>
+    </group>
+    <group name="extra" id="6" sinceVersion="3">
+      <field name="on" id="7" type="Flag"/>
+      <group name="deep" id="8"><field name="on" id="9" type="Flag"/></group>
+    </group>
+  </message>
+  <message name="Newer" id="2" sinceVersion="3">
+    <field name="live" id="1" type="Flag"/>
+    <group name="legs" id="2"><field name="open" id="3" type="Flag"/></group>
+  </message>"#,
+    );
+    let config = GenerationConfig::new("bool_target")
+        .with_encode_version(2)
+        .with_bool_domain_type(true);
+    let src = generate_inline(&xml, config)?;
+    compile_and_run(
+        "bool_target",
+        &src,
+        r#"
+        let mut buf = [0; 32];
+        let len = {
+            let mut enc = ExistingEncoder::try_wrap_and_apply_header(&mut buf, 0)?;
+            enc.live(true)?;
+            enc.fixed(&ExistingFixedFields { live: Flag::Yes })
+                .legs(1, |g| g.add(|leg| { leg.open(true)?; Ok(()) }))?
+                .encoded_length_with_header()
+        };
+        assert_eq!(&buf[..len], [1, 0, 1, 0, 1, 0, 2, 0, 1, 1, 0, 1, 0, 1]);
+
+        let existing = [2, 0, 1, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1];
+        let dec = ExistingDecoder::try_decode(&existing, 0)?;
+        assert_eq!((dec.live()?, dec.late()?), (true, Some(false)));
+        let leg = dec.legs()?.next().ok_or("no leg")?;
+        assert_eq!((leg.open()?, leg.late()?), (false, Some(true)));
+        let extra = dec.extra()?.next().ok_or("no extra")??;
+        assert!(extra.on()?);
+        assert!(extra.deep()?.next().ok_or("no deep")?.on()?);
+
+        let newer = [1, 0, 2, 0, 1, 0, 3, 0, 1, 1, 0, 1, 0, 1];
+        let dec = NewerDecoder::try_decode(&newer, 0)?;
+        assert!(dec.live()?);
+        assert!(dec.legs()?.next().ok_or("no leg")?.open()?);
+        "#,
+    );
+    Ok(())
+}
+
+/// The old version declared room it did not use, and the new one put a field there.
+#[test]
+fn an_old_codec_reads_a_frame_encoded_at_its_version() -> TestResult {
+    let message = |root: &str, entry: &str| {
+        schema(
+            r#"<types>
+    <composite name="VarBytes">
+      <type name="length" primitiveType="uint8"/>
+      <type name="varData" primitiveType="uint8" length="0"/>
+    </composite>
+  </types>"#,
+            &format!(
+                r#"<message name="Quote" id="1" blockLength="8">
+    <field name="price" id="1" type="uint32"/>{root}
+    <group name="legs" id="2" blockLength="4">
+      <field name="qty" id="3" type="uint16"/>{entry}
+    </group>
+    <data name="symbol" id="4" type="VarBytes"/>
+  </message>"#
+            ),
+        )
+    };
+    let old = message("", "").replace(r#"version="5""#, r#"version="0""#);
+    let new = message(
+        r#"<field name="flags" id="5" type="uint32" sinceVersion="1"/>"#,
+        r#"<field name="venue" id="6" type="uint16" sinceVersion="1"/>"#,
+    );
+    let old = generate_inline(&old, GenerationConfig::new("old"))?;
+    let new = generate_inline(&new, GenerationConfig::new("new").with_encode_version(0))?;
+    compile_and_run_two_modules(
+        "encode_for_old_codec",
+        "old",
+        &old,
+        "new",
+        &new,
+        r#"
+        macro_rules! frame {
+            ($codec:ident) => {{
+                let mut buf = vec![0; $codec::QuoteEncoder::try_compute_length_with_header(1, 3)?];
+                let len = $codec::QuoteEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+                    .fixed(&$codec::QuoteFixedFields { price: 42 })
+                    .legs(1, |g| g.add(|leg| { leg.qty(7); Ok(()) }))?
+                    .symbol(b"IBM")?
+                    .encoded_length_with_header();
+                assert_eq!(len, buf.len());
+                buf
+            }};
+        }
+        let wire = frame!(new);
+        let dec = old::QuoteDecoder::try_decode(&wire, 0)?;
+        assert_eq!(dec.price(), 42);
+        assert_eq!(dec.legs()?.next().ok_or("no leg")?.qty(), 7);
+        assert_eq!(dec.symbol()?, b"IBM");
+        assert_eq!(wire, frame!(old));
+
+        let dec = new::QuoteDecoder::try_decode(&wire, 0)?;
+        assert_eq!(dec.flags(), None);
+        assert_eq!(dec.legs()?.next().ok_or("no leg")?.venue(), None);
+        assert_eq!(dec.symbol()?, b"IBM");
+        "#,
+    );
+    Ok(())
+}
+
+/// sbe-tool ends a block with no `blockLength` at the offset of a constant that is last.
+#[test]
+fn a_trailing_constant_with_an_offset_extends_the_block() -> TestResult {
+    let message = |root: &str| {
+        schema(
+            r#"<types><type name="Scale" primitiveType="uint8" presence="constant">7</type></types>"#,
+            &format!(
+                r#"<message name="Quote" id="1">
+    <field name="price" id="1" type="uint32"/>
+    <field name="scale" id="2" type="Scale" offset="8"/>{root}
+    <group name="legs" id="3">
+      <field name="qty" id="4" type="uint16"/>
+      <field name="unit" id="5" type="Scale" offset="4"/>
+    </group>
+  </message>"#
+            ),
+        )
+    };
+    let body = r#"
+        let mut buf = [0; 32];
+        let len = QuoteEncoder::try_wrap_and_apply_header(&mut buf, 0)?
+            .fixed(&QuoteFixedFields { price: 42 })
+            .legs(1, |g| g.add(|leg| { leg.qty(9); Ok(()) }))?
+            .encoded_length_with_header();
+        assert_eq!(&buf[..2], [8, 0]);
+        assert_eq!(&buf[8..len], [42, 0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 9, 0, 0, 0]);
+        let dec = QuoteDecoder::try_decode(&buf[..len], 0)?;
+        assert_eq!((dec.price(), dec.scale()), (42, 7));
+        let leg = dec.legs()?.next().ok_or("no leg")?;
+        assert_eq!((leg.qty(), leg.unit()), (9, 7));
+        "#;
+    let src = generate_inline(&message(""), GenerationConfig::new("current"))?;
+    compile_and_run("constant_ends_block", &src, body);
+    let newer = message(r#"<field name="flags" id="6" type="uint32" sinceVersion="1"/>"#);
+    let src = generate_inline(&newer, GenerationConfig::new("v0").with_encode_version(0))?;
+    compile_and_run("constant_ends_old_block", &src, body);
+    Ok(())
+}
+
+#[test]
+fn any_message_encode_walks_the_tail_once() -> TestResult {
+    let xml = schema(
+        r#"<types>
+    <composite name="VarBytes">
+      <type name="length" primitiveType="uint8" maxValue="10"/>
+      <type name="varData" primitiveType="uint8" length="0"/>
+    </composite>
+  </types>"#,
+        r#"<message name="Quote" id="1">
+    <group name="entries" id="1"><field name="qty" id="2" type="uint8"/></group>
+    <data name="symbol" id="3" type="VarBytes"/>
+  </message>"#,
+    );
+    let mut src = generate_inline(&xml, GenerationConfig::new("copy_frame"))?;
+    // Count calls to the generated group walker while the compiled codec copies a frame.
+    let walker = src.find("fn walk_tail_0<").ok_or("missing group walker")?;
+    let body = walker + src[walker..].find('{').ok_or("missing walker body")? + 1;
+    src.insert_str(
+        body,
+        "\n    GROUP_WALKS.with(|count| count.set(count.get() + 1));",
+    );
+    src.push_str(
+        "\nstd::thread_local! { pub static GROUP_WALKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }\n",
+    );
+    compile_and_run(
+        "copy_frame",
+        &src,
+        r#"
+        let wire = [
+            0, 0, 1, 0, 1, 0, 5, 0, // header
+            1, 0, 1, 0, 42,          // one group entry
+            3, b'I', b'B', b'M',     // var-data
+        ];
+        let mut framed = [0; 21];
+        framed[2..2 + wire.len()].copy_from_slice(&wire);
+        let message = AnyMessage::try_decode(&framed, 2)?;
+        GROUP_WALKS.with(|count| count.set(0));
+        let mut dst = [255; 18];
+        assert_eq!(message.encode(&mut dst)?, wire.len());
+        assert_eq!(dst[..wire.len()], wire);
+        assert_eq!(dst[wire.len()..], [255; 1]);
+        assert_eq!(GROUP_WALKS.with(core::cell::Cell::get), 1);
+
+        let mut short = [255; 8];
+        assert!(matches!(message.encode(&mut short),
+            Err(sbe_rt::EncodeError::BufferTooShort { needed: 17, available: 8, .. })));
+        assert_eq!(short, [255; 8]);
+
+        let truncated = AnyMessage::try_decode(&wire[..wire.len()-1], 0)?;
+        assert!(matches!(truncated.encode(&mut dst),
+            Err(sbe_rt::EncodeError::Decode(sbe_rt::DecodeError::BufferTooShort { .. }))));
+        "#,
+    );
+    Ok(())
+}
+
+#[test]
+fn short_array_copy_does_not_materialize_the_array() -> TestResult {
+    let xml = schema(
+        r#"<types>
+    <type name="SignedBytes" primitiveType="int8" length="4" presence="optional" nullValue="-7"/>
+    <type name="UnsignedBytes" primitiveType="uint8" length="4"/>
+    <type name="TextBytes" primitiveType="char" length="4"/>
+  </types>"#,
+        r#"<message name="Samples" id="1">
+    <field name="id" id="1" type="uint8"/>
+    <field name="signed" id="2" type="SignedBytes" sinceVersion="2"/>
+    <field name="unsigned" id="3" type="UnsignedBytes" sinceVersion="2"/>
+    <field name="text" id="4" type="TextBytes" sinceVersion="2"/>
+  </message>"#,
+    );
+    let mut src = generate_inline(&xml, GenerationConfig::new("array_copy"))?;
+    // Detect full getter calls in the compiled codec independently of LLVM's inlining.
+    let getter = src.find("fn signed(&self)").ok_or("missing array getter")?;
+    let body = getter + src[getter..].find('{').ok_or("missing getter body")? + 1;
+    src.insert_str(
+        body,
+        "\n    ARRAY_READS.with(|count| count.set(count.get() + 1));",
+    );
+    src.push_str(
+        "\nstd::thread_local! { pub static ARRAY_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }\n",
+    );
+    compile_and_run(
+        "array_copy",
+        &src,
+        r#"
+        let wire = [
+            13, 0, 1, 0, 1, 0, 5, 0, // header
+            1, 248, 15, 42, 7, 230, 1, 2, 3, b'A', b'B', b'C', b'D',
+        ];
+        let dec = SamplesDecoder::try_decode(&wire, 0)?;
+        let mut short = [0; 2];
+        assert_eq!(dec.copy_signed(&mut short), 2);
+        assert_eq!(short, [248, 15]);
+        assert_eq!(dec.copy_unsigned(&mut short), 2);
+        assert_eq!(short, [230, 1]);
+        assert_eq!(dec.copy_text(&mut short), 2);
+        assert_eq!(short, *b"AB");
+        assert_eq!(dec.copy_signed(&mut []), 0);
+        assert_eq!(ARRAY_READS.with(core::cell::Cell::get), 0);
+
+        let old = [1, 0, 1, 0, 1, 0, 1, 0, 1];
+        let dec = SamplesDecoder::try_decode(&old, 0)?;
+        assert_eq!(dec.copy_signed(&mut short), 2);
+        assert_eq!(short, [249; 2]);
+        assert_eq!(dec.copy_unsigned(&mut short), 2);
+        assert_eq!(short, [255; 2]);
+        assert_eq!(dec.copy_text(&mut short), 2);
+        assert_eq!(short, [0; 2]);
+        assert_eq!(ARRAY_READS.with(core::cell::Cell::get), 0);
+        "#,
+    );
+    Ok(())
 }
 
 /// A type newer than its field makes the field as new (sbe-tool takes the larger

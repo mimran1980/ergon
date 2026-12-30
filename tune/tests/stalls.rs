@@ -6,7 +6,7 @@ mod common;
 use common::Fixture;
 use ergon_tune::{
     HostCheckPolicy, HotSet, Role, Severity, Status, t13_workqueue_cpumask, t18_steal,
-    t34_fair_server, t35_stat_interval, t36_host_stalls,
+    t34_fair_server, t35_stat_interval, t36_host_stalls, t41_mce_poll,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -14,6 +14,10 @@ type R = Result<(), Box<dyn std::error::Error>>;
 const ISOLATED: &str = "/sys/devices/system/cpu/isolated";
 const MASK: &str = "/sys/devices/virtual/workqueue/cpumask";
 const INTERVAL: &str = "/proc/sys/vm/stat_interval";
+const MCE_INTERVAL: &str = "/sys/devices/system/machinecheck/machinecheck0/check_interval";
+const MCE_IGNORE_CE: &str = "/sys/devices/system/machinecheck/machinecheck0/ignore_ce";
+/// What `check_interval` 0 does not stop.
+const MCE_STORM: &str = "a storm of corrected errors (CMCI storm) can still start the timer";
 const TRACE: &str = "/sys/kernel/tracing/trace";
 const TRACING: &str = "/sys/kernel/tracing/tracing_on";
 const SAMPLE: &str = include_str!("fixtures/osnoise.trace");
@@ -60,6 +64,104 @@ fn interval_uses_the_node_target_in_seconds() -> R {
         f.file(INTERVAL, value)?;
         assert!(t35_stat_interval(&f.host()).is_unknown());
     }
+    Ok(())
+}
+
+#[test]
+fn mce_polling_is_reported_with_its_period_fix_and_cost() -> R {
+    let f = Fixture::empty("mce-poll")?;
+    f.file(MCE_INTERVAL, "300\n")?.file(MCE_IGNORE_CE, "0\n")?;
+    let v = t41_mce_poll(&f.host());
+    assert_eq!(v.id, "T41");
+    assert!(v.is_finding(), "{v}");
+    assert_eq!(v.severity, Severity::Info);
+    assert!(v.evidence.contains("not measured here"), "{v}");
+    for part in [
+        "every 300 s",
+        "isolated CPUs",
+        "NIC interrupts",
+        &format!("`echo 0 > {MCE_INTERVAL}`"),
+        "turns periodic polling off on every CPU",
+        "each boot",
+        "mce=ignore_ce",
+        // The trade: what is still reported, and what is lost.
+        "where CMCI is already enabled (the hardware has it and the boot line has no mce=no_cmci)",
+        "its interrupts still report corrected errors",
+        MCE_STORM,
+        "no longer logged",
+    ] {
+        assert!(v.message.contains(part), "{part:?} not in {v}");
+    }
+    // A kernel without ignore_ce still polls.
+    f.remove(MCE_IGNORE_CE)?.file(MCE_INTERVAL, "1\n")?;
+    let v = t41_mce_poll(&f.host());
+    assert!(v.is_finding(), "{v}");
+    assert!(v.message.contains("every 1 s"), "{v}");
+    // The setting is shared, so any online CPU's file answers for all.
+    let f = Fixture::empty("mce-poll-cpu0-offline")?;
+    let cpu2 = MCE_INTERVAL.replace("machinecheck0", "machinecheck2");
+    f.file(&cpu2, "300\n")?;
+    let v = t41_mce_poll(&f.host());
+    assert!(v.is_finding(), "{v}");
+    assert!(v.message.contains(&cpu2), "{v}");
+    Ok(())
+}
+
+#[test]
+fn mce_polling_off_or_absent_is_ok() -> R {
+    let f = Fixture::empty("mce-poll-off")?;
+    // arm64, or mce=off: no machine-check directory.
+    f.dir("/sys/devices/system/cpu")?;
+    assert_eq!(t41_mce_poll(&f.host()).status, Status::Ok);
+    f.file(MCE_INTERVAL, "0\n")?;
+    let without_ignore_ce = t41_mce_poll(&f.host());
+    f.file(MCE_IGNORE_CE, "0\n")?;
+    for v in [without_ignore_ce, t41_mce_poll(&f.host())] {
+        assert_eq!(v.status, Status::Ok, "{v}");
+        for part in [
+            "periodic machine-check polling is off (check_interval 0)",
+            "where CMCI is enabled",
+            MCE_STORM,
+        ] {
+            assert!(v.message.contains(part), "{part:?} not in {v}");
+        }
+    }
+    f.file(MCE_INTERVAL, "300\n")?.file(MCE_IGNORE_CE, "1\n")?;
+    let v = t41_mce_poll(&f.host());
+    assert_eq!(v.status, Status::Ok, "{v}");
+    assert!(v.message.contains("ignore_ce"), "{v}");
+    // ignore_ce turns CMCI off too, so no storm starts the timer.
+    assert!(!v.message.contains("storm"), "{v}");
+    Ok(())
+}
+
+#[test]
+fn mce_polling_is_unknown_when_a_file_does_not_answer() -> R {
+    let f = Fixture::empty("mce-poll-unknown")?;
+    // No /sys at all is not a machine without machine checks.
+    assert!(t41_mce_poll(&f.host()).is_unknown());
+    f.dir("/sys/devices/system/machinecheck")?;
+    assert!(t41_mce_poll(&f.host()).is_unknown());
+    f.file(MCE_IGNORE_CE, "0\n")?;
+    assert!(t41_mce_poll(&f.host()).is_unknown());
+    for value in ["", "-1", "300s", "300\n0"] {
+        f.file(MCE_INTERVAL, value)?;
+        let v = t41_mce_poll(&f.host());
+        assert!(v.is_unknown(), "{value:?}: {v}");
+        assert!(v.to_string().contains(MCE_INTERVAL), "{v}");
+    }
+    f.file(MCE_INTERVAL, "300\n")?;
+    for value in ["", "-1", "off"] {
+        f.file(MCE_IGNORE_CE, value)?;
+        let v = t41_mce_poll(&f.host());
+        assert!(v.is_unknown(), "{value:?}: {v}");
+        assert!(v.to_string().contains(MCE_IGNORE_CE), "{v}");
+    }
+    // Present, but it cannot be read: not the same as missing.
+    f.remove(MCE_IGNORE_CE)?.dir(MCE_IGNORE_CE)?;
+    let v = t41_mce_poll(&f.host());
+    assert!(v.is_unknown(), "{v}");
+    assert_eq!(HostCheckPolicy::Require.refusal(&[v]), None);
     Ok(())
 }
 

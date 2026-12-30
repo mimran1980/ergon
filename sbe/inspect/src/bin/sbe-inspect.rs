@@ -1,6 +1,8 @@
 //! `sbe-inspect`: decode SBE messages in a pipe with schemas given at run
 //! time, and pass through unchanged whatever it cannot decode.
 
+mod compat;
+
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::ops::ControlFlow;
@@ -12,6 +14,10 @@ use ergo_sbe_inspect::{Catalogue, CatalogueBuilder, CatalogueError, Framing};
 
 const USAGE: &str = "\
 usage: sbe-inspect [SCHEMA_FILE|DIR|URL]... [OPTIONS] < INPUT
+       sbe-inspect compat OLD NEW
+
+compat compares two local SBE XML schemas without reading stdin. It exits
+0 for compatible layouts, 1 for a wire break, 2 for unknown or error.
 
 Decodes the SBE messages on stdin with the given schemas (files, directories
 walked for *.xml, and https:// URLs). Input it cannot decode is written
@@ -70,7 +76,17 @@ struct SchemaOptions {
 }
 
 fn main() -> ExitCode {
-    let args = match parse(std::env::args_os().skip(1)) {
+    let mut command = std::env::args_os().skip(1).peekable();
+    if command.next_if(|arg| arg == "compat").is_some() {
+        return match compat::run(&command.collect::<Vec<_>>()) {
+            Ok(code) => code,
+            Err(message) => {
+                warn(&message);
+                ExitCode::from(2)
+            }
+        };
+    }
+    let args = match parse(command) {
         Ok(ControlFlow::Continue(args)) => args,
         Ok(ControlFlow::Break(text)) => {
             // A closed stdout is not worth an error.
@@ -127,6 +143,11 @@ fn main() -> ExitCode {
             if u.messages == 1 { "" } else { "s" },
             u.wire_version
         ));
+    }
+    if matches!(&run, Ok(o) if o.hex_dump) {
+        warn(
+            "the input looks like a hex dump, which is not decoded: give the bytes (`xxd -r` for xxd output) or each message as one run of hex",
+        );
     }
     match run {
         Ok(outcome) if args.strict && outcome.unrecognised > 0 => {

@@ -3,18 +3,27 @@
 A busy-spinning pod gets whole cores of its own from the kubelet. Its helper
 threads (connects, TLS, logging, Aeron's conductor) must not run on the loop's core,
 and do not need a core each. This plugin gives the pod the node's shared housekeeping
-CPUs as well, and starts every thread there. The loop then pins itself to an
-exclusive CPU.
+CPUs as well. The process starts there. Create helpers before the loop pins
+itself to an exclusive CPU. New threads inherit their creator's CPU mask.
 
 Never put a thread that spins on a shared CPU, an `io_uring` SQPOLL thread included:
 it takes the CPU from every helper on it.
 
-| | |
+NRI lets a plugin change a container at creation. The device plugin advertises
+CPU capacity to Kubernetes. A DaemonSet runs the pair on each selected node. The
+Helm chart installs them.
+
+The probe timed gaps between reads on one exclusive CPU with helpers busy on a
+shared CPU. Smaller is better. p50 is the median and p99.99 covers 99.99% of
+turns. Max is the longest gap per run, in microseconds (µs). See the [pooled
+counts and times](../project/performance.md#host-scheduling-gaps).
+
+| Shared CPU plugin | Deployment and evidence |
 |---|---|
 | What it is | a containerd NRI plugin and a kubelet device plugin, in one DaemonSet. Source and related projects: [`k8s/nri-shared-cpus`](https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus) |
-| Get it | chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` and image `ghcr.io/mimran1980/ergon-shared-cpus`, version `0.1.8`. Public: no pull secret |
-| Runs on | EKS AL2023 with self-managed nodes, kubeadm, kind. Not AKS or CRI-O ([limits](#limits-and-what-is-not-verified)) |
-| Measured | on one Azure Cobalt VM with the [quiet-CPU settings](#quiet-isolated-cpus): the loop held p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs, with no involuntary switch. 3.5 to 5.5 µs is the hypervisor's floor ([benchmarks](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md)) |
+| Get it | chart `oci://ghcr.io/mimran1980/charts/ergon-shared-cpus` and image `ghcr.io/mimran1980/ergon-shared-cpus`, version `0.1.9`. Public: no pull secret |
+| Runs on | EKS AL2023 with self-managed nodes, kubeadm, kind. Not AKS, CRI-O or Bottlerocket ([limits](#limits-and-what-is-not-verified)) |
+| Measured | on one Azure Cobalt VM with the [quiet-CPU settings](#quiet-isolated-cpus): the probe recorded p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs, with no involuntary switch. No guest interrupt explained the maxima. The host or hardware may have stalled ([benchmarks](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md)) |
 
 To see it work before you prepare a node, [try it on kind](#see-it-on-kind).
 
@@ -39,7 +48,7 @@ and `/proc`, which it needs to accept a pod labelled `ergon.io/latency: hot`:
 
 ```sh
 helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-  --version 0.1.8 \
+  --version 0.1.9 \
   --namespace ergon-system --create-namespace \
   --set-string config.sharedCpus=0 \
   --set 'config.namespaces={trading}' \
@@ -113,11 +122,15 @@ while you fix the nodes. The default is `enforce`.
 
 ### Other install choices
 
+Use Helm `--set` for a value and `--set-string` to keep a revision as text. A
+selector picks nodes by label. A digest fixes the image by content. Flux applies
+configuration from a repository. OCI is the registry format for the chart.
+
 | You want | Do |
 |---|---|
 | An existing node label | `--set 'nodeSelector.ergon\.io/shared-cpus=null'` and your own, for example `--set 'nodeSelector.eks\.amazonaws\.com/nodegroup=trading'`. Keep the quotes. Helm merges maps, so the default stays unless it is `null` |
 | To pin the image | `--set image.digest=sha256:<digest>`. The next row prints it |
-| To check the image you pull | `docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.8` prints the index digest |
+| To check the image you pull | `docker buildx imagetools inspect ghcr.io/mimran1980/ergon-shared-cpus:0.1.9` prints the index digest |
 | Several shared-CPU layouts | one Helm release for each: a release has one config |
 | To change the config later | drain the pods, change the value, then `helm upgrade` with a new `--set-string layoutRevision=2`: a ConfigMap edit does not restart the DaemonSet |
 | Flux | a `HelmRepository` of type `oci` at `oci://ghcr.io/mimran1980/charts`, this chart and version, `targetNamespace: ergon-system`, and the same values. Copy the two admission files into the repository Flux applies. Do not point it at the whole `admission/` directory, which holds pods the policy must refuse |
@@ -136,6 +149,11 @@ It creates a throwaway kind cluster with a static CPU manager, installs the publ
 chart, applies the two admission files and starts three pods. A kind node shares the
 host kernel and has no `isolcpus`, so no hot pod can start there:
 
+In this local Kubernetes test (kind), `cpu` counts exclusive CPUs and `250`
+reserves shared millicpus for scheduling. CPU 0 is the helper CPU. `nproc`
+reports how many CPUs the initial process can use. The two refusals are expected
+at different stages.
+
 | pod | expected |
 |---|---|
 | unlabelled, `cpu: "2"`, `ergon.io/shared-millicpus: "250"` | Ready. Log: `ERGON_SHARED_CPUS=0`, non-empty `ERGON_ISOLATED_CPUS`, PID 1 `Cpus_allowed_list` of `0`, `nproc=1` |
@@ -145,9 +163,14 @@ host kernel and has no `isolcpus`, so no hot pod can start there:
 The script deletes the cluster on the way out and uses a kubeconfig under
 `/tmp`.
 
-Last run against the published chart 0.1.7 on 2026-12-24.
+Last run against the published chart 0.1.8 on 2026-12-26.
 
 ## What it gives
+
+`N` counts whole CPUs for busy threads. `M` reserves thousandths of a shared CPU
+for scheduling. Round up to get the number accessible. Add `B` to let helpers
+spread across more CPUs without reserving more. Affinity limits where threads
+run. Timer slack permits a wake-up delay in nanoseconds (ns).
 
 | item | value |
 |---|---|
@@ -219,26 +242,39 @@ starts with `kubectl exec` has the kernel's 50 µs, not the hook's 1 ns.
 Do this before installing the plugin. Everything here is per node. The rest
 of the node checklist is [Latency Pods: node setup](latency-pods.md#node-setup).
 
+`>=` gives a minimum version. The node agent (kubelet) reserves CPUs for system
+work. Keep network card (NIC) interrupts (IRQs) separate from helpers. NRI lets
+containerd ask the plugin to adjust each container. THP means automatic huge
+pages. The [glossary](overview.md#glossary) explains the boot options.
+
 | setting | value |
 |---|---|
 | Kubernetes | >= 1.33: no CPU quota on exclusive containers (the labs ran 1.36) |
 | kubelet | `cpuManagerPolicy: static`; x86 `full-pcpus-only`; `reservedSystemCPUs` = the IRQ CPU(s) + the shared CPUs; `cpuCFSQuota` not `false`; feature gate `DisableCPUQuotaWithExclusiveCPUs` not `false` |
 | kubelet config file | `/var/lib/kubelet/config.yaml` (kubeadm, kind). The plugin pod does not start without it. Another path: `--set hostContract.kubeletConfig.path=<file>`. A kubelet run with `--config-dir` also needs `hostContract.kubeletConfigDir`; EKS AL2023: [Use the public chart](#use-the-public-chart) |
-| kernel | >= 6.2, cgroup v2. Boot line: `isolcpus=managed_irq,domain`, `nohz_full` and `rcu_nocbs` on every CPU outside `reservedSystemCPUs`, never on the shared ones. A `cpu-partition` opt-in also needs `cpuset.cpus.exclusive`: Linux 6.7, or a vendor kernel that backported that file. The plugin reads the file, not the version |
+| kernel | >= 6.2, cgroup v2. Boot line: `isolcpus=managed_irq,domain`, `nohz_full` and `rcu_nocbs` on every CPU outside `reservedSystemCPUs`, never on the shared ones (`nohz_full` only for loops that make no system calls: [why](hosts.md#kernel-command-line)). A `cpu-partition` opt-in also needs `cpuset.cpus.exclusive`: Linux 6.7, or a vendor kernel that backported that file. The plugin reads the file, not the version |
 | NIC IRQs | every hardware NIC IRQ, requested and effective affinity, on the IRQ CPU(s): `reservedSystemCPUs` minus `sharedCpus` |
 | isolated-CPU noise | THP `never` and the fair server's runtime 0 on each isolated CPU, at every boot ([below](#quiet-isolated-cpus)). The plugin does not check them |
 | containerd | >= 2.2, NRI on, default validator on |
 | node label | `ergon.io/shared-cpus=true` |
 
-A pod labelled `ergon.io/latency: hot` is checked against the kubelet,
-kernel and NIC IRQ rows at every create: its exclusive CPUs must be in
+In a pod labelled `ergon.io/latency: hot`, each container with a whole-CPU
+request (`1`, `2`, ...: it asks for isolated CPUs) is checked at create against
+the kubelet, kernel and NIC IRQ rows: its exclusive CPUs must be in
 `/sys/devices/system/cpu/isolated`, the shared CPUs online and outside
 `isolated` and `nohz_full`. A miss refuses that create
-(`CreateContainerError`, naming the rule). Unlabelled pods get the same
-grants without the check.
+(`CreateContainerError`, naming the rule). A container with a fraction of a CPU
+(`500m`) or none runs on the shared pool and is not checked. The
+[admission policy](latency-pods.md#4-admission) is stricter: it requires whole
+CPUs on every application container and denies always-restart sidecars.
+Unlabelled pods get the same grants without the check.
 
 **CPU split.** Pick three CPU sets on the node and write them down; every
 later step names one of them.
+
+Numbers are logical CPU ids. A range includes both ends. These sets are
+disjoint. Reserve the shared and interrupt (IRQ) sets together and let the
+static CPU manager allocate the rest.
 
 | set | who | example (8 CPUs) |
 |---|---|---|
@@ -277,12 +313,16 @@ know that name.
 ### Quiet isolated CPUs
 
 The lab's kernel trace named two sources of work sent to an isolated CPU
-that the boot line leaves on ([what reached it, and the fix](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix)):
+that the boot line leaves on ([what reached it, and the fix](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#what-reached-the-exclusive-cpu-and-the-fix)).
+
+Set `never` to stop automatic page merging. For a loop with no real-time tasks,
+zero the scheduler's fair-server budget in nanoseconds to stop its timer. `<N>`
+is the CPU id. An IPI is an interrupt sent by another CPU.
 
 | setting | value | why | note |
 |---|---|---|---|
 | `/sys/kernel/mm/transparent_hugepage/enabled` | `never` (`madvise` still runs `khugepaged`) | `khugepaged` calls `lru_add_drain_all`: a kworker on every CPU with queued pages | or `transparent_hugepage=never` on the boot line |
-| `/sys/kernel/debug/sched/fair_server/cpu<N>/runtime`, each isolated N | `0` | the fair server's 1 s timer: a nohz kick and a reschedule IPI, and the tick kept on | kernel 6.12+; debugfs, so lost at reboot: a oneshot unit after `sys-kernel-debug.mount`; safe only where nothing real-time runs on those CPUs |
+| `/sys/kernel/debug/sched/fair_server/cpu<N>/runtime`, each isolated N | `0` | in the lab the 1.024 s timer sent a reschedule IPI and kept the tick on | kernel 6.12+; debugfs, so lost at reboot: a oneshot unit after `sys-kernel-debug.mount`; safe only where nothing real-time runs on those CPUs |
 
 Apply both at every boot from a oneshot unit, and check them read-only
 after it runs.
@@ -293,6 +333,10 @@ generators, `mlock`, page migration) or loads a BPF program (systemd
 units, a container start with seccomp, an SSH login) still reaches every
 isolated CPU. A systemd daily timer did both in the lab: a 40.60 µs max and
 one involuntary switch.
+
+These rules reduce exposure to background work during trading. The traced gap
+shows what one event can do. It gives no rate for timers, restarts or remote
+logins in production.
 
 | source | rule |
 |---|---|
@@ -423,12 +467,17 @@ not roll the DaemonSet. Drain trading workloads, then set `layoutRevision`
 (or restart the pods), before a new CPU layout is used. Running grants
 stay as they were at create.
 
+The default applies when the field is absent. A required field has no fallback.
+`off` refuses a grant. `inf` means unlimited. The resource limits cover locked
+memory, open files, real-time priority and nice priority. A PHC is a hardware
+clock. PM QoS controls wake-up latency. Enable only the grants your pods use.
+
 | field | default | what it is |
 |---|---|---|
 | `sharedCpus` | **required** | the housekeeping CPUs, kernel cpulist (`"4"` or `"0,2"`). Inside `reservedSystemCPUs`, never the IRQ CPU(s) |
 | `oversubscription` | `1` | 1–100. Capacity is `len(sharedCpus) x 1000 x` this; the max is 100,000 device IDs (the kubelet's 4 MiB gRPC limit) |
 | `namespaces` | empty | the allowlist. Empty refuses every opt-in. Each must be a valid namespace name |
-| `defaultAffinity` | `shared` | `shared` injects the hook that starts every thread on the shared CPUs. `all` injects nothing; use the `ergon-cpus` wrapper (see Bottlerocket below) |
+| `defaultAffinity` | `shared` | `shared` pins the initial threads to the shared CPUs. Later threads inherit the mask of the thread that creates them. `all` injects no hook, so use the `ergon-cpus` wrapper |
 | `hookPath` | `/opt/ergon/bin/ergon-cpus` | where the daemon writes the hook on the node. Must be a clean absolute path ending in `/ergon-cpus`; the daemon writes it as root, so the name is fixed |
 | `annotationOptIn` | `false` | allow the pod annotation `cpu-shared.ergon.io/<container>` as a fallback when the device plugin is not used |
 | `metricsAddress` | `:9466` | serves `/metrics`, `/healthz` and `/readyz` |
@@ -480,15 +529,22 @@ spec:
       limits:   { cpu: "2", memory: 1Gi, ergon.io/shared-millicpus: "250" }
 ```
 
-Inside the container:
+With the default start hook, compare the container's allowed set with the
+narrower mask of its initial process (PID 1). The last row gives CPU counts seen
+by shell tools, Go and Java. A new thread inherits its creator's mask.
 
 | item | value |
 |---|---|
 | `cpuset.cpus.effective` | the exclusive CPUs plus the shared ones |
-| affinity of PID 1 and of every new thread | the shared CPUs only |
+| initial affinity of PID 1 and threads it starts before pinning | the shared CPUs only |
 | `nproc`, `GOMAXPROCS`, `availableProcessors()` | usually the shared CPUs: they count the affinity mask |
 
 ## Env vars
+
+Use the isolated list to pin busy threads and the shared list for helpers. `M`
+is the scheduler reservation in millicpus. `B` widens the shared set for bursts.
+Numbers in the lists are host CPU ids. A range in the OpenShift form includes
+both endpoints.
 
 | name | value | format |
 |---|---|---|
@@ -613,12 +669,17 @@ spec:
 A namespace under Pod Security `baseline` refuses `hostPath`: this one needs
 `privileged`.
 
-**What each piece does:**
+**What each piece does**
+
+Use `isolated:0` and `isolated:1` for the first and second exclusive CPUs. The
+wrapper translates those indices. The 250 millicpus reserve helper capacity. The
+CnC file holds commands and control data. Both it and the log buffers use the
+shared huge-page mount.
 
 | piece | effect |
 |---|---|
 | `cpu: "2"` | two exclusive CPUs from the static CPU manager: the sender's and the receiver's |
-| `ergon.io/shared-millicpus: "250"` | the plugin adds the shared CPU and starts every thread there |
+| `ergon.io/shared-millicpus: "250"` | the plugin adds the shared CPU and starts the process there. Create helpers before pinning the loop |
 | `AERON_SENDER_CPU_AFFINITY=isolated:0` | sender on the pod's first exclusive CPU |
 | `AERON_RECEIVER_CPU_AFFINITY=isolated:1` | receiver on its second |
 | `media_driver` | the C media driver, as built by [ergo-aeron-driver](https://crates.io/crates/ergo-aeron-driver) (`cargo install ergo-aeron-driver`); it reads the same `AERON_*` variables as Aeron's `aeronmd`, which the same package also installs |
@@ -627,11 +688,15 @@ A namespace under Pod Security `baseline` refuses `hostPath`: this one needs
 | `/mnt/huge-aeron` + `hugepages-2Mi` | the node's **sized** hugetlbfs, and the container's share of its pages. An app pod mounts the same path and sets the same `AERON_DIR` ([app pod](hft.md#copy-paste)) |
 | `AERON_DIR` on that hugetlbfs, with the two variables after it | the CnC file and the terms are 2 MiB pages, not 4 KiB |
 | `resizePolicy` | a change of `cpu` restarts the container, so the CPU variables stay right |
-| `ergon.io/latency: "hot"` (pod label) | the plugin checks the node at every create, and the [admission policy](latency-pods.md#4-admission) checks the pod |
+| `ergon.io/latency: "hot"` (pod label) | the plugin checks the node at every whole-CPU container create, and the [admission policy](latency-pods.md#4-admission) checks the pod |
 | `isolcpus=managed_irq,domain,2-3` on the boot line | CPUs 2-3 leave the scheduler's load-balancing domains ([settings](hft.md#settings)) |
 
 **Grants to add when you need them** ([Latency Pods](latency-pods.md)). A
 grant that the node does not allow or cannot give stops the pod:
+
+`app` is the container name. Use the hardware clock (PHC) for timing, the
+seccomp exception for asynchronous I/O, or the private huge-page mount for files
+only this container uses. Check the prerequisites before adding the annotation.
 
 | pod annotation | what it gives | needs |
 |---|---|---|
@@ -652,7 +717,11 @@ export AERON_DIR="$ERGON_HUGEPAGES_DIR/aeron"
 An unsized hugetlbfs (what `emptyDir: {medium: HugePages}` gives you) is
 rejected by Aeron. That is why both mounts name a size.
 
-**Affinity variables:**
+**Affinity variables**
+
+The sender and receiver move traffic. Keep the control and resource threads on
+the shared CPUs. `isolated:` selects a position in the exclusive list. Leave
+Aeron's offset mode off because it indexes a different list.
 
 | variable | agent | here |
 |---|---|---|
@@ -703,17 +772,26 @@ kubectl -n trading exec aeron-driver -- sh -c 'ps -L -o pid,tid,psr,comm | head'
   oversubscription 2, a node offers 4000; sixteen pods at 250 fit.
 - There is no hard cap. Helpers may use the whole shared CPU, shared with
   the kubelet, containerd, system daemons and other pods.
-- Measured on two shared CPUs, busy helpers: 100 millicpus got one shared
+- On one Azure Cobalt VM, four helpers per pod ran in 30 s windows with two
+shared CPUs. CPU use is in cores. The reservation controlled where helpers could
+run. It gave no hard cap. With busy helpers, 100 millicpus got one shared
   CPU and used 0.99 cores of it, 1,001 got both and used 1.99, idle helpers
   0.04; `nr_throttled` 0. Two pods on one shared CPU (`cpu: 1` and
   `cpu: 2`, 100 millicpus each) split it 0.33 : 0.66, by cgroup
   `cpu.weight` from the integer `cpu` request, not by millicpus
   ([scaling](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#shared-cpu-scaling-run-20261024230400)).
-- A helper wake-up on a shared CPU waits on the node's other load; the size
-  of that wait is **not measured**. It slows connects and the conductor, not
-  the loop.
+- A helper wake-up on a shared CPU waits on the node's other load: 2 to 11 µs
+  normally, 21.17 ms at the longest when the CPU was busy
+  ([wake-up wait](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#eks-c8gxlarge-run-eks-20261230-190610)).
+  Helper work such as connects and the conductor runs there; its own delay was
+  not measured. The loop has its own CPU.
 
 ## Fail closed
+
+Read the **effect** as the risk and the **guard** as what prevents or detects
+it. The union is the shared and exclusive CPU lists together. NRI is the
+container runtime's plugin interface. A warning can allow a start. Use the
+readiness probe for a running pod.
 
 | event | effect | guard |
 |---|---|---|
@@ -765,6 +843,11 @@ The contract:
   until that plugin pod restarts.
   The pod is Ready again only once its cpuset holds both lists. In the
   e2e the helper was back on its shared CPU by then.
+In 20 outage cycles on a loaded kind host, the helper ran on an exclusive CPU
+during each outage. The probe reported success only after the node saw both CPU
+sets again. Use it to detect broken placement. The run included a deliberate 5 s
+hold and gives no production recovery deadline.
+
 `test/e2e.sh` steps 9, 10 and 18 check this on kind and time it
 ([plugin outage timings](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md#plugin-outage-timings-kind)).
 
@@ -784,9 +867,7 @@ The contract:
 - **AKS** has no supported way to enable containerd NRI plugins and no
   `reservedSystemCPUs`. Not supported.
 - **CRI-O** users use its `shared_cpuset` instead.
-- **Bottlerocket**: whether runc may exec a hook binary that a pod wrote to
-  a host path is not verified. Use `defaultAffinity: all` and the wrapper
-  until checked.
+- **Bottlerocket** is not supported for shared CPUs.
 - `kubectl exec` and exec probes start on any CPU of the cpuset, exclusive
   ones included. No exec probes on hot containers; run debug commands as
   `ergon-cpus -- <cmd>`.
@@ -800,22 +881,28 @@ The contract:
   notice a mounted `kubeletConfigDir` that the kubelet does not use (no
   `--config-dir`). The check then trusts drop-ins the kubelet ignores; `kubeletConfigZ` with a fresh `/configz`
   copy cross-checks.
-- **Measured on one Azure Cobalt VM:** the exclusive core with the plugin
-  on, helpers on the shared CPU and the quiet-CPU settings: p50 0.02 µs,
-  p99.99 0.03 µs, max 4.81 to 5.52 µs over 3 reps of 60 s, 0 involuntary
-  switches, no interrupt on the spin's CPU; the gaps left have no guest
-  event (the hypervisor's 3.5 to 5.5 µs floor) ([benchmarks](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md)).
+- **Measured on one Azure Cobalt VM.** With the plugin on and helpers busy on
+  the shared CPU, the probe on CPU 3 had a median gap of 0.02 µs and p99.99 of
+  0.03 µs. The largest gaps in three 60 s runs were 4.81 to 5.52 µs. The sampler
+  counted no interrupts or involuntary switches there. The
+  [evidence](https://github.com/mimran1980/ergon/blob/main/k8s/nri-shared-cpus/BENCHMARKS.md)
+  points below the guest, but cannot separate host scheduling from hardware.
 - **Verified on EKS AL2023** (Kubernetes 1.36, `c8g.xlarge`), with a build of the
-  0.1.2 source. Later versions were not run there. Checked: the NRI socket, nodeadm TOML merge, the
-  kubelet drop-in merge, `/opt` writable, `system-node-critical` outside
-  `kube-system`. A warm ENI the VPC CNI attaches after boot came up with its
-  IRQs on the shared CPU, and the plugin refused hot pods until they were
-  re-pinned: pin IRQs again after the CNI attaches an ENI.
+  0.1.9 source: the install, both resources, the refusals and the admission
+  policy. An ENI the VPC CNI attaches after boot can come up with its IRQs on
+  the shared CPU, and the plugin then refuses whole-CPU hot containers. Run
+  [`irq-affinity.service`](https://github.com/mimran1980/ergon/blob/main/k8s/nri-latency-pods/node/irq-affinity.service)
+  on the node: it moves them back.
+- **A helper can wait for its shared CPU.** On EKS a sleeping thread normally
+  ran 2 to 11 µs after its timer. When other threads kept the CPU busy it waited
+  for their turns: 21.17 ms was the longest. Keep work with a deadline of tens of
+  milliseconds or less off a busy shared CPU.
 - **Not measured:** how often node events reach isolated CPUs in
   production; the spin loop on EKS.
 
-**Decision.** Use it on kind or a self-managed node where you can set
-`reservedSystemCPUs` and enable NRI. With the quiet-CPU settings the
-exclusive cores took no context switch and nothing above the hypervisor's
-5.5 µs in steady state; keep node events out of trading hours. Not for AKS
-or CRI-O.
+**Decision.** Use the plugin on kind or a self-managed node where you can
+reserve system CPUs and enable NRI. The quiet runs on one Azure Cobalt VM peaked
+at 5.52 µs between loop turns. A separate trace caught a 40.60 µs gap during a
+systemd timer event. Keep node jobs out of trading hours. Neither result
+predicts a worst case on another node. AKS, CRI-O and Bottlerocket are outside
+the supported set.

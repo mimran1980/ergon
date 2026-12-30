@@ -6,8 +6,8 @@
 
 use crate::ir::{ByteOrder, Presence, PrimitiveType};
 use crate::structured_ir::{
-    FieldType, MessageGroup, SchemaElements, get_dimension_info, get_vardata_info, rust_type,
-    var_data_after_short_block, vardata_header_expr,
+    FieldType, MessageGroup, SchemaElements, get_dimension_info, get_vardata_info,
+    header_after_short_block, rust_type, var_data_after_short_block, vardata_header_expr,
 };
 
 use super::conversion_helpers::{
@@ -126,7 +126,7 @@ pub(crate) fn generate_group_decoder(
             match count.checked_mul(block_length) {
                 Some(entries_length) if entries_length <= available => {}
                 entries_length => {
-                    sbe_rt::cold();
+                    core::hint::cold_path();
                     return Err(sbe_rt::DecodeError::BufferTooShort {
                         field: #g_name_lit,
                         needed: entries_length.unwrap_or(usize::MAX),
@@ -320,7 +320,7 @@ pub(crate) fn generate_group_decoder(
             ) -> Result<#decoder_ident<'a, sbe_rt::Attached>, sbe_rt::DecodeError> {
                 // Trust boundary: always validate dimension header fits in buffer
                 if offset.checked_add(#dim_size_lit).is_none_or(|end| end > buf.len()) {
-                    sbe_rt::cold();
+                    core::hint::cold_path();
                     return Err(sbe_rt::DecodeError::BufferTooShort {
                         field: #g_name_lit,
                         needed: #dim_size_lit,
@@ -801,7 +801,7 @@ pub(crate) fn generate_group_decoder(
                             self.acting_version,
                         )
                     };
-                    entry.iter_extent()?;
+                    entry.iter_extent::<false>()?;
                     Ok(entry)
                 }
             }
@@ -890,7 +890,7 @@ pub(crate) fn generate_group_decoder(
                             self.acting_version,
                         )
                     };
-                    let size = match entry.iter_extent() {
+                    let size = match entry.iter_extent::<false>() {
                         Ok(s) => s,
                         Err(e) => {
                             self.poisoned = Some(e);
@@ -934,25 +934,23 @@ pub(crate) fn generate_group_decoder(
         &quote::quote! { self },
         &mu,
     ));
-    // Entry decoders keep a one-shot extent cache in every lane: the group
-    // iterator computes each entry's end to advance, and the last var-data
-    // accessor reuses it instead of re-reading its length header. Dropping it
-    // makes full-message decode lose to sbe-tool, which the
-    // `decode_full_message` gate measures. The message-level progressive cache
-    // is a separate, opt-in lane (`memoized_decoder.rs`).
-    let entry_cache_init = quote::quote! { tail_end: core::cell::Cell::new(None), };
+    // Entry decoders keep what the group iterator found when it walked the tails
+    // to reach the next entry, in every lane: each getter then reads nothing
+    // again. With LTO the compiler saw most of the second walk was the first;
+    // without it, on x86-64, it repeated all of it. The length is kept, not the
+    // end: from `end - start` the compiler does not see the length it loaded.
+    // The message-level progressive cache is a separate, opt-in lane
+    // (`memoized_decoder.rs`).
+    let entry_cache_init = quote::quote! { tails: core::cell::Cell::new(None), };
+    let tail_count = syn::LitInt::new(&total_tail.to_string(), span);
     let entry_cache_field = quote::quote! {
-        /// One-shot entry-extent cache: filled by iteration's bounds-only
-        /// `iter_extent` or by `encoded_length`, reused by the last var-data
-        /// accessor, which checks its own maximum. `Cell` keeps `&self`
-        /// getters and makes the entry `Send` + `!Sync`.
-        tail_end: core::cell::Cell<Option<usize>>,
+        /// Start and length of each tail: a var-data field's bytes, a nested
+        /// group with its header. Filled by iteration's bounds-only `iter_extent`
+        /// or by `encoded_length`; var-data getters check their own maximum.
+        /// `Cell` keeps `&self` getters and makes the entry `Send` + `!Sync`.
+        tails: core::cell::Cell<Option<[(usize, usize); #tail_count]>>,
     };
 
-    // wrap() method header. Entries with tail components carry a one-shot
-    // tail-end cache: the group iterator computes the entry extent to
-    // advance, and var-data accessors reuse it instead of re-reading the
-    // length header.
     if total_tail == 0 {
         entry_body.extend(quote::quote! {
             pub const ENTRY_BLOCK_LENGTH: usize = #block_len_lit;
@@ -1082,8 +1080,10 @@ pub(crate) fn generate_group_decoder(
                     );
                     let elements =
                         fixed_array_from_bulk_bytes(&r_type_ty, *prim, prim_size, *len, &order_fn);
-                    let (absent, absent_doc) = super::runtime::absent_array(f, *prim, &len_lit);
-                    let version_guard = absent_guard(f, &g.fields, &absent);
+                    let (absent_element, absent_doc) =
+                        super::runtime::absent_array_element(f, *prim);
+                    let version_guard =
+                        absent_guard(f, &g.fields, &quote::quote! { [#absent_element; #len_lit] });
                     if f.description.is_some() && !absent_doc.is_empty() {
                         entry_body.extend(quote::quote! { #[doc = ""] });
                     }
@@ -1570,40 +1570,6 @@ pub(crate) fn generate_group_decoder(
         } else {
             proc_macro2::TokenStream::new()
         };
-        // A warm entry cache proves the nested dimension header is in-bounds,
-        // which is what makes `wrap_trusted`'s unchecked header read sound.
-        // It does not prove the nested stride. `wrap_trusted` applies the
-        // same short-block rejection as `wrap_with_parent`.
-        let entry_extent_known = quote::quote! { self.tail_end.get().is_some() };
-        let cached_first_tail = if ng_idx == 0 {
-            quote::quote! {
-                // `Iterator::next` cached the entry extent, so this first-tail
-                // offset cannot overflow or exceed `buf`.
-                if #entry_extent_known {
-                    let offset = self.offset + self.acting_block_length;
-                    // SAFETY: a warm entry cache proves the nested dimension
-                    // header is in-bounds. Short strides are rejected inside.
-                    return unsafe {
-                        #ng_decoder_ident::wrap_trusted(
-                            self.buf, offset, self.acting_version, 0, 0,
-                        )
-                    };
-                }
-            }
-        } else {
-            quote::quote! {}
-        };
-        let trusted_ng_wrap = quote::quote! {
-            if #entry_extent_known {
-                // SAFETY: tail_offset_* validated the nested dimension header.
-                // Short strides are rejected inside `wrap_trusted`.
-                return unsafe {
-                    #ng_decoder_ident::wrap_trusted(
-                        self.buf, offset, self.acting_version, 0, 0,
-                    )
-                };
-            }
-        };
         let absent_len = super::tail_stages::absent_tail_length(
             ng.since_version,
             &super::tail_stages::own_acting_version(),
@@ -1624,9 +1590,17 @@ pub(crate) fn generate_group_decoder(
             #[inline]
             pub fn #ng_snake_ident(&self) -> Result<#ng_decoder_ident<'a>, sbe_rt::DecodeError> {
                 #version_check
-                #cached_first_tail
+                if let Some(tails) = self.tails.get() {
+                    // SAFETY: the walk that filled `tails` proved this group's header
+                    // is within `buf`. It does not prove the stride: `wrap_trusted`
+                    // rejects a short one, as `wrap_with_parent` does.
+                    return unsafe {
+                        #ng_decoder_ident::wrap_trusted(
+                            self.buf, tails[#ng_idx_lit].0, self.acting_version, 0, 0,
+                        )
+                    };
+                }
                 let offset = self.#tail_ng_call?;
-                #trusted_ng_wrap
                 #ng_decoder_ident::wrap(self.buf, offset, self.acting_version)
             }
         });
@@ -1686,123 +1660,48 @@ pub(crate) fn generate_group_decoder(
         } else {
             proc_macro2::TokenStream::new()
         };
-        if nvd_idx + 1 == total_tail {
-            let last_slot = syn::LitInt::new(
-                &(total_tail.saturating_sub(1)).to_string(),
-                proc_macro2::Span::call_site(),
-            );
-            let warm_entry_end = quote::quote! { self.tail_end.get() };
-            let cached_first_tail = if nvd_idx == 0 {
-                quote::quote! {
-                    // `Iterator::next` cached the complete bounds-validated
-                    // entry extent, including this prefix and payload. Its
-                    // walk checks bounds only, so this read checks the maximum.
-                    if let Some(end) = #warm_entry_end {
-                        let data_offset =
-                            self.offset + self.acting_block_length + #prefix_size_lit;
-                        sbe_rt::check_var_data_max::<#max_lit>(
-                            stringify!(#vd_snake_ident),
-                            (end - data_offset) as u64,
-                        )?;
-                        return Ok(unsafe { self.buf.get_unchecked(data_offset..end) });
-                    }
-                }
-            } else {
-                quote::quote! {}
-            };
-            // Last tail component: a warm cache (filled by the iterator's
-            // `iter_extent` or by `encoded_length`) gives the slice end
-            // directly — no second length-header read, bounds already
-            // validated; the maximum is checked here.
-            let nvd_cache_hit_last = quote::quote! {
-                if let Some(end) = self.tail_end.get() {
-                    // The same sum as the walk that set `end`, so the compiler
-                    // sees that `end - data_offset` is the length it loaded.
-                    let data_offset = offset + #prefix_size_lit;
-                    // The extent walk checked bounds only.
+        let nvd_idx_lit = syn::LitInt::new(&nvd_idx.to_string(), span);
+        entry_body.extend(quote::quote! {
+            #[inline]
+            pub fn #vd_snake_ident(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
+                #version_check
+                if let Some(tails) = self.tails.get() {
+                    let (start, len) = tails[#nvd_idx_lit];
+                    // The walk that filled `tails` checked bounds only.
                     sbe_rt::check_var_data_max::<#max_lit>(
                         stringify!(#vd_snake_ident),
-                        (end - data_offset) as u64,
+                        len as u64,
                     )?;
-                    // SAFETY: a warm `tail_end` proves this entry's extent was
-                    // bounds-validated when the iterator computed it.
-                    return Ok(unsafe { self.buf.get_unchecked(data_offset..end) });
+                    // SAFETY: that walk proved `start + len <= buf.len()`.
+                    return Ok(unsafe { self.buf.get_unchecked(start..start + len) });
                 }
-            };
-            let nvd_cache_publish = proc_macro2::TokenStream::new();
-            entry_body.extend(quote::quote! {
-                #[inline]
-                pub fn #vd_snake_ident(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
-                    #version_check
-                    #cached_first_tail
-                    let offset = self.#tail_nvd_call?;
-                    #nvd_cache_hit_last
-                    // First local proof of this field's prefix: a typed error,
-                    // not a slice panic. `offset` is within `buf`, so no overflow.
-                    if offset + #prefix_size_lit > self.buf.len() {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::DecodeError::BufferTooShort {
-                            field: stringify!(#vd_snake_ident),
-                            needed: #prefix_size_lit,
-                            available: self.buf.len().saturating_sub(offset),
-                        });
-                    }
-                    // SAFETY: the typed check above proves
-                    // `offset + prefix_size <= buf.len()` (no overflow
-                    // possible).
-                    let bytes: [u8; #prefix_size_lit] = unsafe { #read_prefix };
-                    let header = #header_expr;
-                    let wire_length = header.#len_field_ident() as u64;
-                    let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
-                        stringify!(#vd_snake_ident),
-                        offset,
-                        #prefix_size_lit,
-                        wire_length,
-                        self.buf.len(),
-                    )?;
-                    #nvd_cache_publish
-                    Ok(&self.buf[data_start..data_end])
+                let offset = self.#tail_nvd_call?;
+                // First local proof of this field's prefix: a typed error,
+                // not a slice panic. `offset` is within `buf`, so no overflow.
+                if offset + #prefix_size_lit > self.buf.len() {
+                    sbe_rt::cold();
+                    return Err(sbe_rt::DecodeError::BufferTooShort {
+                        field: stringify!(#vd_snake_ident),
+                        needed: #prefix_size_lit,
+                        available: self.buf.len().saturating_sub(offset),
+                    });
                 }
-            });
-        } else {
-            // Only the LAST tail's end coincides with the entry extent, so a
-            // mid-entry var-data field has no one-shot cache to consult.
-            let nvd_cache_hit_mid = proc_macro2::TokenStream::new();
-            let nvd_cache_publish = proc_macro2::TokenStream::new();
-            entry_body.extend(quote::quote! {
-                #[inline]
-                pub fn #vd_snake_ident(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
-                    #version_check
-                    let offset = self.#tail_nvd_call?;
-                    #nvd_cache_hit_mid
-                    // First local proof of this field's prefix: a typed error,
-                    // not a slice panic. `offset` is within `buf`, so no overflow.
-                    if offset + #prefix_size_lit > self.buf.len() {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::DecodeError::BufferTooShort {
-                            field: stringify!(#vd_snake_ident),
-                            needed: #prefix_size_lit,
-                            available: self.buf.len().saturating_sub(offset),
-                        });
-                    }
-                    // SAFETY: the typed check above proves
-                    // `offset + prefix_size <= buf.len()` (no overflow
-                    // possible).
-                    let bytes: [u8; #prefix_size_lit] = unsafe { #read_prefix };
-                    let header = #header_expr;
-                    let wire_length = header.#len_field_ident() as u64;
-                    let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
-                        stringify!(#vd_snake_ident),
-                        offset,
-                        #prefix_size_lit,
-                        wire_length,
-                        self.buf.len(),
-                    )?;
-                    #nvd_cache_publish
-                    Ok(&self.buf[data_start..data_end])
-                }
-            });
-        }
+                // SAFETY: the typed check above proves
+                // `offset + prefix_size <= buf.len()` (no overflow
+                // possible).
+                let bytes: [u8; #prefix_size_lit] = unsafe { #read_prefix };
+                let header = #header_expr;
+                let wire_length = header.#len_field_ident() as u64;
+                let (data_start, data_end) = sbe_rt::checked_var_data_bounds::<true, #max_lit>(
+                    stringify!(#vd_snake_ident),
+                    offset,
+                    #prefix_size_lit,
+                    wire_length,
+                    self.buf.len(),
+                )?;
+                Ok(&self.buf[data_start..data_end])
+            }
+        });
         // Same text helpers as the message-level accessor. A group entry's
         // var-data is text or binary for exactly the same reason the message's
         // is — the schema says so — so it gets the same `*_as_str` /
@@ -1820,10 +1719,47 @@ pub(crate) fn generate_group_decoder(
 
     // encoded_length, skip — tail shape is a compile-time constant;
     // emit only the live path (no dead branch in the generated source).
-    let strict_total = super::tail_cache::tail_offset_call(total_tail, &quote::quote! { true });
-    let lax_total = super::tail_cache::tail_offset_call(total_tail, &quote::quote! { false });
-    let forwarded_total =
-        super::tail_cache::tail_offset_call(total_tail, &quote::quote! { CHECK_MAX });
+    let check_max = quote::quote! { CHECK_MAX };
+    let block_end = super::tail_cache::tail_offset_call(0, &check_max);
+    let forwarded_total = super::tail_cache::tail_offset_call(total_tail, &check_max);
+    let tail_names: Vec<_> = (0..total_tail)
+        .map(|k| quote::format_ident!("tail_{k}"))
+        .collect();
+    let tail_walks = tail_names.iter().enumerate().map(|(k, tail)| {
+        let walk = quote::format_ident!("walk_tail_{k}");
+        if k < g.groups.len() {
+            quote::quote! {
+                let start = end;
+                let end = self.#walk::<CHECK_MAX>(start)?;
+                let #tail = (start, end - start);
+            }
+        } else {
+            quote::quote! {
+                let #tail = self.#walk::<CHECK_MAX>(end)?;
+                let end = #tail.0 + #tail.1;
+            }
+        }
+    });
+    let short_block = quote::quote! {
+        if block_len > buf.len() - offset {
+            sbe_rt::cold();
+            return Err(sbe_rt::DecodeError::BufferTooShort {
+                field: "group entry",
+                needed: block_len,
+                available: buf.len() - offset,
+            });
+        }
+    };
+    let skipped_block_test = match header_after_short_block(g, elements) {
+        // One test for the block and the header that follows it, written as the
+        // walk writes that header's test, so the compiler drops the walk's. The
+        // walk reports a header that does not fit.
+        Some(size) => {
+            let size = syn::LitInt::new(&size.to_string(), span);
+            quote::quote! { if offset + block_len + #size > buf.len() { #short_block } }
+        }
+        None => short_block,
+    };
     if total_tail == 0 {
         entry_body.extend(quote::quote! {
             #mu
@@ -1851,35 +1787,19 @@ pub(crate) fn generate_group_decoder(
             /// cached.
             #[inline]
             pub fn encoded_length(&self) -> Result<usize, sbe_rt::DecodeError> {
-                let end = self.#strict_total?;
-                self.tail_end.set(Some(end));
-                Ok(end - self.offset)
+                self.iter_extent::<true>()
             }
-            /// The extent iteration advances by: bounds only, cached in
-            /// `tail_end` for the last tail's getter, which checks its own
-            /// maximum.
+            /// This entry's length, with each tail kept in `tails` for its
+            /// getter. Iteration advances by it, with bounds tests only.
             #[inline]
-            pub(crate) fn iter_extent(&self) -> Result<usize, sbe_rt::DecodeError> {
-                if let Some(end) = self.tail_end.get() {
-                    return Ok(end - self.offset);
-                }
-                let end = self.#lax_total?;
-                self.tail_end.set(Some(end));
+            pub(crate) fn iter_extent<const CHECK_MAX: bool>(&self) -> Result<usize, sbe_rt::DecodeError> {
+                let end = self.#block_end?;
+                #(#tail_walks)*
+                self.tails.set(Some([#(#tail_names),*]));
                 Ok(end - self.offset)
             }
             #[inline]
             pub fn skip(
-                buf: &'a [u8],
-                offset: usize,
-                block_len: usize,
-                acting_version: u16,
-            ) -> Result<usize, sbe_rt::DecodeError> {
-                Self::skip_with::<true>(buf, offset, block_len, acting_version)
-            }
-            /// [`Self::skip`] that rejects an over-max var-data length only
-            /// with `CHECK_MAX`; a parent's tail walk forwards its own.
-            #[inline]
-            pub(crate) fn skip_with<const CHECK_MAX: bool>(
                 buf: &'a [u8],
                 offset: usize,
                 block_len: usize,
@@ -1893,6 +1813,21 @@ pub(crate) fn generate_group_decoder(
                         available: buf.len().saturating_sub(offset),
                     });
                 }
+                Self::skip_with::<true>(buf, offset, block_len, acting_version)
+            }
+            /// [`Self::skip`] that rejects an over-max var-data length only
+            /// with `CHECK_MAX`; a parent's tail walk forwards its own. Private:
+            /// the caller has proved `offset <= buf.len()`, and `block_len` is the
+            /// wire's or was tested by `skip`, so the sums below cannot overflow.
+            #[inline]
+            fn skip_with<const CHECK_MAX: bool>(
+                buf: &'a [u8],
+                offset: usize,
+                block_len: usize,
+                acting_version: u16,
+            ) -> Result<usize, sbe_rt::DecodeError> {
+                debug_assert!(offset <= buf.len(), "a walk starts within the buffer");
+                #skipped_block_test
                 // SAFETY: the cursor and the block after it are within the
                 // slice (checked above); the tail walk validates nested groups
                 // and var-data extents before returning the end.

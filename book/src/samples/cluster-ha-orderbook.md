@@ -1,7 +1,8 @@
 # Cluster HA orderbook
 
-Claim-based Cluster publishing with an HA-aware L2 book. The publisher sends
-complete L2 images, never deltas, through `try_claim`. Each image carries the
+High availability (HA) here means withholding prices while the client recovers.
+A level 2 (L2) image gives the whole book by price level. The publisher reserves
+space with `try_claim` and sends complete images. Each image carries the
 publisher's leadership term (`epoch`) and a `sequence` that orders images
 within that term.
 

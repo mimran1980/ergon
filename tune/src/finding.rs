@@ -224,13 +224,17 @@ pub struct HotCpu {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HotSet {
     cpus: Vec<HotCpu>,
+    syscalls: CpuSet,
 }
 
 impl HotSet {
     /// No CPUs.
     #[must_use]
     pub const fn new() -> Self {
-        Self { cpus: Vec::new() }
+        Self {
+            cpus: Vec::new(),
+            syscalls: CpuSet::new(),
+        }
     }
 
     /// This set with `cpu` in `role` added.
@@ -246,6 +250,21 @@ impl HotSet {
         if !self.cpus.contains(&h) {
             self.cpus.push(h);
         }
+    }
+
+    /// This set with `cpu`'s spinning thread making system calls, such as
+    /// reads and writes of kernel sockets. `nohz_full` makes each one dearer,
+    /// so [`t1_isolation`](crate::t1_isolation) does not warn when it is off
+    /// there.
+    #[must_use]
+    pub fn makes_syscalls(mut self, cpu: u32) -> Self {
+        self.syscalls = self.syscalls.union(&std::iter::once(cpu).collect());
+        self
+    }
+
+    /// The CPUs named with [`Self::makes_syscalls`].
+    pub(crate) const fn syscalls(&self) -> &CpuSet {
+        &self.syscalls
     }
 
     /// The CPUs and roles, in the order added.

@@ -354,6 +354,15 @@ pub const INTEL_SPR: [IdleState; 4] = [
     ("C6", 190, false),
 ];
 
+/// `intel_idle`'s states on Skylake-X and Cascade Lake (`skx_cstates` in
+/// `drivers/idle/intel_idle.c`), every one enabled.
+pub const INTEL_SKX: [IdleState; 4] = [
+    ("POLL", 0, false),
+    ("C1", 2, false),
+    ("C1E", 10, false),
+    ("C6", 133, false),
+];
+
 /// An interrupt in a fixture.
 #[derive(Clone, Copy)]
 pub struct Irq {

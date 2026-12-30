@@ -13,6 +13,7 @@
 - every gate outcome lands in one verdict (unproven and malformed are FAIL,
   an unmeasured interval is a PASS that says so);
 - an SBE label finds its Criterion key through the gate's pairs table;
+- both codec tables give the host for each suite and profile;
 - with no artifacts every table reads "not measured".
 """
 import importlib.util
@@ -160,6 +161,7 @@ def main():
             json.dumps(
                 {
                     "run_id": "r1",
+                    "host": "host-a",
                     "rustc": "rustc 1.99.0 (abc 2026-09-28)",
                     "uptime_start": " 10:00:00 up 1 day, load average: 0.10, 0.20, 0.30",
                     "uptime_end": " 10:30:00 up 1 day, load average: 0.40, 0.30, 0.30",
@@ -204,6 +206,17 @@ def main():
             "| FAIL: resolved breach |",
         ):
             expect(verdict in text, f"missing verdict {verdict!r}", text)
+
+        # The two profiles of one suite can run on different hosts.
+        other = artifacts / "sbe-no-lto"
+        shutil.copytree(artifacts / "sbe-lto", other)
+        (sbe / "run-manifest.json").write_text(json.dumps({"host": "host-b"}))
+        (other / "criterion" / "run-manifest.json").write_text(json.dumps({"host": "host-c"}))
+        result = run("--artifacts", artifacts, "--out", out)
+        expect(result.returncode == 0, "generate with different hosts", result.stderr)
+        captions = [line for line in out.read_text().splitlines() if line.startswith("Measured on:")][:2]
+        for label in ("host-a (cluster lto)", "host-b (sbe lto)", "host-c (sbe no-lto)"):
+            expect(len(captions) == 2 and all(label in line for line in captions), f"missing {label}", captions)
 
         out = tmp / "empty.md"
         result = run("--artifacts", tmp / "nothing", "--gaps", tmp / "nothing", "--out", out)

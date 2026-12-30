@@ -55,6 +55,7 @@ SHAPES = [
     ("setNewer",   "NewOpts",   "",                            "bitset with a sinceVersion of its own"),
     ("cNewer",     "NewPair",   "",                            "composite with a sinceVersion of its own"),
     ("sLenOne",    "OptLenOne", "",                            "optional scalar whose type says length 1"),
+    ("aByte",      "OptBytes",  "",                            "optional byte array with a negative nullValue (copy_<field>)"),
 ]
 
 # sinceVersion values under test.
@@ -160,6 +161,10 @@ HEADER = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
             <type name="blockLength" primitiveType="uint16"/>
             <type name="numInGroup" primitiveType="uint16"/>
         </composite>
+        <composite name="wideGroupSize" description="Dimensions with a 4-byte blockLength">
+            <type name="blockLength" primitiveType="uint32" maxValue="1073741824"/>
+            <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
         <composite name="varStringEncoding">
             <type name="length" primitiveType="uint32" maxValue="1073741824"/>
             <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
@@ -212,6 +217,7 @@ HEADER = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <type name="Tag" primitiveType="char" length="4"/>
         <type name="TagPlain" primitiveType="char" length="4"/>
         <type name="OptPair16" primitiveType="uint16" length="2" presence="optional"/>
+        <type name="OptBytes" primitiveType="int8" length="4" presence="optional" nullValue="-7"/>
 
         <type name="OptInfF" primitiveType="float" presence="optional" nullValue="Infinity"/>
         <type name="OptNegD" primitiveType="double" presence="optional" nullValue="-1.0"/>
@@ -288,6 +294,63 @@ SHARED_TAILS = '''
     </sbe:message>
 '''
 
+
+
+def later_members():
+    """Members newer than an encode target of 0, at each codegen location.
+
+    `Later` is a whole message of version 1. `Grown` is a message of version 0
+    with a newer group in the root and one that is the first tail of an entry.
+    Each level has one field of every converted kind.
+    """
+    ids = iter(range(1, 1000))
+
+    def converted(indent):
+        return [
+            f'{indent}<field name="{name}" id="{next(ids)}" type="{ty}"{attrs}/>'
+            for name, ty, attrs in (
+                ("price", "Scaled", ' semanticType="ScaledPrice"'),
+                ("money", "Money", ""),
+                ("tag", "Tag", ' semanticType="TagText"'),
+                ("at", "uint64", ' semanticType="UTCTimestamp" timeUnit="millisecond"'),
+                ("flag", "BooleanType", ""),
+                ("model", "Model", ""),
+                ("opts", "Opts", ""),
+            )
+        ]
+
+    def group(name, indent, body, since="", dimension="groupSizeEncoding"):
+        head = f'{indent}<group name="{name}" id="{next(ids)}" dimensionType="{dimension}"{since}>'
+        return [head, *body(indent + "    "), f"{indent}</group>"]
+
+    def with_cells(indent):
+        return converted(indent) + group("cells", indent, converted)
+
+    def late(indent):
+        return group("late", indent, with_cells, ' sinceVersion="1"')
+
+    def deep(indent):
+        return [f'{indent}<data name="deep" id="{next(ids)}" type="varStringEncoding"/>']
+
+    at = " " * 8
+    return "\n".join(
+        [
+            '    <sbe:message name="Later" id="6" sinceVersion="1">',
+            *converted(at),
+            *group("rows", at, with_cells),
+            "    </sbe:message>",
+            '    <sbe:message name="Grown" id="7">',
+            *converted(at),
+            *group("rows", at, lambda i: converted(i) + late(i)),
+            *group("wide", at, deep, dimension="wideGroupSize"),
+            *late(at),
+            f'{at}<data name="note" id="{next(ids)}" type="varStringEncoding"/>',
+            "    </sbe:message>",
+            "",
+        ]
+    )
+
+
 FOOTER = "</sbe:messageSchema>\n"
 
 
@@ -344,6 +407,7 @@ def main():
     parts.append("\n".join(iterator_tails(0, "        ")) + "\n")
     parts.append('    </sbe:message>\n')
     parts.append(SHARED_TAILS)
+    parts.append(later_members())
     parts.append(FOOTER)
     return "".join(parts)
 

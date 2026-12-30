@@ -1,9 +1,9 @@
 # Include generated code
 
-| Written with | Include it with |
+| Where `build.rs` wrote the module | How to load it in the application |
 |---|---|
-| `.write_to_out_dir()` | `include!`, or `ergo_sbe::sbe_mod!` |
-| `.write_to("src/generated")` | `#[path]` |
+| `.write_to_out_dir()` in Cargo's build directory | `include!` for a build-only dependency or `ergo_sbe::sbe_mod!` for a shorter call with a normal dependency too |
+| `.write_to("src/generated")` in the source tree | `#[path]` to point the module at an editor-visible file |
 
 `include!` needs only the build dependency:
 
@@ -23,8 +23,8 @@ ergo_sbe::sbe_mod!(messages);
 use messages::*;
 ```
 
-`#[path]` is what every sample crate uses, so that an editor can open the
-generated file:
+Use `#[path]` for a file in your source tree. The feature-tour sample lets
+your editor open it directly.
 
 ```rust,ignore
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:include_build_dep_only}}

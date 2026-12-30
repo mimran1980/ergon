@@ -1323,20 +1323,24 @@ impl GenerationConfig {
     /// wire rather than a count-zero header. The generated decoder still
     /// understands every member in the schema, so a module built at
     /// encode version 1 can decode acting versions 0..=schema version.
+    /// Messages introduced after `version` have decoders only.
     ///
     /// `version` must be `<=` the schema version. Combining this with
     /// [`Self::with_domain_objects`] when it would drop members is rejected
     /// at generate time.
     ///
     /// **Scope.** The projection comes from the current schema, not the
-    /// historical one.
-    /// `blockLength` becomes the retained fields' extent plus any trailing
-    /// padding the current schema declares beyond every field. Padding that
-    /// only the historical schema declared cannot be recovered, so the wire
-    /// is version-compatible at `version` (any conforming decoder reads it)
-    /// but not necessarily byte-identical to a codec built from the archived
-    /// schema of that version. When byte-identical historical output
-    /// matters, generate from the archived schema instead.
+    /// historical one. A message or group keeps the `blockLength` this schema
+    /// declares, and the room of an omitted field is padding, which the encoder
+    /// does not write. With no `blockLength`, the block ends at the last field
+    /// kept. Messages match sbe-tool here. Groups differ: sbe-tool 1.42.1 writes
+    /// 0 as the block length of every group it generates for an older version.
+    ///
+    /// A codec built at `version` from its own schema refuses a message root
+    /// shorter than that schema declares. A group entry is refused only when it
+    /// is too short for the required fields it reads. Where the two block lengths
+    /// differ the bytes do too. When byte-identical historical output matters,
+    /// generate from the archived schema instead.
     ///
     /// ```rust
     /// use ergo_sbe::GenerationConfig;

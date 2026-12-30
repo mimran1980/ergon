@@ -27,7 +27,7 @@ Schema:
 <field name="updated_at"  id="2" type="uint64" semanticType="UTCTimestamp" timeUnit="microsecond"/>
 ```
 
-Both accessors return `jiff::Timestamp`:
+`created_at` counts nanoseconds by default. `updated_at` counts microseconds. Both getters return `jiff::Timestamp` on success.
 
 ```rust,ignore
 // Decode
@@ -107,8 +107,8 @@ generation fails.
 
 When one field needs to differ from its semantic-type siblings, use
 [`ConversionSelector::field_path`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ConversionSelector.html).
-Selectors resolve by precedence, not registration order: an exact `FieldPath`
-beats a `SemanticType`, which beats a `NamedType`. So a blanket
+Selectors apply in order of specificity. `FieldPath` beats `SemanticType`, then
+`ExtensionAttr` (an XML mark), then `NamedType`. A blanket
 `semantic_type("UTCTimestamp")` mapping plus one `field_path("Order.settledAt")`
 override works whichever you register first.
 

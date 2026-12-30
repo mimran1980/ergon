@@ -2,8 +2,8 @@ ergon-shared-cpus chart {{ .Chart.Version }} installed in namespace {{ include "
 
 Image {{ include "ergon-shared-cpus.image" . }}. Anyone can pull it.
 No image pull secret. The chart does not set the boot line, the kubelet,
-or containerd. EKS was verified with chart 0.1.2 and not re-run since. Latency
-was measured once, not for this version: BENCHMARKS.md in the chart's source.
+or containerd. Install on EKS was verified with this
+chart version, and latency: BENCHMARKS.md in the chart's source.
 
 {{- if .Values.admission.create }}
 Admission objects from the two named files are included (policy, binding, ergon-hot, ergon-helper).
@@ -47,10 +47,11 @@ Node requirements (not set by this chart):
   - kubelet --config-dir at {{ .Values.hostContract.kubeletConfigDir.path }}
     (the kubelet must run with it); the plugin pod does not start without it
 {{- end }}
-  - pods labelled ergon.io/latency: hot: every exclusive CPU in isolcpus,
-    no shared CPU isolated or in nohz_full, cpuCFSQuota not false, and NIC
-    IRQs on reservedSystemCPUs minus sharedCpus, or the create is refused
+  - whole-CPU containers of pods labelled ergon.io/latency: hot: every
+    exclusive CPU in isolcpus, no shared CPU isolated or in nohz_full,
+    cpuCFSQuota not false, and NIC IRQs on reservedSystemCPUs minus
+    sharedCpus, or the create is refused
 {{- else }}
-  - hostContract.kubeletConfig is off: every pod labelled
-    ergon.io/latency: hot is refused at create
+  - hostContract.kubeletConfig is off: every whole-CPU container of a pod
+    labelled ergon.io/latency: hot is refused at create
 {{- end }}

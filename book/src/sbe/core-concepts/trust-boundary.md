@@ -1,23 +1,24 @@
 # Trust boundary
 
-Bytes from another process can be short, or wrong. Every constructor of a generated
-codec comes in three tiers, by what it does with a bad buffer. If you are not sure,
-use the first.
+Choose a message constructor by the proof you have about the buffer. Start
+with `try_*` for external input. `Err` reports failure to the caller. A panic
+interrupts normal control flow. UB means undefined behaviour, which can result
+from an out-of-bounds (OOB) access.
 
-| Tier | Prefix | Behaviour on bad buffer | Use case |
+| Tier | How to recognise the call | What can fail | When to use it |
 |------|--------|------------------------|----------|
 | **Checked** | `try_{wrap,decode,…}` | Returns `Result::Err` | Untrusted input, process boundaries |
-| **Trusted** | bare name (`wrap`, `decode`, …) | Panics after the same extent proof. Bare `decode` still returns `Err` on a wrong template or schema | Known-good buffers |
+| **Trusted** | bare name (`wrap`, `decode`, …) | Panics if the buffer is too short. Bare `decode` still returns `Err` on a wrong template or schema | Known-good buffers |
 | **Unchecked** | `unsafe fn *_unchecked` | UB (raw pointer ops). `decode_unchecked` returns the decoder itself and checks no header field: a wrong template, schema or block length is UB, and a `debug_assert!` in debug builds | Proven-tight hot loops |
 
 The ladder, from untrusted bytes to typed fields:
 
 ```mermaid
 flowchart LR
-    B["untrusted bytes"] --> W["wrap / decode"]
+    B["untrusted bytes"] --> W["try_wrap / try_decode"]
     W --> Z["private zero-check core"]
     Z --> G["typed getters / setters"]
-    U["*_unchecked: skip the proof"] -.->|"UB on OOB, not the default"| W
+    U["*_unchecked: skip the proof"] -.->|"UB on OOB, not the default"| Z
 ```
 
 **The trusted tier is safe Rust.** Bare constructors run the same buffer
@@ -113,13 +114,13 @@ field also rejects an earlier over-max one.
 
 ## Value validation (opt-in)
 
-The tiers above prove bounds, not values. A frame from an older or foreign
-producer can be in bounds and still carry a value the schema does not allow.
+A frame can fit the buffer and still contain values the schema forbids.
+Use value validation at ingestion when you need to reject those values.
 Generate with `GenerationConfig::with_validate(true)` to get `validate()` on
 every message decoder, group entry decoder and `AnyMessage`. Call it after
-`try_decode`, which still checks bounds only:
-`NewOrderDecoder::try_decode(buf, 0)?.validate()?` returns the first
-`sbe_rt::ValidateError`.
+`try_decode`, which checks identifiers and fixed bounds. For example,
+`NewOrderDecoder::try_decode(buf, 0)?.validate()?` reports the first violation
+as an `sbe_rt::ValidateError`. Each row names its variant.
 
 | Wire value | `ValidateError` |
 |---|---|
@@ -137,11 +138,16 @@ field's null value passes. `DecodeError` is unchanged.
 
 ## Encoder entry points
 
+`buf` is the output slice. Both `offset` and `pos` count bytes to the start
+of the header. Plain `wrap` reserves the header space but leaves it untouched.
+Choose `and_apply_header` to write it too. Safe calls check room for the
+header and fixed block. Variable-length writes can still fail later.
+
 | Entry | Return | Behaviour |
 |-------|--------|-----------|
-| `Encoder::try_wrap(buf, offset)` | `Result<Encoder, EncodeError>` | Validates capacity, returns `Err` |
+| `Encoder::try_wrap(buf, offset)` | `Result<Encoder, EncodeError>` | Returns `Err` if short. Use when the caller supplies the header |
 | `Encoder::wrap(buf, offset)` | `Encoder` (body-only) | Panics if header+fixed body do not fit |
-| `Encoder::try_wrap_and_apply_header(buf, pos)` | `Result<Encoder, EncodeError>` | Validates capacity + writes header, returns `Err` |
+| `Encoder::try_wrap_and_apply_header(buf, pos)` | `Result<Encoder, EncodeError>` | Writes the header on success. Returns `Err` if short |
 | `Encoder::wrap_and_apply_header(buf, pos)` | `Encoder` (header written) | Panics if header+fixed body do not fit |
 | `unsafe fn Encoder::wrap_unchecked(buf, offset)` | `Encoder` (body-only, unchecked tier) | UB if the buffer is shorter than the whole frame ([contract](#the-unchecked-encoder)) |
 | `unsafe fn Encoder::wrap_and_apply_header_unchecked(buf, pos)` | `Encoder` (header written, unchecked tier) | The same contract |
@@ -154,7 +160,11 @@ You promise two things:
 - each fixed-size group gets **exactly** its declared count of entries, within the
   `numInGroup` `maxValue`.
 
-| On this tier | What happens |
+For fixed-size entries, `add` writes one entry and `<group>_from` takes an
+iterator whose `len()` declares the count. A debug assertion can catch some
+broken promises but does not make them safe.
+
+| Input or call | Outcome on the unchecked encoder |
 |---|---|
 | The buffer is too short for a fixed-size group | UB (a debug build panics) |
 | Fewer entries than declared | A malformed frame (a debug build panics) |
@@ -163,20 +173,53 @@ You promise two things:
 | An entry after one whose closure failed | `Err`, as on the checked tier |
 | Groups whose entries carry var-data or groups, `<group>_unknown_size`, var-data | Checked as usual, except that `<var_data>_from` does not test for ASCII |
 
-For 20 entries it saves about 0.6 ns on `add`, 1.7 ns on `<group>_from` and nothing
-on `bulk_add`, comparing medians of batch means
-([figures](../benchmarks/text-and-groups.md#every-way-to-write-a-group)). In
-types it is `CHECKED = false` on the encoder, its stages and each group encoder.
+On Graviton3, for 20 three-integer entries, unchecked `add` saved about
+0.6 ns per message, `<group>_from` 1.7 ns and `bulk_add` nothing. These are
+[medians of batch means](../benchmarks/text-and-groups.md#every-way-to-write-a-group)
+from an older writer. They do not predict a single call. The encoder, its
+stages and group encoders use `CHECKED = false` on this tier.
+
+#### What the unchecked iterator skips
+
+The timing comparison above switches tiers on one build. The excerpts
+compare versions of the generated Car acceleration loop. The old timed
+writer predates 0.1.48.
+
+**Before · 0.1.48**
+
+{{#include ../../snippets/speed-0.1.48.md:iterator}}
+
+**After · current**
+
+{{#include ../../snippets/speed-current.md:iterator}}
+
+**Why:** The unchecked writer trusts the count. In 0.1.48 only that
+path paired items and slots directly. The current checked loop does
+that too but still detects an extra item. **Measured** for 20 levels
+on Graviton with link-time optimisation, checked iterator writes fell
+from 230 to 161 instructions per message. Unchecked writes stayed at
+157. **Inferred** sharing the loop reduced the cost of the checked tier.
+
+In the earlier Graviton3 run, switching from checked to unchecked
+took `add` from 157 to 146 instructions, the iterator from 262 to 163
+and `bulk_add` from 162 to 156. Bulk writes took 17.8 ns either way.
+The two versions here cannot isolate the cause of those older timing
+differences. Keep the checked tier unless you can prove both promises.
 
 ## Decoder entry points
 
+Use `decode` variants to read the header from `buf`. Choose `wrap` variants
+if you already know `bl` (the sender's fixed block length in bytes) and `ver`
+(the sender's schema version). Both `offset` and `pos` count bytes to the
+**start of the header**. Check dynamic fields as you reach them.
+
 | Entry | Return | Behaviour |
 |-------|--------|-----------|
-| `Decoder::try_wrap(buf, offset, bl, ver)` | `Result<Decoder, DecodeError>` | Validates body extent, returns `Err` |
+| `Decoder::try_wrap(buf, offset, bl, ver)` | `Result<Decoder, DecodeError>` | Returns `Err` for a block below the version minimum or a short buffer |
 | `Decoder::try_decode(buf, pos)` | `Result<Decoder, DecodeError>` | Header + template/schema + version-aware fixed extent (all failures are `Err`) |
 | `Decoder::wrap(buf, offset, bl, ver)` | `Decoder` | Panics if version-aware fixed body does not fit |
 | `Decoder::decode(buf, pos)` | `Result<Decoder, DecodeError>` | Hybrid: panics if short; `Err` on wrong template/schema only |
-| `unsafe fn Decoder::wrap_unchecked(buf, offset, bl, ver)` | `Decoder` | UB on OOB (raw pointer accessors) |
+| `unsafe fn Decoder::wrap_unchecked(buf, offset, bl, ver)` | `Decoder` | Prove the header fits and the remaining bytes cover both `bl` and the minimum readable extent for `ver` |
 | `unsafe fn Decoder::decode_unchecked(buf, pos)` | `Decoder` | Checks nothing ([contract](#the-unchecked-decoder)) |
 
 ### The unchecked decoder

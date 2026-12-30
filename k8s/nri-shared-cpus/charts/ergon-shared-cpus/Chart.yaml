@@ -5,11 +5,9 @@ description: >-
   Give a Kubernetes pod its exclusive CPUs and the node's shared housekeeping
   CPUs. Containerd NRI plugin and kubelet device plugin in one daemon.
 type: application
-# EKS was verified with 0.1.2 and not re-run since. Latency was measured once,
-# not for this version (BENCHMARKS.md).
-version: 0.1.8
+version: 0.1.9
 # Default image tag. Chart and image move together.
-appVersion: "0.1.8"
+appVersion: "0.1.9"
 home: https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus
 sources:
   - https://github.com/mimran1980/ergon/tree/main/k8s/nri-shared-cpus
@@ -24,19 +22,18 @@ maintainers:
 annotations:
   artifacthub.io/license: Apache-2.0
   artifacthub.io/changes: |
-    - kind: security
+    - kind: changed
       description: >-
-        ptp "off" is enforced, and the PHC grant is read-only. Recreate pods
-        that were given the NIC clock while it was off.
+        In a pod labelled ergon.io/latency hot, only a container with a
+        whole-CPU request is checked against the node. Init containers,
+        sidecars and helpers with a fraction of a CPU, or none, now start,
+        unless the optional admission policy denies them.
+    - kind: changed
+      description: >-
+        cpu-partition without ergon.io/shared-millicpus is refused. Request
+        that resource too, or its annotation where the node allows it.
     - kind: fixed
       description: >-
-        sharedCpus outside reservedSystemCPUs refuses every shared-CPU pod,
-        and the kubelet's --reserved-cpus is read without SMT too.
-    - kind: fixed
-      description: >-
-        The hugepages grant works on containerd. io_uring is refused where
-        there is no seccomp policy to widen. A slow node check is cut off.
-    - kind: fixed
-      description: >-
-        admission.create installs the current policy. A hot pod needs a
-        priority class above 100. extraHostPaths readOnly false is honoured.
+        A NIC that was never brought up no longer refuses every hot pod. An
+        ENA NIC rebuilding its interrupts still refuses whole-CPU hot
+        containers, until they are back.

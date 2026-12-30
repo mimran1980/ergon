@@ -1,8 +1,9 @@
 # Exact sizing
 
-One message, sized and then written: the builder counts the shape, and the encoder
-writes that many bytes. Which length call suits which message:
-[Buffer sizing](../core-concepts/buffer-sizing.md).
+Use a length builder when groups have different numbers of nested entries.
+Give it the counts and field lengths you will write. It returns the buffer
+size in bytes. See [Buffer sizing](../core-concepts/buffer-sizing.md) for
+messages with a fixed layout.
 
 ```rust,no_run
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:demo_car_size_and_encode}}
@@ -11,7 +12,7 @@ writes that many bytes. Which length call suits which message:
 
 <div class="ergon-anim" data-anim="exact-sizing" data-title="The length builder counts the shape the encoder writes"></div>
 
-*Animation, in words:* the [L3 order book](../../samples/l3-book.md) test
+*Animation, in words:* the [level 3 (individual order) book](../../samples/l3-book.md) test
 fixture has bids with 3 levels (2, 1 and 3 orders), asks with 2 levels
 (1 and 2 orders) and the symbol `"BTCUSDT"`. `book_encoded_length` starts at
 the 17-byte fixed block. `bids_ragged(3, …)` adds the group header and all

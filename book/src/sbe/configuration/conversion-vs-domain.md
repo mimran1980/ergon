@@ -8,14 +8,14 @@ type, use `with_domain_type`. If different callers want different types, use
 An owned copy of a whole message is something else:
 [Domain objects](../feature-tour/domain-objects.md).
 
-| | A: `with_conversion` | B: `with_domain_type` |
+| Decision or step | A: `with_conversion` | B: `with_domain_type` |
 |--|---------------------------|---------------------------|
 | Idea | Generic convert API; you plug in any app type | Always use this Rust path |
 | **build.rs** | `.with_conversion(named_type("Decimal"))` | `.with_domain_type(…, "rust_decimal::Decimal")` |
-| **You write** | `TryFromSbe<Decimal>` / `TryToSbe<Decimal>` for your type | Usually nothing for bool / rust_decimal / jiff |
+| **You write** | `TryFromSbe<Decimal>` to read and `TryToSbe<Decimal>` to write | Built in for matching `bool`, `rust_decimal::Decimal` and `jiff::Timestamp` fields |
 | **Decode** | `let p: Cents = dec.price_as()?` | `let p: rust_decimal::Decimal = dec.price()?` |
 | **Encode** | `enc.price_from(&cents)?` | `enc.price(rust_decimal::Decimal::new(12345, 2))?` |
-| **Raw wire** | `price_value()` / `price_wire(...)` | same when conversion is active |
+| **Raw wire** | `price_value()` reads the composite and `price_wire(...)` writes it | Same calls to bypass conversion |
 | **Sample** | [exchange-example](https://github.com/mimran1980/ergon/tree/main/samples/exchange-example) · [demo_conversion_only](https://github.com/mimran1980/ergon/blob/main/samples/sbe-feature-tour/src/lib.rs) | [l3-book](https://github.com/mimran1980/ergon/tree/main/samples/l3-book) |
 
 ### Which fields a selector reaches, and what shape you get
@@ -39,7 +39,7 @@ with `<type name="Timestamp" primitiveType="uint64"/>`,
 `named_type("Timestamp")` selects every field declared `type="Timestamp"`, in
 messages and groups. It never matches a bare primitive (`uint64`).
 
-A selector that cannot apply fails generation instead of being skipped:
+Match the failing configuration to the generator error. `M.f` names field `f` in message `M`.
 
 | Config | `GenerateError` |
 |---|---|
@@ -59,8 +59,8 @@ When the schema has names close to an unknown one, the reason ends
 later `with_enum_mapping` / `with_composite_mapping` for the same type still
 replaces an earlier one.
 
-What the accessor gives you depends on the field's shape, because it mirrors
-the raw accessor it delegates to:
+`T` is the app type, chosen by the caller or fixed in `build.rs`. `sinceVersion`
+gives the first schema version with the field. `_` stands for the conversion error.
 
 | Field | `with_conversion` | `with_domain_type` |
 |-------|-------------------|--------------------|
@@ -103,9 +103,9 @@ stores `[u8; N]` / `Option<i64>`.
 ```
 *(Same source file, `book/examples/conversion-config.rs`.)*
 
-Under `with_domain_type` the accessors are concrete: `price(value)?` writes and
-`price()?` reads, with no `price_from` or `price_as` for that field. For these types
-the conversion is built in:
+With `with_domain_type`, `price(value)?` writes and `price()?` reads. There is
+no `price_from` or `price_as` for that field. Choose a built-in mapping below
+when the schema matches the wire shape on the right.
 
 | Rust type | Wire type |
 |---|---|

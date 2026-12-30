@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Step 22: cpu-partition without ergon.io/shared-millicpus, so it is refused.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: limit-partition
+  namespace: ergon-e2e
+  annotations:
+    required-plugins.noderesource.dev: '["ergon-shared-cpus"]'
+    cpu-partition.ergon.io/app: "isolated"
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    ergon.io/shared-cpus: "true"
+  containers:
+    - name: app
+      image: ergon-nri-pin-test:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: "1"
+          memory: 32Mi
+        limits:
+          cpu: "1"
+          memory: 32Mi

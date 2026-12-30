@@ -18,11 +18,14 @@ and the tests that write the output shown in the
 `inspect_filter` are built with the other fuzz targets and are not among the six
 replayed at release.
 
-`ergo-aeron-tools` has its own lane too, with three builds:
+Choose the default build for normal use, `cli,tui` alone for the command line
+and terminal without archive control, or the core for library users. **Recipe**
+runs that build directly. **Also run by** names the larger check. `-D warnings`
+treats warnings as errors.
 
 | Build | Recipe | Also run by | What it runs |
 |---|---|---|---|
-| Default, which links Aeron in like every crate in the repository | `just check-aeron-tools` | `just check-local` | clippy with `-D warnings` and `cargo test -p ergo-aeron-tools -- --test-threads=1` |
+| Default, including the archive control reader | `just check-aeron-tools` | `just check-local` | clippy with `-D warnings` and `cargo test -p ergo-aeron-tools -- --test-threads=1` |
 | Without the archive control reader (`--no-default-features --features cli,tui`) | `just check-aeron-tools-no-archive` | `just test` | the same |
 | The library with no feature at all | `just check-aeron-tools-core` | `just test` | clippy and the library's own tests with `--lib --no-default-features` |
 
@@ -83,20 +86,29 @@ update it, then run
 `./scripts/check-book-diagrams.sh --restamp <diagram>`. Step 8/9 runs the same
 check and fails on any diagram left stale.
 
-`just release` and `just release-verified` run each gate once on the
-release commit. They refuse to start unless HEAD is the local `main` branch and
-at most one commit (the squash) ahead of `origin/main`, and `just _tag` checks
-it again before it tags:
+`just release` runs benchmarks. `just release-verified` first checks for saved
+benchmark evidence at HEAD (the current commit) and reuses it. Both run the
+shared checks. They require local `main` at most one commit ahead of
+`origin/main`. `just _tag` checks again before tagging.
+
+The step labels match the `justfile` output, including its mix of `/8` and `/9`.
+A failed check blocks release. Fuzz replay feeds saved inputs back to the code.
+A dry run checks a package without publishing it.
 
 | Step | What runs once |
 |---|---|
 | start | `just release` only: `_reset-sources` resets the `simple-binary-encoding` submodule to its pinned commit and removes the gitignored sample codecs so cargo regenerates them (`just release-verified` instead starts at 0/8, checking the benchmark evidence for HEAD). Cargo target directories are kept (cargo fingerprints source, flags and toolchain); run `just clean` first for a cold build |
+| 1/8 | `cargo deny check` and `cargo audit` check dependencies |
 | 2/8 | `just test`, including the sbe-tool reference check, rustdoc and bench compilation |
+| 3/8 | Miri checks the SBE fixtures for undefined behaviour |
 | 4/8 | fuzz replay: one `cargo fuzz build`, then all six targets at once, 30 s each (`scripts/run-fuzz-replay.sh`) |
-| 5/8 | bench gates with `--noplot` (gates read only the JSON estimates). The parity and cluster gates reject estimates from another run id; `bench-historic` deletes earlier historic estimates first |
+| 5/8 | `just release` only. Run Cluster, parity and historic benchmarks. `--noplot` omits plots. The gates read JSON estimates and check run ids for parity and Cluster. The historic run clears earlier estimates first. |
+| 6/8 | Check mutation test configuration. The full mutation run is manual. |
+| 7/8 | `just check-bench-reference` checks that the reference codecs can be regenerated. |
 | 8/9 | `_release-check-extras`: coverage, book checks, publish dry runs, packaged checks. `just release-check` is `just test` plus this |
 | 8b/9 | `just test-fix-sbe-conformance`: the FIX SBE conformance suite at its pinned commit and the Java RLValidator over ergo-sbe's responses (also weekly in `nightly.yml`). Not in `release-check`, which the hosted release workflow runs on Java 25 |
-| 8c/9 | `just test-nri-published`: installs the published `ergon-shared-cpus` chart and image into a throwaway kind cluster ([Latency pods](../deploy/latency-pods.md)). Needs Docker with 6 CPUs, which a hosted runner lacks. Last run on kind: chart `0.1.7`, in the 0.1.47 release |
+| 8c/9 | `just test-nri-published`: installs the published `ergon-shared-cpus` chart and image into a throwaway kind cluster ([Latency pods](../deploy/latency-pods.md)). Needs Docker with 6 CPUs, which a hosted runner lacks. Last run on kind: chart `0.1.8`, in the 0.1.48 release |
+| 9/9 | Package the benchmark evidence in `release-assets` before publishing. |
 
 `check-publish-set.sh` fails if `_release-pre` stops running `just test`, if
 a release recipe skips `_release-pre`, or if either path stops reaching the

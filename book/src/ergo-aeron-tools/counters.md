@@ -14,6 +14,10 @@ can be read for them, so `/` finds it by either:
 stream 1002/-88 (orders) by 9 md-writer | pub-pos (sampled): 1 -88 1002 aeron:ipc?alias=orders
 ```
 
+Read `stream S/SESSION` as stream id then session id. The alias names the
+channel. `by` names the owning client. Other letters stand for the ids named
+beside them. A system counter has no such prefix.
+
 | Counter | Shown before the label |
 |---|---|
 | publisher, sender and receiver positions and limits, subscriber positions | `stream S/SESSION (alias) by ID name` |
@@ -32,6 +36,10 @@ same read. The JSON gains `client_id`, `client_name`, `alias` and `context`.
 
 Select a counter and press `Enter`. Below the row's own columns the detail
 shows:
+
+Start with `what` for the quantity, then compare its value with `normal` and
+`worrying`. Use ids in the key (the counter's identifying data) to find related
+rows. `source` ties the explanation to Aeron.
 
 | Line | What it says |
 |---|---|
@@ -61,6 +69,10 @@ At most 1000 counters are explained in one read, as each explanation looks
 through the others for its links; past that the output says how many it left
 out and the filters narrow the read.
 With `--format json` each counter's object keeps its fields and gains:
+
+Use `--explain` for this extra JSON. `Documented` has source support, `Listed`
+has only a constant and `Unknown` has no matching definition. A null target
+gives no row to open.
 
 | Field | Holds |
 |---|---|
@@ -99,6 +111,11 @@ by its type id.
 
 ## What a counter links to
 
+Follow the link from the selected counter to the object on the right. `rec-pos`
+is a recording position. A sibling tracks the same stream. Positions and gaps
+count bytes. More headroom leaves more room to publish. Rising lag means more
+data waiting.
+
 | Link | When | Leads to |
 |---|---|---|
 | `owner` | The counter has an owner id | The owner's `client-heartbeat` counter, with its age; or a line saying the client no longer exists |
@@ -123,5 +140,15 @@ The head is the publisher for IPC and for a spy, the receiver's high-water
 mark for a network image.
 
 ## The reference
+
+Use system id for type 0 and type id for the other families. Find the driver,
+archive or cluster row, compare **Normal** with **Worrying**, then follow
+**Check next**. Read positions in bytes and cycle times in nanoseconds. Compare
+changes in totals over equal intervals. More errors or greater lag are worse.
+State codes have no size ranking.
+
+The state table maps codes to names. The key table lists ids stored with each
+counter. **Listed only** gives the type id, constant, subsystem and available
+description. A name alone supplies no unit or healthy range.
 
 {{#include ../../../aeron-tools/tests/book/counters-reference.md}}

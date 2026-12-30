@@ -6,9 +6,9 @@ mod common;
 
 use common::{Fixture, c9g_tuned, debian_default, pod};
 use ergon_tune::{
-    Finding, HostCheckPolicy, HotSet, Needs, Nic, Role, Severity, Thread, k8s_checks,
+    Finding, HostCheckPolicy, HotSet, Needs, Nic, Role, Severity, Status, Thread, k8s_checks,
     t28_socket_buffers, t29_udp_rcvbuf_errors, t30_irqbalance, t31_ena_allowance, t32_mtu,
-    unknown_stops_require,
+    t39_busy_poll, unknown_stops_require,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -744,11 +744,82 @@ fn k8_cannot_tell_for_an_interface_that_is_not_there() -> R {
     Ok(())
 }
 
+// ---------------------------------------------------------------- T39
+
+/// Both findings warn of the server that busy polling can slow, with the
+/// cause as likely only, and say which threads matter.
+const T39_SLOWS: [&str; 5] = [
+    "can slow a server whose many sleeping threads share one CPU",
+    "likely (not proven)",
+    "may first spin for up to busy_read or busy_poll µs on the CPU another of them needs",
+    "Do not turn it on, or leave it on, where many such threads share one CPU and their sockets \
+     take this setting",
+    "sockets on a NIC (not loopback or Unix sockets) with no SO_BUSY_POLL of their own",
+];
+
+#[test]
+fn t39_informs_while_kernel_busy_polling_is_off() -> R {
+    let f = debian_default("t39-off")?;
+    let v = t39_busy_poll(&f.host());
+    assert_eq!(v.id, "T39");
+    assert!(v.is_finding(), "{v}");
+    assert_eq!(v.severity, Severity::Info);
+    has(
+        &v,
+        &[
+            "net.core.busy_read is 0",
+            "SO_BUSY_POLL",
+            "sysctl -w net.core.busy_read=50 net.core.busy_poll=50",
+            "AERON_UDP_CHANNEL_TRANSPORT_POLLER_ITERATION_THRESHOLD",
+        ],
+    );
+    has(&v, &T39_SLOWS);
+    Ok(())
+}
+
+/// The sysctl alone does not make a driver with many sockets busy-poll, so
+/// the line still prints.
+#[test]
+fn t39_keeps_the_epoll_caveat_when_busy_read_is_set() -> R {
+    let f = debian_default("t39-on")?;
+    f.busy_poll(50, 0)?;
+    let v = t39_busy_poll(&f.host());
+    assert!(v.is_finding(), "{v}");
+    assert_eq!(v.severity, Severity::Info);
+    has(
+        &v,
+        &[
+            "net.core.busy_read is 50",
+            "more than 5 sockets",
+            "AERON_UDP_CHANNEL_TRANSPORT_POLLER_ITERATION_THRESHOLD",
+        ],
+    );
+    has(&v, &T39_SLOWS);
+    Ok(())
+}
+
+/// As N2: busy polling is not suggested on Graviton.
+#[test]
+fn t39_is_ok_with_busy_polling_off_on_graviton() -> R {
+    let v = t39_busy_poll(&c9g_tuned("t39-graviton")?.host());
+    assert_eq!(v.status, Status::Ok, "{v}");
+    has(&v, &["Graviton"]);
+    Ok(())
+}
+
+/// The sysctls exist only in the host's network namespace.
+#[test]
+fn t39_cannot_tell_in_a_pods_network_namespace() -> R {
+    let v = t39_busy_poll(&pod("t39-pod")?.host());
+    unknown_with(&v, "busy_read");
+    Ok(())
+}
+
 // ---------------------------------------------------------------- require
 
 #[test]
 fn an_unreadable_network_subsystem_does_not_stop_require() {
-    for id in ["T28", "T29", "T30", "T31", "T32"] {
+    for id in ["T28", "T29", "T30", "T31", "T32", "T39"] {
         assert!(!unknown_stops_require(id), "{id}");
     }
     // K8 proves a property of this pod, so an unproven one blocks.

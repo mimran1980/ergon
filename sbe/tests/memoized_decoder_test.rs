@@ -730,8 +730,8 @@ fn memoized_var_data_rejects_over_max_after_encoded_length()
 
 /// Group iteration only bounds-checks an entry's extent, so it yields an entry
 /// whose last var-data is over its maximum. The getter must still reject it
-/// after the iterator (or `scan_entry_at`) published a bounds-valid
-/// `tail_end`, and the entry's `encoded_length` must reject it too.
+/// after the iterator (or `scan_entry_at`) kept the bounds-valid places of the
+/// entry's strings, and the entry's `encoded_length` must reject it too.
 #[test]
 fn group_entry_var_data_rejects_over_max_after_encoded_length()
 -> Result<(), Box<dyn std::error::Error>> {

@@ -5,6 +5,10 @@
 //!               [--cpu auto|N] [--threshold-ns 1000] [--udp-rate 20000] [--gap-cap 1000000]
 //!               [--delay-seconds 0] [--helpers process|thread]
 //! gapprobe udp-helpers --udp-rate R      (spin's helper process: until stdin closes)
+//! gapprobe wake --label L --arm A --rep N --seconds S --out DIR
+//!               [--period-us 1000] [--threshold-ns 100000] [--gap-cap 1000000]
+//! gapprobe pin --label L --rep N --out DIR [--count 10000] [--threshold-ns 10000]
+//!               [--gap-cap 1000000]
 //! gapprobe burn --threads H --seconds S [--duty 100] [--period-ms 10]
 //! gapprobe irqsample --cpu N --seconds S --out FILE [--interval-ms 10] [--pin 0]
 //! gapprobe clocks
@@ -31,6 +35,17 @@
 //! `CNTFRQ_EL0`, x86 the TSC), every iteration into a histogram, every gap of
 //! at least `--threshold-ns` into a log with its `CLOCK_REALTIME` end. It
 //! writes `DIR/L.summary.tsv`, `DIR/L.gaps.csv` and `DIR/L.hist.tsv`.
+//!
+//! `wake` is a sleeping helper: a thread that keeps the affinity and the
+//! timer slack it started with sleeps to a fixed grid of `CLOCK_MONOTONIC`
+//! times, `--period-us` apart, and records how late it runs at each. A stall
+//! longer than a period makes every grid time it covers late, so no wait is
+//! hidden. It fails if it ever wakes outside `ERGON_SHARED_CPUS`. Same files
+//! as `spin`; a gap is one late wake-up.
+//!
+//! `pin` does `--count` times what a hot thread does once at start-up: read
+//! `ERGON_ISOLATED_CPUS` and take its first CPU (`L-env`), then
+//! `sched_setaffinity` from a shared CPU to it, the move included (`L-pin`).
 //!
 //! `irqsample` reads `/proc/interrupts` and `/proc/softirqs` every interval
 //! from its own CPU (`--pin`, housekeeping) and writes, for CPU `--cpu`,
@@ -71,6 +86,8 @@ fn main() {
     let rc = match args.first().map(String::as_str) {
         Some("spin") => spin(&Flags::parse(&args[1..])),
         Some("udp-helpers") => udp_helpers(&Flags::parse(&args[1..])),
+        Some("wake") => wake(&Flags::parse(&args[1..])),
+        Some("pin") => pin_cost(&Flags::parse(&args[1..])),
         Some("burn") => burn(&Flags::parse(&args[1..])),
         Some("irqsample") => irqsample(&Flags::parse(&args[1..])),
         Some("clocks") => clocks(),
@@ -78,7 +95,7 @@ fn main() {
         Some("trace-report") => trace_report(&Flags::parse(&args[1..])),
         Some("scale-report") => scale_report(&args[1..]),
         _ => Err(
-            "usage: gapprobe spin|udp-helpers|burn|irqsample|clocks|report|trace-report|scale-report (see the crate docs)"
+            "usage: gapprobe spin|udp-helpers|wake|pin|burn|irqsample|clocks|report|trace-report|scale-report (see the crate docs)"
                 .into(),
         ),
     };
@@ -329,6 +346,7 @@ fn spin_loop(cpu: usize, seconds: u64, threshold: u64, cap: usize, rate: Rate) -
     let (t0, r0) = anchor();
     let end = t0.saturating_add(rate.hz().saturating_mul(seconds));
     let mut prev = ticks();
+    // ANCHOR: spin_loop
     while prev < end {
         let now = ticks();
         let d = now.wrapping_sub(prev);
@@ -338,6 +356,7 @@ fn spin_loop(cpu: usize, seconds: u64, threshold: u64, cap: usize, rate: Rate) -
         }
         prev = now;
     }
+    // ANCHOR_END: spin_loop
     let f1 = thread_faults(&mut buf);
     let (t1, r1) = anchor();
     let sw1 = ctxt_switches(&mut buf);
@@ -579,8 +598,22 @@ fn spin(f: &Flags) -> Res<()> {
         .spawn(move || spin_loop(cpu, seconds, threshold, cap, rate).map_err(|e| e.to_string()))?;
     let res = hot.join().map_err(|_| "the spin thread died")?;
     let received = helpers.stop()?;
-    let r = res?;
+    finish(&out, (&label, &arm, rep), &res?, rate, threshold_ns)?;
+    println!("gapprobe: {label} udp_received={received}");
+    Ok(())
+}
+
+/// Writes a run's three files, prints its line, and fails if its log
+/// overflowed. `run` is its label, arm and rep.
+fn finish(
+    out: &Path,
+    (label, arm, rep): (&str, &str, u32),
+    r: &SpinResult,
+    rate: Rate,
+    threshold_ns: u64,
+) -> Res<()> {
     let to_rt = |t: u64| r.anchors.realtime(t).unwrap_or(0);
+    let min = r.hist.buckets().first().map_or(0, |b| rate.ns(b.0));
     let summary = r.hist.summary().ok_or("no iterations")?.map(|t| rate.ns(t));
     let max_end = r
         .log
@@ -589,8 +622,8 @@ fn spin(f: &Flags) -> Res<()> {
         .max_by_key(|g| g.1)
         .map_or(0, |g| to_rt(g.0));
     let run = Run {
-        label: label.clone(),
-        arm,
+        label: label.to_string(),
+        arm: arm.to_string(),
         rep,
         cpu: r.cpu,
         summary,
@@ -608,9 +641,9 @@ fn spin(f: &Flags) -> Res<()> {
         out.join(format!("{label}.summary.tsv")),
         format!("{RUN_HEADER}\n{}\n", run.to_row()),
     )?;
-    write_logs(&out, &label, &r, rate)?;
+    write_logs(out, label, r, rate)?;
     println!(
-        "gapprobe: {label} cpu={} samples={} p50={} p90={} p99={} p99.9={} p99.99={} max={} ns max_end={} gaps>={threshold_ns}ns={} dropped={} nvcsw={} nivcsw={} minflt={} majflt={} udp_received={}",
+        "gapprobe: {label} cpu={} samples={} min={min} p50={} p90={} p99={} p99.9={} p99.99={} max={} ns max_end={} gaps>={threshold_ns}ns={} dropped={} nvcsw={} nivcsw={} minflt={} majflt={}",
         run.cpu,
         summary.samples,
         summary.p50,
@@ -626,14 +659,169 @@ fn spin(f: &Flags) -> Res<()> {
         run.nivcsw,
         run.minflt,
         run.majflt,
-        received,
     );
     if run.dropped > 0 {
         return Err(format!(
-            "{} gaps over the log's capacity of {cap}: raise --gap-cap",
+            "{} gaps over the log's capacity: raise --gap-cap",
             run.dropped
         )
         .into());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ wake, pin
+
+/// The CPU the calling thread runs on.
+fn current_cpu() -> Res<usize> {
+    usize::try_from(affinity::current()).map_err(|_| "sched_getcpu failed".into())
+}
+
+/// Times are `CLOCK_MONOTONIC` ns, so the rate is 1 GHz.
+fn mono_rate() -> Res<Rate> {
+    Rate::from_hz(1_000_000_000).ok_or_else(|| "no clock rate".into())
+}
+
+/// Sleeps to `n` grid times `period` ns apart and records how late the
+/// thread runs at each; `shared` empty: any CPU will do.
+fn wake_loop(n: u64, period: u64, threshold: u64, cap: usize, shared: &[usize]) -> Res<SpinResult> {
+    let mut hist = Histogram::new();
+    let mut log = GapLog::new(cap);
+    let mut buf = std::hint::black_box(vec![1_u8; 8192]);
+    let cpu = current_cpu()?;
+    let sw0 = ctxt_switches(&mut buf);
+    let f0 = thread_faults(&mut buf);
+    let (r0, t0) = clock_pair()?;
+    let start = mono::now()?;
+    for i in 1..=n {
+        let due = start.saturating_add(i.saturating_mul(period));
+        mono::sleep_until(due)?;
+        let now = mono::now()?;
+        let late = now.saturating_sub(due);
+        hist.record(late);
+        if late >= threshold {
+            log.push(now, late);
+        }
+        let on = current_cpu()?;
+        if !shared.is_empty() && !shared.contains(&on) {
+            return Err(format!("woke on CPU {on}, outside the shared CPUs {shared:?}").into());
+        }
+    }
+    let f1 = thread_faults(&mut buf);
+    let (r1, t1) = clock_pair()?;
+    let sw1 = ctxt_switches(&mut buf);
+    Ok(SpinResult {
+        cpu,
+        hist,
+        log,
+        anchors: Anchors { t0, r0, t1, r1 },
+        switches: (sw1.0.saturating_sub(sw0.0), sw1.1.saturating_sub(sw0.1)),
+        faults: (f1.0.saturating_sub(f0.0), f1.1.saturating_sub(f0.1)),
+    })
+}
+
+fn wake(f: &Flags) -> Res<()> {
+    let label = f.str("label")?;
+    let arm = f.str("arm")?;
+    let rep = u32::try_from(f.num("rep", None)?)?;
+    let period = f.num("period-us", Some(1000))?.saturating_mul(1000).max(1);
+    let n = f.num("seconds", None)?.saturating_mul(1_000_000_000) / period;
+    let threshold = f.num("threshold-ns", Some(100_000))?;
+    let cap = usize::try_from(f.num("gap-cap", Some(1_000_000))?)?;
+    let out = PathBuf::from(f.str("out")?);
+    let shared = std::env::var("ERGON_SHARED_CPUS").unwrap_or_default();
+    fs::create_dir_all(&out)?;
+    println!(
+        "gapprobe: label={label} wake period_ns={period} count={n} timer_slack_ns={} ERGON_SHARED_CPUS={shared} main_affinity={:?}",
+        mono::timer_slack()?,
+        affinity::allowed()?,
+    );
+    // the name trace-report looks for
+    let r = thread::Builder::new()
+        .name("gp-hot".into())
+        .spawn(move || {
+            wake_loop(n, period, threshold, cap, &scale::cpus(&shared)).map_err(|e| e.to_string())
+        })?
+        .join()
+        .map_err(|_| "the waking thread died")??;
+    finish(&out, (label, arm, rep), &r, mono_rate()?, threshold)
+}
+
+/// The two halves of one `pin_isolated(0)`, `count` times: the CPU read from
+/// the environment, and the call that moves the thread there from `home`.
+fn pin_loop(home: usize, count: u64, threshold: u64, cap: usize) -> Res<[SpinResult; 2]> {
+    let mut hist = [Histogram::new(), Histogram::new()];
+    let mut log = [GapLog::new(cap), GapLog::new(cap)];
+    let mut buf = std::hint::black_box(vec![1_u8; 8192]);
+    let sw0 = ctxt_switches(&mut buf);
+    let f0 = thread_faults(&mut buf);
+    let (r0, t0) = clock_pair()?;
+    let mut cpu = home;
+    for _ in 0..count {
+        affinity::pin(home)?;
+        let a = mono::now()?;
+        cpu = pick_cpu("auto")?;
+        let b = mono::now()?;
+        affinity::pin(cpu)?;
+        let c = mono::now()?;
+        let on = current_cpu()?;
+        if on != cpu {
+            return Err(format!("pinned to CPU {cpu} but running on {on}").into());
+        }
+        for (i, end, took) in [(0, b, b.saturating_sub(a)), (1, c, c.saturating_sub(b))] {
+            hist[i].record(took);
+            if took >= threshold {
+                log[i].push(end, took);
+            }
+        }
+    }
+    let f1 = thread_faults(&mut buf);
+    let (r1, t1) = clock_pair()?;
+    let sw1 = ctxt_switches(&mut buf);
+    let [env_hist, pin_hist] = hist;
+    let [env_log, pin_log] = log;
+    let result = |cpu, hist, log| SpinResult {
+        cpu,
+        hist,
+        log,
+        anchors: Anchors { t0, r0, t1, r1 },
+        switches: (sw1.0.saturating_sub(sw0.0), sw1.1.saturating_sub(sw0.1)),
+        faults: (f1.0.saturating_sub(f0.0), f1.1.saturating_sub(f0.1)),
+    };
+    Ok([
+        result(home, env_hist, env_log),
+        result(cpu, pin_hist, pin_log),
+    ])
+}
+
+fn pin_cost(f: &Flags) -> Res<()> {
+    let label = f.str("label")?;
+    let rep = u32::try_from(f.num("rep", None)?)?;
+    let count = f.num("count", Some(10_000))?;
+    let threshold = f.num("threshold-ns", Some(10_000))?;
+    let cap = usize::try_from(f.num("gap-cap", Some(1_000_000))?)?;
+    let out = PathBuf::from(f.str("out")?);
+    let shared = std::env::var("ERGON_SHARED_CPUS").unwrap_or_default();
+    let shared = scale::cpus(&shared);
+    let home = *shared.first().ok_or("pin needs ERGON_SHARED_CPUS")?;
+    if std::env::var_os("ERGON_ISOLATED_CPUS").is_none() || shared.contains(&pick_cpu("auto")?) {
+        return Err(format!("pin needs ERGON_ISOLATED_CPUS outside {shared:?}").into());
+    }
+    fs::create_dir_all(&out)?;
+    let [env, pin] = thread::Builder::new()
+        .name("gp-hot".into())
+        .spawn(move || pin_loop(home, count, threshold, cap).map_err(|e| e.to_string()))?
+        .join()
+        .map_err(|_| "the pinning thread died")??;
+    let rate = mono_rate()?;
+    for (what, r) in [("env", &env), ("pin", &pin)] {
+        finish(
+            &out,
+            (&format!("{label}-{what}"), what, rep),
+            r,
+            rate,
+            threshold,
+        )?;
     }
     Ok(())
 }
@@ -734,46 +922,110 @@ fn report_cmd(args: &[String]) -> Res<()> {
 
 // ------------------------------------------------------------------ clocks
 
+/// `CLOCK_MONOTONIC`, the kernel trace's `mono` clock.
 #[cfg(target_os = "linux")]
-fn monotonic_ns() -> Res<u64> {
+mod mono {
+    use super::Res;
+
+    const CLOCK_MONOTONIC: i32 = 1;
+    const TIMER_ABSTIME: i32 = 1;
+    const PR_GET_TIMERSLACK: i32 = 30;
+    const EINTR: i32 = 4;
+
     #[repr(C)]
     struct Timespec {
         sec: i64,
         nsec: i64,
     }
+
     unsafe extern "C" {
         fn clock_gettime(id: i32, ts: *mut Timespec) -> i32;
+        fn clock_nanosleep(id: i32, flags: i32, at: *const Timespec, left: *mut Timespec) -> i32;
+        fn prctl(option: i32, ...) -> i32;
     }
-    let mut ts = Timespec { sec: 0, nsec: 0 };
-    // SAFETY: `ts` is a valid, writable timespec for the call; 1 is
-    // CLOCK_MONOTONIC on Linux.
-    if unsafe { clock_gettime(1, &raw mut ts) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
+
+    pub fn now() -> Res<u64> {
+        let mut ts = Timespec { sec: 0, nsec: 0 };
+        // SAFETY: `ts` is a valid, writable timespec for the call.
+        if unsafe { clock_gettime(CLOCK_MONOTONIC, &raw mut ts) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(u64::try_from(ts.sec)? * 1_000_000_000 + u64::try_from(ts.nsec)?)
     }
-    Ok(u64::try_from(ts.sec)? * 1_000_000_000 + u64::try_from(ts.nsec)?)
+
+    /// Sleeps until `at` ns; returns at once when it has passed.
+    pub fn sleep_until(at: u64) -> Res<()> {
+        let ts = Timespec {
+            sec: i64::try_from(at / 1_000_000_000)?,
+            nsec: i64::try_from(at % 1_000_000_000)?,
+        };
+        loop {
+            // SAFETY: `ts` is a valid timespec for the call, and an absolute
+            // sleep never writes the time left, so null is allowed there.
+            let e = unsafe {
+                clock_nanosleep(
+                    CLOCK_MONOTONIC,
+                    TIMER_ABSTIME,
+                    &raw const ts,
+                    std::ptr::null_mut(),
+                )
+            };
+            match e {
+                0 => return Ok(()),
+                EINTR => {}
+                e => return Err(std::io::Error::from_raw_os_error(e).into()),
+            }
+        }
+    }
+
+    /// The calling thread's timer slack, ns.
+    pub fn timer_slack() -> Res<i32> {
+        // SAFETY: reads this thread's slack and takes no pointer.
+        let ns = unsafe { prctl(PR_GET_TIMERSLACK) };
+        if ns < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(ns)
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn monotonic_ns() -> Res<u64> {
-    Err("CLOCK_MONOTONIC as the trace's mono clock: Linux only".into())
+mod mono {
+    use super::Res;
+
+    pub fn now() -> Res<u64> {
+        Err("CLOCK_MONOTONIC as the trace's mono clock: Linux only".into())
+    }
+    pub fn sleep_until(_at: u64) -> Res<()> {
+        Err("clock_nanosleep: Linux only".into())
+    }
+    pub fn timer_slack() -> Res<i32> {
+        Err("timer slack: Linux only".into())
+    }
 }
 
-/// `clocks`: `realtime_ns monotonic_ns`, the realtime read between two
-/// monotonic reads (their midpoint), the closest of 100 tries.
+/// `clocks`: `realtime_ns monotonic_ns`.
 fn clocks() -> Res<()> {
+    let (r, m) = clock_pair()?;
+    println!("{r} {m}");
+    Ok(())
+}
+
+/// (realtime, monotonic) ns read together: the realtime read between two
+/// monotonic reads (their midpoint), the closest of 100 tries.
+fn clock_pair() -> Res<(u64, u64)> {
     let mut best: Option<(u64, u64, u64)> = None;
     for _ in 0..100 {
-        let a = monotonic_ns()?;
+        let a = mono::now()?;
         let r = realtime_ns();
-        let b = monotonic_ns()?;
+        let b = mono::now()?;
         let w = b.saturating_sub(a);
         if best.is_none_or(|x| w < x.2) {
             best = Some((r, a + w / 2, w));
         }
     }
     let (r, m, _) = best.ok_or("no clock read")?;
-    println!("{r} {m}");
-    Ok(())
+    Ok((r, m))
 }
 
 // ------------------------------------------------------------------ trace-report
@@ -831,4 +1083,37 @@ fn scale_report(args: &[String]) -> Res<()> {
     let dir = Path::new(args.first().ok_or("scale-report DIR")?);
     print!("{}", scale::render(dir)?);
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_grid_time_is_one_wake_up_and_none_is_early() -> Res<()> {
+        let period = 1_000_000;
+        let before = mono::now()?;
+        let r = wake_loop(50, period, 0, 50, &[])?;
+        assert!(mono::now()? - before >= 50 * period);
+        assert_eq!(r.hist.total(), 50);
+        // threshold 0 logs each wake-up: end minus lateness is its grid time
+        let due: Vec<u64> = r.log.gaps().iter().map(|(end, late)| end - late).collect();
+        assert_eq!(due.len(), 50);
+        assert!(due.windows(2).all(|w| w[1] - w[0] == period));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_up_off_the_shared_cpus_is_an_error() {
+        assert!(wake_loop(1, 1_000, 0, 1, &[1023]).is_err());
+    }
+
+    #[test]
+    fn the_pin_loop_times_each_half_once_a_round() -> Res<()> {
+        let home = *affinity::allowed()?.first().ok_or("no CPU")?;
+        let [env, pin] = pin_loop(home, 20, 0, 20)?;
+        assert_eq!((env.hist.total(), pin.hist.total()), (20, 20));
+        assert_eq!(pin.log.gaps().len(), 20);
+        Ok(())
+    }
 }

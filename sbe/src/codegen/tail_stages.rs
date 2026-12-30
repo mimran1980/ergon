@@ -193,16 +193,6 @@ pub(crate) fn generate_owner_consuming_stages(
         } else {
             quote::quote! { self.buf.as_ptr().add(offset) }
         };
-        // Only the entry decoder carries the `tail_end` one-shot cache, and it
-        // holds the end of the *last* tail component. So the non-consuming
-        // slice accessor can reuse it exactly when this var-data is both the
-        // first and the last tail of a group entry, the common
-        // "group of records, one string each" shape. Mirrors the flat entry
-        // accessor in `group_decoder.rs`; without it the two same-signature
-        // methods on the same type differ only in that this one re-reads and
-        // re-validates a length header the iterator already resolved.
-        // The message-level cache lives on the opt-in memoized lane, not here.
-        let slice_cached_tail = proc_macro2::TokenStream::new();
         let max_lit = super::runtime::var_data_max_lit(vd.max_length);
         let since_lit = syn::LitInt::new(&vd.since_version.to_string(), span);
         // The bytes at `offset` belong to whatever follows this owner.
@@ -308,7 +298,6 @@ pub(crate) fn generate_owner_consuming_stages(
                 #deprecated
                 #[inline]
                 pub fn #slice_ident(&self) -> Result<&'a [u8], sbe_rt::DecodeError> {
-                    #slice_cached_tail
                     #absent_slice
                     let offset = #se;
                     if #prefix_out_of_bounds {

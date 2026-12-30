@@ -8,6 +8,12 @@ read as on [How a reading is chosen](ranking.md).
 
 ## The framings
 
+Choose `single` for one payload, `back-to-back` for adjacent messages and
+`length-prefix` for a size before each record. For a known transport use its
+header rule. Little-endian puts the least significant byte first and big-endian
+the most significant. `skip-then` tests a leading wrapper. `scan` looks for
+complete messages amid gaps.
+
 | Framing | Rule |
 |---|---|
 | `single` | The whole buffer is one payload. Bytes after a message are read again as a nested reading |
@@ -23,14 +29,17 @@ skips detection.
 
 ## Choosing a framing
 
-Each framing that fits the bytes is scored, and the first difference decides:
+Compare ways of splitting the same input in order. Stop at the first difference.
+`Exact` means both header ids matched. Complete means the walk finished.
+Evidence against includes undefined values or leftover bytes. A winning split
+can still contain unexplained data.
 
 | Order | Better is |
 |---|---|
 | 1 | more bytes inside `Exact`, complete messages |
 | 2 | fewer bytes nothing explains |
 | 3 | fewer records with evidence against |
-| 4 | the earlier row in the table above |
+| 4 | the earlier rule in [The framings](#the-framings), starting with `single` |
 
 Rows 1 and 4 mean a run of messages is `back-to-back` rather than `single`
 (the messages found by reading a `single` message's trailing bytes again do

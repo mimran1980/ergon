@@ -146,7 +146,9 @@ pub struct Encoding {
     /// Byte offset within the enclosing block; `None` when not declared.
     pub offset: Option<usize>,
     /// Whether [`Self::offset`] is where the field or member before ends, because
-    /// the schema declares none. Set by [`crate::resolve_schema`].
+    /// the schema declares none. On a message or group, whose offset is its block
+    /// length, whether the schema declares no `blockLength`. Set by
+    /// [`crate::resolve_schema`].
     pub offset_computed: bool,
     /// Presence of the value.
     pub presence: Presence,

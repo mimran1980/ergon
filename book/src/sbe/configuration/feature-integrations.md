@@ -1,7 +1,7 @@
 # Feature integrations
 
-Optional types for the generated code. Each but `jiff` is a Cargo feature of
-`ergo-sbe`, needed in both dependency sections:
+For variable-length data (var-data), enable the corresponding `ergo-sbe` Cargo
+feature for both generation and use. The example enables short strings.
 
 ```toml
 [build-dependencies]
@@ -13,9 +13,9 @@ ergo-sbe = { version = "0.1", features = ["compact_str"] }
 
 ## Var-data types
 
-| Feature | Good for | Owned structs: `with_domain_objects(..)` | On a staged decoder |
+| Cargo feature | Choose it for | Owned message setting in `with_domain_objects(..)` | Read one field and advance to the next stage |
 |---|---|---|---|
-| `compact_str` | symbols and venue codes: 24 bytes or fewer need no heap | `DomainVarData::CompactStrings` | `into_<field>_as_compact_str()` |
+| `compact_str` | Short symbols and venue codes. Up to 24 bytes fit inline on 64-bit targets | `DomainVarData::CompactStrings` | `into_<field>_as_compact_str()` |
 | `smol_str` | values cloned often: a clone costs the same at any length | `DomainVarData::SmolStrings` | `into_<field>_as_smol_str()` |
 | `bytes` | forwarding: clones share one buffer | `DomainVarData::BytesCrate` | `into_<field>_as_bytes()` |
 
@@ -35,8 +35,8 @@ let config = GenerationConfig::new("msgs")
     );
 ```
 
-In the application, for a message with a text field `symbol` and a binary field
-`payload`:
+For this application example enable **both** `compact_str` and `bytes` in both
+sections. The message has a text field `symbol` and a binary field `payload`.
 
 ```rust,ignore
 let (symbol, next) = QuoteDecoder::try_decode(wire, 0)?.into_symbol_as_compact_str()?;

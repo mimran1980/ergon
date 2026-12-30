@@ -1,0 +1,2 @@
+label	arm	rep	cpu	samples	p50_ns	p90_ns	p99_ns	p999_ns	p9999_ns	max_ns	max_end_ns	gaps	dropped	nvcsw	nivcsw	start_ns	end_ns	minflt	majflt
+own-helpers-2	own-helpers	2	0	60000	6655	11903	3014655	17039359	18874367	19795908	1798630407678785315	771	0	60000	0	1798630353398981410	1798630413399055249	3	0

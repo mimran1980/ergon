@@ -9,13 +9,18 @@ ergon-tune --root /host --hot 2-7 --require   # in a pod with the node's / at /h
 ```
 
 Each finding prints its fix. The command [leaves some checks
-out](../tune/usage.md#what-the-command-does-not-run), N1, T4, T19 and T22 to
+out](../tune/usage.md#what-the-command-does-not-run), T4, T11, T19 and T22 to
 T24 among them: your process calls those. Latency symptoms the host causes (loop gaps,
 timer ticks, interrupts, page faults, quota) map to a check in
 [ergon-tune: symptom, check, fix](../tune/overview.md#symptom-check-fix).
 The rest:
 
 ## Aeron
+
+Start with the symptom and verify the middle column before applying the fix. T
+numbers refer to [host checks](../tune/overview.md). `cnc.dat` carries commands
+and control data. A term is a log buffer. On a 2 MiB huge-page mount the file
+page size is in bytes.
 
 | symptom | check | fix |
 |---|---|---|
@@ -29,6 +34,11 @@ The rest:
 
 ## The loop thread
 
+`HotSet` names the CPUs to check. `tid` is a thread id and `psr` shows the CPU
+it last ran on. Check isolation (T1), sibling threads (T8) and interrupts (T2).
+For faults check automatic huge pages, memory movement and page merging (T3, T5,
+T14, T17). A rising `nr_throttled` counts periods of CPU throttling.
+
 | symptom | check | fix |
 |---|---|---|
 | a helper thread runs on the loop's CPU | `ps -L -o tid,psr,comm -p <pid>`, `taskset -pc <tid>` | create every thread before the loop pins itself ([start-up order](busy-spin-loop.md#start-up-order)) |
@@ -39,6 +49,11 @@ The rest:
 
 ## Kubernetes
 
+Use the pod's events first. K checks cover Kubernetes, T checks the host and N
+checks the network adapter. `SIGILL` means an illegal instruction. On Amazon
+EKS, check interrupt (IRQ) placement and both adaptive and fixed receive delays
+after the AWS network adapter (ENA) resets.
+
 | symptom | check | fix |
 |---|---|---|
 | every pod labelled `ergon.io/latency: hot` is refused | the plugin's log; `curl <plugin-pod-ip>:9466/readyz` | the kubelet config mounted (`hostContract.kubeletConfig`); on EKS AL2023 also `hostContract.kubeletConfigDir.enabled=true` ([shared CPUs](shared-cpus.md)) |
@@ -46,4 +61,4 @@ The rest:
 | the container exits with `SIGILL` at start | the image's CPU tag against the node's CPU | build for a baseline CPU (`x86-64-v2`, `armv8.2-a`), or select nodes by instance family for a CPU-specific image ([build for the CPU](hosts.md#build-for-the-cpu)) |
 | a K check warns (K1–K8) | the finding says pod spec or node | as the finding says ([what it checks](../tune/overview.md#what-it-checks)) |
 | a DPDK process starts without its NIC | T24 | the NIC device plugin (not shipped here) must inject the three `ERGON_DPDK_SENDER_*` keys |
-| latency good after boot, worse later (AWS) | T2, and N1 or `ethtool -c <if>` | an ENA reset undid them: re-apply from a link-event hook ([interrupts and the NIC](hosts.md#interrupts-and-the-nic)) |
+| latency good after boot, worse later (AWS) | T2, N1, N6 | an ENA reset undid them: re-apply from a link-event hook ([interrupts and the NIC](hosts.md#interrupts-and-the-nic)) |

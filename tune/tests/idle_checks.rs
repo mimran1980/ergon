@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{Fixture, INTEL_SPR, IdleState, c7i_tuned, c9g_tuned, debian_default};
+use common::{Fixture, INTEL_SKX, INTEL_SPR, IdleState, c7i_tuned, c9g_tuned, debian_default};
 use ergon_tune::{
     Finding, HotSet, Nic, Role, Severity, Status, T20_MAX_EXIT_LATENCY_US, t20_irq_idle,
     unknown_stops_require,
@@ -87,6 +87,41 @@ fn t20_is_ok_when_the_irq_cpu_is_capped_at_c1() -> R {
     assert!(found[0].message.contains("CPU 0"), "{}", found[0]);
     // Polling only (state1 off too) is fine as well.
     f.idle_disable(0, 1, true)?;
+    let found = t20_irq_idle(&f.host(), &ens6(), &loop_on(2));
+    assert_eq!(found[0].status, Status::Ok, "{}", found[0]);
+    Ok(())
+}
+
+/// `intel_idle` gives C1 itself 2 µs on Haswell to Cascade Lake: C1 is still
+/// what the boot line leaves, so it never fires, and the latency limits
+/// offered keep it rather than force polling.
+#[test]
+fn t20_accepts_c1_whatever_its_exit_latency() -> R {
+    let f = c7i_tuned("t20-skx")?;
+    f.cpuidle("intel_idle", &ALL, &INTEL_SKX)?;
+    let found = t20_irq_idle(&f.host(), &ens6(), &loop_on(2));
+    let v = &found[0];
+    assert!(v.is_warning(), "{v}");
+    assert!(v.message.contains("C1E (exit 10 µs)"), "{v}");
+    assert!(!v.message.contains("C1 (exit"), "{v}");
+    assert!(!v.message.contains("cpuidle/state1/disable"), "{v}");
+    assert!(
+        v.message
+            .contains("echo 2 > /sys/devices/system/cpu/cpu0/power/pm_qos_resume_latency_us"),
+        "{v}"
+    );
+    // What intel_idle.max_cstate=1 leaves: POLL and C1.
+    let f = c7i_tuned("t20-skx-capped")?;
+    f.cpuidle("intel_idle", &ALL, &INTEL_SKX[..2])?;
+    let found = t20_irq_idle(&f.host(), &ens6(), &loop_on(2));
+    assert_eq!(found[0].status, Status::Ok, "{}", found[0]);
+    // The ACPI table's C1 under intel_idle.
+    let f = c7i_tuned("t20-c1-acpi")?;
+    f.cpuidle(
+        "intel_idle",
+        &ALL,
+        &[("POLL", 0, false), ("C1_ACPI", 2, false)],
+    )?;
     let found = t20_irq_idle(&f.host(), &ens6(), &loop_on(2));
     assert_eq!(found[0].status, Status::Ok, "{}", found[0]);
     Ok(())

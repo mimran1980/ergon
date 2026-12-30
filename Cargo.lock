@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-cluster"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "criterion",
  "ergo-aeron",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-aeron-cluster-test-harness"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "ergo-aeron",
  "ergo-aeron-cluster",
@@ -894,7 +894,7 @@ checksum = "1c345942c82cc448d84332f1a017aa37e35cdcf2747330e333fe950c0719adc7"
 
 [[package]]
 name = "ergo-aeron-tools"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "clap",
  "ctrlc",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-cpus"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "rustix",
  "thiserror 2.0.21",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "bytes",
  "compact_str 0.10.0",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-benchmarks"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "bytes",
  "compact_str 0.10.0",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-inspect"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "ergo-sbe",
  "ergo-sbe-inspect-oracle",
@@ -976,14 +976,14 @@ dependencies = [
 
 [[package]]
 name = "ergo-sbe-inspect-oracle"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "ergo-sbe",
 ]
 
 [[package]]
 name = "ergon-tune"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "rustix",
 ]

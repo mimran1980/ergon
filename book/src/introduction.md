@@ -1,7 +1,10 @@
 # Introduction
 
 ergon is a set of Rust crates and Kubernetes add-ons for low-latency trading. Each
-works on its own. Start with the one you need:
+works on its own. SBE (Simple Binary Encoding) uses a schema to define the bytes
+of a message. Aeron's driver moves those bytes and its archive records them. A
+busy-spinning thread polls without sleeping. Choose a tool by task and follow
+the last column.
 
 | You have | Use | Start at |
 |---|---|---|
@@ -9,7 +12,7 @@ works on its own. Start with the one you need:
 | SBE bytes and a schema, but no compiled codec | `ergo-sbe-inspect`, a library and the `sbe-inspect` command | [Inspect bytes with no codec](inspect/overview.md) |
 | A running Aeron media driver or archive | `ergo-aeron-tools`, a terminal screen and a command | [ergo-aeron-tools](ergo-aeron-tools/overview.md) |
 | An Aeron Cluster to connect to | `ergo-aeron-cluster`, a client. Experimental | [Cluster client](cluster/overview.md) |
-| A Linux host for a latency-sensitive process | `ergon-tune`, which names the settings that will slow it. It changes nothing | [Host checks](tune/overview.md) |
+| A Linux host for a latency-sensitive process | `ergon-tune`, which names the settings that may slow it. It changes nothing | [Host checks](tune/overview.md) |
 | A Kubernetes pod with a busy-spinning thread | the `ergon-shared-cpus` chart: exclusive CPUs for the thread, shared ones for its helpers | [Shared CPUs](deploy/shared-cpus.md), then [latency pods](deploy/latency-pods.md) |
 
 Everything is 0.x alpha: any release may break the API, with no deprecation

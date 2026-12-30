@@ -117,10 +117,10 @@ composite `Decimal` is, so `None` is written as zeros and read back as zeros: ad
 unless your programs take zeros for absent
 ```
 
-| It warns about | What to do |
+| Warning (generation continues) | How to correct the schema |
 |---|---|
-| An optional field that reads back as 0 when it is absent | [A price that can be absent](../recipes/app-types-composites.md#a-price-that-can-be-absent) |
-| A new field, group or composite member that an older program reads as something else | [Change a schema](change-schema.md#what-goes-wrong) |
+| An optional price reads back as 0 when absent | Give the composite an optional mantissa. See [A price that can be absent](../recipes/app-types-composites.md#a-price-that-can-be-absent) |
+| Old readers misinterpret a new field, group or composite member | Preserve existing offsets and tail order. See [Change a schema](change-schema.md#what-goes-wrong) |
 | A type shared by several schemas that has `sinceVersion` members | Keep shared types at version 0: each schema counts its own versions |
 
 When you write the files yourself, the same lines are in `GeneratedModuleSet::warnings()`.
@@ -188,6 +188,10 @@ ergo_sbe::schema_parse::invalid
 ```
 
 ## Error variants
+
+Use the diagnostic code to find a failure in build output. Match the
+`ParseError` variant in Rust to handle that kind of failure. Keep a wildcard
+for future variants. `Io` means an input or output operation failed.
 
 | Variant | Error code | When |
 |---------|-----------|------|

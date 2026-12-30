@@ -9,8 +9,8 @@
 //!   depth. **At v3 only**: sbe-tool's generated Rust encoder writes the
 //!   codec's compiled `blockLength` and schema version, so it cannot emit a
 //!   v0-v2 frame from the v3 schema. Older acting versions are covered by the
-//!   cross-decode half below, and ergo-sbe's own version projection is proven
-//!   byte-identical against per-version schemas in
+//!   cross-decode half below, and ergo-sbe's own version projection is compared
+//!   byte by byte with a per-version schema in
 //!   `sbe/tests/versioned_l3_cache_test.rs`
 //!   (`snapshot_encoder_matches_encode_version_filter`).
 //! * **Ordered cross-decode** — sbe-tool decodes ergo-sbe's bytes strictly in

@@ -1,8 +1,8 @@
 //! T13-T18: the node's background work that can take a busy-spinning CPU or
 //! move a hot thread's pages: unbound workqueues (T13), memory compaction
 //! (T14), other processes' tasks (T15), kernel instrumentation (T16), KSM
-//! (T17) and hypervisor steal (T18); and `irqbalance` (T30), which moves
-//! interrupts while the host runs.
+//! (T17) and hypervisor steal (T18); `irqbalance` (T30), which moves
+//! interrupts while the host runs; and swap (T40).
 //!
 //! Each reads `/sys` and `/proc` only, so it runs unprivileged and from a
 //! pod; every fix is on the node.
@@ -208,6 +208,76 @@ pub fn t14_compaction(host: &Host) -> Finding {
     )
 }
 
+// ---------------------------------------------------------------- T40
+
+const SWAPS: &str = "/proc/swaps";
+const SWAPPINESS: &str = "/proc/sys/vm/swappiness";
+
+const T40_EVIDENCE: &str = "Linux Documentation/admin-guide/sysctl/vm.rst (swappiness: at 0 no \
+     swap until free and file-backed pages fall below the high watermark) and \
+     filesystems/tmpfs.rst (tmpfs swaps unneeded pages out); not measured here";
+
+/// T40: the node does not swap a hot thread's pages out ahead of need.
+///
+/// Ok with no swap area, or with `vm.swappiness` 0 (swap only when memory
+/// runs short). Information: a swapped-out page costs a major fault on its
+/// next touch, which [`FaultWatch`](crate::FaultWatch) reports once it has
+/// happened.
+#[must_use]
+pub fn t40_swap(host: &Host) -> Finding {
+    let (id, sev) = ("T40", Severity::Info);
+    let unknown = |e: ReadError| {
+        Finding::unknown(
+            id,
+            sev,
+            T40_EVIDENCE,
+            "cannot tell whether a hot thread's pages may be swapped out".to_owned(),
+            e,
+        )
+    };
+    // A header line, then one line per swap area.
+    let areas: Vec<String> = match host.read(SWAPS) {
+        Ok(text) => text
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_owned)
+            .collect(),
+        Err(e) => return unknown(e),
+    };
+    if areas.is_empty() {
+        return Finding::ok(id, sev, T40_EVIDENCE, "no swap area".to_owned());
+    }
+    let areas = some_names(&areas);
+    match host.read_i64(SWAPPINESS) {
+        Err(e) => unknown(e),
+        Ok(0) => Finding::ok(
+            id,
+            sev,
+            T40_EVIDENCE,
+            format!(
+                "swap is on ({areas}) with vm.swappiness 0: the kernel swaps only when memory \
+                 runs short"
+            ),
+        ),
+        Ok(n) => Finding::found(
+            id,
+            sev,
+            T40_EVIDENCE,
+            format!(
+                "swap is on ({areas}) with vm.swappiness {n}: the kernel may swap out pages left \
+                 untouched for a while, files in /dev/shm such as Aeron's buffers included, and \
+                 the next touch waits to read them back (a major fault; not measured here). Fix \
+                 (node, root): `sysctl -w vm.swappiness=0` (swap only when memory runs short). To \
+                 remove swap, `swapoff -a` only on a drained node, or one with free RAM well above \
+                 the swap in use: it reads every swapped page back, and with no swap the kernel \
+                 kills a process when memory runs out; then drop the entry from /etc/fstab. In the \
+                 process, `mlockall` keeps its own pages in"
+            ),
+        ),
+    }
+}
+
 // ---------------------------------------------------------------- T15
 
 /// `PF_KTHREAD`, a kernel thread, in a task's `stat` flags (field 9).
@@ -224,6 +294,12 @@ fn state_and_flags(text: &str) -> Option<(char, u64)> {
     let state = fields.next()?.chars().next()?;
     let flags = fields.nth(9 - 4)?.parse().ok()?;
     Some((state, flags))
+}
+
+/// The CPU a task last ran on (field 39) from its `stat`.
+fn last_cpu(text: &str) -> Option<u32> {
+    let (_, after_comm) = text.rsplit_once(')')?;
+    after_comm.split_whitespace().nth(39 - 3)?.parse().ok()
 }
 
 /// A task's name and the CPUs it may run on, from its `status`.
@@ -275,7 +351,10 @@ const fn gone(e: &ReadError) -> bool {
     )
 }
 
-fn scan_tasks(host: &Host, spinning: &CpuSet) -> Result<Tasks, ReadError> {
+/// `isolated` is the boot's isolated list: the scheduler never moves a task
+/// onto those CPUs, nor off them. So they count only for a task that may run
+/// nowhere else, or that is on one already.
+fn scan_tasks(host: &Host, spinning: &CpuSet, isolated: &CpuSet) -> Result<Tasks, ReadError> {
     let own = own_pid(host);
     let mut seen = Tasks::default();
     let pids = host.list("/proc")?;
@@ -322,7 +401,13 @@ fn scan_tasks(host: &Host, spinning: &CpuSet) -> Result<Tasks, ReadError> {
                 continue;
             };
             seen.checked += 1;
-            let on = allowed.intersection(spinning);
+            let mut on = allowed.intersection(spinning);
+            let here: CpuSet = last_cpu(&stat).into_iter().collect();
+            // A CPU outside the allowed list is from before an affinity
+            // change: it does not say where the task wakes.
+            if !allowed.difference(isolated).is_empty() && here.difference(&allowed).is_empty() {
+                on = on.difference(&isolated.difference(&here));
+            }
             if !on.is_empty() {
                 hit = hit.union(&on);
                 first.get_or_insert_with(|| name.clone());
@@ -347,6 +432,13 @@ fn scan_tasks(host: &Host, spinning: &CpuSet) -> Result<Tasks, ReadError> {
 /// T1's (`isolcpus`, `nohz_full`) and T13's. In a PID namespace of its own
 /// (a pod), the node's other tasks cannot be seen: unknown unless one that
 /// can be seen fires.
+///
+/// On a CPU isolated at boot (`isolcpus=domain`) a task that may also run
+/// elsewhere is reported only when it last ran there (field 39 of `stat`):
+/// the scheduler does not move a task onto that CPU, so a container's task
+/// allowed on every CPU stays off it, but one started there, as `kubectl
+/// exec` may, stays on it. A task whose last CPU it may no longer run on is
+/// reported too.
 #[must_use]
 pub fn t15_host_tasks(host: &Host, cpus: &HotSet) -> Finding {
     let (id, sev) = ("T15", Severity::Warn);
@@ -361,7 +453,12 @@ pub fn t15_host_tasks(host: &Host, cpus: &HotSet) -> Finding {
     }
     let all = cpus.describe_all(&spinning);
     let cannot = format!("cannot tell whether other processes' tasks may run on {all}");
-    let seen = match scan_tasks(host, &spinning) {
+    // Unreadable: treated as none isolated, so every task that may run there
+    // is reported.
+    let isolated = host
+        .read_cpu_list("/sys/devices/system/cpu/isolated")
+        .unwrap_or_default();
+    let seen = match scan_tasks(host, &spinning, &isolated) {
         Ok(s) => s,
         Err(e) => return Finding::unknown(id, sev, T15_EVIDENCE, cannot, e),
     };
@@ -662,7 +759,7 @@ pub fn t17_ksm(host: &Host) -> Finding {
 const PROC_STAT: &str = "/proc/stat";
 
 /// Linux's `USER_HZ`: `/proc/stat` counts in hundredths of a second.
-const MS_PER_TICK: u64 = 10;
+pub const MS_PER_TICK: u64 = 10;
 
 const T18_EVIDENCE: &str = "Linux proc(5) (/proc/stat: steal, the eighth value of a cpuN line, \
      in USER_HZ ticks); not measured here";

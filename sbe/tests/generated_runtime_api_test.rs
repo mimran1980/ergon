@@ -88,6 +88,59 @@ fn any_message_visitor_dispatches_known_template_to_correct_arm()
             AnyMessage::Beta(dec) => assert_eq!(dec.y(), 99),
             _ => panic!("expected Beta"),
         }
+
+        use visitor_test::sbe_rt::DecodeError;
+        let beta = AnyMessage::try_from(bbuf.as_slice())?;
+        assert!(matches!(beta, AnyMessage::Beta(d) if d.y() == 99));
+        for available in 0..len {
+            let (field, needed) = if available < AlphaDecoder::HEADER_LENGTH {
+                ("message header", AlphaDecoder::HEADER_LENGTH)
+            } else {
+                ("message body", len)
+            };
+            assert_eq!(
+                AnyMessage::try_from(&abuf[..available]).map(|_| ()),
+                Err(DecodeError::BufferTooShort { field, needed, available }),
+            );
+        }
+        abuf[2..4].copy_from_slice(&999u16.to_le_bytes());
+        assert_eq!(
+            AnyMessage::try_from(abuf.as_slice()).map(|_| ()),
+            Err(DecodeError::UnknownTemplateLength { template_id: 999 }),
+        );
+        "#,
+    );
+    Ok(())
+}
+
+#[test]
+fn any_message_try_from_accepts_a_message_named_error() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = r#"
+<messageSchema package="error_test" id="1" version="0" byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId" primitiveType="uint16"/>
+      <type name="schemaId" primitiveType="uint16"/>
+      <type name="version" primitiveType="uint16"/>
+    </composite>
+  </types>
+  <message name="Error" id="1" blockLength="4">
+    <field name="code" id="1" type="uint32"/>
+  </message>
+</messageSchema>"#;
+    let src = common::generate_inline(xml, ergo_sbe::GenerationConfig::new("error_test"))?;
+    compile_and_run(
+        "error_test",
+        &src,
+        r#"
+        let mut buf = [0u8; ErrorEncoder::compute_length_with_header()];
+        let len = ErrorEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&ErrorFixedFields { code: 42 })
+            .encoded_length_with_header();
+        assert_eq!(len, buf.len());
+        let message = AnyMessage::try_from(buf.as_slice())?;
+        assert!(matches!(message, AnyMessage::Error(dec) if dec.code() == 42));
         "#,
     );
     Ok(())

@@ -76,7 +76,7 @@ fn read_trade(frame: &[u8]) -> Result<(), sbe_rt::DecodeError> {
 
 ```rust,no_run
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; TradeEncoder::compute_length_with_header(2, 7)];
     let len = write_trade(&mut buf)?;
     read_trade(&buf[..len])?;
     Ok(())
@@ -154,14 +154,15 @@ More: [Why NullVal instead of Option](../design-notes/nullval.md).
 
 ## Fixed-width text
 
-A `char` array field is a `[u8; N]`. On encode, the `_str` setter takes a shorter
-`&str` and pads it with NULs. On decode there are three getters:
+`N` is the field width in bytes. The `_str` setter pads a shorter string
+with zero bytes (NULs). For the Car example, choose by whether you need
+text, the complete byte array or a copy into an existing buffer `dst`.
 
 | Call | Gives |
 |---|---|
-| `vehicle_code()` | the array |
-| `vehicle_code_as_str()` | the text without its padding |
-| `copy_vehicle_code(&mut dst)` | the raw bytes in your buffer |
+| `vehicle_code()` | All six bytes as an array, including padding |
+| `vehicle_code_as_str()` | Borrowed text without trailing NULs, or a decoding error for invalid text |
+| `copy_vehicle_code(&mut dst)` | Copies as many raw bytes as fit and returns the number copied |
 
 ```rust,no_run
 {{#include ../../../examples/fixed-char-arrays.rs:char_arrays}}

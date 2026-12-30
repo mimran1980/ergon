@@ -5,18 +5,18 @@ order, or walk the whole message once in schema order. A group decoder from a
 random-access getter implements `Iterator` for partial traversal; it is not a
 third message-decoding lane.
 
-Encoding is one state machine: each stage is the cursor, so the next legal
-field is the only method on that type. See
+The encoder lets you set fixed fields in any order. Each later stage
+exposes the next tail in schema order. See
 [Encode and decode](../getting-started/encode-decode.md) and
-[Method chaining](../getting-started/method-chaining.md). Decoding is the
-choice, because a decoder can be asked to read in an order the encoder never
-had.
+[Method chaining](../getting-started/method-chaining.md). A tail is a group or a length-prefixed field.
+`Sync` means threads can share a reference. `Send` allows moving the decoder to another thread.
+Compile-time order means Rust rejects a call to the wrong tail.
 
-| Lane | Entry | Order | Dynamic-tail cost | `Sync` |
+| How to read | Start with | Tail order | Work to locate tails | `Sync` |
 |------|-------|-------|-------------------|--------|
 | Random access | `try_decode` / `wrap` getters | Any | Recalculates preceding offsets | yes |
-| Staged | `into_*` / `skip_*` | Compile time | One forward traversal | yes |
-| Ordered | `decoder.ordered()` | Compile time | Delegates to staged | yes |
+| Staged | `into_*` to read or `skip_*` to pass over a tail | Compile time | One forward traversal | yes |
+| Ordered | `decoder.ordered()` for callbacks | Compile time | Uses the same staged traversal | yes |
 | Memoized | `decoder.memoized()` | Any | Cache of discovered boundaries | no (`Send`) |
 
 Fixed fields stay random-access in all of them. Ordered also offers a `fixed`
@@ -29,7 +29,7 @@ groups and no var-data has one lane: the base decoder. `memoized()` and
 | Some fields, any order, share `&Decoder` | Random access (default) |
 | Whole message in wire order | Staged `into_*` / `skip_*` |
 | Whole message, one callback per tail | Ordered (`decoder.ordered()`) |
-| Same decoder, many helpers, mixed tail order | Memoized (benchmark it; not the default) |
+| Many helpers read tails out of order on one thread | Memoized to reuse offsets. Measure whether the cache helps |
 
 <div class="ergon-anim" data-anim="decoder-lanes" data-title="How each decoder lane finds a tail"></div>
 
@@ -54,9 +54,9 @@ the next group's bytes as a length prefix; re-read means re-wrap; no useful
 `&`-sharing. Ergon splits those jobs. Full mapping:
 [Coming from sbe-tool](../getting-started/from-sbe-tool.md).
 
-In every ergon lane, `try_*` construction makes a short buffer a `DecodeError`
-(not a panic), and a group's `numInGroup` is checked against the bytes that
-are actually there before an entry reaches you.
+With `try_*`, a short buffer gives `DecodeError`. A fixed-size group must fit
+before you get its first entry. With variable-size entries the decoder checks
+each in turn, so an error can come after successful reads.
 
 ## Random access
 
@@ -69,11 +69,11 @@ values and nothing else. Each dynamic-tail getter re-walks from the fixed block.
 
 ## Memoized (`decoder.memoized()`)
 
-Same getter names. First access to a tail walks forward from the cache
-frontier; later accesses reuse it. Construction is O(1) and allocates nothing.
-Decoded values match the base lane, including schema max-length rejection:
-warming the cache with `encoded_length()` does not accept a payload the base
-getter would refuse.
+The first read walks from the last known boundary and caches the positions it
+finds. Later reads reuse them. Construction takes constant time and allocates
+nothing. The cache checks length limits on earlier tails too. A plain getter
+can pass over an earlier over-limit field if its bytes fit. See
+[dynamic tail checks](../core-concepts/trust-boundary.md#dynamic-tails-are-checked-as-reached).
 
 ```rust,ignore
 let decoder = CarDecoder::try_from(bytes)?;   // small, Sync, recalculates tails
@@ -101,13 +101,13 @@ use an ordinary entry decoder. `just bench-diagnostics` runs `versioned_l3_bench
 
 ## Staged (`into_*` / `skip_*`)
 
-Sequential decode, the encoder dual. Each `into_*` consumes the stage. Wrong
-order is a missing method.
+Each `into_*` consumes the current stage. Use `skip_*` for an unwanted tail.
+A group entry's shape decides how the decoder finds the next one.
 
-| Group entries | `into_<group>` | Why |
+| Group entry shape | How to use `into_<group>` | How the decoder advances |
 |---|---|---|
 | Own groups or var-data | visit closure returning the entry's completion | No stride: the completion *is* the next offset |
-| Fixed-stride (no tails) | iterator | Next entry is `offset + acting block length` |
+| Fixed-stride (no tails) | Iterate with `for entry in &mut iter` | Add the sender's fixed block length in bytes to the entry offset |
 
 `Iterator` is implemented for `&mut Iter` only, so `for entry in iter` does not
 compile, so a loop cannot drop the rest of the message. Also
@@ -117,7 +117,7 @@ compile, so a loop cannot drop the rest of the message. Also
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:demo_car_decode_stages}}
 ```
 
-Each `into_*_as_str()` returns `(&'a str, NextStage<'a>)`; the `&str` borrows
+On success `into_*_as_str()` gives `(&'a str, NextStage<'a>)`. The `&str` borrows
 the original buffer. See [Method chaining](../getting-started/method-chaining.md#decoding).
 
 Start with `try_decode` / `try_from`. Do not `verify` first then walk: that
@@ -135,9 +135,12 @@ A fixed-stride iterator need not be drained: `finish()`, or the next tail's
 
 ### Asking before walking
 
-| Accessor | Answers | Where |
+Read a count or length without advancing. A `Result` can carry `DecodeError`
+if the decoder cannot reach the field. An absent tail can look empty.
+
+| Accessor | Value returned | Where to call it |
 |----------|---------|-------|
-| `<group>_count()` | `Result<usize, DecodeError>` | base, `.memoized()`, stage before the group, nested entries |
+| `<group>_count()` | Declared entry count (`Result<usize, DecodeError>`) | Base decoder, `.memoized()`, stage before the group, nested entries |
 | `<field>_len()` | var-data byte length, same `Result` | same four places |
 | `iter.remaining_entries()` | unread entries (`usize`) | the group iterator |
 
@@ -170,16 +173,21 @@ A nested `ordered()` walk is the completion the parent callback owes.
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:demo_car_ordered_lane}}
 ```
 
-| Tail | Callback |
+Use the message or entry's field name for `group` or `field`. Each callback
+returns a `Result`. The table describes the arguments and what to return on
+success. A fixed stride means each entry occupies the same number of bytes.
+
+| Part of message | Ordered callback |
 |------|----------|
 | Fixed block | `fixed(\|&{Name}DecoderFixedView\|)` |
 | Group, entries with tails | `group(\|entry, EntryInfo\|)`, returning the entry completion, or `Ordered<completion>` from nested `ordered()` |
 | Group, fixed-stride | `group(\|entry, EntryInfo\|)`, returning `()` |
 | Var-data | `field(\|&[u8]\|)`, and `field_as_str(\|&str\|)` when the schema declares text encoding |
 
-`EntryInfo` is `index`, wire-declared `count`, acting `block_length`, plus
-`is_first()` / `is_last()` / `remaining()`. No entry scan. Group byte
-length is absent: entries with tails only settle it by traversing.
+`EntryInfo` gives the zero-based `index`, declared entry `count` and fixed
+`block_length` in bytes per entry. `is_first()` and `is_last()` mark the
+ends. `remaining()` counts entries after this one. The total byte length of
+a group with tails requires a walk.
 
 Message-level `fixed` is optional. Skip it, or call it and lose the view.
 The view has no group/var-data accessors. A first tail named `fixed` owns the
@@ -198,10 +206,13 @@ messages and want one shape. Prefer staged to skip, hold stages, or iterate.
 
 ## Full-frame bytes mid-walk
 
-| Need | API |
+For messages with tails, `dec` is the original decoder. All three views below
+include the header. Only the first two include groups and variable data.
+
+| Bytes needed | Call and cost |
 |------|-----|
 | Full frame after the walk | complete stage `as_bytes_with_header()` |
 | Full frame without consuming stages | inherent `dec.as_bytes_with_header()?` (rescans tails) |
-| Fixed block only | `dec.get_metadata().as_fixed_region_with_header()?` |
+| Header and fixed block only | `dec.get_metadata().as_fixed_region_with_header()?` stops before the first tail |
 
 See [Generated code](generated-code.md#metadata-limits-tailed-messages).

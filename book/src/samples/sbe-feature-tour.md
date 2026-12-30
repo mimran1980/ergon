@@ -21,6 +21,11 @@ After the build, the generated code is in `src/generated/feature_tour.rs`.
 `src/lib.rs` includes the generated file by its path
 ([Build patterns](./build-patterns.md)).
 
+A selector names the schema type. Read across from build settings to generated
+calls. Use generated conversions for supported types. Use generic `T` for a
+choice at each call. Use manual conversion for one application type with your
+own rules. `?` propagates conversion errors.
+
 | Selector | Config | Decode API | Encode API | Who writes the impl? |
 |----------|--------|------------|------------|-----------------------|
 | `BooleanType` | `with_domain_type(.., "bool")` | `dec.available()?` | `enc.available(true)?` | ergo-sbe |
@@ -38,6 +43,11 @@ Call only one of the three for a given selector. How to choose:
 [with_conversion vs with_domain_type](../sbe/configuration/conversion-vs-domain.md).
 
 ## Feature map and demos
+
+Find the function in `src/lib.rs` by task. Lengths count bytes. Stages enforce
+field order. A data transfer object (DTO) owns its values. `bulk_add` handles
+equal-sized entries, an iterator supplies entries one at a time and a closure
+writes them in place. Use checked decoding for unknown input.
 
 | Feature | Demo |
 |---------|------|

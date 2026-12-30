@@ -26,7 +26,7 @@ use ergo_aeron_cluster::{
 };
 use serial_test::serial;
 
-use common::Capture;
+use common::{Capture, launch_own_driver};
 use fake::{
     CLIENT_EGRESS, CLUSTER_SESSION_ID, ENDPOINTS, FakeCluster, MEMBER_INGRESS, connect, finish,
     new_leader_event, offer, session_event, session_event_for_term, session_id, wait_until,
@@ -292,6 +292,63 @@ fn redirect_adds_its_publication_without_waiting() -> Result<(), Box<dyn Error>>
         "the redirected publication keeps the ingress channel settings"
     );
     Ok(())
+}
+
+/// The member that took the connect request can lose its leadership before it
+/// answers. The next leader knows the session from the log and sends the OK.
+/// The first message must reach that leader, without a poll in between, and the
+/// `NewLeaderEvent` it sends next must leave that ingress alone: a cluster ends
+/// a session whose first ingress image goes.
+fn first_message_reaches_the_leader_of_the_ok(
+    builder: SessionBuilder,
+    redirected: bool,
+) -> Result<(), Box<dyn Error>> {
+    let client_driver = launch_own_driver("nonblocking-ok-from-another")?;
+    let cluster = FakeCluster::launch()?;
+    let mut connecting = builder.connect_async(client_driver.dir.as_str());
+    let (requested, leader) = if redirected { (1, 0) } else { (0, 1) };
+    let _follower_egress = if redirected {
+        Some(cluster.answer(&mut connecting, 0, |correlation| {
+            session_event(EventCode::REDIRECT, 1, ENDPOINTS, correlation)
+        })?)
+    } else {
+        None
+    };
+    let leader_id = i32::try_from(leader)?;
+    let leader_egress = cluster.answer(&mut connecting, requested, |correlation| {
+        session_event_for_term(2, EventCode::OK, leader_id, "", correlation)
+    })?;
+    let mut client = finish(connecting)?;
+    assert_eq!(client.state(), SessionState::Connected);
+    client.offer(b"first")?;
+    assert_eq!(cluster.receive(leader, b"first")?, (2, CLUSTER_SESSION_ID));
+
+    offer(&leader_egress, &new_leader_event(2, leader_id, ENDPOINTS)?)?;
+    let mut egress = Egress::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while egress.new_leader_member_id().is_none() && Instant::now() < deadline {
+        egress.poll(&mut client)?;
+        assert_eq!(client.state(), SessionState::Connected);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(egress.new_leader_member_id(), Some(leader_id));
+    client.offer(b"second")?;
+    assert_eq!(cluster.receive(leader, b"second")?, (2, CLUSTER_SESSION_ID));
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn a_fan_out_connect_moves_to_the_leader_that_sent_the_ok() -> Result<(), Box<dyn Error>> {
+    let builder = builder(Duration::from_secs(10), Duration::from_secs(60))?;
+    first_message_reaches_the_leader_of_the_ok(builder.ingress_endpoints(ENDPOINTS)?, false)
+}
+
+#[test]
+#[serial]
+fn a_redirected_connect_moves_to_the_leader_that_sent_the_ok() -> Result<(), Box<dyn Error>> {
+    let builder = builder(Duration::from_secs(10), Duration::from_secs(60))?;
+    first_message_reaches_the_leader_of_the_ok(builder, true)
 }
 
 fn failover_follows_the_session_egress_image_without_waiting(

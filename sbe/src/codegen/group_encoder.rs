@@ -874,19 +874,26 @@ pub(crate) fn generate_group_encoder(
                 /// `<group>_from`: every item of `iter`, one block each, from a region
                 /// split into blocks once.
                 #[inline]
-                fn add_all<I>(&mut self, mut iter: I) -> Result<(), sbe_rt::EncodeError>
+                fn add_all<I>(&mut self, iter: I) -> Result<(), sbe_rt::EncodeError>
                 where
                     I: ::core::iter::Iterator<Item = #entry_struct_ident>,
                 {
-                    if CHECKED {
-                        return iter.try_for_each(|entry| self.add_struct(&entry));
-                    }
-                    // The caller promised exactly `len()` items: `zip` then needs one counter.
                     let blocks = core::mem::take(&mut self.region);
-                    self.room -= blocks.len();
-                    for (slot, entry) in blocks.iter_mut().zip(iter) {
+                    let room = blocks.len();
+                    self.room -= room;
+                    // `zip` steps a std iterator and the blocks with one counter; a loop over
+                    // `add_struct` keeps two. It asks `iter` first, so an item too many is taken.
+                    let mut taken = 0usize;
+                    let items = iter.map(|entry| {
+                        taken += 1;
+                        entry
+                    });
+                    for (entry, slot) in items.zip(blocks) {
                         #bulk_struct_write
-                        self.room += 1;
+                    }
+                    self.room += taken.min(room);
+                    if CHECKED && taken > room {
+                        return Err(self.block_error());
                     }
                     Ok(())
                 }

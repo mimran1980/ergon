@@ -7,9 +7,9 @@ schemas. It is a terminal screen, and every tab is also a command for scripts.
 
 ![The terminal screen on the example driver: a held stream and its subscriber, a counter explained, the error log, decoded messages and help](tui.gif)
 
-It reads the driver's files. It starts no Aeron client and adds no subscription, so
-the driver and its publishers cannot tell it is there. Two options change that, and
-[the table below](#which-mode) says how.
+Passive inspection reads driver files without starting an Aeron client or
+adding a subscription. Check [which mode](#which-mode) before you connect to
+an archive, start an embedded driver or request a driver stop.
 
 New to Aeron? [Debug and monitor](https://mimran1980.github.io/ergo-aeron/docs/debug-and-monitor.html)
 in the ergo-aeron book goes from the question, such as who holds a publisher
@@ -61,6 +61,11 @@ cargo install --path aeron-tools
 Without `archive` (`--no-default-features --features cli,tui`),
 `recordings`, `recording`, `replay` and `--control` say `built without the
 archive control reader` and exit 2 ([Archive tabs](archive.md)).
+
+These are Cargo build features. Keep `cli` for commands, `tui` for the
+interactive screen and `archive` for online archive access. Add `http` for a
+remote schema over HTTPS (an encrypted web request). `yes` means enabled by
+default.
 
 | Feature | Default | Adds |
 |---|---|---|
@@ -118,9 +123,13 @@ Recordings tab by itself.
 
 The top line of the screen always says which of the three you are in.
 
+Choose PASSIVE for local inspection, CLIENT for online archive queries or replay
+and EMBEDDED to receive on a separate driver. A write requires a separate
+decision. A control session can coexist with the embedded driver.
+
 | Command or tab | Mode | What it does to the live system |
 |---|---|---|
-| `counters`, `streams`, `errors`, `loss`, `driver`, `health`, `snapshot`, `log`, `messages`, `recording-lag`, `history`; the Counters, Streams, Errors, Loss, Driver and Messages tabs | PASSIVE | reads `cnc.dat`, `loss-report.dat` and log files; nothing is sent |
+| `counters`, `streams`, `errors`, `loss`, `driver`, `health`, `snapshot`, `log`, `messages`, `recording-lag`, `history`; the Counters, Streams, Errors, Loss, Driver and Messages tabs | PASSIVE | reads driver files or local history without joining a stream |
 | `archive-dir`; the Archive dir tab | PASSIVE | reads the archive's files (catalogue, mark file, recordings) read-only |
 | `recordings`, `recording`, `replay` and the Recordings and Payload tabs with a control session | CLIENT | adds an Aeron client and an archive control session. Replay asks the archive to publish a recording and can cancel its own replay session |
 | `--embedded` (any command, the screen) | EMBEDDED | starts a driver of its own and joins streams as a real receiver: a publisher with no other receiver is paced by it |
@@ -171,6 +180,11 @@ say their own keys.
 `ergo-aeron-tools --tab streams` opens on that tab; each tab is named as its
 subcommand.
 
+Read across from tab to command and corresponding Aeron utility. `none` means no
+direct equivalent. A mark starts a comparison. Backlog is data waiting to move
+and headroom is space left to publish. CnC holds commands and control data.
+Archive listing and replay use a client.
+
 {{#include ../../../aeron-tools/tests/book/parity.md}}
 
 The screen ends on `q`, and also on SIGINT, SIGTERM and SIGHUP and when its
@@ -181,7 +195,10 @@ selected row and find it again when shown.
 
 ## Keys and mouse
 
-Every action has a vim key and a plain key:
+Use either key column. Vim uses letter sequences (`gg` means press `g` twice).
+Plain uses navigation and function keys. Hold Ctrl or Shift for combinations. A
+mark starts a fresh counter comparison. OSC 52 asks the terminal to copy text.
+Archive attach and write actions can affect a live system.
 
 {{#include ../../../aeron-tools/tests/book/keys.md}}
 

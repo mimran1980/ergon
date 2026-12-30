@@ -116,7 +116,7 @@ setters is not read as scalar-field speed.
 | decode scalar/array/composite | accessors only | prebuilt decoder | prebuilt decoder |
 | decode entry wrap | body wrap | `wrap_unchecked(…, 8, …)`, extent proved untimed | body decoder at `msg+8` |
 | decode full / batch 10k | body wrap + same fields | same | same |
-| partial read: `car_header`, `test_message1_header` | header only | `MessageHeader` template, schema, version | `MessageHeaderDecoder` template, schema, version |
+| partial read: `car_header`, `test_message1_header` | header only | `MessageHeaderDecoder` template, schema, version | `MessageHeaderDecoder` template, schema, version |
 | partial read: `car_fields`, `test_message1_fields` | fixed fields, body wrap | `wrap_unchecked(…)`, extent proved untimed, first fields | body decoder, same fields |
 | cluster encode (all 3) | body only | `wrap(0)` + fields | `wrap(8)` + fields, no header |
 | cluster decode | header+body parse | `wrap_and_apply_header` | MessageHeaderDecoder + body + equal checks |
@@ -125,8 +125,7 @@ The four partial-read pairs (`parity/partial_read/*`) are in class `none` and
 are diagnostics for now: `check-bench-gate.sh` does not read their Criterion
 arms. They are also registered in `sbe/benchmarks/probes.tsv`, so the Ir judge
 (`scripts/compare-sbe-probe-pairs.py`) grades each at `ergon Ir/op <= sbe-tool
-Ir/op`, with no documented exception, the first time the Linux probe runner
-records them.
+Ir/op`, with no documented exception.
 
 Scalar body encoding writes 1,024 successive fixed-block destinations in one
 preallocated slab (`MICRO_BATCH_SIZE`, `perf_parity_bench.rs`). Inputs become

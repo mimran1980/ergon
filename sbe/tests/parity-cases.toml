@@ -1,21 +1,23 @@
 version = 1
 
 # Every checked-in official sbe-tool Rust crate has an exact-encoding oracle,
-# an independent cross-decoder, and an explicit byte-order oracle. Tests shared
-# by all cases iterate the full reference inventory rather than silently
-# blessing only one schema.
+# an independent cross-decoder, and an explicit byte-order oracle. Cases using
+# reference_message_decoders_agree_on_field_values name the XML fixture used
+# to generate getter comparisons for every message in that schema.
 
 [[case]]
 key = "all_types_be"
+schema = "all-types-be-schema.xml"
 exact_encode = ["all_types_be_big_endian"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "all_types_le"
+schema = "all-types-le-schema.xml"
 exact_encode = ["all_types_le_uint16_var_data_and_scalars"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
@@ -42,22 +44,25 @@ versioning = []
 
 [[case]]
 key = "basic_types"
+schema = "basic-types-schema.xml"
 exact_encode = ["basic_types_message1"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "basic_var_length"
+schema = "basic-variable-length-schema.xml"
 exact_encode = ["basic_var_length_passwords"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "bench_car"
+schema = "car.xml"
 exact_encode = ["bench_car_empty"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
@@ -70,27 +75,30 @@ versioning = []
 
 [[case]]
 key = "block_length"
+schema = "block-length-schema.xml"
 exact_encode = [
     "block_length_message4_var_data",
     "block_length_no_block_length_message1",
     "block_length_on_message2",
     "block_length_on_group_message3",
 ]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "code_generation"
+schema = "code-generation-schema.xml"
 exact_encode = ["code_generation_car"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "composite_elements"
+schema = "composite-elements-schema.xml"
 exact_encode = ["composite_elements_structure_variants"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
@@ -135,43 +143,49 @@ versioning = []
 
 [[case]]
 key = "dto_test"
+schema = "dto-test-schema.xml"
 exact_encode = ["dto_test_car"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "embedded_length"
+schema = "embedded-length-and-count-schema.xml"
 exact_encode = ["embedded_length_message2", "embedded_length_group_with_dimension_message1"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "encoding_types"
+schema = "encoding-types-schema.xml"
 exact_encode = ["encoding_types_message1"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "extension"
+schema = "example-extension-schema.xml"
 exact_encode = ["extension_car_empty", "extension_car_versioned_fields"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = ["extension_car_versioned_fields"]
 
 [[case]]
 key = "fix_messages"
+schema = "fix-message-samples.xml"
 exact_encode = ["all_reference_message_headers_follow_schema_byte_order"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "fixed_array"
+schema = "fixed-sized-primitive-array-types.xml"
 exact_encode = ["fixed_array_u8_and_i8_patterns", "fixed_array_multibyte_types"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
@@ -198,13 +212,14 @@ versioning = []
 
 [[case]]
 key = "group_with_data"
+schema = "group-with-data-schema.xml"
 exact_encode = [
     "group_with_data_message1",
     "group_with_data_multi_var_data_message2",
     "group_with_data_nested_group_message3",
     "group_with_data_var_data_only_message4",
 ]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
@@ -217,22 +232,25 @@ versioning = []
 
 [[case]]
 key = "issue1028"
+schema = "issue1028.xml"
 exact_encode = ["issue1028_execution_report"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "issue1057"
+schema = "issue1057.xml"
 exact_encode = ["issue1057_execution_report"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "issue1066"
+schema = "issue1066.xml"
 exact_encode = ["issue1066_optional_field"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
@@ -252,43 +270,49 @@ versioning = []
 
 [[case]]
 key = "issue435"
+schema = "issue435.xml"
 exact_encode = ["issue435_set_ref_in_header"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "issue895"
+schema = "issue895.xml"
 exact_encode = ["issue895_optional_floats", "float_wire_bits_match_sbe_tool_for_all_ieee_classes"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "issue972"
+schema = "issue972.xml"
 exact_encode = ["issue972_optional_composite"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "issue984"
+schema = "issue984.xml"
 exact_encode = ["issue984_group_fixed_strings"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "issue987"
+schema = "issue987.xml"
 exact_encode = ["issue987_composite_field"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "lower_case_bitset"
+schema = "message-with-lower-case-bitset.xml"
 exact_encode = ["lower_case_bitset_choices"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
@@ -301,43 +325,49 @@ versioning = []
 
 [[case]]
 key = "message_block_length"
+schema = "message-block-length-test.xml"
 exact_encode = ["message_block_length_padding_and_group"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "nested_composite"
+schema = "nested-composite-name.xml"
 exact_encode = ["nested_composite_ref_field"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "nested_group"
+schema = "nested-group-schema.xml"
 exact_encode = ["nested_group_depth_matrix"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "new_order_single"
+schema = "new-order-single-schema.xml"
 exact_encode = ["new_order_single_payload"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "optional_enum_nullify"
+schema = "optional_enum_nullify.xml"
 exact_encode = ["optional_enum_nullify_values"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
 [[case]]
 key = "since_version_filter"
+schema = "since-version-filter-schema.xml"
 exact_encode = ["since_version_filter_messages"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 
@@ -378,8 +408,9 @@ versioning = []
 
 [[case]]
 key = "value_ref"
+schema = "value-ref-schema.xml"
 exact_encode = ["value_ref_constant_messages"]
-cross_decode = ["all_reference_message_headers_follow_schema_byte_order"]
+cross_decode = ["reference_message_decoders_agree_on_field_values"]
 endian = ["all_reference_message_headers_follow_schema_byte_order"]
 versioning = []
 

@@ -1526,47 +1526,53 @@ impl Generator {
         let mut message_markers: Vec<(String, String)> = Vec::new();
         let mut holders = Vec::with_capacity(messages.len());
         let multi = names::groups_carry_message_name(&messages);
+        let encode_version = self.config.encode_version.unwrap_or(ir.version);
         for msg in &messages {
-            let (decoder_ts, marker) = generate_message_decoder(
-                msg,
-                &elements,
-                &mut schema_markers,
-                ir.byte_order,
-                ir.id,
-                ir.version,
-                &ir.header_type,
-                &ir.package,
-                multi,
-                self.config.enable_display_debug,
-                self.config.enable_meta_attributes,
-                self.config.enable_dispatch,
-                self.config.domain_objects,
-                self.config.domain_var_data,
-                &conv_sels,
-                domain_types,
-                &self.config.hooks,
-                schema,
-                &self.config.null_as_option,
-                self.config.all_enums_as_option,
-                &gen_ctx,
-            )?;
+            let can_encode = encodable_at(msg.since_version);
+            let (decoder_ts, marker) = with_member_encode_cap(msg.since_version, || {
+                generate_message_decoder(
+                    msg,
+                    &elements,
+                    &mut schema_markers,
+                    ir.byte_order,
+                    ir.id,
+                    ir.version,
+                    &ir.header_type,
+                    &ir.package,
+                    multi,
+                    self.config.enable_display_debug,
+                    self.config.enable_meta_attributes,
+                    self.config.enable_dispatch,
+                    self.config.domain_objects,
+                    self.config.domain_var_data,
+                    &conv_sels,
+                    domain_types,
+                    &self.config.hooks,
+                    schema,
+                    &self.config.null_as_option,
+                    self.config.all_enums_as_option,
+                    &gen_ctx,
+                )
+            })?;
             src.push_str(&decoder_ts.to_string());
             src.push('\n');
             // Converter seam: domain-type / with_conversion / auto_bool. Built
             // here because its domain getters are decoder accessors the hook
             // table reads; emitted after the encoder as before.
             let converter_src = (!conv_sels.is_empty()).then(|| {
-                generate_converter_impls(
-                    msg,
-                    &elements,
-                    &conv_sels,
-                    domain_types,
-                    &self.config.manual_impl_selectors,
-                    &gen_ctx.built_ins,
-                    multi,
-                    &self.config.null_as_option,
-                    self.config.all_enums_as_option,
-                )
+                with_member_encode_cap(msg.since_version, || {
+                    generate_converter_impls(
+                        msg,
+                        &elements,
+                        &conv_sels,
+                        domain_types,
+                        &self.config.manual_impl_selectors,
+                        &gen_ctx.built_ins,
+                        multi,
+                        &self.config.null_as_option,
+                        self.config.all_enums_as_option,
+                    )
+                })
             });
             if self.config.extension_consts {
                 push_tokens(
@@ -1593,28 +1599,28 @@ impl Generator {
                 }
             }
             message_markers.push((to_pascal_case(&msg.name), marker));
-            let encode_version = self.config.encode_version.unwrap_or(ir.version);
-            let encoder_msg = msg.for_encode(encode_version);
-            let (encoder_ts, holder) = generate_message_encoder(
-                &encoder_msg,
-                &elements,
-                ir.byte_order,
-                ir.id,
-                encode_version,
-                &ir.header_type,
-                multi,
-                &conv_sels,
-                domain_types,
-                self.config.enable_meta_attributes,
-                self.config.enable_display_debug,
-                &gen_ctx,
-            );
-            src.push_str(&encoder_ts.to_string());
-            holders.push(holder);
-            // Hooks for the message encoder
-            if self.config.has_hooks() {
-                let ctx = Self::build_message_ctx(&encoder_msg, schema, multi, None);
-                self.run_hooks(&ctx, &mut src)?;
+            if can_encode {
+                let encoder_msg = msg.for_encode(encode_version);
+                let (encoder_ts, holder) = generate_message_encoder(
+                    &encoder_msg,
+                    &elements,
+                    ir.byte_order,
+                    ir.id,
+                    encode_version,
+                    &ir.header_type,
+                    multi,
+                    &conv_sels,
+                    domain_types,
+                    self.config.enable_meta_attributes,
+                    self.config.enable_display_debug,
+                    &gen_ctx,
+                );
+                src.push_str(&encoder_ts.to_string());
+                holders.push(holder);
+                if self.config.has_hooks() {
+                    let ctx = Self::build_message_ctx(&encoder_msg, schema, multi, None);
+                    self.run_hooks(&ctx, &mut src)?;
+                }
             }
 
             if let Some(converter_src) = &converter_src {

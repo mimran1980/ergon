@@ -9,7 +9,7 @@ Latency-pod extensions for Kubernetes. One directory, three kinds of thing:
 | admission | things a policy should refuse or strip | `admission/` here (ValidatingAdmissionPolicy) |
 
 The grants are in the published `ergon-shared-cpus` image
-(`ghcr.io/mimran1980/ergon-shared-cpus:0.1.8`). This directory is not a
+(`ghcr.io/mimran1980/ergon-shared-cpus:0.1.9`). This directory is not a
 second image. Its admission YAML and node units stay in the repo. Experimental.
 On EKS the plugin's install is verified (`k8s/nri-shared-cpus/RELEASE.md`); the five
 grants' latency effect has not been measured there.
@@ -44,7 +44,7 @@ text in the pod's events as `CreateContainerError` and it names the fix.
 | # | extension | mechanism | pod opt-in | env the app sees |
 |---|---|---|---|---|
 | 1 | sized hugetlbfs mount for `AERON_DIR` | NRI `AddMount` `type: hugetlbfs` with `pagesize=2M,size=N` + `AddLinuxHugepageLimit`; N = the container's `hugepages-2Mi` limit | `hugepages.ergon.io/<ctr>: "2M"` + `hugepages-2Mi` (requests = limits) | `ERGON_HUGEPAGES_DIR`, `ERGON_HUGEPAGE_SIZE`, `AERON_FILE_PAGE_SIZE=2097152`, `AERON_TERM_BUFFER_SPARSE_FILE=false` |
-| 2 | `cpuset.cpus.partition=isolated` on the exclusive CPUs | `createRuntime` hook makes a child cgroup holding only E, writes `cpuset.cpus.exclusive` down the hierarchy, then `cpuset.cpus.partition=isolated`, and reads it back | `cpu-partition.ergon.io/<ctr>: "isolated"` | `ERGON_ISOLATED_CGROUP`, `ERGON_ISOLATED_CPUS`, `ERGON_SHARED_CPUS` |
+| 2 | `cpuset.cpus.partition=isolated` on the exclusive CPUs | `createRuntime` hook makes a child cgroup holding only E, writes `cpuset.cpus.exclusive` down the hierarchy, then `cpuset.cpus.partition=isolated`, and reads it back | `cpu-partition.ergon.io/<ctr>: "isolated"`, with `ergon.io/shared-millicpus` (refused without it) | `ERGON_ISOLATED_CGROUP`, `ERGON_ISOLATED_CPUS`, `ERGON_SHARED_CPUS` |
 | 3 | io_uring seccomp profile | (a) NRI `SetLinuxSeccompPolicy`: a clone of the request's profile plus the `io_uring_*` allow rule; (b) fallback, pod field `seccompProfile: Localhost` | `seccomp.ergon.io/<ctr>: "io-uring"` (or none, for the Localhost fallback) | `ERGON_SECCOMP` |
 | 4 | admission: refuse exec probes and always-restart sidecars | `ValidatingAdmissionPolicy` (CEL, GA 1.30) | pod label `ergon.io/latency: "hot"` | none |
 | 5 | NRI device grants | NRI `AddDevice` + a read-only bind of the node facts file | `ptp.ergon.io/<ctr>: "auto"` (NIC PHC `/dev/ptp*`); `cpuqos.ergon.io/<ctr>` (`/dev/cpu_dma_latency`, x86 only) | `ERGON_PTP_DEVICE`, `ERGON_NODE_FACTS`, `ERGON_CPU_DMA_LATENCY` |
@@ -246,7 +246,7 @@ scheduling policy.
 |---|---|---|
 | `hugepages.ergon.io/<ctr>` | `2M` | `ERGON_HUGEPAGES_DIR`, `ERGON_HUGEPAGE_SIZE`, `AERON_FILE_PAGE_SIZE`, `AERON_TERM_BUFFER_SPARSE_FILE` (the app sets `AERON_DIR`) |
 | `dpdk.ergon.io/<ctr>` | `ena-pair` | `ERGON_NIC_PAIR_ADDR_GATEWAY`, `ERGON_NIC_PAIR_PORT_IP_EAL`, `ERGON_DPDK_PCI`, `ERGON_DPDK_ADDR`, `ERGON_DPDK_GATEWAY` (copied from a NIC device plugin's pair; default off) |
-| `cpu-partition.ergon.io/<ctr>` | `isolated` | `ERGON_ISOLATED_CGROUP`, `ERGON_ISOLATED_CPUS`, `ERGON_SHARED_CPUS` |
+| `cpu-partition.ergon.io/<ctr>` | `isolated`; needs `ergon.io/shared-millicpus`, for the threads that start outside the partition | `ERGON_ISOLATED_CGROUP`, `ERGON_ISOLATED_CPUS`, `ERGON_SHARED_CPUS` |
 | `seccomp.ergon.io/<ctr>` | `io-uring` or `runtime-default` | `ERGON_SECCOMP` |
 | `ptp.ergon.io/<ctr>` | `off`, `auto`, or `/dev/ptpN` | `ERGON_PTP_DEVICE`, `ERGON_NODE_FACTS` |
 | `cpuqos.ergon.io/<ctr>` | microsecond target (x86 only) | `ERGON_CPU_DMA_LATENCY` |
@@ -264,13 +264,14 @@ scheduling policy.
 | `admission/examples/` | one good pod and the bad pods the policy must refuse |
 | `tools/io_uring_probe.c` | `io_uring_setup(2)`: prints `fd=N` or `<errno name>`. The kind test uses it |
 | `node/netns-sysctls.sh` | Node config helper. Writes the node's `sysctl.d` and the per-netdev attributes; refuses to pretend a pod can set those knobs |
-| `node/irq-affinity.service` | Node config helper. Keeps the kept-CPU default for NIC IRQs (never the shared CPUs) |
+| `node/irq-affinity.sh`, `node/irq-affinity.service` | Node config helper. Keeps every NIC IRQ on the kept CPU (never the shared CPUs) and the NICs' interrupt delays at 0, also after a NIC reset |
 | `node-checks.md` | the node checklist |
 | `test/e2e.sh` | kind e2e, one check per extension, everything torn down in a trap |
+| `test/irq_affinity_assert.sh` | `node/irq-affinity.sh` against a made-up `/sys`, `/proc` and `ethtool` |
 | `test/docker-in-slice.sh` | puts the kind node under a cgroup of the run's own, for the partition step |
 | `test/manifests/` | one manifest per e2e case (`*-yes`, `*-no`, `*-nolimit`, `*-bad`, `seccomp-localhost`) |
 
-The two `node/` files are node config, not pod extensions.
+The `node/` files are node config, not pod extensions.
 
 ## Build and test
 
@@ -304,7 +305,7 @@ test/e2e.sh
 
    ```sh
    helm install ergon-shared-cpus oci://ghcr.io/mimran1980/charts/ergon-shared-cpus \
-     --version 0.1.8 \
+     --version 0.1.9 \
      --namespace ergon-system --create-namespace \
      --set-string config.sharedCpus=0 \
      --set 'config.namespaces={trading}' \
@@ -321,7 +322,7 @@ test/e2e.sh
    `kubeletConfigDir` mounts that directory and the hot-pod check merges
    it as the kubelet does. Without `kubeletConfigDir` every hot pod is refused on AL2023.
 
-   Image: `ghcr.io/mimran1980/ergon-shared-cpus:0.1.8` (the chart's
+   Image: `ghcr.io/mimran1980/ergon-shared-cpus:0.1.9` (the chart's
    `appVersion`). The chart writes
    `seccomp.ioUring` and `ptp` as `"off"`. A node that grants those sets
    `config.seccomp.ioUring=allow` and `config.ptp=auto`; the keys are in `k8s/nri-shared-cpus/README.md`.

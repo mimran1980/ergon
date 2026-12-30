@@ -8,13 +8,14 @@ dependency is enough:
 ergo-sbe = "0.1"
 ```
 
-Add `ergo-sbe` as a normal dependency too only for what lives in it:
+`[build-dependencies]` supplies `build.rs`. The table shows what the application
+itself also needs in `[dependencies]`. Combine rows if you use several features.
 
 | You use | `[dependencies]` needs |
 |---|---|
-| `include!` of the generated file | nothing |
+| Plain `include!` of a self-contained codec | No runtime dependency on `ergo-sbe` |
 | the `sbe_mod!` macro, a shorter include | `ergo-sbe = "0.1"` |
-| `CompactString`, `SmolStr` or `Bytes` fields | `ergo-sbe` with [that feature](../configuration/feature-integrations.md) |
+| Short strings (`CompactString`), cheap string clones (`SmolStr`) or shared buffers (`Bytes`) | Enable the [matching feature](../configuration/feature-integrations.md) on `ergo-sbe` in both sections |
 | the generator at run time, with no `build.rs` | `ergo-sbe = "0.1"` ([Codegen as a library](../../samples/codegen-library.md)) |
 
 `"0.1"` accepts any 0.1.x release, and any 0.x release may break the API.

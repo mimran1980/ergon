@@ -329,18 +329,16 @@ pub(crate) fn generate_message_encoder(
         // Placement utils live only on EncoderMetadata via get_metadata().
     }
 
-    // ── Hot-path bounds check: one cmp, cold error construction ──
-    // The error path is `#[cold] #[inline(never)]` so the hot path is a single
-    // `cmp + ja` followed by the same body as the unchecked companion. The
-    // compiler keeps the cold `Err` constructor out of the hot icache, and
-    // a correctly-sized buffer leaves that branch not-taken on the success path.
+    // ── Hot-path bounds check: one cmp, error built in the cold branch ──
+    // Inline: from an outlined constructor the compiler cannot tell the error
+    // from `Ok`, so the failure joins the success path and every constant offset
+    // after `try_wrap*` becomes a run-time value with its own bounds test.
     let needed_lit = syn::LitInt::new(&(header_size + block_length).to_string(), span);
     let msg_offset_short = super::region_exceeds_buffer(header_size + block_length, "msg_offset");
     let offset_short = super::region_exceeds_buffer(header_size + block_length, "offset");
     let cold_check = quote::quote! {
-        /// Cold error constructor — never inlined into the hot path.
-        #[cold]
-        #[inline(never)]
+        /// The error of a buffer shorter than the header and the block.
+        #[inline(always)]
         const fn buffer_too_short(buf: &[u8], offset: usize, needed: usize) -> sbe_rt::EncodeError {
             sbe_rt::EncodeError::BufferTooShort {
                 field: "message header+body",
@@ -1411,19 +1409,19 @@ pub(crate) fn generate_message_encoder(
             let (extent_check, attach_known, count_check, group_ty) = if g.has_fixed_stride() {
                 (
                     quote::quote! {
-                        let extent = sbe_rt::group_extent(
-                            self.buf.len(),
-                            self.offset + #dim_size_lit,
-                            #extent_count,
-                            #g_pascal_enc::ENTRY_BLOCK_LENGTH,
-                        );
-                        if CHECKED {
-                            extent?;
-                        } else {
+                        let entries = #extent_count;
+                        if CHECKED || cfg!(debug_assertions) {
+                            let extent = sbe_rt::group_extent(
+                                self.buf.len(),
+                                self.offset + #dim_size_lit,
+                                entries,
+                                #g_pascal_enc::ENTRY_BLOCK_LENGTH,
+                            );
                             debug_assert!(
-                                extent.is_ok(),
+                                CHECKED || extent.is_ok(),
                                 "unchecked group: the buffer is shorter than the declared entries"
                             );
+                            extent?;
                         }
                     },
                     // SAFETY (in the output): `extent` above, or the promise of the
@@ -1518,7 +1516,7 @@ pub(crate) fn generate_message_encoder(
                         F: for<'b> FnOnce(&mut #group_ty) -> sbe_rt::GroupResult,
                     {
                         if self.offset + #dim_size_lit > self.buf.len() {
-                            sbe_rt::cold();
+                            core::hint::cold_path();
                             return Err(sbe_rt::EncodeError::BufferTooShort {
                                 field: stringify!(#g_snake),
                                 needed: #dim_size_lit,
@@ -1560,7 +1558,7 @@ pub(crate) fn generate_message_encoder(
                         F: for<'b> FnOnce(&mut #g_pascal_enc<'b>) -> sbe_rt::GroupResult,
                     {
                         if self.offset + #dim_size_lit > self.buf.len() {
-                            sbe_rt::cold();
+                            core::hint::cold_path();
                             return Err(sbe_rt::EncodeError::BufferTooShort {
                                 field: stringify!(#g_snake),
                                 needed: #dim_size_lit,

@@ -21,12 +21,21 @@ then read each other's messages. `Trade` from
 2. Put the new field after the other fields of the message, or of the group.
 3. Give it `sinceVersion`, the new version, and an `id` of its own.
 
-| Program built from | Reads a version 0 message | Reads a version 1 message |
+Rows identify the reader's schema. Columns identify the version in the
+sender's header. The old reader skips the extra fixed bytes using the
+sender's block length. `None` means the field did not exist, and `Some(..)`
+contains the transmitted `venue` number.
+
+| Reader built from | Reads a version 0 message | Reads a version 1 message |
 |---|---|---|
 | version 0 | as before | what it knows, and steps over `venue` |
 | version 1 | `venue()` is `None` | `venue()` is `Some(..)` |
 
 ## What goes wrong
+
+Compare layouts before deploying a new writer. `offset` is the field's byte
+position within its block. `blockLength` is the size of that fixed block in
+bytes. A warning still permits generation.
 
 | Change | Effect |
 |---|---|
@@ -35,7 +44,7 @@ then read each other's messages. `Trade` from
 | A new group in a message that has text | Text comes after every group, so old programs read the new group as the text, with no error. The build warns. Add a new message instead |
 | A new group or text inside a group that exists | Old programs read it as the next entry. The build warns. Add a new message instead |
 | A new member in a composite that is in use | The fields after that composite move. If there are none, new programs refuse old messages, or read an optional composite as `None`. The build warns. Add a new field, and leave the composite. Only where the schema had left enough room, with the next field's `offset` or the `blockLength`, does nothing move |
-| Another type for a field | Everything after it moves. Add a new field, and leave the old one |
+| Another type for a field | The meaning can change even at the same width. A different width can move later fields. Keep the old field and add a new one |
 
 The generator sees only the new schema. It cannot tell whether an `offset` or a
 `blockLength` is the one from before, or whether you deleted or retyped something: compare

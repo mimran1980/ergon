@@ -124,6 +124,34 @@ func TestHotCreateUsesTheNodeContract(t *testing.T) {
 	t.Log("refusal: reserved-set mismatch")
 }
 
+func TestHotPodChecksOnlyContainersThatAskForIsolatedCPUs(t *testing.T) {
+	p := installContract(t, hotSources(t))
+	pod := pod()
+	pod.Labels = map[string]string{names.LatencyLabel: names.LatencyHot}
+	// CPUs 0 and 4 are not isolated; isolated: 1-3,5-7.
+	create := func(cpus string, shares uint64) error {
+		c := ctr("ctr-hot", cpus, nil, nil)
+		c.Linux.Resources.Cpu.Shares = &api.OptionalUInt64{Value: shares}
+		_, _, err := p.CreateContainer(context.Background(), pod, c)
+		return err
+	}
+	// No CPU request (BestEffort shares 2), 500m and 1500m: the shared pool.
+	for _, shares := range []uint64{2, 512, 1536} {
+		if err := create("0,4", shares); err != nil {
+			t.Fatalf("shared-pool container with cpu shares %d: %v", shares, err)
+		}
+	}
+	// A whole-CPU request asks for isolated CPUs.
+	for _, shares := range []uint64{1024, 2048} {
+		if err := create("0,4", shares); err == nil || !strings.Contains(err.Error(), "exclusive CPU not isolated") {
+			t.Fatalf("whole-CPU container with cpu shares %d on non-isolated CPUs: %v", shares, err)
+		}
+	}
+	if err := create("1,5", 2048); err != nil {
+		t.Fatalf("whole-CPU container on isolated CPUs: %v", err)
+	}
+}
+
 func podWithoutHot() *api.PodSandbox {
 	return pod()
 }

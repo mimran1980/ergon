@@ -6,6 +6,11 @@ that can block or take long runs on another thread.
 
 ## The turn
 
+Read down for one pass. A burst limits packets and `FRAGMENT_LIMIT` limits
+pieces of Aeron messages per poll. `offer` tries to send without waiting. The
+time-stamp counter (TSC) supplies the time for timers. These are work limits,
+with no fixed time per turn.
+
 | step | call | bounded by |
 |---|---|---|
 | 1. network I/O | your socket or kernel-bypass poll: receive, run the handlers, flush sends | the backend's read burst |
@@ -30,14 +35,22 @@ fragments; Aeron out commits `m2` then `m3`, in queue order; a timer is due
 and its work runs. Never in the loop: allocation (reserved before it),
 blocking calls, connects and TLS handshakes (a helper thread), and host
 checks (the housekeeping thread), those threads on a CPU other than the
-loop's. Why it wins: each step is bounded and back-pressure carries over instead of
-waiting; on one Azure Cobalt VM with helpers off its CPU the loop measured
-p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs, the max being the
-hypervisor's 3.5 to 5.5 µs floor ([shared CPUs](shared-cpus.md)). When it loses: it burns a whole
-CPU even when idle, and a `cpu: 1` pod puts the helpers on the loop's CPU. The
-animation shows order, not timings.
+loop's. Carrying work over lets the loop poll other sources while a send
+waits. The loop uses a whole CPU even when idle. In a single-CPU pod the
+helpers compete for that CPU.
+
+**What was timed.** On one Azure Cobalt VM, a [spin probe](shared-cpus.md)
+read a counter on an isolated CPU with helpers elsewhere. In three untraced
+60 s runs, gaps between reads had a median of 0.02 µs and a p99.99 of
+0.03 µs. The maxima ranged from 4.81 to 5.52 µs. No guest interrupt or
+involuntary switch explained them. These gaps give no time bound for the
+four steps in the animation.
 
 ## Never inside the loop
+
+If a call can wait, move it before the first turn or to a helper. DNS looks up
+hosts and TLS sets up a secure connection. An asynchronous poll does only the
+work ready now. The vDSO lets a process read kernel time from user space.
 
 | never | why | instead |
 |---|---|---|
@@ -58,10 +71,14 @@ A new thread inherits its creator's CPU mask. So the loop thread moves to
 the helper CPU first, creates every other thread there (housekeeping, the
 Aeron client conductor, logging), and only then pins itself to its own CPU.
 
+The pod's `cpu` request counts logical CPUs. With simultaneous multithreading
+(SMT), siblings share a core. Use the last layout only when the plugin grants
+shared CPUs. Otherwise keep both roles inside the pod's own CPU set.
+
 | pod | the loop | the helpers (housekeeping, `aeron-client`, logging) |
 |---|---|---|
 | `cpu: 1` | the only CPU | the same CPU: give production pods 2 |
-| x86 with SMT, `cpu: 2` | one hyperthread | its sibling |
+| x86 with SMT, `cpu: 2` assigned as one whole core | one hyperthread | its sibling |
 | Graviton, `cpu: 2` | one core | the other core |
 | exclusive CPUs plus the node's shared CPUs | the exclusive CPU (`ERGON_ISOLATED_CPUS`) | the shared CPUs, where the process starts ([shared CPUs](shared-cpus.md)) |
 
@@ -69,6 +86,10 @@ Aeron client conductor, logging), and only then pins itself to its own CPU.
 
 The checks that must run again while the loop runs, every few seconds, on
 a thread off the loop's CPU. Each reads what it opened before the loop:
+
+The T numbers are [ergon-tune check ids](../tune/overview.md). A watch detects
+changes after start-up. Throttling means the CPU budget ran out. A page fault
+means the kernel had to resolve a memory access.
 
 | watch | finds | fix |
 |---|---|---|

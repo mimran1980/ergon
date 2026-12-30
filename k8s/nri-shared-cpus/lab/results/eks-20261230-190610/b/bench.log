@@ -1,0 +1,70 @@
+0
+2
+0,2
+rc 0
+0.21 0.11 0.04 1/373 65
+gapprobe: label=idle-1 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: idle-1 cpu=0 samples=60000 min=2207 p50=2495 p90=4799 p99=10623 p99.9=565247 p99.99=3014655 max=4169809 ns max_end=1798629785513148024 gaps>=100000ns=229 dropped=0 nvcsw=60000 nivcsw=1 minflt=3 majflt=0
+rc 0
+0.07 0.09 0.03 1/370 91
+gapprobe: label=idle-2 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: idle-2 cpu=0 samples=60000 min=2207 p50=2463 p90=4735 p99=10367 p99.9=438271 p99.99=2490367 max=3662901 ns max_end=1798629865661302998 gaps>=100000ns=202 dropped=0 nvcsw=60000 nivcsw=0 minflt=3 majflt=0
+rc 0
+0.02 0.07 0.03 1/372 118
+gapprobe: label=idle-3 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: idle-3 cpu=0 samples=60000 min=1839 p50=2463 p90=4735 p99=10879 p99.9=503807 p99.99=2129919 max=4073133 ns max_end=1798629932178825410 gaps>=100000ns=206 dropped=0 nvcsw=60000 nivcsw=1 minflt=3 majflt=0
+rc 0
+gapprobe: label=idle-trace wake period_ns=1000000 count=20000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: idle-trace cpu=0 samples=20000 min=2943 p50=3295 p90=6015 p99=14463 p99.9=507903 p99.99=2523135 max=3623111 ns max_end=1798629984305630324 gaps>=100000ns=82 dropped=0 nvcsw=20000 nivcsw=0 minflt=3 majflt=0
+rc 0
+gapprobe: pin-idle-1-env cpu=0 samples=10000 min=353 p50=384 p90=395 p99=433 p99.9=593 p99.99=2335 max=2727 ns max_end=0 gaps>=10000ns=0 dropped=0 nvcsw=19999 nivcsw=0 minflt=3 majflt=0
+gapprobe: pin-idle-1-pin cpu=2 samples=10000 min=5567 p50=5823 p90=5951 p99=6271 p99.9=8063 p99.99=15231 max=36687 ns max_end=1798629998640247984 gaps>=10000ns=4 dropped=0 nvcsw=19999 nivcsw=0 minflt=3 majflt=0
+gapprobe: pin-idle-2-env cpu=0 samples=10000 min=350 p50=383 p90=393 p99=420 p99.9=587 p99.99=2335 max=2460 ns max_end=0 gaps>=10000ns=0 dropped=0 nvcsw=19999 nivcsw=0 minflt=3 majflt=0
+gapprobe: pin-idle-2-pin cpu=2 samples=10000 min=5567 p50=5823 p90=5887 p99=6143 p99.9=8063 p99.99=20479 max=38560 ns max_end=1798629998767917551 gaps>=10000ns=4 dropped=0 nvcsw=19999 nivcsw=0 minflt=3 majflt=0
+gapprobe: pin-idle-3-env cpu=0 samples=10000 min=349 p50=379 p90=392 p99=428 p99.9=515 p99.99=2367 max=5025 ns max_end=0 gaps>=10000ns=0 dropped=0 nvcsw=19999 nivcsw=0 minflt=3 majflt=0
+gapprobe: pin-idle-3-pin cpu=2 samples=10000 min=5567 p50=5823 p90=5951 p99=6463 p99.9=8447 p99.99=12031 max=26342 ns max_end=1798629998894601363 gaps>=10000ns=6 dropped=0 nvcsw=19999 nivcsw=0 minflt=3 majflt=0
+rc 0
+gapprobe: pin-idle-trace-env cpu=0 samples=2000 min=357 p50=388 p90=400 p99=616 p99.9=974 p99.99=5788 max=5788 ns max_end=0 gaps>=10000ns=0 dropped=0 nvcsw=3999 nivcsw=0 minflt=3 majflt=0
+gapprobe: pin-idle-trace-pin cpu=2 samples=2000 min=6463 p50=6847 p90=7167 p99=8319 p99.9=18175 p99.99=42377 max=42377 ns max_end=1798630010538280654 gaps>=10000ns=4 dropped=0 nvcsw=3999 nivcsw=0 minflt=3 majflt=0
+rc 0
+2.07 0.52 0.18 5/389 298
+gapprobe: label=node-load-1 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: node-load-1 cpu=0 samples=60000 min=3231 p50=6463 p90=7167 p99=7551 p99.9=6488063 p99.99=9429624 max=9429624 ns max_end=1798630037458824095 gaps>=100000ns=163 dropped=0 nvcsw=60000 nivcsw=0 minflt=3 majflt=0
+rc 0
+3.27 1.19 0.43 5/386 324
+gapprobe: label=node-load-2 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: node-load-2 cpu=0 samples=60000 min=3103 p50=6527 p90=7231 p99=7615 p99.9=6684671 p99.99=9699327 max=9722299 ns max_end=1798630102168885565 gaps>=100000ns=180 dropped=0 nvcsw=60000 nivcsw=0 minflt=3 majflt=0
+rc 0
+3.80 1.76 0.68 5/386 351
+gapprobe: label=node-load-3 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: node-load-3 cpu=0 samples=60000 min=3455 p50=6399 p90=7167 p99=7551 p99.9=4390911 p99.99=9299011 max=9299011 ns max_end=1798630199848822133 gaps>=100000ns=125 dropped=0 nvcsw=60000 nivcsw=0 minflt=3 majflt=0
+rc 0
+gapprobe: label=node-load-trace wake period_ns=1000000 count=20000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: node-load-trace cpu=0 samples=20000 min=4159 p50=8319 p90=8959 p99=9599 p99.9=6815743 p99.99=9961471 max=11806428 ns max_end=1798630239248883836 gaps>=100000ns=56 dropped=0 nvcsw=20000 nivcsw=0 minflt=3 majflt=0
+rc 0
+rc 0
+3.80 2.50 1.09 4/378 470
+gapprobe: label=own-helpers-1 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: own-helpers-1 cpu=0 samples=60000 min=2911 p50=6399 p90=9471 p99=745471 p99.9=16646143 p99.99=19660799 max=20548202 ns max_end=1798630344168832745 gaps>=100000ns=642 dropped=0 nvcsw=60000 nivcsw=0 minflt=3 majflt=0
+rc 0
+2.88 2.49 1.19 4/381 498
+gapprobe: label=own-helpers-2 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: own-helpers-2 cpu=0 samples=60000 min=3007 p50=6527 p90=12031 p99=2015231 p99.9=16121855 p99.99=19136511 max=20835154 ns max_end=1798630360388818754 gaps>=100000ns=692 dropped=0 nvcsw=60000 nivcsw=1 minflt=3 majflt=0
+rc 0
+2.68 2.50 1.28 3/381 524
+gapprobe: label=own-helpers-3 wake period_ns=1000000 count=60000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: own-helpers-3 cpu=0 samples=60000 min=3295 p50=6463 p90=10879 p99=2359295 p99.9=16252927 p99.99=19398655 max=21171448 ns max_end=1798630426918831889 gaps>=100000ns=729 dropped=0 nvcsw=60000 nivcsw=0 minflt=3 majflt=0
+rc 0
+gapprobe: label=own-helpers-trace wake period_ns=1000000 count=20000 timer_slack_ns=1 ERGON_SHARED_CPUS=0 main_affinity=[0]
+gapprobe: own-helpers-trace cpu=0 samples=20000 min=4543 p50=8127 p90=11903 p99=3506175 p99.9=16515071 p99.99=19398655 max=20358156 ns max_end=1798630504198843638 gaps>=100000ns=260 dropped=0 nvcsw=20000 nivcsw=0 minflt=3 majflt=0
+rc 0
+gapprobe: pin-own-helpers-1-env cpu=0 samples=10000 min=433 p50=824 p90=3199 p99=4991 p99.9=12799 p99.99=110591 max=114116 ns max_end=1798630539719721005 gaps>=10000ns=13 dropped=0 nvcsw=19999 nivcsw=31 minflt=3 majflt=0
+gapprobe: pin-own-helpers-1-pin cpu=2 samples=10000 min=6463 p50=10111 p90=14079 p99=17663 p99.9=21503 p99.99=40447 max=47287 ns max_end=1798630523659604058 gaps>=10000ns=5452 dropped=0 nvcsw=19999 nivcsw=31 minflt=3 majflt=0
+gapprobe: pin-own-helpers-2-env cpu=0 samples=10000 min=416 p50=883 p90=2911 p99=4287 p99.9=8191 p99.99=18431 max=131821 ns max_end=1798630562689476987 gaps>=10000ns=6 dropped=0 nvcsw=19999 nivcsw=11 minflt=3 majflt=0
+gapprobe: pin-own-helpers-2-pin cpu=2 samples=10000 min=6399 p50=10239 p90=14079 p99=17663 p99.9=19455 p99.99=25087 max=34332 ns max_end=1798630584828843470 gaps>=10000ns=5663 dropped=0 nvcsw=19999 nivcsw=11 minflt=3 majflt=0
+gapprobe: pin-own-helpers-3-env cpu=0 samples=10000 min=384 p50=854 p90=3007 p99=4543 p99.9=5311 p99.99=6207 max=6879 ns max_end=0 gaps>=10000ns=0 dropped=0 nvcsw=19999 nivcsw=2 minflt=3 majflt=0
+gapprobe: pin-own-helpers-3-pin cpu=2 samples=10000 min=6335 p50=10239 p90=14719 p99=17919 p99.9=20735 p99.99=25855 max=37896 ns max_end=1798630594974469552 gaps>=10000ns=6025 dropped=0 nvcsw=19999 nivcsw=2 minflt=3 majflt=0
+rc 0
+gapprobe: pin-own-helpers-trace-env cpu=0 samples=2000 min=431 p50=901 p90=2495 p99=4479 p99.9=10111 p99.99=36005 max=36005 ns max_end=1798630665565747654 gaps>=10000ns=3 dropped=0 nvcsw=3999 nivcsw=2 minflt=3 majflt=0
+gapprobe: pin-own-helpers-trace-pin cpu=2 samples=2000 min=7807 p50=12031 p90=15615 p99=20735 p99.9=23551 p99.99=43991 max=43991 ns max_end=1798630656084448637 gaps>=10000ns=1560 dropped=0 nvcsw=3999 nivcsw=2 minflt=3 majflt=0
+rc 0

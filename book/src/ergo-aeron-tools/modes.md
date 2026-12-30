@@ -3,7 +3,7 @@
 `ergo-aeron-tools` reaches a driver in one of two ways. Attached mode is the
 default and the only passive one.
 
-| | Attached (default) | Embedded (`--embedded`) |
+| What to compare | Attached (default) | Embedded (`--embedded`) |
 |---|---|---|
 | What it is | reads an existing driver's files; no Aeron client, no subscription | starts a media driver of the tool's own, in a new directory, plus a client on it |
 | Streams it shows | every stream that driver carries, picked from the Streams tab | a stream you name by channel URI and stream id, joined as a receiver: multi-destination, multicast, or a unicast one sent to this host (its publisher then has this tool as its only receiver, so the tool paces it: read such a stream attached if that matters) |
@@ -93,6 +93,11 @@ belongs to the pod that runs it; it reads the pod's media driver only if told
 ## The guards
 
 Every viewer subscription gets these options, whatever the typed URI says:
+
+These settings apply to the embedded receiver. A URI describes the channel. A
+NAK asks for a missing packet. The receive window is a byte allowance. `ms`
+means milliseconds and `s` seconds. Use `--session` to select one session. Use
+attached mode if the publisher must never wait for the viewer.
 
 | Option | What it does for the viewer |
 |---|---|
@@ -194,7 +199,7 @@ refused here: read them attached, which is passive.
 Safe mode keeps `ergo-aeron-tools` to reading. It refuses, by what the call does and
 whatever else is given:
 
-| Off | Because it |
+| Blocked command, option or key | Effect safe mode prevents |
 |---|---|
 | `driver terminate` and `--write` | writes to the driver |
 | `--embedded` | starts a driver and joins streams as a real receiver |
@@ -206,6 +211,10 @@ and counters and attach nothing ([why](passive-tap.md)). A refusal exits with st
 safe mode is on, why, and how to override it.
 
 It is on when any of these holds, and nothing in the tool turns it off:
+
+The mark shows why reads are restricted. Use `--safe` for one run or the
+environment for repeated runs. `REASON` is your text and `NODE_NAME` identifies
+the node. A production match suffices even without the flag.
 
 | Trigger | Mark |
 |---|---|
@@ -249,6 +258,10 @@ environment starts every run in safe mode.
 ## History
 
 `ergo-aeron-tools` remembers what it was used with, so it is easier to open again:
+
+Attached means reading an existing driver's files. Embedded means joining
+through the tool's own driver. Use `--no-history` to prevent history reads and
+writes for this run.
 
 | Remembered | Used for |
 |---|---|

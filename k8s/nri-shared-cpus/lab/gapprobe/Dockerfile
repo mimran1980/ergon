@@ -7,8 +7,9 @@ FROM rust:1.99.0-trixie AS build
 WORKDIR /src
 COPY Cargo.toml ./
 COPY src src
-# no dependencies: nothing to lock or fetch
-RUN cargo build --release && cargo test --release
+# no dependencies: nothing to lock or fetch. One test at a time: the page-fault
+# test failed in 69 of 300 parallel runs of the suite and in none of 300 serial
+RUN cargo build --release && cargo test --release -- --test-threads=1
 
 FROM debian:trixie-slim
 RUN apt-get update \

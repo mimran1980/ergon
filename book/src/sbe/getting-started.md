@@ -91,11 +91,13 @@ $ cargo run
 12 bytes, seq 7
 ```
 
-The 12 bytes are the 8-byte header and the 4-byte `seq`.
+The example writes a 12-byte frame (8-byte header and 4-byte sequence number)
+and reads back `seq = 7`. This checks one fixed-size message in memory. Use
+the next example for a repeating group and text.
 
 ## Next
 
-| You want | Page |
+| Next task | Guide or reference |
 |---|---|
 | A complete schema to start yours from: an enum, flags, an optional price, a group and a text | [Encode and decode](getting-started/encode-decode.md) |
 | To add a field later | [Change a schema](getting-started/change-schema.md) |

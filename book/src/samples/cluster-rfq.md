@@ -9,6 +9,10 @@ needs an id the service checks. These services do not check one, so bids and RFQ
 commands are never sent again: the client reports that the outcome is unknown.
 Adding an instrument is the exception, because adding it twice changes nothing.
 
+Use the auction for bid rules, the echo test to check request-for-quote (RFQ)
+bytes and the Cookbook service to check acceptance. An echo alone cannot show
+whether a service would accept the command.
+
 | Example | Service it talks to | What it checks |
 |---|---|---|
 | `auction_client` | Aeron's `BasicAuctionClusteredService`, in a test cluster | of three bids, the first and the highest win, and one that only equals the best price loses |

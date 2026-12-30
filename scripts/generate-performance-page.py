@@ -78,7 +78,7 @@ def gate_keys():
 
 
 def codec_rows(artifacts):
-    rows, dist, provenance, keys = [], [], [], gate_keys()
+    rows, dist, provenance, hosts, keys = [], [], [], {}, gate_keys()
     for suite in ("sbe", "cluster"):
         for profile in ("lto", "no-lto"):
             run = artifacts / f"{suite}-{profile}"
@@ -114,6 +114,8 @@ def codec_rows(artifacts):
                     dist += dist_rows(crit, item["name"], profile, key)
             manifest = crit / "run-manifest.json"
             facts = json.loads(manifest.read_text()) if manifest.is_file() else {}
+            if facts.get("host"):
+                hosts[suite, profile] = facts["host"]
             # `rustc` already reads "rustc 1.99.0 (...)", so it is printed as is.
             said = ", ".join(
                 facts[key] if key == "rustc" else f"{key} {facts[key]}"
@@ -135,7 +137,7 @@ def codec_rows(artifacts):
             " for SBE; `target/criterion` or `target/bench-no-lto/criterion`, with its `gate.txt`,"
             " for cluster) to `bench-results/<suite>-<profile>/` and run `just perf-page`."
         )
-    return rows, dist, provenance
+    return rows, dist, provenance, hosts
 
 
 def dist_rows(crit, name, profile, key):
@@ -239,6 +241,93 @@ def vm(run):
 
 # ── Page ───────────────────────────────────────────────────────────────────
 
+# What each table shows, for a reader who lands on it. The snippets are
+# separate files so that a new row here moves no fence line (book-fence-allowlist.txt).
+CODEC_NOTE = """\
+> **What this test is:** ergo-sbe and sbe-tool (the reference generator, its Rust code) do
+> the same codec work on messages in memory, on one machine, with no network. Criterion, a
+> benchmark tool, repeats the work and times it. Lower is better.
+>
+> **What each row is:** one piece of work, built with link-time optimisation (`lto`) or
+> without it (`no-lto`).
+>
+> - `decode_scalar`, `decode_array`, `decode_composite`: read two numbers, one array of four
+>   numbers, or two numbers of a nested struct (a composite) from a message about a car.
+> - `decode_full_message`, `decode_full_message_ordered`: read every field, group entry and
+>   string of the car message, with the `into_*` calls or through `ordered()`.
+> - `decode_entry_point`: only create the decoder over a message.
+> - `encode_scalar_header_and_body`, `encode_scalar_body_only`: write two numbers, with and
+>   without the message header.
+> - `encode_throughput_10k`, `throughput_batch_10k`: write, or read, two numbers in each of
+>   10,000 messages in one buffer.
+> - `wire_parity_encode_full`: write a whole car message.
+> - `extended_optional_enum_nullify`, `extended_group_with_data`: read two enums and an
+>   optional counter, or a message with one group entry that holds a string.
+> - `cluster_*`: write or read one message of the Aeron Cluster session protocol. The
+>   `claim_shaped` row writes the header and a 32-byte payload.
+>
+> **What the columns are:**
+>
+> - *mean cost* is ergo-sbe's time. An iteration is 1,024 messages, or 10,000 in the two rows
+>   with `10k`. The cluster rows are per message (`per op`).
+> - *ratio to sbe-tool* is ergo-sbe's time divided by sbe-tool's, so below 1 means that
+>   ergo-sbe takes less time. Repeated runs give a range.
+> - *uncertainty* gives the confidence interval (CI) for the ratio across all runs.
+> - *verdict* comes from `scripts/check-bench-gate.sh`. PASS means every ratio was at or
+>   below the *ceiling*. Above it, the gate allows INCONCLUSIVE if the ratio CI overlaps
+>   the measured A/A band, even partly. This band shows how much timings vary when the
+>   same code runs against itself. An inconclusive result shows no clear winner.
+
+**Code:** the `decode_scalar` row, ergo-sbe and then sbe-tool. `b.iter` is what Criterion
+times, one iteration a call:
+
+{{#include ../snippets/decode-scalar-pair.md}}"""
+
+DIST_NOTE = """\
+> **What this test is:** the runs of the table above, sample by sample. Each codec does the
+> same work on messages in memory, with no network. A sample is the mean of a batch of
+> iterations, so these are not per-message tails: the max is the slowest sample's mean. Lower
+> is better.
+>
+> **What each row is:** one piece of work from the table above, built with (`lto`) or without
+> (`no-lto`) link-time optimisation. The *arm* is the codec that did it: ergo-sbe, or sbe-tool,
+> the reference generator.
+>
+> **What the columns are:** n is the number of samples, pooled over every invocation. The times
+> are ns per iteration for the SBE rows (1,024 messages, or 10,000 in the `10k` rows) and ns
+> per message for the cluster rows.
+> {{#include ../snippets/percentiles.md}}
+> With n below 10,000, p99.99 is the max.
+
+**Code:** the same two loops as [above](#codec-cost)."""
+
+GAP_NOTE = """\
+> **What this test is:** how long a busy loop is kept from running. One thread spins on a CPU
+> that is reserved for it and reads the CPU's counter on every turn. Undisturbed, two reads are
+> tens of nanoseconds apart. A long gap means that something else had the CPU. Meanwhile other
+> work keeps the pod's shared CPU busy. Lower is better.
+>
+> **What each row is:** one set-up (*arm*). For `plugin-on`, the kubelet assigns the pod
+> exclusive CPUs. The ergon-shared-cpus plugin adds shared CPUs.
+>
+> **What the columns are:** *reps* is how often the run was repeated, and all reps are pooled.
+> n is the number of loop turns. The times are nanoseconds between two reads. p50, p99 and
+> p99.99 are histogram bucket upper bounds: half of the turns, 99 in 100 and 9,999 in 10,000
+> took no longer. min is the lowest bucket's bound, and max is exact. *Gap-log drops* are gaps
+> the probe could not log, not lost messages.
+
+**Code:** the loop. `ticks()` reads the CPU's counter, `d` is one gap:
+
+{{#include ../snippets/gap-probe-loop.md}}"""
+
+TRACE_NOTE = """\
+> **What this test is:** the same loop, run once more with the kernel's tracer (ftrace) on, to
+> name what takes the CPU from it.
+>
+> **What each row is:** the traced run. The columns are those of the table above, in
+> nanoseconds, and lower is better."""
+
+
 def table(head, rows):
     out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     out += ["| " + " | ".join(row) + " |" for row in rows]
@@ -246,7 +335,11 @@ def table(head, rows):
 
 
 def page(artifacts, gaps, causes_file):
-    codec, dist, codec_prov = codec_rows(artifacts)
+    codec, dist, codec_prov, hosts = codec_rows(artifacts)
+    runs_by_host = {}
+    for (suite, profile), host in hosts.items():
+        runs_by_host.setdefault(host, []).append(f"{suite} {profile}")
+    codec_hosts = ", ".join(f"{host} ({', '.join(runs)})" for host, runs in runs_by_host.items())
     gap = gap_rows(gaps, causes(causes_file)) if gaps.is_dir() else []
     # An arm run under ftrace pays the tracer's cost: it gets its own table.
     traced = [row for row in gap if "trace" in row[0]]
@@ -256,6 +349,8 @@ def page(artifacts, gaps, causes_file):
     if traced:
         names = ", ".join(row[0] for row in traced)
         traced_part = [
+            "",
+            TRACE_NOTE,
             "",
             f"Under ftrace ({names}): the tracer adds its own cost, so these are not"
             " comparable with the table above.",
@@ -273,22 +368,17 @@ def page(artifacts, gaps, causes_file):
         "",
         "## Codec cost",
         "",
-        "ergon against sbe-tool on equal work. The ratio is ergon / sbe-tool (the"
-        " range over invocations when the run repeated); the verdict is the gate's"
-        " (`scripts/check-bench-gate.sh`). INCONCLUSIVE passes the gate but is not"
-        " parity: no winner is established. Method and ceilings:"
-        " [Benchmarks](../sbe/benchmarks.md).",
+        CODEC_NOTE,
+        "",
+        f"Measured on: {codec_hosts or NOT}. Method and ceilings: [Benchmarks](../sbe/benchmarks.md).",
         "",
         table(["workload", "lane", "mean cost", "ratio to sbe-tool", "uncertainty", "verdict"], codec),
         "",
         "### Codec cost distribution",
         "",
-        "Per arm, runs of one profile pooled over every invocation. n is the number of"
-        " Criterion samples; min, p50, p99, p99.99 and max are percentiles of the"
-        " per-sample cost (ns per iteration for sbe codecs, ns per operation for cluster"
-        " codecs). A sample is the mean of a batch of iterations, so these are not"
-        " per-message tails: the max is the slowest sample's mean, and with n below 10,000"
-        " p99.99 is that max. Each max is"
+        DIST_NOTE,
+        "",
+        f"Measured on: {codec_hosts or NOT}. Each max is"
         " unexplained: the host was shared with other jobs while these ran, so a spike"
         " may be preemption or cache pollution; the next experiment is a rerun on an"
         " isolated CPU.",
@@ -300,8 +390,9 @@ def page(artifacts, gaps, causes_file):
         "",
         "## Individual-message latency",
         "",
-        "One codec operation per sample, as the `latency_distribution` bench"
-        " (`just bench-diagnostics`) times it. No run of it is kept here.",
+        "> **What this test is:** one codec operation per sample, as the `latency_distribution`"
+        " bench (`just bench-diagnostics`) times it on one machine, with no network. No run of"
+        " it is kept here, so the one row is empty.",
         "",
         table(
             ["workload", "load", "n", "min", "p50", "p99", "p99.99", "max", "max cause", "throughput", "drops"],
@@ -310,22 +401,21 @@ def page(artifacts, gaps, causes_file):
         "",
         "## Failover",
         "",
+        "> **What this table is for:** how long a client goes without a leader when the leader of"
+        " an Aeron Cluster stops. It is not measured. The failover tests"
+        " (`cluster-test-harness/tests/failover.rs` and `failover_own_driver.rs`) check that the"
+        " client reconnects to the new leader within a deadline, not how long it takes.",
+        "",
         table(
             ["scenario", "failure detection", "unavailable interval", "time to valid book"],
             [["cluster leader failover", NOT, NOT, NOT]],
         ),
         "",
-        "The failover tests (`cluster-test-harness/tests/failover.rs` and"
-        " `failover_own_driver.rs`) check that the client reconnects to the new leader"
-        " within a deadline, not how long it takes.",
-        "",
         "## Host scheduling gaps",
         "",
-        "A busy-spin loop on an isolated CPU, with helper load on the pod's shared CPU:"
-        " every loop iteration in ns, reps of one arm pooled. n is loop iterations;"
-        " p50, p99 and p99.99 are histogram bucket upper bounds; min is the lowest"
-        " bucket's bound; max is exact. Gap-log drops are gaps the probe could not log,"
-        " not lost messages. Setup and fixes: [Shared CPUs](../deploy/shared-cpus.md).",
+        GAP_NOTE,
+        "",
+        f"Measured on: {vm(gaps)}. Setup and fixes: [Shared CPUs](../deploy/shared-cpus.md).",
         "",
         table(gap_head, gap),
         *traced_part,

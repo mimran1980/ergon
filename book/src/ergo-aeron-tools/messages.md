@@ -79,9 +79,13 @@ The Aeron Archive, Cluster and Cluster mark file schemas of Aeron 1.54.4 are
 built in, so an archive's control requests, responses and recording events
 and a cluster's messages show by name with no `--schema`, and without a JDK.
 
+Schema 101 covers Archive, 110 the cluster mark file and 111 cluster sessions. A
+template identifies a message within its schema. Supply your own schema for an
+id you reuse. Disable the built-ins to rely only on your inputs.
+
 | Rule | Effect |
 |---|---|
-| a built-in schema reads a message only when its header has that schema's id and a template it has, `Exact` | your own bytes are never guessed at as Aeron's |
+| a built-in schema reads a message only when its header has that schema's id and a template it has, `Exact` | matching ids select the built-in reader unless overridden. They cannot establish who wrote the bytes |
 | a `--schema` file with the same schema id (101, 110 or 111) | yours wins for that whole id |
 | a message behind a cluster `SessionMessageHeader` | the header is read built in, the message inside with your schema, and the row is named after your message |
 | `--no-builtin-schemas` | off |
@@ -240,6 +244,10 @@ output is never coloured this way.
 holds message bytes has a bound, and the bounds add up to at most 64 MiB
 (checked when the crate is built, and by tests that fill every list):
 
+KiB and MiB are binary units of memory. Read each bound at its own scope. A feed
+can hold several sessions. A batch is a group read together. A `cut` message is
+incomplete. These limits cover message data only.
+
 | Where | Bound |
 |---|---|
 | one message, reassembled, queued or listed | 2 MiB; a longer one is `cut`, never held (see below) |
@@ -274,6 +282,11 @@ name?)`. The brackets say how it was worked out: `converter` (one of yours),
 (the value alone). A `?` marks a guess.
 
 The rules, and the first that matches wins:
+
+Use a converter to set the meaning yourself. Otherwise an explicit decimal scale
+takes priority over clues in the schema, then the name and finally the value.
+`ts` suggests time, `Qty` quantity, `Bps` basis points and `Pct` percent. Check
+inferred units against the raw field.
 
 | Order | Rule | Example |
 |---|---|---|

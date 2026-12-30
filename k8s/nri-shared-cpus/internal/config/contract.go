@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -693,9 +694,27 @@ func nicRefusals(src Sources, allowed cpuset.Set) (refusals, notes []string, sum
 	nicIRQs := map[int]bool{}
 	var parts []string
 	for _, n := range nics {
-		parts = append(parts, fmt.Sprintf("%s (%d)", n.name, len(n.irqs)+len(n.channels)))
+		iface := filepath.Join(src.SysRoot, "class/net", n.name)
+		ena, driverErr := isENA(iface)
+		if driverErr != nil {
+			refusals = append(refusals, fmt.Sprintf("NIC %s: %v", n.name, driverErr))
+		}
+		var handlers map[int]string
+		var carrierChanges string
+		if ena {
+			var handlerErr error
+			carrierChanges, handlers, handlerErr = enaIRQSnapshot(src.SysRoot, iface, n.irqs)
+			if handlerErr != nil {
+				refusals = append(refusals, fmt.Sprintf("NIC %s: %v", n.name, handlerErr))
+			}
+		}
+		checked := len(n.channels)
 		for _, irq := range n.irqs {
 			nicIRQs[irq] = true
+			if (ena && handlers[irq] == "") || (!ena && noIRQDir(src.ProcRoot, irq)) {
+				continue
+			}
+			checked++
 			req, reqErr := readIRQAffinity(src.ProcRoot, irq, false)
 			eff, effErr := readIRQAffinity(src.ProcRoot, irq, true)
 			if reqErr != nil || effErr != nil {
@@ -708,6 +727,12 @@ func nicRefusals(src Sources, allowed cpuset.Set) (refusals, notes []string, sum
 					n.name, irq, req, eff, allowed))
 			}
 		}
+		if ena && handlers != nil {
+			if err := checkENAHandlers(src.SysRoot, iface, carrierChanges, handlers); err != nil {
+				refusals = append(refusals, fmt.Sprintf("NIC %s: %v", n.name, err))
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s (%d)", n.name, checked))
 		for _, ch := range n.channels {
 			cpu, cpuErr := readChannelCPU(ch.path)
 			if cpuErr != nil {
@@ -725,6 +750,101 @@ func nicRefusals(src Sources, allowed cpuset.Set) (refusals, notes []string, sum
 		return nil, nil, "", err
 	}
 	return refusals, notes, strings.Join(parts, ", "), nil
+}
+
+func isENA(iface string) (bool, error) {
+	driver, err := os.Readlink(filepath.Join(iface, "device/driver"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return filepath.Base(driver) == "ena", err
+}
+
+func enaIRQSnapshot(sysRoot, iface string, irqs []int) (string, map[int]string, error) {
+	carrierChanges, err := os.ReadFile(filepath.Join(iface, "carrier_changes"))
+	if err != nil {
+		return "", nil, err
+	}
+	actions, err := irqActions(sysRoot, irqs)
+	return string(carrierChanges), actions, err
+}
+
+// A ring resize frees ENA's queue handlers without freeing the MSI-X vectors.
+// The old affinity files can still be read until the descriptors are freed.
+func irqActions(sysRoot string, irqs []int) (map[int]string, error) {
+	actions := make(map[int]string, len(irqs))
+	for _, irq := range irqs {
+		path := filepath.Join(sysRoot, "kernel/irq", strconv.Itoa(irq), "actions")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("irq %d: cannot read installed handlers: %w", irq, err)
+		}
+		actions[irq] = strings.TrimSpace(string(data))
+	}
+	return actions, nil
+}
+
+// Confirm the handlers still match after the affinity reads. ENA cycles the
+// carrier when rebuilding an active link, even if it restores the same IRQ
+// numbers and handler names. An up ENA NIC needs at least its management
+// handler and one per RX queue. Extra vectors may have no handler.
+func checkENAHandlers(sysRoot, iface, carrierChanges string, before map[int]string) error {
+	data, err := os.ReadFile(filepath.Join(iface, "flags"))
+	if err != nil {
+		return err
+	}
+	flags, err := strconv.ParseUint(strings.TrimSpace(string(data)), 0, 32)
+	if err != nil {
+		return fmt.Errorf("flags: %w", err)
+	}
+	const iffUp = 1
+	if flags&iffUp != 0 {
+		queues, err := filepath.Glob(filepath.Join(iface, "queues/rx-*"))
+		if err != nil {
+			return err
+		}
+		handled := 0
+		for _, action := range before {
+			if action != "" {
+				handled++
+			}
+		}
+		if handled <= len(queues) {
+			return fmt.Errorf("rebuilding its interrupts (%d have a handler), try again", handled)
+		}
+	}
+	irqs, err := ifaceIRQs(iface)
+	if err != nil {
+		return err
+	}
+	after, err := irqActions(sysRoot, irqs)
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(before, after) {
+		return errors.New("interrupt handlers changed during the affinity check, try again")
+	}
+	current, err := os.ReadFile(filepath.Join(iface, "carrier_changes"))
+	if err != nil {
+		return err
+	}
+	if carrierChanges != string(current) {
+		return errors.New("carrier changed during the affinity check, try again")
+	}
+	return nil
+}
+
+// noIRQDir is true for a vector the kernel lists but never requested: it
+// makes /proc/irq/<n> with the first handler, so a NIC that was never brought
+// up has vectors with none, and they cannot fire. Without /proc/irq itself
+// nothing is known.
+func noIRQDir(procRoot string, irq int) bool {
+	dir := filepath.Join(procRoot, "irq")
+	if _, err := os.Stat(dir); err != nil {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, strconv.Itoa(irq)))
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 type nicInfo struct {

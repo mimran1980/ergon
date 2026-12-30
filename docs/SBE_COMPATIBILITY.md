@@ -35,6 +35,27 @@ venue schema.”
   member of a composite is read as the wire word, as sbe-tool's Java codec
   does when the set sits inside a composite.
 
+## Comparing schema versions
+
+`sbe-inspect compat OLD NEW` compares the resolved layouts of two local XML
+files. It checks schema ID, byte order, header layout, template and field IDs,
+fixed offsets, encodings, constant values, block lengths, `sinceVersion` and
+the order of groups and variable data. It follows nested groups. A changed
+constant is a break even though it takes no space on the wire. A smaller
+block, an older schema version or removal of an existing ID is also a break.
+
+New templates and versioned fixed fields can extend a schema. Readers use
+the acting block length to find the tail and the acting version to decide
+which fields are present. An old reader cannot use the block length to skip
+a new tail inside a repeating group. At the end of a message, skipping a
+new tail depends on external framing. The command reports that case and
+extensions of enum values or set choices as unknown.
+
+Exit 0 covers the checked layouts only. It says nothing about application
+semantics, validation ranges or generated API compatibility. A known break
+exits 1 even if other changes are unknown. An unknown result alone, bad
+arguments or a load or I/O error exits 2.
+
 ## Null values and float literals
 
 - `nullValue`, `minValue`, `maxValue` and `length` count on a type only. On a

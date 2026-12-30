@@ -17,8 +17,7 @@
 //   sbe/src/codegen/tail_stages.rs       complete stage remaining(): &buf[tail_start..]
 //   sbe/src/codegen/runtime.rs   FrameCursor, LengthPrefixU32Le: 4-byte LE prefix per frame
 //   sbe/src/codegen/runtime.rs   decode_frame: unknown template -> Unknown { header, frame }
-//   sbe/src/codegen/runtime.rs   decode_frame, known template: <Msg>Decoder::try_decode reads the header again
-//   sbe/src/codegen/message_decoder.rs  per-message try_decode: header read + checks, then try_wrap
+//   sbe/src/codegen/runtime.rs   decode_frame, known template: <Msg>Decoder::try_wrap with the block length and version just read
 //   sbe/src/codegen/runtime.rs   FrameCursor: offset = frame_end; any error parks offset at buf.len()
 //   sbe/src/codegen/schema_dispatch.rs  AnySchemaMessage::decode keeps the whole slice as one frame
 //   sbe/tests/schema_dispatch_test.rs   unknown schema -> Other { template_id: 77, .. }
@@ -331,13 +330,13 @@ Anim.register('multi-message-framing', (stage, api) => {
     {
       ms: 5500, lane: L2, call: 'next() → decode_frame(&buf, 4, 24)',
       row: 'B', at: 28, hot: ['p1', 'bh'], ok: ['bh', 'bb'], hdr: HB, hdrHot: [1, 2], hdrLabel: 'header at offset 4', arm: '1', fallback: 'Unknown',
-      cost: 'this step: 4 B prefix + 8 B header, read twice', total: 'offset = frame_end = 4 + 24 = 28',
-      caption: 'next() reads the prefix 24, checks the frame fits, then decode_frame reads the header to dispatch and HeartbeatDecoder::try_decode reads and checks it again. The cursor moves to frame_end, 28, from the prefix alone, not from the message.',
+      cost: 'this step: 4 B prefix + 8 B header, read once', total: 'offset = frame_end = 4 + 24 = 28',
+      caption: 'next() reads the prefix 24, checks the frame fits, then decode_frame reads the header once: it picks the arm by templateId and hands the block length and version to HeartbeatDecoder::try_wrap. The cursor moves to frame_end, 28, from the prefix alone, not from the message.',
     },
     {
       ms: 5000, lane: L2, call: 'next() → decode_frame(&buf, 32, 32)',
       row: 'B', at: 64, hot: ['p2', 'nh'], ok: ['nh', 'nb'], hdr: NOTE, hdrHot: [1, 2], hdrLabel: 'header at offset 32', arm: '3', fallback: 'Unknown',
-      cost: 'this step: 4 B prefix + 8 B header, read twice', total: 'offset = 32 + 32 = 64; the Note tail is unread',
+      cost: 'this step: 4 B prefix + 8 B header, read once', total: 'offset = 32 + 32 = 64; the Note tail is unread',
       caption: 'Prefix 32: the Note frame. The cursor is already past its tail, so the caller may read the body or ignore it; the next frame starts at 64 either way.',
     },
     {
@@ -356,7 +355,7 @@ Anim.register('multi-message-framing', (stage, api) => {
       ms: 9000, lane: 'Why it wins, when it loses', call: 'offset = complete stage end, or an external length',
       row: 'A', at: 56, atLabel: 'offset 56 = len', ok: ['h1', 'seq', 'ts', 'h2', 'id', 'len', 'body'],
       cost: 'wins: known templates, walk finished, 0 rescans', total: 'loses: base-decoder rescans; unknown id stops',
-      caption: 'Wins: when every template is known and each walk is finished, the next offset is arithmetic on a stage you already hold. Loses: stop at random access and the base decoder\'s encoded_length_with_header() walks the tails again (memoized() walks each boundary once); meet an unknown template and the chain stops unless an external length (FrameCursor: 4 B per frame and a second header check) is there. Counts from the code, not timings.',
+      caption: 'Wins: when every template is known and each walk is finished, the next offset is arithmetic on a stage you already hold. Loses: stop at random access and the base decoder\'s encoded_length_with_header() walks the tails again (memoized() walks each boundary once); meet an unknown template and the chain stops unless an external length (FrameCursor: 4 B per frame) is there. Counts from the code, not timings.',
     },
   ];
 

@@ -1,6 +1,6 @@
 # Domain DTOs
 
-This is the encode and decode recipe for an owned DTO. When to prefer a
+A data transfer object (DTO) owns the decoded values. When to prefer a
 flyweight: [Flyweight vs whole struct](../core-concepts/flyweight-vs-struct.md).
 `with_conversion` versus `with_domain_type` (a Rust type on the flyweight,
 not an owned DTO):
@@ -80,13 +80,19 @@ Wire to DTO and back (the docs fixture uses `DomainVarData::Bytes`):
 
 ### `with_domain_objects(DomainVarData)`
 
-SBE `<data>` is length-prefixed bytes. The enum picks the DTO field type:
+For SBE `<data>` (length-prefixed bytes), pass one `DomainVarData` variant
+to `with_domain_objects`. The table shows what the owned message stores,
+what happens on invalid UTF-8 and when to choose that representation.
 
-| Call | Field type | Invalid UTF-8 | When to use |
+| `DomainVarData` variant | Owned field type | Invalid UTF-8 on decode | When to use |
 |------|------------|---------------|-------------|
-| `.with_domain_objects(DomainVarData::Strings)` | `String` | `InvalidUtf8` error (strict) | Text schemas when validity is known |
-| `.with_domain_objects(DomainVarData::Bytes)` | `Vec<u8>` | n/a (raw copy) | Binary tails or byte-exact re-encode |
-| `CompactStrings`, `SmolStrings`, `BytesCrate` | `CompactString`, `SmolStr`, `bytes::Bytes` | as `Strings`, except `BytesCrate` | Short text, frequent clones, shared buffers. Each needs [a Cargo feature](../configuration/feature-integrations.md) |
+| `Strings` | `String` | `InvalidUtf8` error | Require valid text |
+| `Bytes` | `Vec<u8>` | Keeps the raw bytes | Binary data or byte-exact re-encoding |
+| `CompactStrings` | `CompactString` | `InvalidUtf8` error | Store short text inline with `compact_str` |
+| `SmolStrings` | `SmolStr` | `InvalidUtf8` error | Clone text often with `smol_str` |
+| `BytesCrate` | `bytes::Bytes` | Keeps the raw bytes | Share a copy across clones with `bytes` |
+
+The last three require the corresponding [Cargo feature](../configuration/feature-integrations.md).
 
 **`Strings` rejects invalid UTF-8.** Materialise returns `InvalidUtf8`
 for bad bytes. Use `Bytes` when you must write back exactly what came in.

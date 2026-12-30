@@ -1,0 +1,2 @@
+label	arm	rep	cpu	samples	p50_ns	p90_ns	p99_ns	p999_ns	p9999_ns	max_ns	max_end_ns	gaps	dropped	nvcsw	nivcsw	start_ns	end_ns	minflt	majflt
+pin-own-helpers-trace-env	env	4	0	2000	901	2495	4479	10111	36005	36005	1798630665565747654	3	0	3999	2	1798630656084390672	1798630665579962059	3	0

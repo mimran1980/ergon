@@ -118,6 +118,8 @@ const SHAPES: &[(&str, &str, &str)] = &[
     ("c_newer", "Option<NewPair>", "Option<NewPair>"),
     // `length="1"` is a scalar, so it keeps its null.
     ("s_len_one", "Option<i16>", "Option<i16>"),
+    // A byte array has `copy_<field>`; a frame without it reads as its null.
+    ("a_byte", "[i8; 4]", "[i8; 4]"),
 ];
 
 const VERSIONS: &[u16] = &[0, 1];
@@ -400,6 +402,47 @@ const VARIANTS: &[Variant] = &[
         domain_impls: false,
         build: |c| c.with_encode_version(0).with_try_hook(echo_hook),
         module_suffix: "",
+        expect_src: &[],
+    },
+    // Setters of later members go, getters stay. `Later` has no encoder at all, and the
+    // `late` groups of `Grown` have no entry encoder for a conversion to extend. Every
+    // other conversion is refused at an older version.
+    Variant {
+        name: "flyweight_encode_version_0_bool_domain",
+        domain_impls: false,
+        build: |c| {
+            c.with_encode_version(0)
+                .with_bool_domain_type(true)
+                .with_try_hook(echo_hook)
+        },
+        module_suffix: r#"
+            // The later message keeps its converters at all three locations.
+            fn _later_bools(
+                m: &LaterDecoder<'_>,
+                r: &LaterRowsEntryDecoder<'_>,
+                c: &LaterRowsCellsEntryDecoder<'_>,
+            ) {
+                let _: [Result<bool, &'static str>; 3] = [m.flag(), r.flag(), c.flag()];
+            }
+        "#,
+        expect_src: &["fn _echo_flag("],
+    },
+    Variant {
+        name: "flyweight_encode_version_0_display_meta_dispatch",
+        domain_impls: false,
+        build: |c| {
+            c.with_encode_version(0)
+                .with_display_debug(true)
+                .with_meta_attributes(true)
+                .with_dispatch(true)
+        },
+        module_suffix: r#"
+            fn _later_surfaces(d: &LaterDecoder<'_>, any: &AnyMessage<'_>) {
+                let _: &dyn core::fmt::Display = d;
+                let _ = LaterDecoder::flag_meta_attribute(sbe_rt::MetaAttribute::Presence);
+                let _ = matches!(any, AnyMessage::Later(_));
+            }
+        "#,
         expect_src: &[],
     },
     Variant {
@@ -964,7 +1007,7 @@ fn every_config_variant_compiles() -> Result<(), Box<dyn std::error::Error>> {
             &src,
             &format!(
                 "{prelude}\n{}",
-                iterator_surface_body(v.name != "flyweight_encode_version_0")
+                iterator_surface_body(!v.name.starts_with("flyweight_encode_version_0"))
             ),
             deps,
         );
@@ -1145,6 +1188,114 @@ fn iterator_surface_body(encode_extra: bool) -> String {
 fn decoder_iterator_surface_matrix() -> Result<(), Box<dyn std::error::Error>> {
     let (_, src) = generate_domain_with(&matrix_schema(), "cm_iterators", |c| c);
     compile_and_run_with_deps("cm_iterators", &src, &iterator_surface_body(true), "");
+    Ok(())
+}
+
+/// A getter behind a group walks that group's entries. Three entry shapes at once: a
+/// first tail newer than the entry, a nested group, and a 4-byte `blockLength`. The frames
+/// are written by hand, and a frame cut anywhere is an error.
+#[test]
+fn getters_walk_past_entries_of_every_tail_shape() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, src) = generate_domain_with(&matrix_schema(), "cm_walk", |c| c);
+    compile_and_run_with_deps(
+        "cm_walk",
+        &src,
+        r#"
+        fn dims(frame: &mut Vec<u8>, block: usize, count: u16) {
+            frame.extend((block as u16).to_le_bytes());
+            frame.extend(count.to_le_bytes());
+        }
+        fn late(frame: &mut Vec<u8>, block: usize, cells_block: usize) {
+            dims(frame, block, 1);
+            frame.resize(frame.len() + block, 0);
+            dims(frame, cells_block, 1);
+            frame.resize(frame.len() + cells_block, 0);
+        }
+        // `wide` has no fixed fields: its own block of 0, then one above `u16::MAX`.
+        for (version, wide_block) in [(0u16, 0usize), (1, 0), (0, 65_536), (1, 65_536)] {
+            let mut frame = Vec::new();
+            for field in [GrownDecoder::BLOCK_LENGTH as u16, 7, 204, version] {
+                frame.extend(field.to_le_bytes());
+            }
+            frame.resize(frame.len() + GrownDecoder::BLOCK_LENGTH, 0);
+            dims(&mut frame, GrownRowsEntryDecoder::ENTRY_BLOCK_LENGTH, 2);
+            for _ in 0..2 {
+                frame.resize(frame.len() + GrownRowsEntryDecoder::ENTRY_BLOCK_LENGTH, 0);
+                if version >= 1 {
+                    late(
+                        &mut frame,
+                        GrownRowsLateEntryDecoder::ENTRY_BLOCK_LENGTH,
+                        GrownRowsLateCellsEntryDecoder::ENTRY_BLOCK_LENGTH,
+                    );
+                }
+            }
+            frame.extend((wide_block as u32).to_le_bytes());
+            frame.extend(2u16.to_le_bytes());
+            for deep in [b"one", b"two"] {
+                frame.resize(frame.len() + wide_block, 0);
+                frame.extend(3u32.to_le_bytes());
+                frame.extend(deep);
+            }
+            if version >= 1 {
+                late(
+                    &mut frame,
+                    GrownLateEntryDecoder::ENTRY_BLOCK_LENGTH,
+                    GrownLateCellsEntryDecoder::ENTRY_BLOCK_LENGTH,
+                );
+            }
+            frame.extend(4u32.to_le_bytes());
+            frame.extend(b"note");
+
+            let d = GrownDecoder::try_decode(&frame, 0)?;
+            // The group is an error in a frame of a version that lacks it.
+            let late = (version >= 1).then_some(1);
+            assert_eq!(d.note()?, b"note");
+            assert_eq!(d.encoded_length_with_header()?, frame.len());
+            let mut rows = 0;
+            for row in d.rows()? {
+                assert_eq!(row?.late().ok().map(|g| g.count()), late);
+                rows += 1;
+            }
+            assert_eq!(rows, 2);
+            assert_eq!(d.late().ok().map(|g| g.count()), late);
+            let mut deep = Vec::new();
+            for wide in d.wide()? {
+                deep.push(wide?.deep()?);
+            }
+            assert_eq!(deep, [b"one", b"two"]);
+
+            let body = GrownDecoder::HEADER_LENGTH + GrownDecoder::BLOCK_LENGTH;
+            for cut in body..frame.len() {
+                let d = GrownDecoder::try_decode(&frame[..cut], 0)?;
+                assert!(d.note().is_err(), "version {version} cut at {cut}");
+                assert!(d.encoded_length_with_header().is_err());
+            }
+        }
+        "#,
+        "",
+    );
+    Ok(())
+}
+
+/// `Grown` is no safe extension for a program built at version 0: its newer groups
+/// are there so this version's codecs are compiled and walked over them. The build
+/// says so.
+#[test]
+fn grown_message_warns_older_programs() -> Result<(), Box<dyn std::error::Error>> {
+    let set = ergo_sbe::generate(
+        ergo_sbe::SchemaSource::file(matrix_schema()),
+        GenerationConfig::new("cm_grown_warnings"),
+    )?;
+    let warnings = set.warnings();
+    for fragment in [
+        "`Grown.rows.late` is new in version 1 but stands inside `Grown.rows`",
+        "`Grown.late` is new in version 1 but stands before `Grown.note`",
+    ] {
+        assert!(
+            warnings.iter().any(|w| w.contains(fragment)),
+            "no warning with {fragment}: {warnings:#?}"
+        );
+    }
     Ok(())
 }
 

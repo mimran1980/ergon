@@ -23,12 +23,12 @@ Named stages (`CarEncoder`, `CarAfterFuelFigures`, `CarComplete`) are
 the type-state pattern. The other spelling is `Encoder<'a, Stage>` with
 phantom markers. This crate uses named stages; the two were not compared.
 
-| Concern | Choice | Why |
+| What the compiler tracks | Generated representation | Effect on the calls you can make |
 |---------|--------|-----|
-| Linear tail (groups / var-data) | Named structs per stage | A wrong-order call is E0599 naming the stage you hold; each stage's rustdoc lists the one call that moves on |
-| Header vs body-only | One `H: HeaderState` on every stage | Avoids doubling the graph. Default `H = HeaderPresent` |
-| Completeness of the fixed block | `F: FieldsState` on the root encoder | `as_bytes_with_header` exists only after `fixed(&FixedFields)` |
-| Checked or unchecked groups | `const CHECKED: bool` on every stage | `true` by default. Only `unsafe wrap_*_unchecked` gives `false`, so safe code cannot reach it |
+| Order of groups and length-prefixed fields (var-data) | Named struct per stage | A wrong-order call gives Rust error E0599 (no such method on this stage) |
+| Header written or skipped | `H: HeaderState` on every stage | Use `HeaderPresent` (default) for a full frame or `HeaderAbsent` for a body-only write |
+| Fixed block complete | `F: FieldsState` on the root encoder | `fixed` changes `FieldsUnfixed` to `FieldsFixed`. Full byte views also require all tails to be complete |
+| Checks for fixed-size groups | `const CHECKED: bool` on every stage | Keep `true` unless the caller of `unsafe wrap_*_unchecked` can prove capacity and exact counts for `false` |
 
 Tail stages drop `F`: they are already past the fixed block.
 

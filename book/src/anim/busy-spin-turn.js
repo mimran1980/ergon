@@ -12,7 +12,7 @@
 //   cluster/src/client.rs  poll(listener, fragment_limit): never blocks, call every turn
 //   (not cluster/src/client.rs keep_alive_if_due_at: its send
 //    retries inline with spin_loop, so it is not shown as the timer step)
-// Recorded numbers: book/src/deploy/shared-cpus.md (one Azure Cobalt VM, helpers off its CPU; max at the hypervisor floor).
+// Recorded gaps from the spin probe in book/src/deploy/shared-cpus.md.
 // Packet, fragment and tick counts are illustrative.
 // The animation shows ordering, not timings.
 Anim.register('busy-spin-turn', (stage, api) => {
@@ -241,7 +241,7 @@ Anim.register('busy-spin-turn', (stage, api) => {
       ms: 7000, head: 'The duty cycle', call: 'loop { io; aeron_in; aeron_out; timers }',
       img: IMG5, imgNote: '5 fragments waiting',
       cost: [['shown', 'order, not timings; packet, fragment and tick counts are illustrative']],
-      caption: 'One thread on one pinned CPU runs this ring forever: network I/O, Aeron in, Aeron out, timers, then round again with no sleep. Each step has a bound, so no turn can run long. Packet, fragment and tick counts here are illustrative.',
+      caption: 'A thread pinned to one CPU polls network I/O, Aeron in, Aeron out and timers, then repeats without sleep. The limits bound the work per turn. The time can vary. Packet, fragment and tick counts here are illustrative.',
     },
     {
       ms: 6000, turn: 1, step: 1, head: 'Turn 1 · network I/O', call: 'poll the socket: receive, handlers, flush',
@@ -303,12 +303,12 @@ Anim.register('busy-spin-turn', (stage, api) => {
       caption: 'What never enters the ring: allocation (reserve before the loop), blocking calls such as DNS, file I/O, locks and sleep, and connect or TLS handshakes (a helper thread), and host checks such as ThrottleWatch and FaultWatch (the housekeeping thread). Helpers run on a CPU other than the loop\'s: the node\'s shared CPU, or the pod\'s second CPU.',
     },
     {
-      ms: 9000, head: 'Why it wins here, when it loses', call: 'bounded steps + carry-over = no spikes',
+      ms: 9000, head: 'Work per turn and CPU cost', call: 'retry next turn without waiting',
       cost: [
-        ['wins', 'one Azure Cobalt VM, helpers off its CPU: p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs (the hypervisor floor)'],
-        ['loses', 'it burns a whole CPU even when idle; cpu: 1 puts helpers on the loop\'s CPU'],
+        ['probe', 'gaps on one Azure Cobalt VM, helpers off its CPU: p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs'],
+        ['loses', 'spinning takes a whole CPU even when idle. On a single CPU, helpers compete with the loop.'],
       ],
-      caption: 'Why it wins: every step is bounded and back-pressure carries over instead of waiting, so a turn stays short; on one Azure Cobalt VM with helpers off its CPU the loop measured p50 0.02 µs, p99.99 0.03 µs, max 4.81 to 5.52 µs, the max being the 3.5 to 5.5 µs floor of the hypervisor. When it loses: it burns a whole CPU, and a cpu: 1 pod puts the helpers on its CPU.',
+      caption: 'Retrying next turn lets other work proceed. Spinning takes a whole CPU. On one Azure Cobalt VM with helpers elsewhere, a probe measured gaps between counter reads over three 60 s runs. The median was 0.02 µs, p99.99 was 0.03 µs and the maxima were 4.81 to 5.52 µs. The cause of the maxima is uncertain. The probe did not time these four steps.',
     },
   ];
 

@@ -48,6 +48,7 @@ impl Runner {
         }
         let mut ns: Vec<f64> = (0..self.samples)
             .map(|_| {
+                // ANCHOR: timed_batch
                 fence();
                 let t = std::time::Instant::now();
                 fence();
@@ -56,6 +57,7 @@ impl Runner {
                 }
                 fence();
                 t.elapsed().as_nanos() as f64 / f64::from(self.batch)
+                // ANCHOR_END: timed_batch
             })
             .collect();
         ns.sort_by(f64::total_cmp);

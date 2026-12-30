@@ -18,7 +18,7 @@ cluster/benches/*.rs	benchmark	cargo bench -p ergo-aeron-cluster --no-run
 cluster-test-harness/src/*.rs	java-harness	cargo test -p ergo-aeron-cluster-test-harness -- --test-threads=1
 cluster-test-harness/tests/*.rs	java-harness	cargo test -p ergo-aeron-cluster-test-harness -- --test-threads=1
 tune/src/*.rs	pr	cargo test -p ergon-tune --all-features --lib --bins -- --test-threads=1 && cargo test -p ergon-tune --all-features --doc
-tune/tests/*.rs	pr	cargo test -p ergon-tune --all-features -- --test-threads=1 && cargo test -p ergon-tune -- --test-threads=1
+tune/tests/*.rs	pr	cargo test -p ergon-tune --all-features -- --test-threads=1 && cargo test -p ergon-tune --no-default-features -- --test-threads=1
 cpus/src/*.rs	pr	cargo test -p ergo-cpus --lib -- --test-threads=1 && cargo test -p ergo-cpus --doc
 cpus/tests/*.rs	pr	cargo test -p ergo-cpus --tests -- --test-threads=1
 samples/exchange-example/src/*.rs	samples	cd samples/exchange-example && cargo test
@@ -31,4 +31,4 @@ samples/l3-book/tests/*.rs	samples	cd samples/l3-book && cargo test
 samples/l3-book/benches/*.rs	benchmark	cd samples/l3-book && cargo bench --no-run
 samples/sbe-feature-tour/src/*.rs	samples	cd samples/sbe-feature-tour && cargo test
 samples/sbe-feature-tour/tests/*.rs	samples	cd samples/sbe-feature-tour && cargo test
-k8s/nri-shared-cpus/lab/gapprobe/src/*.rs	samples	cargo test --manifest-path k8s/nri-shared-cpus/lab/gapprobe/Cargo.toml
+k8s/nri-shared-cpus/lab/gapprobe/src/*.rs	samples	cargo test --manifest-path k8s/nri-shared-cpus/lab/gapprobe/Cargo.toml -- --test-threads=1

@@ -261,6 +261,7 @@ macro_rules! root {
             .wrapping_add($d.qty_exponent() as u64)
     };
 }
+// ANCHOR: depth_getters
 #[inline(never)]
 fn depth_getters(buf: &[u8]) -> u64 {
     let d = se::DepthResponseDecoder::try_decode(buf, 0).unwrap();
@@ -277,6 +278,7 @@ fn depth_getters(buf: &[u8]) -> u64 {
     }
     acc
 }
+// ANCHOR_END: depth_getters
 #[inline(never)]
 fn depth_into(buf: &[u8]) -> u64 {
     let d = se::DepthResponseDecoder::try_decode(buf, 0).unwrap();
@@ -551,6 +553,7 @@ fn fbook_zc(buf: &[u8]) -> u64 {
     acc
 }
 
+// ANCHOR: dup
 //duplicate test: is this frame's id newer than the last?
 macro_rules! dup {
     ($name:ident, |$b:ident| $id:expr) => {
@@ -572,6 +575,7 @@ dup!(
         Err(_) => return 2,
     }
 );
+// ANCHOR_END: dup
 dup!(dup_depth_any, |b| match se::AnyMessage::try_decode(b, 0) {
     Ok(se::AnyMessage::DepthResponse(d)) => d.last_update_id() as u64,
     Ok(se::AnyMessage::ExecutionReportEvent(d)) => d.execution_id() as u64,
@@ -768,6 +772,7 @@ macro_rules! depth_enc {
         }
     };
 }
+// ANCHOR: depth_enc_add
 depth_enc!(depth_enc_add, |g, side| {
     for l in side {
         g.add(|e| {
@@ -777,6 +782,7 @@ depth_enc!(depth_enc_add, |g, side| {
     }
     Ok(())
 });
+// ANCHOR_END: depth_enc_add
 #[inline(never)]
 fn depth_enc_from(buf: &mut [u8], s: &DepthSrc) -> usize {
     se::DepthResponseEncoder::wrap_and_apply_header(buf, 0)

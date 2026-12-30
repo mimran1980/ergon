@@ -72,6 +72,7 @@ pack() {
   # shellcheck disable=SC2094  # the list leaves itself out
   (cd "$dir" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 }
+# ANCHOR: ir
 ir() {   # program arm: the difference of two run lengths, so the set-up cancels
   local n t=()
   for n in 1000 3000; do
@@ -79,6 +80,7 @@ ir() {   # program arm: the difference of two run lengths, so the set-up cancels
   done
   printf '%s\t%d\n' "$2" $(((t[1] - t[0] + 1000) / 2000))
 }
+# ANCHOR_END: ir
 
 case ${1:-} in
   count)

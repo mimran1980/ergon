@@ -1,13 +1,31 @@
 # Cumulative token usage (since 2026-06-28)
 
-This ledger counts all agent use on the development machines, including work
-outside this project. Figures are per model for Claude Code, Codex and Grok
-Build CLI, last read on 2026-12-26 on the main machine and on 2026-12-08 on
-the other. Each is the per-model, per-column high-water mark of the `ccusage`
-reads. The tool can only under-report,
-because it re-reads local transcripts and old ones are deleted, so the grand
-total never falls. Costs are token-priced at
-pay-as-you-go API rates, not a bill. Subscription fees are not included.
+This table counts all agent use on the development machines, including work
+outside this project. It covers Claude Code, Codex and Grok Build CLI, last read
+with `ccusage` on 2026-12-26 on the main machine and on 2026-12-08 on the other.
+
+- Each figure is the highest value read for that model and column. `ccusage`
+  reads local transcripts and old ones are deleted, so a later read can be lower.
+- Costs use pay-as-you-go API rates. They are not a bill and leave out
+  subscription fees.
+- About 97% of the tokens are cache reads, because each request sends the
+  conversation so far again (until it is compacted). Cache reads are charged at a discount, so they are
+  a smaller share of the cost.
+
+> **What this table is:** a count, not a test. It shows how much text the agents read and
+> wrote, in tokens (pieces of text, a few characters each), and what that costs at API rates.
+>
+> **What each row is:** one model. The last row is the total.
+>
+> **What the columns are:** *Input* is new text sent to the model, *Output* is what it wrote.
+> *Cache Create* is text stored for later requests, and *Cache Read* is stored text used
+> again. *Reasoning Output* is the model's own working, where the tool reports it apart. A
+> dash means that nothing was reported.
+
+Model names are the labels reported by the tools. Total Tokens is the recorded
+volume for that model. The columns retain their individual high readings. Cost
+is an estimate in US dollars (USD) for all work on the machines. A higher
+token count means more use. It says nothing about model quality.
 
 | Model | Input | Output | Cache Create | Cache Read | Reasoning Output | Total Tokens | Cost (USD) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -52,10 +70,23 @@ pay-as-you-go API rates, not a bill. Subscription fees are not included.
 
 ## What it would cost on one vendor
 
-The same tokens, repriced as if one vendor had done the work. Two stated
-equivalences drive it: Opus-class work is the same as GPT `sol`, and Sonnet is
-the same as DeepSeek and MiMo. Every other row (Grok, GLM, the other GPT
-models, Haiku) stays at its actual cost in both scenarios.
+These are the same tokens, repriced as if one vendor had done the work. The
+estimate assumes that Opus-class work equals GPT `sol` work, and that Sonnet
+work equals DeepSeek and MiMo work. Every other row (Grok, GLM, the other GPT
+models, Haiku) keeps its actual cost.
+
+> **What this table is:** an estimate. No work was run again.
+>
+> **What each row is:** a class of models whose work is taken as equal. *Rows* names the models
+> of the table above that belong to it.
+>
+> **What the columns are:** the tokens the class used, what they cost, and what the same number
+> of tokens would cost at Claude's rate or at OpenAI's rate.
+
+`*` matches the varying part of a model name. “Actual cost” means the mixed
+workload at API rates in US dollars. Both alternatives reprice only the first
+two classes. The other rows keep their original prices. Lower means cheaper for
+this fixed workload.
 
 | Class | Rows | Tokens | Actual cost | Claude only | OpenAI only |
 |---|---|---:|---:|---:|---:|
@@ -64,24 +95,34 @@ models, Haiku) stays at its actual cost in both scenarios.
 | Everything else | not remapped | 8,766,899,009 | $4,028.11 | $4,028.11 | $4,028.11 |
 | **Total** | | **172,562,775,717** | **$58,142.56** | **$62,529.65** | **$36,402.73** |
 
+> **What this table is:** the totals of the table above, set against what was used. A minus
+> sign means cheaper.
+
+Compare with the mixed estimate in US dollars. The dash marks that baseline. A
+plus means a higher estimated cost. “Only” applies to the two classes repriced.
+OpenAI uses the same `gpt-6.2-sol` rate for both. Claude uses separate Opus and
+Sonnet rates.
+
 | Scenario | Cost (USD) | Against actual |
 |---|---:|---:|
 | What was used (mixed) | $58,142.56 | — |
 | Claude only | $62,529.65 | +7.5% |
 | OpenAI only | $36,402.73 | −37.4% |
 
-How the figures are made:
+For this mix the OpenAI estimate is 37.4% below the mixed baseline and the
+Claude estimate is 7.5% above it. The comparison assumes equal work at fixed
+token counts. It cannot predict a subscription bill, the number of attempts or
+the quality of the result.
 
-- Each class is repriced at one blended rate taken from this table, cost
-  divided by total tokens, so the token mix of that model carries over.
-  Opus-class on Claude uses `claude-opus-5-5` ($0.451 per million tokens);
+### How the estimates use the recorded rates
+
+- Each class uses one blended rate from this table: cost divided by total
+  tokens. Opus-class on Claude uses `claude-opus-5-5` ($0.451 per million tokens);
   Sonnet-class on Claude uses `claude-sonnet-5-5` ($0.215). On OpenAI both
   classes use `gpt-6.2-sol` ($0.198), the newest `sol` row with real volume.
-- OpenAI has no cheaper tier in this table with enough volume to price from,
-  so the OpenAI-only figure is a floor for the Sonnet-class work, not a
-  quote. The Sonnet-class share is what moves the answer: DeepSeek and MiMo
-  carried 34.4 billion of those tokens for $697.39, and the whole class costs
-  $7,124.38 as used against $13,991.05 or $12,880.37 on one vendor.
+- No cheaper OpenAI model in this table has enough volume to price from, so
+  Sonnet-class work on OpenAI is priced at the `sol` rate too.
+- DeepSeek and MiMo carried 34.4 billion of the Sonnet-class tokens for $697.39.
 - The `sol` rate varies by model, from $0.198 (`gpt-6.2-sol`) to $0.637
   (`gpt-5.6-sol`) per million tokens. The OpenAI scenario uses the lowest, so
   an older `sol` model would raise it.

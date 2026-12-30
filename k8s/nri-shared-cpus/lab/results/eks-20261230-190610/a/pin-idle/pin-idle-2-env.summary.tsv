@@ -1,0 +1,2 @@
+label	arm	rep	cpu	samples	p50_ns	p90_ns	p99_ns	p999_ns	p9999_ns	max_ns	max_end_ns	gaps	dropped	nvcsw	nivcsw	start_ns	end_ns	minflt	majflt
+pin-idle-2-env	env	2	0	10000	394	403	426	571	7871	10839	1798629998298768085	1	0	19999	0	1798629998296158623	1798629998409108886	3	0

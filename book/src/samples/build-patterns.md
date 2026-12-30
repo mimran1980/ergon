@@ -1,12 +1,12 @@
 # Build patterns
 
-Which dependency section `ergo-sbe` goes in, and how the generated file reaches your
-crate. Start with the first row:
+`build-dependencies` supplies `build.rs`. `dependencies` supplies the crate itself.
+`none` omits `ergo-sbe` there. Start with Cargo's output directory (`OUT_DIR`).
 
 | Pattern | `build-dependencies` | `dependencies` | Typical use |
 |---------|----------------------|----------------|-------------|
 | `OUT_DIR` | `ergo-sbe` | none | Products: `generate(..)?.write_to_out_dir()`, then `include!(concat!(env!("OUT_DIR"), …))` ([Getting started](../sbe/getting-started.md)) |
-| `src/generated/` | `ergo-sbe` | none | Every sample: `generate(..)?.write_to("src/generated")`, then `#[path = "generated/….rs"]`. Your editor can open the file |
+| `src/generated/` | `ergo-sbe` | none | Samples with a generation step in `build.rs`: `generate(..)?.write_to("src/generated")`, then `#[path = "generated/….rs"]`. Your editor can open the file |
 | `OUT_DIR` with the macro | `ergo-sbe` | `ergo-sbe` | `ergo-aeron-cluster`: as the first row, with `sbe_mod!` for the `include!` |
 | Runtime only | none | `ergo-sbe` | Call `generate`, or `parse` + `Generator`, as a library (no `build.rs`) |
 

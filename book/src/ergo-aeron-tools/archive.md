@@ -1,6 +1,9 @@
 # Archive tabs
 
-`ergo-aeron-tools` reads an Aeron Archive two ways, apart or together:
+Use counters for progress without a client, offline files for stored data and
+online control for a live query or replay. `DIR` is a local path and `ID` a
+recording number. The control URI names the request channel. `--control-stream`
+selects its stream and `--control-response` the return channel.
 
 | Source | Flag | Tab and subcommands | What it touches |
 |---|---|---|---|
@@ -64,15 +67,24 @@ again, for a `--control` run starting with the one it was given. With
 and detaching leaves EMBEDDED alone. The command line prints
 `CLIENT: attaching a client to ...` on standard error before it connects.
 
+When you detach, the reader may still be waiting for the driver, opening a
+session or finishing a request. The waits describe the code. They cannot bound
+how soon the thread will run.
+
 | A reader that is | Ends |
 |---|---|
 | waiting for the driver to answer (up to 10 s, and it cannot be interrupted) | with no client made yet, so nothing is left on the driver when the process ends first |
-| connecting its session | within a millisecond of the stop |
+| connecting its session | checks for a stop between connection polls, with a 1 ms sleep between attempts |
 | inside a request on an open session | when the request returns. If the process ends first, the archive times that session out |
 
 A reader connecting its session also looks at the driver's header every 100 ms,
 and gives its client up (so `cnc.dat` and the logbuffers are unmapped) when the
 driver has stopped.
+
+During connection the reader checks the command and control file (`cnc.dat`)
+every 100 milliseconds (ms). A change of process id (pid) or start time means
+replacement. A crash can leave the heartbeat looking current. The last column
+separates live checks from simulated cases.
 
 | The driver | Seen | Tested with |
 |---|---|---|
@@ -151,7 +163,9 @@ request that asked for it. The tool says so on the channel (`tether=true`, and
 driver in embedded mode defaults every subscription to the guards. A replay's
 subscription says the same.
 
-Which driver the client goes through:
+Use `--aeron-dir` for the archive's own driver with local IPC. Use `--embedded`
+for a separate driver with network (UDP) control. With both flags, statistics
+and the control session use different drivers.
 
 | Given | The session goes through |
 |---|---|
@@ -235,11 +249,16 @@ newest 5000 messages, in at most 3 MiB), and the filter searches those. `w` on a
 A replay is a read: the archive reads its files and sends them, and no
 recording changes. It does cost the archive that work. What it touches:
 
+Choose local IPC on the archive's driver, a fixed UDP port for a known endpoint
+or port 0 for automatic allocation. A tethered subscription can hold the sender
+back. Reliable UDP requests missing data. Neither guarantees completion if the
+reader stalls.
+
 | What | How |
 |---|---|
 | Session | each replay opens its own client and control session, beside the listing's, and closes them when it ends |
 | Where it is sent | the control response channel (`--control-response`), on stream 1163020033, to this tool alone |
-| Loses nothing | the subscription asks for `tether=true`, and `reliable=true` on UDP, unless `--control-response` already says otherwise |
+| Delivery settings | the subscription asks for `tether=true`, and `reliable=true` on UDP, unless `--control-response` already says otherwise |
 | Ids shown | the recording's stream and session, not the replay's |
 | On an `aeron:ipc` or fixed-port channel | the tool picks the replay's session id (replacing any `session-id` given) and subscribes to it before asking, so it joins no other publication on that channel and stream and cannot hold one back |
 | On a UDP channel with port 0 | the tool's driver picks a port of its own, and the replay is asked for there |
@@ -293,7 +312,11 @@ every entry:
 {{#include ../../../aeron-tools/tests/book/archive-dir.txt}}
 ```
 
-The actions are `ArchiveTool`'s read commands:
+Use `archive-dir` to read files. The middle column names the Java equivalent
+where one exists. Brackets mark optional arguments. `ID` selects a recording.
+`N` limits frames and `BYTES` limits payload per frame. `-a` checks all
+segments. `MS` is the disk sampling interval in milliseconds. A pid identifies a
+process.
 
 | `archive-dir ...` | `ArchiveTool` | Prints |
 |---|---|---|
@@ -341,7 +364,11 @@ Aeron does not write) is named on standard error.
 
 ### Differences from `ArchiveTool`, on purpose
 
-| | `ArchiveTool` | `ergo-aeron-tools archive-dir` |
+Use the right column for read-only inspection. Java's `verify` can change the
+catalogue. A mark file identifies the archive. `SIGBUS` can stop a process when
+a mapped file shrinks.
+
+| Operation or condition | `ArchiveTool` | `ergo-aeron-tools archive-dir` |
 |---|---|---|
 | Opening | maps the catalogue (`describe ID` read-write), the mark file and segment files | opens each file read-only with no-follow and non-blocking flags and reads by offset; a symbolic link, FIFO or directory named like an archive file is refused (segment files: skipped with a note) |
 | A damaged file | an exception, or a `SIGBUS` on a file that shrank | one line naming the file and the length that does not fit, exit status 2; output up to it stands |

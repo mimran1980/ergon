@@ -27,6 +27,7 @@ func TestCgroupfsDriverPaths(t *testing.T) {
 	p := testPlugin(t, "0,4")
 	p.cfg.CgroupRoot = root
 	c := withCgroupsPath(ctr("ctr-1", "1,5", nil, map[string]string{
+		names.MilliAnnotation:            "500",
 		names.CpuPartitionPrefix + "app": names.CpuPartitionValue,
 	}), "/kubepods/pod-1/ctr-1")
 	adj, _, err := p.CreateContainer(context.Background(), pod(), c)

@@ -1,7 +1,7 @@
 # Wire order via named stages
 
-SBE is positional: groups and var-data appear in a fixed schema order with no
-per-field tags. Two nearly identical groups back-to-back (bids then asks)
+Simple Binary Encoding (SBE) puts groups and length-prefixed fields (var-data)
+in schema order without field tags. Two similar groups in a row (bids then asks)
 are common. Swap them and the bytes still look valid; prices land on the
 wrong side of the book. Here that mistake does not compile.
 
@@ -15,8 +15,8 @@ Each group is a closure, so the code nests as the schema does:
 Order is the type-state pattern, implemented as named concrete stage
 structs (`CarAfterFuelFigures`), not `Encoder<State>`. The `H: HeaderState`
 generic on every stage is a zero-sized marker for header-present vs body-only.
-It does not track wire-order. Duplicating the stage graph for
-`HeaderPresent` / `HeaderAbsent` would provide no latency advantage.
+It does not track wire order. No [timing comparison](../design-notes/type-state.md)
+isolates the cost of sharing stages between `HeaderPresent` and `HeaderAbsent`.
 
 ```rust,ignore
 pub struct BookEncoder<'a> { /* buf, msg_offset, offset, … */ }
@@ -56,10 +56,12 @@ no tag, no branch. The cost is one forward pass in wire order, with group
 counts declared up front. Byte and check counts come from the generated code;
 they are not timings.
 
-After fixed fields you may only call the next group or var-data.
-`BookEncoder` has no `asks` method. Decoders use the same idea
+After fixed fields the encoder exposes the next group or var-data field.
+`BookEncoder` has no `asks` method. Staged decoders use the same idea
 (`BookDecoder`, then `BookDecoderAfterBids`, and so on).
 
 Group bodies use `|g| { g.add(|e| { … }) }`: the closure ends, then chaining
 continues. See [Type-state](../design-notes/type-state.md) and
-[Benchmarks](../benchmarks.md) for the cost claim and the `1.00×` gate.
+[Benchmarks](../benchmarks.md) for the cost claim. Most pairs have a `1.00×`
+ceiling, which means equal mean time to sbe-tool. That comparison tests
+whole codecs and cannot isolate the cost of stage transitions.

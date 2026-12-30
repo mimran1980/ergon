@@ -21,9 +21,9 @@
 //!   only, so repeated and out-of-order access walks each boundary at most
 //!   once.
 //!
-//! Group *entry* decoders keep their own one-shot extent cache in both lanes
-//! (see `group_decoder.rs`): the group iterator computes each entry's end to
-//! advance, and the last var-data accessor reuses it.
+//! Group *entry* decoders keep the start and length of every tail in both lanes
+//! (see `group_decoder.rs`): the group iterator walks them to find the next
+//! entry, and each accessor reuses its own.
 
 use crate::structured_ir::{
     MessageGroup, MessageVarData, SchemaElements, get_dimension_info, get_vardata_info,
@@ -245,15 +245,17 @@ pub(crate) fn emit_tail_offsets(
             );
             quote::quote! {
                 if self.acting_version < #since_lit {
-                    return Ok(start);
+                    return Ok((start, 0));
                 }
             }
         } else {
             proc_macro2::TokenStream::new()
         };
         walk_fns.extend(quote::quote! {
+            /// Where this field's bytes start and how many there are, proven
+            /// within `buf`. `(start, 0)` where the acting version lacks it.
             #[inline]
-            fn #walk_ident<const CHECK_MAX: bool>(&self, start: usize) -> Result<usize, sbe_rt::DecodeError> {
+            fn #walk_ident<const CHECK_MAX: bool>(&self, start: usize) -> Result<(usize, usize), sbe_rt::DecodeError> {
                 #version_skip
                 // No overflow: `start <= buf.len()` for every walk (the owner's
                 // block and each earlier tail were proven to end within `buf`),
@@ -272,17 +274,19 @@ pub(crate) fn emit_tail_offsets(
                 let bytes: [u8; #prefix_size_lit] = unsafe { #read_prefix };
                 let header = #header_expr;
                 let wire_length = header.#vd_len_field_ident() as u64;
-                let (_, data_end) = sbe_rt::checked_var_data_bounds::<CHECK_MAX, #max_lit>(
+                let (data_start, _) = sbe_rt::checked_var_data_bounds::<CHECK_MAX, #max_lit>(
                     #vd_name_lit,
                     start,
                     #prefix_size_lit,
                     wire_length,
                     self.buf.len(),
                 )?;
-                Ok(data_end)
+                Ok((data_start, wire_length as usize))
             }
         });
-        walk_arms.extend(quote::quote! { #k_lit => self.#walk_ident::<true>(start), });
+        walk_arms.extend(quote::quote! {
+            #k_lit => self.#walk_ident::<true>(start).map(|(at, len)| at + len),
+        });
         k += 1;
     }
 
@@ -314,11 +318,20 @@ pub(crate) fn emit_tail_offsets(
         let ident = quote::format_ident!("tail_offset_{i}");
         let walk = quote::format_ident!("walk_tail_{}", i - 1);
         let prev_call = tail_offset_call(i - 1, &quote::quote! { CHECK_MAX });
+        // A group's walk gives its end, a var-data field's its start and length.
+        let end = if i <= groups.len() {
+            quote::quote! { self.#walk::<CHECK_MAX>(start) }
+        } else {
+            quote::quote! {
+                let (at, len) = self.#walk::<CHECK_MAX>(start)?;
+                Ok(at + len)
+            }
+        };
         ts.extend(quote::quote! {
             #[inline]
             fn #ident<const CHECK_MAX: bool>(&self) -> Result<usize, sbe_rt::DecodeError> {
                 let start = self.#prev_call?;
-                self.#walk::<CHECK_MAX>(start)
+                #end
             }
         });
     }

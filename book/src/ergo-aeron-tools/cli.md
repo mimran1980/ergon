@@ -40,6 +40,10 @@ The screen and the command line use one palette, from the 16 base ANSI colours
 (no RGB, no background fills but the selected row), so it reads on a dark or a
 light background:
 
+Read the verdict text when colour is absent. Green, yellow and red convey
+status. Cyan, dim and bold locate fields. A lagging reader is behind the stream.
+A stale reading is out of date.
+
 | Style | Means | Where |
 |---|---|---|
 | green | healthy, running | an `OK` verdict, a healthy stream, a live or valid recording, `[READ ONLY]`, the `PASSIVE` mode mark |
@@ -56,7 +60,10 @@ that shows a status has an icon column before its table: Counters, Streams,
 Errors, Loss, Driver, Recordings and Archive dir (Messages and Payload have
 none).
 
-Four icon sets, from the best the terminal can show to plain text:
+Choose `--icons nerd` for a Nerd Font (`U+` gives the character code), `emoji`
+for pictures, `unicode` for simple symbols or `ascii` for plain text. `auto`
+lets the tool choose. Read across for equivalent symbols. The red circle means
+live.
 
 | Meaning | `nerd` | `emoji` | `unicode` | `ascii` |
 |---|---|---|---|---|
@@ -212,6 +219,11 @@ off).
 {{#include ../../../aeron-tools/tests/book/messages.txt}}
 ```
 
+Use `table` to scan, `json` for scripts, `compact` for a short line, `pretty`
+for fields and `raw` to pass bytes to another program. Positions and lengths
+count bytes. `seen_ms` is read time in milliseconds. Class describes the schema
+match.
+
 | `--format` | Prints |
 |---|---|
 | `table` (terminal default) | position, time read, length, match class, message and the one-line reading |
@@ -354,6 +366,10 @@ as a table or JSON lines; `history clear` forgets them; `--no-history` (any
 command) reads and writes none ([history](modes.md#history)).
 
 ## Exit status
+
+Use the status for the command you ran. Repeated codes have different causes.
+Read standard error and the verdict even for 0. A closed pipe can hide a
+failure. Status 130 reports interruption.
 
 | Status | When |
 |---|---|

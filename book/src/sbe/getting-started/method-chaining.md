@@ -32,11 +32,14 @@ with one callback per tail:
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:demo_car_ordered_lane}}
 ```
 
-| Callback | Receives |
+Use `ordered()` for one walk with callbacks. The group callback runs once
+per entry. Var-data is a length followed by bytes.
+
+| Callback | Argument supplied by the decoder |
 |---|---|
 | `fixed` | a view of the fixed fields only |
-| a group's | the entry and its `EntryInfo` (index and count) |
-| a var-data field's | bytes, or text checked in the schema's encoding |
+| A group | One entry and `EntryInfo` with its zero-based index and the declared entry count |
+| A var-data field | Borrowed bytes or text checked against the schema's encoding |
 
 Each returns `Result<_, DecodeError>`. Bytes and text borrow the wire buffer, so
 you can keep them. The chain ends on `encoded_length_with_header()` or
@@ -44,16 +47,17 @@ you can keep them. The chain ends on `encoded_length_with_header()` or
 `ordered()` on the entry and return its result
 ([L3 sample](../../samples/l3-book.md#ordered-one-spelling-all-the-way-down)).
 
-The staged calls underneath, `into_*` and `skip_*`, also let you skip a tail or
-stop early:
+Use staged `into_*` to read a tail, `skip_*` to skip one or stop at the
+current stage. Entry shape determines how to advance through a group.
+All offsets and block lengths here count bytes.
 
-| Group entries | `into_<group>` gives you | Why |
+| Group entries | How to use `into_<group>` | How the next entry is located |
 |---|---|---|
-| Carry their own groups or var-data | a visit closure, returning the entry's completion | no stride: the completion *is* where the next entry starts |
+| Carry their own groups or var-data | Supply a visit closure that returns the completed entry stage | The completion carries the next offset because entry lengths can differ |
 | Fixed-stride (no tails of their own) | an iterator, `for e in &mut iter` | the next entry is `offset + block length`, so nothing has to be measured |
 
-Var-data `into_<name>()` returns `(payload, next)`, and so does
-`into_<name>_as_str()` for a text field, after checking the text.
+On success, var-data `into_<name>()` gives `(payload, next)`. The text
+variant `into_<name>_as_str()` checks the encoding before returning the pair.
 
 ```rust,no_run
 {{#include ../../../../samples/sbe-feature-tour/src/lib.rs:demo_car_decode_stages}}

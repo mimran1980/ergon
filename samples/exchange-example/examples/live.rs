@@ -205,70 +205,92 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Set once the periodic archive request has had its first answer.
     let asked = Arc::new(AtomicBool::new(!cfg!(feature = "archive")));
     #[cfg(feature = "archive")]
-    let mut querying = false;
+    let mut query_thread = None;
     let mut idle = BackoffIdleStrategy::new();
-    loop {
-        let stopping = !running.load(Ordering::SeqCst);
-        if !stopping && Instant::now() >= next {
-            next += PERIOD;
-            sequence += 1;
-            for (stream, books, publisher) in &mut publishers {
-                publish(publisher, sequence, *books, *stream == 1003)?;
+    let result = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
+        loop {
+            let stopping = !running.load(Ordering::SeqCst);
+            if !stopping && Instant::now() >= next {
+                next += PERIOD;
+                sequence += 1;
+                for (stream, books, publisher) in &mut publishers {
+                    publish(publisher, sequence, *books, *stream == 1003)?;
+                }
+                cars_sent += u64::from(cars.offer(CAR).is_ok());
             }
-            cars_sent += u64::from(cars.offer(CAR).is_ok());
-        }
-        let mut fragments = 0;
-        for (_, subscription, assembler, received) in &mut consumers {
-            fragments += assembler.poll(subscription, |buf, _| received.on_message(buf), 16)?;
-        }
-        #[cfg(feature = "archive")]
-        events_assembler.poll(&events, |_, _| {}, 16)?;
-        #[cfg(feature = "archive")]
-        if !querying && recorded() {
-            querying = true;
-            query(driver.dir().to_owned(), running.clone(), asked.clone());
-        }
-        if !ready
-            && consumers.iter().all(|c| c.3.total() >= 20)
-            && recorded()
-            && asked.load(Ordering::SeqCst)
-        {
-            ready = true;
-            println!("ready: every consumer has 20 messages");
-        }
-        if stopping {
-            let deadline =
-                *drain_until.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
-            let drained = consumers
-                .iter()
-                .all(|c| c.3.total() >= published(&publishers, cars_sent, c.0));
-            if drained || Instant::now() >= deadline {
-                break;
+            let mut fragments = 0;
+            for (_, subscription, assembler, received) in &mut consumers {
+                fragments += assembler.poll(subscription, |buf, _| received.on_message(buf), 16)?;
             }
+            #[cfg(feature = "archive")]
+            events_assembler.poll(&events, |_, _| {}, 16)?;
+            #[cfg(feature = "archive")]
+            if !stopping && query_thread.is_none() && recorded() {
+                query_thread = Some(query(
+                    driver.dir().to_owned(),
+                    running.clone(),
+                    asked.clone(),
+                ));
+            }
+            if !ready
+                && consumers.iter().all(|c| c.3.total() >= 20)
+                && recorded()
+                && asked.load(Ordering::SeqCst)
+            {
+                ready = true;
+                println!("ready: every consumer has 20 messages");
+            }
+            if stopping {
+                let deadline =
+                    *drain_until.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+                let drained = consumers
+                    .iter()
+                    .all(|c| c.3.total() >= published(&publishers, cars_sent, c.0));
+                if drained || Instant::now() >= deadline {
+                    break;
+                }
+            }
+            idle.idle(fragments);
         }
-        idle.idle(fragments);
-    }
 
-    if terminated.load(Ordering::SeqCst) {
-        println!("stopping on a driver terminate request");
+        if terminated.load(Ordering::SeqCst) {
+            println!("stopping on a driver terminate request");
+        }
+        let mut complete = true;
+        for (index, (stream, _, _, received)) in consumers.iter().enumerate() {
+            let sent = published(&publishers, cars_sent, *stream);
+            println!(
+                "consumer {index} stream {stream}: published={sent} received={} trades={} books={} cars={} decode_errors={}",
+                received.total(),
+                received.trades,
+                received.books,
+                received.cars,
+                received.errors
+            );
+            complete &= sent > 0 && received.total() == sent && received.errors == 0;
+        }
+        if !complete {
+            return Err("a consumer did not decode every published message".into());
+        }
+        Ok(())
+    })();
+
+    #[cfg(feature = "archive")]
+    if let Some(query_thread) = query_thread {
+        // Keep the driver alive until the query client has closed, including on errors.
+        running.store(false, Ordering::SeqCst);
+        let query_result = match query_thread.join() {
+            Ok(result) => result,
+            Err(_) => Err("archive query thread panicked".into()),
+        };
+        return match (result, query_result) {
+            (Err(sample), Err(query)) => {
+                Err(format!("{sample}; archive query failed: {query}").into())
+            }
+            (sample, query) => sample.and(query),
+        };
     }
-    let mut complete = true;
-    for (index, (stream, _, _, received)) in consumers.iter().enumerate() {
-        let sent = published(&publishers, cars_sent, *stream);
-        println!(
-            "consumer {index} stream {stream}: published={sent} received={} trades={} books={} cars={} decode_errors={}",
-            received.total(),
-            received.trades,
-            received.books,
-            received.cars,
-            received.errors
-        );
-        complete &= sent > 0 && received.total() == sent && received.errors == 0;
-    }
-    if !complete {
-        return Err("a consumer did not decode every published message".into());
-    }
-    Ok(())
+    result
 }
 
 /// An archive control session and the client it runs on, which it needs open.
@@ -280,14 +302,13 @@ type Session = (
 );
 
 /// Connect to the archive on the driver in `dir`, waiting for it to start, as
-/// the client `name`. Fails as soon as `running` is cleared, so a signal
-/// still drops the driver.
+/// the client `name`. Returns `None` if shutdown is requested while connecting.
 #[cfg(feature = "archive")]
 fn connect(
     dir: &CStr,
     name: &CStr,
     running: &AtomicBool,
-) -> Result<Session, Box<dyn Error + Send + Sync>> {
+) -> Result<Option<Session>, Box<dyn Error + Send + Sync>> {
     use ergo_aeron::{Aeron, AeronArchiveContext, AeronContext};
 
     let context = AeronContext::new()?;
@@ -307,14 +328,14 @@ fn connect(
     let connecting = archive_context.async_connect()?;
     let archive = loop {
         if !running.load(Ordering::SeqCst) {
-            return Err("stopped while connecting to the archive".into());
+            return Ok(None);
         }
         if let Some(archive) = connecting.poll()? {
             break archive;
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    Ok((archive, aeron, context))
+    Ok(Some((archive, aeron, context)))
 }
 
 /// Record each `(channel, stream)` as the local publications send it.
@@ -324,7 +345,8 @@ fn record(
     streams: &[(&CStr, i32)],
     running: &AtomicBool,
 ) -> Result<Session, Box<dyn Error + Send + Sync>> {
-    let session = connect(dir, c"recorder", running)?;
+    let session =
+        connect(dir, c"recorder", running)?.ok_or("stopped while connecting to the archive")?;
     for &(channel, stream) in streams {
         // shortcut: a call already waiting on a dead archive still takes the
         // message timeout; use the async recording requests if that matters.
@@ -343,26 +365,31 @@ fn record(
 }
 
 /// Ask the archive for a position twice a second, so its control streams
-/// have something to show. A thread of its own, never joined: a request to an
-/// archive that has stopped waits out the message timeout.
+/// have something to show. An in-flight request can take up to the archive
+/// message timeout to finish.
 #[cfg(feature = "archive")]
-fn query(dir: String, running: Arc<AtomicBool>, asked: Arc<AtomicBool>) {
+fn query(
+    dir: String,
+    running: Arc<AtomicBool>,
+    asked: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Result<(), Box<dyn Error + Send + Sync>>> {
     std::thread::spawn(move || {
-        let ask = || -> Result<(), Box<dyn Error + Send + Sync>> {
-            let session = connect(&cformat!("{dir}"), c"archive-query", &running)?;
+        let result = (|| {
+            let Some(session) = connect(&cformat!("{dir}"), c"archive-query", &running)? else {
+                return Ok(());
+            };
             while running.load(Ordering::SeqCst) {
                 session.0.get_max_recorded_position(0)?;
                 asked.store(true, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(500));
             }
             Ok(())
-        };
-        if let Err(e) = ask()
-            && running.load(Ordering::SeqCst)
-        {
-            eprintln!("archive queries stopped: {e}");
+        })();
+        if result.is_err() {
+            running.store(false, Ordering::SeqCst);
         }
-    });
+        result
+    })
 }
 
 type Publisher = (i32, bool, ClaimPublisher<AeronPublication>);

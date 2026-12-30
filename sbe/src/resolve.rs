@@ -502,6 +502,7 @@ fn resolve_message_offsets(tokens: &mut [Token]) -> Result<(), ResolveError> {
         Some(d) if d > current_offset => d,
         _ => current_offset,
     };
+    tokens[0].encoding.offset_computed |= declared.is_none_or(|d| d == 0);
     tokens[0].encoding.offset = Some(block_length);
     Ok(())
 }
@@ -574,6 +575,7 @@ fn resolve_group_offsets(tokens: &mut [Token]) -> Result<(), ResolveError> {
         Some(d) if d > current_offset => d,
         _ => current_offset,
     };
+    tokens[0].encoding.offset_computed |= declared.is_none_or(|d| d == 0);
     tokens[0].encoding.offset = Some(block_length);
     Ok(())
 }

@@ -113,6 +113,53 @@ fn holder_steps_past_an_encoder_stage() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Fields named like helpers a decoder could have for its strings and groups keep
+/// their getters: the names compiled before the entry kept where its tails are.
+#[test]
+fn fields_named_like_tail_helpers_keep_their_getters() -> Result<(), Box<dyn Error>> {
+    let xml = schema_xml(
+        "",
+        r#"<message name="Book" id="1">
+    <field name="span_tail_0" id="1" type="uint32"/>
+    <field name="walkTails" id="2" type="uint32"/>
+    <group name="rows" id="3" dimensionType="groupSizeEncoding">
+      <field name="walkTails" id="4" type="uint32"/>
+      <field name="span_tail_0" id="5" type="uint32"/>
+      <field name="tails" id="6" type="uint32"/>
+      <data name="text" id="7" type="bytesData"/>
+    </group>
+    <data name="note" id="8" type="bytesData"/>
+  </message>"#,
+    );
+    compile_and_run_modules(
+        "names_tail_helpers",
+        &[("names", &generate("names", &xml)?)],
+        r#"
+        use names::*;
+        let mut buf = [0u8; 64];
+        let n = BookEncoder::wrap_and_apply_header(&mut buf, 0)
+            .fixed(&BookFixedFields { span_tail_0: 1, walk_tails: 2 })
+            .rows(1, |g| g.add(|mut e| {
+                e.walk_tails(3).span_tail_0(4).tails(5);
+                e.text(b"text")
+            }))
+            .unwrap()
+            .note(b"note")
+            .unwrap()
+            .encoded_length_with_header();
+        let book = BookDecoder::try_decode(&buf[..n], 0).unwrap();
+        assert_eq!((book.span_tail_0(), book.walk_tails()), (1, 2));
+        assert_eq!(book.note().unwrap(), b"note");
+        for row in book.rows().unwrap() {
+            let row = row.unwrap();
+            assert_eq!((row.walk_tails(), row.span_tail_0(), row.tails()), (3, 4, 5));
+            assert_eq!(row.text().unwrap(), b"text");
+        }
+        "#,
+    );
+    Ok(())
+}
+
 /// A schema type named `IntoIterator` compiled before `<group>_from`
 /// existed, so the methods must not name the trait by its bare name.
 #[test]

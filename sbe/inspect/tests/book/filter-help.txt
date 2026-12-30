@@ -1,4 +1,8 @@
 usage: sbe-inspect [SCHEMA_FILE|DIR|URL]... [OPTIONS] < INPUT
+       sbe-inspect compat OLD NEW
+
+compat compares two local SBE XML schemas without reading stdin. It exits
+0 for compatible layouts, 1 for a wire break, 2 for unknown or error.
 
 Decodes the SBE messages on stdin with the given schemas (files, directories
 walked for *.xml, and https:// URLs). Input it cannot decode is written

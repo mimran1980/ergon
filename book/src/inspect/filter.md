@@ -73,6 +73,11 @@ second car's line starts straight after it. Nothing is dropped and nothing
 is changed: input with no SBE in it comes out identical, which the tests
 check byte for byte.
 
+For binary input, `Exact` matches both schema and message ids. `TemplateOnly`
+matches the message id alone. `Inferred` tries a body without a usable header. A
+complete walk reached the end of the message. Only the first row permits the
+filter to replace bytes in a pipe.
+
 | Input | Written to a pipe or file | Shown on a terminal |
 |---|---|---|
 | Recognised: an `Exact`, complete message (or a run of them) that explains every byte of its record, and whose decoded text shows every byte the walk read | The decoded text in `--format` | The same |
@@ -148,15 +153,16 @@ The filter reads its input as it arrives and flushes whenever it writes:
 ## Log lines
 
 With `--input lines`, or by default when the input's first line (within its
-first 4 KiB) is text with at least one character that is not white space, the
-filter reads lines; the choice is made on that line alone. So binary input
+first 4 KiB, or the whole input when it has no newline) is text with at least
+one character that is not white space, the filter reads lines; the choice is made on that line alone. So binary input
 whose first byte is a newline (a length of 10) stays binary; one whose first
 bytes happen to be printable characters and a newline (a little-endian length
 such as 0x0A41 or 0x0A4141) reads as log lines, unless `--input bin` is
 given. Each run of hex digits (optionally after
 `0x`) or of standard base64 that decodes to a recognised message is replaced
 in place; the rest of the line, and every run that does not decode, stays
-byte for byte as it was. A log with the car message as hex and as base64:
+byte for byte as it was. A pasted `xxd`, `hexdump -C` or spaced hex dump is
+not decoded: when nothing else in the input was, a line on stderr says so. A log with the car message as hex and as base64:
 
 ```text
 {{#include ../../../sbe/inspect/tests/book/filter-log.txt}}
@@ -181,6 +187,10 @@ unchanged: the tests run the repository's changelog through every fixture
 schema.
 
 ## Exit status and `--strict`
+
+Use `--strict` to detect unrecognised input. Check the process status after
+reading all output. Even a successful strict run can contain values outside
+their declared range. An input or output (I/O) failure is a separate error.
 
 | Exit | When |
 |---|---|
@@ -255,6 +265,11 @@ and controls the exit status when input bytes are unrecognised.
 
 With the `http` feature, a schema argument may be an `https://` URL. Schemas
 are fetched before any input is read, never while decoding.
+
+Use HTTPS (an encrypted web request) for remote files. `--allow-http` permits an
+unencrypted request. Use `--offline` for an existing local copy. MiB is a binary
+unit of size, `s` means seconds and redirects count changes of destination. A
+DTD declares XML document types and can define entities.
 
 | Rule | Detail |
 |---|---|

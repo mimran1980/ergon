@@ -183,9 +183,9 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 		return nil, refuse(7, "env-by-hand", "%s is set by hand; request %s (the device plugin annotation is missing; containerd >= 2.0 is needed)", name, resource)
 	default:
 		// No shared-CPU opt-in. The latency-pod grants (rlimits, seccomp,
-		// NUMA, ptp, hugepages, cpu-partition, cpuqos) are opt-in
-		// by their own annotations and do not need the millicpu resource.
-		// Honour them, and refuse the ones this node cannot give (fail closed).
+		// NUMA, ptp, hugepages, cpuqos) are opt-in by their own annotations and
+		// do not need the millicpu resource; cpu-partition does. Honour them,
+		// and refuse the ones this node cannot give (fail closed).
 		g, err := resolveGrants(cfg, &r)
 		if err != nil {
 			return nil, err
@@ -197,19 +197,8 @@ func Admit(cfg *config.Config, r Request) (*Decision, error) {
 			return nil, refuse(1, "namespace", "namespace %s may not use the ergon latency grants", r.Namespace)
 		}
 		if g.CpuPartition {
-			// The child cgroup holds exactly the kubelet's cpuset: the pod is
-			// a Guaranteed integer-CPU container whose exclusive set is known.
-			if r.Cpus == "" {
-				return nil, refuse(2, "no-cpuset", "no cpuset from the kubelet: static CPU manager needed")
-			}
-			e, err := cpuset.Parse(r.Cpus)
-			if err != nil {
-				return nil, refuse(2, "no-cpuset", "cpuset from the kubelet does not parse: %v", err)
-			}
-			if both := e.Intersection(cfg.Shared); !both.IsEmpty() {
-				return nil, refuse(5, "overlap", "CPU %s is both exclusive and shared: sharedCpus must be inside reservedSystemCPUs", both)
-			}
-			d.Exclusive = e
+			return nil, refuse(11, "partition-without-shared", "%s%s needs %s: the partition takes every exclusive CPU out of the container's own cgroup, and the kernel then runs its threads on other pods' CPUs. Request the resource, or drop the annotation",
+				names.CpuPartitionPrefix, r.Container, names.Resource)
 		}
 		d.Grants = g
 		return d, nil

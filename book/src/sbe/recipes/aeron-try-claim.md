@@ -1,10 +1,10 @@
 # Aeron try_claim integration
 
-ergo-sbe's exact sizing is built for encoding straight into a claimed
-region: size the frame, claim exactly that many bytes, encode into the claim,
-commit. No scratch buffer, no copy. The generated `send` and `send_fixed` do
-the last three steps and check the result, so a frame that does not fill its
-claim is a typed error and the claim is aborted, never a corrupt publication.
+Use `try_claim` to write straight into the publication when the message fits
+one frame and you know its size. You reserve the bytes first. Pass that claim
+to `send_fixed` for a fixed block or `send` for a message with groups or text.
+They encode, check the length and header, then commit. A size mismatch gives
+a typed error and aborts the claim. Use `OfferClaim` if the transport copies.
 
 The ergo-aeron book has [a small tested program](https://mimran1980.github.io/ergo-aeron/docs/sbe.html)
 that connects, sends messages of different lengths with `try_claim` and decodes

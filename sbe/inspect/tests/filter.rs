@@ -1598,6 +1598,79 @@ fn lines_with_nothing_to_decode_are_unchanged_byte_for_byte() -> TestResult {
     Ok(())
 }
 
+/// `printf %s "$HEX" | sbe-inspect SCHEMA`: what a script or a paste gives.
+#[test]
+fn one_line_of_hex_with_no_newline_is_decoded_as_with_one() -> TestResult {
+    let car = hex(&car_sample()?.bytes);
+    let xml = car_xml();
+    let with = cli(&[xml.as_os_str()], format!("{car}\n").as_bytes())?;
+    let without = cli(&[xml.as_os_str()], car.as_bytes())?;
+    let decoded = String::from_utf8(with.stdout)?;
+    assert!(!decoded.contains(&car), "{decoded}");
+    assert_eq!(String::from_utf8(without.stdout)?, decoded.trim_end());
+    Ok(())
+}
+
+/// A pasted `xxd`, `hexdump -C` or spaced hex dump is not decoded; it comes
+/// out as it went in, and the reader is told why.
+#[test]
+fn a_hex_dump_is_passed_through_and_named() -> TestResult {
+    let xml = car_xml();
+    let hint = "looks like a hex dump";
+    let dumps = [
+        "00000000: 2d00 0100 0100 0000 d204 0000 0000 0000  -...............\n",
+        "00000000  2d 00 01 00 01 00 00 00  d2 04 00 00 00 00 00 00  |-...............|\n",
+        "2d 00 01 00 01 00 00 00 d2 04\n",
+    ];
+    for dump in dumps {
+        let out = cli(&[xml.as_os_str()], dump.as_bytes())?;
+        let err = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        assert_eq!(String::from_utf8(out.stdout)?, dump);
+        assert!(err.contains(hint), "{dump}: {err}");
+    }
+    let car = hex(&car_sample()?.bytes);
+    for text in [
+        "12:00:01 INFO rx 10 of 20 sent, cafe 0042\n".to_owned(),
+        // A message was decoded, so whatever else looks like a dump is log text.
+        format!("rx {car}\nseats 01 02 03 04 05 06 07 08 09\n"),
+    ] {
+        let out = cli(&[xml.as_os_str()], text.as_bytes())?;
+        let err = String::from_utf8(out.stderr)?;
+        assert!(!err.contains(hint), "{text}: {err}");
+    }
+    Ok(())
+}
+
+/// An `xxd` row whose groups are long enough to decode (`-g 0`, `-g 8`) is
+/// still a dump: decoding it would leave the offset and gutter round the text.
+#[test]
+fn an_xxd_row_is_not_decoded_with_or_without_a_newline() -> TestResult {
+    let xml = car_xml();
+    let car = hex(&car_sample()?.bytes);
+    for end in ["", "\n"] {
+        let row = format!("00000000: {car}  ).......{end}");
+        let out = cli(&[xml.as_os_str(), os("--strict")], row.as_bytes())?;
+        let err = String::from_utf8(out.stderr)?;
+        assert_eq!(String::from_utf8(out.stdout)?, row);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("looks like a hex dump"), "{err}");
+    }
+    Ok(())
+}
+
+/// `grep -b` puts an offset like `xxd`'s in front of a log line.
+#[test]
+fn a_log_line_behind_a_byte_offset_is_still_decoded() -> TestResult {
+    let car = hex(&car_sample()?.bytes);
+    let log = format!("10000000: 12:00:01.481 INFO  gateway rx payload={car}\n");
+    let out = cli(&[car_xml().as_os_str()], log.as_bytes())?;
+    let decoded = String::from_utf8(out.stdout)?;
+    assert!(decoded.contains("payload=Exact Car"), "{decoded}");
+    assert_eq!(String::from_utf8(out.stderr)?, "");
+    Ok(())
+}
+
 /// A long public text, read with every fixture schema: no run is replaced.
 #[test]
 fn a_text_file_passes_through_unchanged() -> TestResult {

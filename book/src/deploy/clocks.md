@@ -5,6 +5,10 @@ node.
 
 ## Which clock for what
 
+Use wall time for events other machines must read. UTC is the common time
+standard. A clock correction can move wall time backwards. Use a monotonic clock
+for elapsed time. The vDSO exposes kernel time in user space.
+
 | need | read | why |
 |---|---|---|
 | a timestamp written anywhere: the wire, a log, storage | `CLOCK_REALTIME`: `std::time::SystemTime::now()` | UTC. Every thread and process on the host reads the same kernel clock, through the vDSO when the clock source is the counter (T12) |
@@ -42,6 +46,10 @@ Aeron keeps its own clocks (`aeron_clock.c:91-136` in the Aeron 1.54.4 tree
 shipped with ergo-aeron-src). The driver's agents read a cached
 copy (`aeron_clock_cache_t`).
 
+Use the nano clock for intervals in nanoseconds (ns), the epoch clock for
+timestamps in milliseconds (ms) and the cache when the last refresh is recent
+enough. Never subtract readings with different origins.
+
 | Aeron API | Linux source | returns |
 |---|---|---|
 | `aeron_nano_clock()` | `CLOCK_MONOTONIC` | ns since boot |
@@ -63,15 +71,22 @@ Set it on the node: a pod shares the node's `CLOCK_REALTIME`.
   makestep 0.0001 3
   ```
 
-  For PTP-grade time: an instance type with a PTP hardware clock (EC2
-  `PhcSupport`), the ENA PTP clock enabled (in-tree ENA from Linux 6.17:
-  devlink `enable_phc`; Amazon's driver: `phc_enable=1`), then:
+  For PTP-grade time: launch the instance in a placement group with strategy
+  `precision-time` (no extra charge), on an instance type with a PTP hardware
+  clock (EC2 `PhcSupport`), with the ENA PTP clock enabled (in-tree ENA from
+  Linux 6.17: devlink `enable_phc`; Amazon's driver: `phc_enable=1`). Without
+  the group only some Regions and families have the clock
+  ([EC2 guide](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configure-ec2-ntp.html)).
+  Then:
 
   ```text
   refclock PHC /dev/ptp_ena poll 0 delay 0.000010 prefer
   server 169.254.169.123 iburst minpoll 4 maxpoll 4
   makestep 0.0001 3
   ```
+
+  `/dev/ptp_ena` is a udev link of recent Amazon Linux 2023 images. Elsewhere
+  add the guide's udev rule, or name the device itself (`/dev/ptp0`).
 
   The service smears leap seconds: remove any `leapseclist` or `leapsectz`
   line.

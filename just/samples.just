@@ -67,13 +67,13 @@ run-sample mode="live" access="":
         kill -9 "$1" 2>/dev/null || true
         wait "$1" 2>/dev/null
     }
-    # The archive first: it is a client of the sample's driver. A second Ctrl-C
-    # must not cut this short.
+    # The sample first: it joins its archive query thread, so the archive must still
+    # answer. A second Ctrl-C must not cut this short.
     stop() {
         trap '' INT TERM HUP
         [ -z "$jvm$pid" ] || say "stopping"
-        [ -z "$jvm" ] || stop_one "$jvm" || true
         [ -z "$pid" ] || stop_one "$pid" || true
+        [ -z "$jvm" ] || stop_one "$jvm" || true
         jvm="" pid=""
     }
     trap stop EXIT
@@ -196,11 +196,11 @@ run-sample mode="live" access="":
             fi
             grep -q '^stopping on a driver terminate request' "$log" || status=1
         fi
-        [ -z "$jvm" ] || stop_one "$jvm" || true
-        jvm=""
         # The sample exits non-zero unless it decoded everything it published.
         [ -z "$pid" ] || stop_one "$pid" || status=$?
         pid=""
+        [ -z "$jvm" ] || stop_one "$jvm" || true
+        jvm=""
         cat "$log"
         exit "$status"
     fi

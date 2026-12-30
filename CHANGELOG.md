@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.1.49] — 2026-12-30
+
+0.x promises no compatibility: an entry under Changed can need a change in your code.
+
+### Added
+
+- `sbe-inspect compat OLD NEW`: lists the schema changes that break the wire
+  - Exit 0 compatible, 1 break, 2 unknown or error
+- `ergo-sbe`: `AnyMessage::try_from(&[u8])`
+- `ergon-tune`: new checks
+  - T38: hypervisor steal (`--steal-probe SECONDS`)
+  - T39: socket busy polling is off; do not turn it on where many sleeping threads share a CPU
+  - T40: swap on with `vm.swappiness` above 0
+  - T41: x86 machine-check timer
+  - N6: fixed RX delay on ENA (add `rx-usecs 0` from Linux 6.12)
+- `ergon-tune --nic` checks an interface; `--sockets CPUS` names loops that make system calls
+
+### Changed
+
+- `ergo-sbe`: `with_encode_version` generates different code
+  - No encoder for a message newer than that version
+  - Blocks keep your schema's `blockLength`, so frames can be longer
+- `ergo-sbe`: `Encoding::offset_computed` is also set where there is no `blockLength`
+- `ergo-sbe`: fewer instructions to write and read groups, same bytes and errors
+  - 3 to 9% faster `try_decode` reads that reach a string or group (Graviton3)
+  - Some reads got slower:
+    [measurements](book/src/sbe/design-notes/generated-speed.md#the-last-round)
+- `ergo-aeron-cluster`: fewer instructions for each send and poll
+- `ergo-aeron-cluster` and `ergo-aeron-tools` need `ergo-aeron` 0.1.2
+- `sbe-inspect`: new field `filter::Outcome::hex_dump`
+- `ergon-tune`: the `nic` feature is on by default
+- `ergon-shared-cpus` chart and image 0.1.9
+  - Hot pods check only containers with a whole-CPU request
+  - `cpu-partition` needs `ergon.io/shared-millicpus`
+  - A busy shared CPU can delay a thread by tens of milliseconds
+
+### Fixed
+
+- `ergo-sbe`
+  - `with_encode_version` with `with_bool_domain_type` now compiles
+  - `copy_<field>` reads only what fits your buffer
+- `ergo-aeron-cluster`
+  - `connect` no longer times out on a busy egress stream
+  - `connect` follows a leader elected while it waits
+  - A `NewLeaderEvent` in the term of the OK is no longer dropped
+- `sbe-inspect`: decodes one line of hex or base64 with no newline; warns on a pasted hex dump
+- `ergon-tune`: no false warnings from T15 or T20; T11's AWS fix names `precision-time`
+- `ergon-shared-cpus`
+  - A NIC never brought up no longer refuses hot pods
+  - ENA interrupt rebuilds are checked correctly
+- `irq-affinity.service` re-pins NIC interrupts after a reset
+
 ## [0.1.48] — 2026-12-26
 
 An entry under Changed can need a change in your code: 0.x promises no compatibility.

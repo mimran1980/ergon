@@ -17,6 +17,11 @@ exit item.
 
 ### What the conformance suite covers here
 
+The FIX Simple Binary Encoding (SBE) suite checks wire bytes. Continuous
+integration (CI) compares responses with stored examples (goldens). RLValidator
+is the suite's Java checker. The `--cfg` switch includes that test in a build.
+Neither check measures latency or fulfils the external pilot.
+
 | Part | Runs in CI | Source |
 |---|---|---|
 | Byte-identity of ergon responses against Real Logic's goldens, suite tests 1–3 | yes (`cargo test -p ergo-sbe`) | `sbe/tests/fix_sbe_conformance_test.rs` |

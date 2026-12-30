@@ -34,9 +34,12 @@ then `Generator::generate`.
 
 If a field names an undefined type, `parse` stops there with
 `ergo_sbe::schema_parse::invalid` and the line underlined. `resolve` and the
-generator never run. All of this happens at build time, so a running program
-never parses a schema. The cost is a rebuild for each schema change, and an
-`sbe_rt` in every module unless you use `with_shared_module` or
+generator never run.
+
+For a `build.rs` consumer, parsing and generation happen at build time. A schema
+change needs a rebuild. These library examples instead run the generator when
+you invoke them. Each module includes `sbe_rt` unless you use
+`with_shared_module` or
 `with_external_sbe_rt`. The book records no timings for the pipeline.
 
 ## Examples
@@ -50,6 +53,10 @@ cargo run --manifest-path samples/sbe-codegen-examples/Cargo.toml --example dump
 ```
 
 ## What each shows
+
+Choose a flyweight to borrow bytes from the message, a data transfer object
+(DTO) to own decoded values, `l3_nested` for groups inside groups or `dump_gen`
+to inspect the Rust source. `try_from_decoder` can report a failed conversion.
 
 | Example | Demonstrates |
 |---------|-------------|

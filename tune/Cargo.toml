@@ -1,6 +1,6 @@
 [package]
 name = "ergon-tune"
-description = "Start-up and housekeeping checks of a host's low-latency settings (CPU isolation, NIC interrupts, transparent hugepages, the Aeron directory, NUMA, scheduling policy, SMT siblings, a CPU quota and its throttling, how CLOCK_REALTIME is kept and the kernel's clock source, background noise on the hot CPUs (unbound workqueues, compaction, other processes' tasks, kernel instrumentation, KSM, steal, and on request stops two of them share), a hot thread's page faults, the IRQ CPUs' idle depth and TCP autocorking, and with `nic` the NIC's moderation, deferral, VF and ring): functions returning findings, with no statics, no threads but that probe's two, and one audited unsafe call (a read-only adjtimex)"
+description = "Start-up and housekeeping checks of a host's low-latency settings (CPU isolation, NIC interrupts, transparent hugepages, the Aeron directory, NUMA, scheduling policy, SMT siblings, a CPU quota and its throttling, how CLOCK_REALTIME is kept and the kernel's clock source, background noise on the hot CPUs (unbound workqueues, compaction, other processes' tasks, kernel instrumentation, KSM, steal, and on request stops two of them share and steal while they are busy), a hot thread's page faults, the IRQ CPUs' idle depth and TCP autocorking, and with `nic` the NIC's moderation, deferral, VF and ring): functions returning findings, with no statics, no threads but those of the two on-request probes, and one audited unsafe call (a read-only adjtimex)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,16 +23,17 @@ include = [
 ]
 
 [features]
-default = []
-# The NIC checks N1-N4. N1 and N4 ask the kernel over generic netlink
+# On by default so that `cargo install ergon-tune` checks the NIC too.
+default = ["nic"]
+# The NIC checks N1-N6. N1, N4, N5 and N6 ask the kernel over generic netlink
 # (ethtool's COALESCE_GET and RINGS_GET, unprivileged); a runtime with no
-# NIC of its own need not link them.
+# NIC of its own need not link them (default-features = false).
 nic = ["rustix/net"]
 
 # rustix is already in the workspace's lock (tempfile, terminal_size). It is
 # the only dependency: `statfs` for the Aeron directory's filesystem (T4),
-# the netlink socket (N1, N4), `CLOCK_MONOTONIC_COARSE` (T11's ClockBound
-# age) and the affinity and CPU time of T37's probe threads, without `unsafe`
+# the netlink socket (N1, N4, N5, N6), `CLOCK_MONOTONIC_COARSE` (T11's ClockBound
+# age) and the affinity and CPU time of T37's and T38's threads, without `unsafe`
 # here. rustix has no `adjtimex` yet, so T11 declares
 # the C library's itself: the crate's one `unsafe` call, in
 # src/time/kernel.rs, removed once rustix wraps it. Linux only: elsewhere

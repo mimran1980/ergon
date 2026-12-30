@@ -4,9 +4,9 @@
 which message the bytes most likely hold and how sure that is, and prints them.
 Nothing is generated or compiled. It takes any schema `ergo-sbe` accepts.
 
-Use it on a recording, a capture or a log line when you do not know which schema,
-message or framing it uses. If you have the generated codec, its `Display` is
-faster ([Display and Debug](../sbe/recipes/display-debug.md)).
+Use the inspector to identify a possible Simple Binary Encoding (SBE) layout in
+a file or log. If you already have a compiled codec, its generated
+[`Display`](../sbe/recipes/display-debug.md) prints fields directly.
 
 | You want | Use |
 |---|---|
@@ -18,6 +18,10 @@ faster ([Display and Debug](../sbe/recipes/display-debug.md)).
 ergo-sbe-inspect = { version = "0.1", default-features = false }
 ```
 
+Cargo enables `cli` by default for the command-line filter. The dependency above
+turns defaults off for library use. Add `http` to fetch a schema over HTTPS (an
+encrypted web request).
+
 | Feature | Default | Adds |
 |---|---|---|
 | `cli` | yes | the [`sbe-inspect` filter](filter.md) |
@@ -28,6 +32,11 @@ ergo-sbe-inspect = { version = "0.1", default-features = false }
 > production-ready.
 
 ## In four calls
+
+Build the catalogue of schemas once, then reuse the inspector. `?` returns a
+load error to the caller. Check the resulting `Reading` for unknown or
+incomplete data. Use `compact` for a short line, `pretty` for inspection or
+`json` for scripts.
 
 | Step | Call | Fails with |
 |---|---|---|
@@ -55,6 +64,10 @@ It prints the `pretty` output under [The three outputs](#the-three-outputs).
 
 ## Loading schemas
 
+Choose one file or inline XML when a bad schema must stop the load. Choose a
+directory to discover schemas together and check the skipped list for other
+files.
+
 | Source | Call | A file that is not an SBE schema |
 |---|---|---|
 | One file | `.path("car.xml")` | fails the load, naming the file |
@@ -71,6 +84,10 @@ Two schemas with the same id are both kept; a reading that cannot choose
 between them lists both.
 
 ## What a reading can be
+
+Match on the result of `inspect`. `Framed` contains records to examine
+separately. `Ambiguous` keeps tied alternatives. `Unknown` can also indicate a
+[work limit](ranking.md). Printable UTF-8 is a possible text reading.
 
 | `Reading` | Meaning |
 |---|---|
@@ -90,9 +107,13 @@ bytes after a message are read again the same way.
 Every message is printed with its match class first, so a guess never looks
 like a fact.
 
+A schema id selects the set of layouts. A template id selects one message layout
+within it. Check completeness and field evidence separately from the match
+class.
+
 | Class | When | How far to trust it |
 |---|---|---|
-| `Exact` | The header's `schemaId` and `templateId` are both in the catalogue | The identity is certain; the values are what the bytes say |
+| `Exact` | The header's `schemaId` and `templateId` are both in the catalogue | Both ids match. A cut message or an out-of-range value can still be `Exact` |
 | `TemplateOnly` | The `templateId` exists in a loaded schema with another id | A schema-id mismatch: the right layout, the wrong schema, or chance |
 | `Inferred` | No usable header: the bytes were read as a bare message body | A guess: kept only when it uses every byte and nothing counts against it |
 
@@ -139,6 +160,11 @@ enum field as the value's name alone (`"C"`); a `valueRef` on a number or
 `char` field as the value it refers to. `fields` is shaped as the output of
 sbe-tool's `JsonPrinter`, and differs from it on purpose here:
 
+Compare sbe-tool's reference printer with the inspector's structured output.
+`null` means a missing optional value. `absent` means the writer's version
+predates the field. `0x` introduces hexadecimal bytes. `uint64` is unsigned and
+`i64` signed. NaN means “not a number” and `inf` means infinity.
+
 | Value | `JsonPrinter` | `json` |
 |---|---|---|
 | A set | `{ "sportsPack": true, "sunRoof": false }` | `["sportsPack"]`: the bits set |
@@ -154,6 +180,11 @@ sbe-tool's `JsonPrinter`, and differs from it on purpose here:
 name and value text, and more: the fields `Display` skips (constants such as
 `maxRpm`, and fixed arrays such as `someNumbers`), and the raw value wherever
 `Display` would lose it. It differs on purpose in a few places:
+
+Use generated `Display` with a compiled decoder. Use the inspector's `compact`
+view to see unexpected bits, raw binary data and cuts. `absent` marks an older
+layout, `null` an optional value. A group count compares entries read with
+entries declared.
 
 | Value | Generated `Display` | `compact` |
 |---|---|---|

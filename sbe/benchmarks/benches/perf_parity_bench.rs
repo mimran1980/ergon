@@ -441,6 +441,7 @@ fn bench_decode_scalar(c: &mut Criterion) {
         });
     });
 
+    // ANCHOR: decode_scalar
     group.bench_function("ergo-sbe", |b| {
         b.iter(|| {
             let car = black_box(&car);
@@ -466,6 +467,7 @@ fn bench_decode_scalar(c: &mut Criterion) {
             black_box(acc);
         });
     });
+    // ANCHOR_END: decode_scalar
 
     group.finish();
 }
@@ -805,29 +807,36 @@ fn bench_encode_scalar(c: &mut Criterion) {
         });
     });
 
-    // Header-only isolates fixed API setup and header-store costs.
+    // Header-only isolates fixed API setup and header-store costs. A stream of
+    // destinations, as for the body below. One buffer behind a `black_box` a call
+    // also stores the slice and loads it back, and the time followed that, not the
+    // header: on an Apple M4 the unchecked constructor took twice as long as the
+    // checked one, and on Graviton ergon's one test and one store took 1.5 times
+    // as long as sbe-tool's four of each.
     group.bench_function("ergo-sbe_header_only", |b| {
-        let mut buf = [0u8; 512];
+        let mut slab = vec![0u8; SCALAR_FRAME_SIZE * MICRO_BATCH_SIZE];
+        let mut frames: Vec<_> = slab.chunks_exact_mut(SCALAR_FRAME_SIZE).collect();
         b.iter(|| {
-            for _ in 0..MICRO_BATCH_SIZE {
-                CarEncoder::wrap_and_apply_header(black_box(&mut buf), 0);
+            for frame in black_box(frames.as_mut_slice()) {
+                CarEncoder::wrap_and_apply_header(frame, 0);
+                clobber_memory();
             }
-            black_box(&buf[..8]);
         });
     });
 
     group.bench_function("sbe-tool_header_only", |b| {
-        let mut buf = [0u8; 512];
+        let mut slab = vec![0u8; SCALAR_FRAME_SIZE * MICRO_BATCH_SIZE];
+        let mut frames: Vec<_> = slab.chunks_exact_mut(SCALAR_FRAME_SIZE).collect();
         b.iter(|| {
-            for _ in 0..MICRO_BATCH_SIZE {
+            for frame in black_box(frames.as_mut_slice()) {
                 ergo_sbe_benchmarks::sbe_tool_car::sbe_tool::car_codec::encoder::CarEncoder::default()
                     .wrap(
-                        ergo_sbe_benchmarks::sbe_tool_car::sbe_tool::WriteBuf::new(black_box(&mut buf)),
+                        ergo_sbe_benchmarks::sbe_tool_car::sbe_tool::WriteBuf::new(frame),
                         8,
                     )
                     .header(0);
+                clobber_memory();
             }
-            black_box(&buf[..8]);
         });
     });
 

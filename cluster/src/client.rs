@@ -177,17 +177,22 @@ struct PollCtx<'a, L> {
     decode_err: Option<ClusterError>,
     expected_session_id: i64,
     leader: LeaderIdentity,
+    /// An event since connect named `leader`, so another for its term is a
+    /// repeat.
+    leader_announced: bool,
     closed_leader: Option<LeaderIdentity>,
 }
 
 /// Tracks the leader and close events that affect the session. Returns false
-/// for a stale lifecycle event that should not reach the listener.
+/// for a stale lifecycle event that should not reach the listener. It takes a
+/// copy of the fragment, so that one on the hot path never needs an address.
+#[cold]
 fn note_session_fragment<L>(
-    frag: &crate::fragment::Fragment<'_>,
+    frag: crate::fragment::Fragment<'_>,
     hdr: &ergo_aeron::AeronHeader,
     ctx: &mut PollCtx<L>,
 ) -> bool {
-    match frag {
+    match &frag {
         crate::fragment::Fragment::NewLeader {
             leadership_term_id,
             leader_member_id,
@@ -195,9 +200,18 @@ fn note_session_fragment<L>(
             cluster_session_id,
         } if *cluster_session_id == ctx.expected_session_id => {
             std::hint::cold_path();
-            if *leadership_term_id <= ctx.leader.term {
+            // A leader that learnt of the session from the log sends OK and then
+            // this event, both with its own term. The connect read that OK with
+            // ingress still on the leader before it.
+            let stale = if ctx.leader_announced {
+                *leadership_term_id <= ctx.leader.term
+            } else {
+                *leadership_term_id < ctx.leader.term
+            };
+            if stale {
                 return false;
             }
+            ctx.leader_announced = true;
             ctx.leader = LeaderIdentity {
                 term: *leadership_term_id,
                 image_session_id: Some(hdr.session_id()),
@@ -228,6 +242,7 @@ fn note_session_fragment<L>(
                 return false;
             }
             ctx.leader = source;
+            ctx.leader_announced = true;
             ctx.closed_leader = Some(source);
         }
         _ => {}
@@ -249,7 +264,10 @@ fn dispatch_polled<L>(
         return ControlledAction::Abort.to_aeron();
     }
     let result = match crate::fragment::Fragment::decode(data) {
-        Ok(Some(frag)) if note_session_fragment(&frag, hdr, ctx) => {
+        // Only events change the session.
+        Ok(Some(frag))
+            if matches!(frag, crate::fragment::Fragment::Message { .. }) || note_session_fragment(frag, hdr, ctx) =>
+        {
             dispatch(ctx.listener, ctx.expected_session_id, frag, hdr.reserved_value())
         }
         Ok(Some(_)) => Ok(ControlledAction::Continue),
@@ -654,14 +672,16 @@ fn take_connected(members: &mut [MemberIngress]) -> Option<(String, AeronExclusi
 
 /// Reads one egress fragment during connect. `assembler` rebuilds an event
 /// that spans several fragments, as Java's `EgressPoller` does, so a long
-/// REDIRECT endpoint list or detail still parses.
+/// REDIRECT endpoint list or detail still parses. `read` is set when there was
+/// a fragment, whatever it held.
 fn poll_subscription(
     egress: &AeronSubscription,
     assembler: &mut AeronControlledFragmentClosureAssembler,
+    read: &mut bool,
 ) -> Result<Option<(crate::poller::EgressEvent, Option<i32>)>, ClusterError> {
     let mut event = None;
     let mut error = None;
-    assembler
+    let fragments = assembler
         .poll(
             egress,
             |data, header| {
@@ -676,6 +696,7 @@ fn poll_subscription(
             1,
         )
         .map_err(|aeron_error| ClusterError::aeron("connect_poll", aeron_error))?;
+    *read = fragments > 0;
     if let Some(parse_error) = error {
         return Err(parse_error);
     }
@@ -705,6 +726,8 @@ pub struct AeronCluster {
     leadership_term_id: i64,
     /// Preserved even if the accepted leader's ingress add or image is lost.
     accepted_leadership_term_id: Option<i64>,
+    /// The connect knew that its ingress reaches the leader that sent the OK.
+    ingress_reaches_leader: bool,
     leader_member_id: i32,
     state: SessionState,
     /// When the session entered `AwaitingNewLeader`, or `None` while connected.
@@ -836,6 +859,7 @@ impl AeronCluster {
             cluster_session_id: -1,
             leadership_term_id: -1,
             accepted_leadership_term_id: None,
+            ingress_reaches_leader: false,
             leader_member_id: -1,
             state: SessionState::Closed,
             awaiting_leader_since: None,
@@ -875,13 +899,7 @@ impl AeronCluster {
             std::hint::cold_path();
             return Err(refused_send(self.state));
         }
-        let total = MSG_HDR_TOTAL
-            .checked_add(payload.len())
-            .ok_or(ClusterError::PayloadTooLarge {
-                operation: "offer",
-                requested: payload.len(),
-                maximum: self.max_message_length,
-            })?;
+        let total = MSG_HDR_TOTAL.saturating_add(payload.len());
         if total > self.max_message_length {
             std::hint::cold_path();
             return Err(ClusterError::PayloadTooLarge {
@@ -944,11 +962,7 @@ impl AeronCluster {
         gathered[0] = &header;
         let mut total = MSG_HDR_TOTAL;
         for (index, part) in parts.iter().enumerate() {
-            total = total.checked_add(part.len()).ok_or(ClusterError::PayloadTooLarge {
-                operation: "offer_vectors",
-                requested: part.len(),
-                maximum: self.max_message_length,
-            })?;
+            total = total.saturating_add(part.len());
             gathered[index + 1] = part;
         }
         if total > self.max_message_length {
@@ -1367,13 +1381,28 @@ impl AeronCluster {
                 term: self.accepted_leadership_term_id.unwrap_or(self.leadership_term_id),
                 image_session_id: self.egress_image.as_ref().map(|bound| bound.session_id),
             },
+            leader_announced: self.accepted_leadership_term_id.is_some(),
             closed_leader: None,
         }
     }
 
     /// An accepted CLOSED ends the session even if a fragment in the poll
     /// caused a decode or callback error.
+    #[inline]
     fn apply_polled(
+        &mut self,
+        session_closed: bool,
+        new_leader: Option<NewLeader>,
+        decode_err: Option<ClusterError>,
+    ) -> Result<(), ClusterError> {
+        if !session_closed && new_leader.is_none() && decode_err.is_none() {
+            return self.poll_state();
+        }
+        self.apply_events(session_closed, new_leader, decode_err)
+    }
+
+    #[cold]
+    fn apply_events(
         &mut self,
         session_closed: bool,
         new_leader: Option<NewLeader>,
@@ -1382,13 +1411,27 @@ impl AeronCluster {
         if session_closed {
             self.finish_close();
         } else if let Some(event) = new_leader {
-            self.on_new_leader_event(event)?;
+            if self.is_connected_to(&event) {
+                self.accepted_leadership_term_id = Some(event.leadership_term_id);
+            } else {
+                self.on_new_leader_event(event)?;
+            }
         }
         if let Some(e) = decode_err {
-            std::hint::cold_path();
             return Err(e);
         }
         self.poll_state()
+    }
+
+    /// Whether the connect moved to this leader already. The publication must
+    /// stay then: the cluster ends a session once the ingress image of its first
+    /// keep-alive is gone.
+    fn is_connected_to(&self, event: &NewLeader) -> bool {
+        self.state == SessionState::Connected
+            && self.ingress_reaches_leader
+            && event.leadership_term_id == self.leadership_term_id
+            && event.leader_member_id == self.leader_member_id
+            && self.ingress.is_connected()
     }
 
     /// Resolves the new leader's ingress channel before changing session state.
@@ -1630,7 +1673,17 @@ impl AeronCluster {
 
     /// Advances the session state without polling fragments (Java
     /// `pollStateChanges`). It is the second half of [`Self::poll`].
+    #[inline]
     fn poll_state(&mut self) -> Result<(), ClusterError> {
+        // A connected session has no pending ingress, so a healthy one is done.
+        if self.state == SessionState::Connected && self.is_egress_connected() {
+            return Ok(());
+        }
+        self.poll_state_change()
+    }
+
+    #[cold]
+    fn poll_state_change(&mut self) -> Result<(), ClusterError> {
         self.poll_pending_ingress(enqueue_leader_ingress)?;
         let connected = self.is_egress_connected();
         // The new leader's egress image closed before its ingress connected:
@@ -1705,6 +1758,7 @@ impl AeronCluster {
     ///     Ok(())
     /// }
     /// ```
+    #[inline]
     pub fn try_claim(&mut self, payload_len: usize) -> Result<ClusterClaim<'_>, ClusterError> {
         if self.state != SessionState::Connected {
             std::hint::cold_path();
@@ -1712,13 +1766,7 @@ impl AeronCluster {
         }
         // A claim is one frame, so the max payload length caps it too.
         let maximum = self.max_message_length.min(self.max_payload_length);
-        let total = MSG_HDR_TOTAL
-            .checked_add(payload_len)
-            .ok_or(ClusterError::PayloadTooLarge {
-                operation: "try_claim",
-                requested: payload_len,
-                maximum,
-            })?;
+        let total = MSG_HDR_TOTAL.saturating_add(payload_len);
         if total > maximum {
             std::hint::cold_path();
             return Err(ClusterError::PayloadTooLarge {
@@ -1751,7 +1799,7 @@ impl AeronCluster {
             .cluster_session_id(self.cluster_session_id)
             .timestamp(0);
 
-        Ok(ClusterClaim { claim, payload_len })
+        Ok(ClusterClaim { claim })
     }
 }
 
@@ -1802,16 +1850,15 @@ pub(crate) fn apply_state_transition(
 /// driver may turn the claimed frame into padding.
 #[must_use = "call commit() to publish or abort() to discard the claim"]
 pub struct ClusterClaim<'a> {
+    /// Exactly the session header and the payload.
     claim: AeronClaim<'a>,
-    payload_len: usize,
 }
 
 impl ClusterClaim<'_> {
     /// The writable payload region after the `SessionMessageHeader`.
     #[inline]
     pub fn payload_mut(&mut self) -> &mut [u8] {
-        let start = MSG_HDR_TOTAL;
-        &mut self.claim.data()[start..start + self.payload_len]
+        &mut self.claim.data()[MSG_HDR_TOTAL..]
     }
 
     /// The stream position Aeron assigned to this claim.
@@ -1871,6 +1918,8 @@ pub struct AsyncClusterConnect {
     egress: Option<AeronSubscription>,
     /// Reassembles fragmented handshake events; made on the first egress poll.
     connect_assembler: Option<AeronControlledFragmentClosureAssembler>,
+    /// Whether the last egress poll read a fragment, so there may be more.
+    pub(crate) read_fragment: bool,
     /// Every member while `ingressEndpoints` is set. Empty for one channel.
     members: Vec<MemberIngress>,
     /// For [`ClusterError::Timeout`]: the members whose add failed.
@@ -1880,6 +1929,12 @@ pub struct AsyncClusterConnect {
     attempt: ConnectAttempt,
     /// The endpoint of the publication currently in `ingress`.
     active_endpoint: Option<String>,
+    /// The members named by the last REDIRECT.
+    redirect_endpoints: Option<String>,
+    /// The OK is in, from a leader whose ingress is not connected yet.
+    awaiting_leader_ingress: bool,
+    /// For the client: see [`AeronCluster`]'s field of this name.
+    ingress_reaches_leader: bool,
     /// The user's timeout, else 20 s, until an OK replaces it with twice the heartbeat.
     concluded_new_leader_timeout_ms: u64,
     step: ConnectStep,
@@ -1889,6 +1944,19 @@ pub struct AsyncClusterConnect {
     cluster_session_id: i64,
     leadership_term_id: i64,
     leader_member_id: i32,
+}
+
+/// Which ingress reaches the leader that sent the OK.
+#[derive(PartialEq, Eq)]
+enum LeaderIngress {
+    /// The publication that carried the request.
+    Held,
+    /// One to this endpoint.
+    At(String),
+    /// A single channel that no REDIRECT named does not say which member it
+    /// reaches. The new leader's `NewLeaderEvent`, right after its OK, moves
+    /// that session.
+    Unknown,
 }
 
 /// A step of the [`AsyncClusterConnect`] state machine. Each call to
@@ -1902,7 +1970,8 @@ pub enum ConnectStep {
     /// Offering the session-connect request, once a REDIRECT's publication
     /// exists.
     SendConnect,
-    /// Waiting for the `NewLeaderEvent` or OK response.
+    /// Waiting for the response, and after an OK from another member than the
+    /// one that has the request, for that member's ingress.
     PollResponse,
     /// The connect is complete and [`AsyncClusterConnect::finish`] may be called.
     Done,
@@ -1923,12 +1992,16 @@ impl AsyncClusterConnect {
             ingress: None,
             egress: None,
             connect_assembler: None,
+            read_fragment: false,
             members: Vec::new(),
             skipped_members: Vec::new(),
             builder,
             aeron_dir,
             attempt,
             active_endpoint: None,
+            redirect_endpoints: None,
+            awaiting_leader_ingress: false,
+            ingress_reaches_leader: false,
             concluded_new_leader_timeout_ms,
             step: ConnectStep::CreateTransport,
             deadline: None,
@@ -1982,6 +2055,7 @@ impl AsyncClusterConnect {
     /// As [`AeronCluster::connect`]. An error ends this connect: to try again,
     /// start another.
     pub fn poll(&mut self) -> Result<bool, ClusterError> {
+        self.read_fragment = false;
         if self.aeron.is_none() {
             self.open()?;
         }
@@ -2089,6 +2163,13 @@ impl AsyncClusterConnect {
     /// The `PollResponse` step: reads the handshake's response, answers a
     /// challenge or follows a redirect.
     fn poll_response(&mut self) -> Result<bool, ClusterError> {
+        if self.awaiting_leader_ingress {
+            self.adopt_connected_member();
+            if self.ingress.is_some() {
+                self.step = ConnectStep::Done;
+            }
+            return Ok(self.ingress.is_none());
+        }
         if self.attempt.challenge_bytes.is_some() && self.send_handshake()? != HandshakeOffer::Sent {
             return Ok(true);
         }
@@ -2114,11 +2195,23 @@ impl AsyncClusterConnect {
                         .egress
                         .as_ref()
                         .and_then(|egress| EgressImage::bind(egress, image_session_id));
+                    let leader = self.locate_leader()?;
+                    self.ingress_reaches_leader = leader != LeaderIngress::Unknown;
+                    if let LeaderIngress::At(endpoint) = leader {
+                        self.move_ingress(&endpoint)?;
+                        self.awaiting_leader_ingress = true;
+                        return Ok(true);
+                    }
                     self.step = ConnectStep::Done;
                     return Ok(false);
                 }
                 HandshakeEvent::AuthRejected { detail } => return Err(ClusterError::AuthRejected { detail }),
-                HandshakeEvent::Redirect { endpoint } => self.follow_redirect(&endpoint)?,
+                HandshakeEvent::Redirect { endpoint, endpoints } => {
+                    self.move_ingress(&endpoint)?;
+                    self.redirect_endpoints = Some(endpoints);
+                    self.attempt.on_redirect();
+                    self.step = ConnectStep::SendConnect;
+                }
                 HandshakeEvent::Challenge {
                     cluster_session_id,
                     encoded_challenge,
@@ -2159,31 +2252,58 @@ impl AsyncClusterConnect {
         client.cluster_session_id = self.cluster_session_id;
         client.leadership_term_id = self.leadership_term_id;
         client.leader_member_id = self.leader_member_id;
+        client.ingress_reaches_leader = self.ingress_reaches_leader;
         client.new_leader_timeout_ms = self.concluded_new_leader_timeout_ms;
         client.state = SessionState::Connected;
         Ok(client)
     }
 
-    /// Follows a REDIRECT. A single-channel connect adds the leader without
-    /// waiting, and a fan-out connect reuses the leader's publication when it
-    /// already exists.
-    fn follow_redirect(&mut self, endpoint: &str) -> Result<(), ClusterError> {
-        if self.members.is_empty() && self.active_endpoint.is_none() {
-            let channel = uri::ingress_channel_for_endpoint(self.builder.ingress_channel_c_str(), endpoint)?;
-            self.ingress_channel = Some(channel);
-            self.ingress = None;
-        } else {
-            redirect_members(
-                &self.builder,
-                &mut self.members,
-                &mut self.ingress,
-                &mut self.active_endpoint,
-                endpoint,
-            )?;
+    /// Where the leader that sent the OK listens. It is another member than the
+    /// one that has the request when that one lost its leadership after it
+    /// opened the session; it drops the messages of the new term.
+    fn locate_leader(&self) -> Result<LeaderIngress, ClusterError> {
+        // Every member reads the one channel.
+        if self
+            .builder
+            .ingress_channel_c_str()
+            .is_some_and(uri::is_shared_ingress_channel)
+        {
+            return Ok(LeaderIngress::Held);
         }
-        self.attempt.on_redirect();
-        self.step = ConnectStep::SendConnect;
-        Ok(())
+        let endpoints = self
+            .redirect_endpoints
+            .as_deref()
+            .or(self.builder.ingress_endpoints.as_deref());
+        let (Some(endpoints), Some(active)) = (endpoints, &self.active_endpoint) else {
+            return Ok(LeaderIngress::Unknown);
+        };
+        let leader = self.leader_member_id;
+        let endpoint = crate::poller::parse_leader_endpoint(endpoints, leader)?.ok_or_else(|| {
+            ClusterError::connect(format!(
+                "the OK came from leader member {leader}, which has no endpoint in {endpoints}"
+            ))
+        })?;
+        Ok(if endpoint == *active {
+            LeaderIngress::Held
+        } else {
+            LeaderIngress::At(endpoint)
+        })
+    }
+
+    /// Moves the ingress to the member at `endpoint` without waiting. A fan-out
+    /// connect reuses that member's publication when it already exists.
+    fn move_ingress(&mut self, endpoint: &str) -> Result<(), ClusterError> {
+        if self.active_endpoint.is_none() {
+            self.ingress_channel = None;
+            self.ingress = None;
+        }
+        redirect_members(
+            &self.builder,
+            &mut self.members,
+            &mut self.ingress,
+            &mut self.active_endpoint,
+            endpoint,
+        )
     }
 
     fn adopt_connected_member(&mut self) {
@@ -2238,7 +2358,7 @@ impl AsyncClusterConnect {
                     .map_err(|e| ClusterError::aeron("AeronControlledFragmentClosureAssembler", e))?,
             ),
         };
-        poll_subscription(egress, assembler)
+        poll_subscription(egress, assembler, &mut self.read_fragment)
     }
 }
 
@@ -3305,6 +3425,106 @@ mod tests {
             "no challenge arrived"
         );
         assert_eq!(client.ingress_position(), requested, "the late response was sent");
+        Ok(())
+    }
+
+    /// Another session's messages on a shared egress stream come faster than one
+    /// for each idle, so a connect that idled after each would never reach its
+    /// own reply.
+    #[test]
+    fn a_blocking_connect_reads_past_other_sessions_without_idling() -> Result<(), Box<dyn Error>> {
+        struct Never;
+        impl IdleStrategy for Never {
+            fn idle(&mut self, _: i32) {
+                panic!("idled with messages left to read");
+            }
+        }
+
+        let (_driver, client, responses) = ipc_client("shared-egress")?;
+        let _reader = client
+            .aeron
+            .add_subscription(IPC, client.ingress_stream_id, TEST_TIMEOUT)?;
+        wait_for_ingress(&client.ingress, true)?;
+        let mut connect = fanout_sending_connect(&client);
+        connect.egress = Some(client.aeron.add_subscription(IPC, 102, TEST_TIMEOUT)?);
+        wait_until("no egress image", || {
+            Ok(connect.egress.as_ref().is_some_and(AeronSubscription::is_connected))
+        })?;
+        assert!(connect.poll()?);
+        assert_eq!(connect.step(), ConnectStep::PollResponse);
+
+        for payload in 0..20 {
+            send_message(&responses, payload)?;
+        }
+        let mut frame = [0; 128];
+        let ok = SessionEventEncoder::wrap_and_apply_header(&mut frame, 0)
+            .fixed(&SessionEventFixedFields {
+                correlation_id: connect.attempt.correlation_id.ok_or("no correlation id")?,
+                cluster_session_id: TEST_SESSION + 1,
+                leadership_term_id: 10,
+                leader_member_id: 0,
+                code: EventCode::OK,
+                version: Some(0),
+                leader_heartbeat_timeout_ns: None,
+            })
+            .detail(b"")?;
+        send_frame(&responses, ok.as_bytes_with_header())?;
+        crate::poll_connect_until_done(&mut connect, &mut Never)?;
+        assert_eq!(connect.cluster_session_id, TEST_SESSION + 1);
+        Ok(())
+    }
+
+    /// A leader that learnt of the session from the log sends its OK first and
+    /// then a `NewLeaderEvent`, both with its own term. The connect reads the
+    /// OK with ingress still on the leader that died.
+    #[test]
+    fn a_leader_announced_in_the_term_of_the_ok_is_followed_once() -> Result<(), Box<dyn Error>> {
+        let (_driver, mut client, leader) = ipc_client("leader-same-term")?;
+        let mut listener = Payloads::default();
+        send_leader(&leader, client.leadership_term_id(), 1)?;
+        poll_fragment(&mut client, &mut listener)?;
+        assert_eq!(client.state(), SessionState::AwaitingNewLeader);
+        let pending = client.pending_ingress.as_ref().ok_or("the event was dropped")?;
+        assert_eq!((pending.leadership_term_id, pending.leader_member_id), (10, 1));
+
+        let since = client.awaiting_leader_since;
+        send_leader(&leader, 10, 1)?;
+        poll_fragment(&mut client, &mut listener)?;
+        assert_eq!(client.awaiting_leader_since, since, "a repeat restarted the wait");
+        Ok(())
+    }
+
+    /// A member that was cut off can subscribe again after the others elected
+    /// another leader, and it drops what it is sent. Its egress image and the
+    /// session's term look as they did before, so only a `NewLeaderEvent` ends
+    /// the wait.
+    #[test]
+    fn ingress_that_connects_again_does_not_resume_the_session() -> Result<(), Box<dyn Error>> {
+        let (_driver, mut client, _egress) = ipc_client("leader-returns")?;
+        client.new_leader_timeout_ms = 500;
+        let ingress = |client: &AeronCluster| {
+            client
+                .aeron
+                .add_subscription(IPC, client.ingress_stream_id, TEST_TIMEOUT)
+        };
+        let leader = ingress(&client)?;
+        wait_for_ingress(&client.ingress, true)?;
+        drop(leader);
+        wait_for_ingress(&client.ingress, false)?;
+        assert!(client.offer(b"lost").is_err());
+        let mut listener = Payloads::default();
+        assert_eq!(client.state(), SessionState::AwaitingNewLeader);
+
+        let _leader = ingress(&client)?;
+        wait_for_ingress(&client.ingress, true)?;
+        let mut lost = None;
+        wait_until("the wait for a new leader never ended", || {
+            lost = client.poll(&mut listener, 10).err();
+            assert_ne!(client.state(), SessionState::Connected);
+            assert!(client.offer(b"after").is_err());
+            Ok(lost.is_some())
+        })?;
+        assert!(matches!(lost, Some(ClusterError::Disconnected { .. })), "{lost:?}");
         Ok(())
     }
 

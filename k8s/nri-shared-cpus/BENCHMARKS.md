@@ -10,6 +10,8 @@ the EKS lane measured. Raw files: [`lab/results/`](lab/results/), one directory 
 | 20261024230400 | shared-CPU scaling, then 5 bench reps, before the fixes (its trace failed: tracefs is root-only, fixed since) | [`azure-20261024230400/`](lab/results/azure-20261024230400/) |
 | 20261024212712 | the first bench, an older layout (exclusive CPUs 2-7), superseded | [`azure-20261024212712/`](lab/results/azure-20261024212712/) |
 
+| eks-20261230-190610 | [a helper's wake-up wait and the cost of the pin](#eks-c8gxlarge-run-eks-20261230-190610), on two EKS nodes, chart and image 0.1.9 | [`eks-20261230-190610/`](lab/results/eks-20261230-190610/) |
+
 ## Setup
 
 | item | value |
@@ -120,6 +122,88 @@ admitted with `ERGON_SHARED_CPUS=1` and `ERGON_ISOLATED_CPUS=3,4`; in three
 `ps -L` snapshots its spin thread (`gp-hot`) was on CPU 3, allowed 3, and
 every other thread on CPU 1, allowed 1. An exec-probe hot pod was denied.
 
+<a id="eks-c8gxlarge-run-eks-20261230-190610"></a>
+
+## A helper's wake-up wait, and the pin (run eks-20261230-190610)
+
+A thread that sleeps on the shared CPU normally runs 2 to 11 µs after its
+timer. When other threads are busy there it can wait for their turns of the
+CPU: 21.17 ms was the longest of 1,080,000 wake-ups. That is no upper bound.
+A thread pins itself once, at start-up: the pin took 47.29 µs at most. Reading
+the CPU variable before it took under 1 µs at p50, and 3.03 ms once on a busy
+CPU. **Do not put work with a deadline of tens of milliseconds or less on a
+shared CPU that other threads keep busy.**
+
+| item | value |
+|---|---|
+| nodes | 2 x `c8g.xlarge` spot (4 vCPUs, Graviton4, no SMT), EKS 1.36, AL2023, kernel 6.18.65, containerd 2.3.7, runc 1.4.4 |
+| layout | CPU 0: system and `sharedCpus`. CPU 1: every NIC interrupt. CPUs 2-3: `isolcpus=managed_irq,domain` + `nohz_full` + `rcu_nocbs`, THP `never`, fair server 0 |
+| pod | Guaranteed `cpu: 1`, `ergon.io/shared-millicpus: 1000`, label `ergon.io/latency: hot`. The probe is a child of PID 1, so it has the hook's CPU (0) and timer slack (1 ns) |
+| `gapprobe wake` | sleeps to a fixed grid, 1 ms apart, and records how late it runs. A stall of 10 ms makes about ten grid times late, and each counts, so a value is the lateness of a grid time, not always one wait for the CPU |
+| `gapprobe pin` | 10,000 times: read `ERGON_ISOLATED_CPUS` and take its first CPU, then `sched_setaffinity` from CPU 0 to it, the move included |
+| idle | only the node's own daemons on CPU 0 |
+| node load | four `stress-ng --cpu` threads on CPU 0, in another pod that requests half a CPU |
+| own helpers | `stress-ng --cpu 1 --vm 1` and a UDP reader, its sender set to 20,000 datagrams/s, in the pod itself |
+| min and percentiles | the upper edges of histogram buckets. The max is exact |
+
+### Wake-up wait on the shared CPU
+
+µs, three 60 s repetitions pooled for each row (`pooled.txt`).
+
+| CPU 0 | node | n | min | p50 | p99 | p99.9 | p99.99 | max | grid times 1 ms or more late | cause of the max (inferred, see below) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| idle | a | 180,000 | 2.21 | 2.46 | 9.73 | 504 | 2,490 | 5,070 | 0.045 % | a node daemon kept the CPU: `kubelet` |
+| idle | b | 180,000 | 1.84 | 2.46 | 10.62 | 508 | 2,785 | 4,170 | 0.042 % | the same: `kubelet`, `containerd` |
+| node load | a | 180,000 | 3.33 | 6.40 | 7.49 | 365 | 8,520 | 9,432 | 0.090 % | one `stress-ng` thread kept the CPU |
+| node load | b | 180,000 | 3.10 | 6.46 | 7.55 | 6,357 | 9,437 | 9,722 | 0.230 % | the same |
+| own helpers | a | 180,000 | 2.66 | 6.53 | 1,966 | 17,039 | 19,661 | 20,640 | 1.060 % | two `stress-ng` threads, one after the other |
+| own helpers | b | 180,000 | 2.91 | 6.46 | 1,999 | 16,384 | 19,661 | 21,171 | 1.060 % | the same |
+
+- The causes come from one more repetition of 20 s for each row, under a
+  kernel trace of CPU 0 ([`trace-causes.txt`](lab/results/eks-20261230-190610/trace-causes.txt)):
+  what ran between the grid time and the wake-up. Its maxima were 3.22 and
+  3.62 ms idle, 9.56 and 11.81 ms under node load, 19.42 and 20.36 ms with
+  own helpers. The repetitions in the table were not traced, so for them the
+  cause is inferred from the same sizes.
+- The scheduler tick on CPU 0 is 10 ms ([`pin-trace-causes.txt`](lab/results/eks-20261230-190610/pin-trace-causes.txt)).
+  In the longest waits a `stress-ng` thread ran for 9.5 to 10 ms before it gave
+  way, which fits one tick for each thread.
+- The timer was on time. The trace report lists the ten longest waits of each
+  row; where the wait did not begin behind an earlier one, the timer fired
+  within 10 µs.
+
+### Cost of the pin and the CPU variable
+
+µs, three times 10,000 pooled for each row. An application does both once a
+thread, at start-up.
+
+| what | CPU 0 | node | n | min | p50 | p99 | p99.99 | max | cause of the max |
+|---|---|---|---|---|---|---|---|---|---|
+| read `ERGON_ISOLATED_CPUS` | idle | a | 30,000 | 0.31 | 0.35 | 0.41 | 5.44 | 10.84 | unexplained: not traced, and no involuntary switch in that repetition |
+| read `ERGON_ISOLATED_CPUS` | idle | b | 30,000 | 0.35 | 0.38 | 0.43 | 2.37 | 5.03 | unexplained, as above |
+| read `ERGON_ISOLATED_CPUS` | own helpers | a | 30,000 | 0.38 | 0.94 | 4.61 | 18.94 | 3,031 | inferred: another process took the CPU in the middle of the read (in the trace: `runc`, a 36 µs read) |
+| read `ERGON_ISOLATED_CPUS` | own helpers | b | 30,000 | 0.38 | 0.85 | 4.67 | 25.86 | 132 | inferred, as above |
+| pin to the exclusive CPU | idle | a | 30,000 | 5.31 | 5.57 | 6.08 | 14.59 | 36.31 | the first pin logged in a repetition |
+| pin to the exclusive CPU | idle | b | 30,000 | 5.57 | 5.82 | 6.27 | 20.48 | 38.56 | the first pin logged in a repetition |
+| pin to the exclusive CPU | own helpers | a | 30,000 | 6.14 | 10.11 | 16.64 | 22.78 | 45.35 | the first pin logged in a repetition |
+| pin to the exclusive CPU | own helpers | b | 30,000 | 6.34 | 10.24 | 17.92 | 34.82 | 47.29 | the first pin logged in a repetition |
+
+- The first pin is the one an application pays. The first one logged (10 µs or
+  more), within 70 µs of the start, took 25 to 47 µs in all twelve
+  repetitions. Of the 120,000 pins, 40 later ones took over 20 µs, 40.00 µs at
+  most.
+- The traces of four such pins
+  ([`pin-trace-causes.txt`](lab/results/eks-20261230-190610/pin-trace-causes.txt)) show no other
+  thread in the way, and a timer interrupt in one. Cold caches would explain
+  them; this run did not measure that. The longest later pins in the traces
+  had the scheduler tick in the middle of the move.
+
+### What the same run checked on EKS
+
+86 checks, 42 on each node and 2 on the cluster
+([`checks.tsv`](lab/results/eks-20261230-190610/checks.tsv)): all passed. The
+list is in [RELEASE.md](RELEASE.md#next-release-019-prepared-and-not-published).
+
 ## EKS c8g.xlarge (run eks-nri-20261025-082023)
 
 A two-node EKS run: EKS 1.36, AL2023, 2 x `c8g.xlarge`
@@ -207,7 +291,7 @@ tail of verification; detection is bounded by the probe period in both.
   removal. The kubelet's status sync comes after the probe result timed
   above. Plugin pod start and `Synchronize` were also not timed apart.
 
-- A helper's wake-up wait on a shared CPU, and the timer slack's effect on it.
+- The timer slack's effect on a helper's wake-up wait.
 - The scale step with the THP and fair-server fixes (its spin maxima above
   are from before them).
 - Another VM size, x86, bare metal. The hot-thread spin probe on EKS.

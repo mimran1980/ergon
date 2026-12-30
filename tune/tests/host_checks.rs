@@ -220,6 +220,52 @@ fn t1_does_not_ask_nohz_full_of_an_sqpoll_cpu() -> R {
     Ok(())
 }
 
+/// `nohz_full` makes every system call dearer, so a loop that makes them is
+/// told about the tick, not warned, and its boot line leaves `nohz_full` out.
+#[test]
+fn t1_informs_about_the_tick_on_a_loop_that_makes_system_calls() -> R {
+    let f = c9g_tuned("t1-syscalls")?;
+    f.file("/sys/devices/system/cpu/nohz_full", "\n")?;
+    for role in [Role::Loop, Role::Receiver] {
+        let v = t1_isolation(&f.host(), &HotSet::new().with(3, role).makes_syscalls(3));
+        let found = findings(&v);
+        assert_eq!(found.len(), 1, "{v:#?}");
+        assert_eq!(found[0].severity, Severity::Info, "{v:#?}");
+        for part in [
+            "CPU 3 (",
+            "is not nohz_full",
+            "dearer",
+            "`isolcpus=domain,managed_irq,1-7 rcu_nocbs=1-7 irqaffinity=0`",
+        ] {
+            assert!(found[0].message.contains(part), "{part:?}: {v:#?}");
+        }
+    }
+    // Beside a loop that makes none, only that one is asked, and `isolcpus`
+    // leaves `nohz` out: the kernel wants it to match `nohz_full`.
+    let hot = HotSet::new()
+        .with(2, Role::Loop)
+        .with(3, Role::Loop)
+        .makes_syscalls(3);
+    let v = t1_isolation(&f.host(), &hot);
+    let warned: Vec<&Finding> = v.iter().filter(|f| f.is_warning()).collect();
+    assert_eq!(warned.len(), 1, "{v:#?}");
+    assert!(warned[0].message.contains("CPU 2 (loop)"), "{v:#?}");
+    assert!(
+        warned[0]
+            .message
+            .contains("`isolcpus=domain,managed_irq,1-7 nohz_full=2 rcu_nocbs=1-7 irqaffinity=0`"),
+        "{v:#?}"
+    );
+    // Isolation is still asked of both.
+    f.file("/sys/devices/system/cpu/isolated", "\n")?;
+    let v = t1_isolation(&f.host(), &hot);
+    let isolation = v
+        .iter()
+        .filter(|f| f.is_warning() && f.message.contains("is not isolated"));
+    assert_eq!(isolation.count(), 2, "{v:#?}");
+    Ok(())
+}
+
 #[test]
 fn t1_checks_only_busy_spinning_cpus() -> R {
     // The conductor and the EAL lcore sit on housekeeping CPU 0 on purpose.

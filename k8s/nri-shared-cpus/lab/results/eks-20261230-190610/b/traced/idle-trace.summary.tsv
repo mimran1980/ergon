@@ -1,0 +1,2 @@
+label	arm	rep	cpu	samples	p50_ns	p90_ns	p99_ns	p999_ns	p9999_ns	max_ns	max_end_ns	gaps	dropped	nvcsw	nivcsw	start_ns	end_ns	minflt	majflt
+idle-trace	idle	4	0	20000	3295	6015	14463	507903	2523135	3623111	1798629984305630324	82	0	20000	0	1798629966112999180	1798629986113074981	3	0

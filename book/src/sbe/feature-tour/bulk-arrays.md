@@ -1,14 +1,17 @@
 # Bulk arrays
 
-For a group whose entries have a fixed size (no var-data, no nested groups):
+Use bulk methods for fixed-size entries with no nested groups or length-prefixed
+fields (var-data). The check covers the region of bytes for the entries. It
+does not validate every field value.
 
-| You want to | Call | Checks |
+| Task | Method | Bounds check |
 |---|---|---|
 | Write entries you hold as structs | `bulk_add(&[Entry])` | One for the whole group |
-| Read every entry as a struct | `bulk_decode_into(&mut vec)`, which reuses the `Vec` | One for the whole group |
+| Read all remaining entries into structs | `bulk_decode_into(&mut vec)` reuses a vector. Use `bulk_decode()` to get a new one | One for the remaining entries |
 
-`bulk_decode_into` clears the `Vec` first and returns the number of entries. It is
-generated only when every field is required and in every version of the schema. Costs:
+On success, `bulk_decode_into` replaces the vector's contents and returns the
+number of entries copied. Bulk reads require fields present in every version
+and no optional fields. Costs:
 [Short text and whole groups](../benchmarks/text-and-groups.md). From an iterator
 instead of a slice: [`<group>_from`](iterator-groups.md).
 

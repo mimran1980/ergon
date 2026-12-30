@@ -1,10 +1,13 @@
 # Buffer sizing guide
 
-The rule table is [Buffer sizing](../sbe/core-concepts/buffer-sizing.md):
-`compute_length_with_header` for a fixed message,
-`try_compute_length_with_header` for var-data and groups of fixed-size entries,
-the staged `*EncodedLength` builder when a group's entries have their own
-groups or var-data.
+All lengths here count bytes including the header. Use the [rule
+table](../sbe/core-concepts/buffer-sizing.md) to choose a method.
+
+- For a fixed message, use `compute_length_with_header`.
+- For variable data and groups of fixed-size entries, use
+  `try_compute_length_with_header`.
+- For entries with their own groups or variable data, use the staged
+  `*EncodedLength` builder.
 
 A fixed message is a stack array of the length that page names:
 

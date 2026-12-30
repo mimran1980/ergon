@@ -1,0 +1,2 @@
+label	arm	rep	cpu	samples	p50_ns	p90_ns	p99_ns	p999_ns	p9999_ns	max_ns	max_end_ns	gaps	dropped	nvcsw	nivcsw	start_ns	end_ns	minflt	majflt
+node-load-trace	node-load	4	0	20000	8319	8959	9599	6815743	9961471	11806428	1798630239248883836	56	0	20000	0	1798630239236068546	1798630259236166077	3	0

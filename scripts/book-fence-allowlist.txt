@@ -6,7 +6,7 @@ book/src/cluster/chained-decoding.md:37 — deliberate; see page context
 book/src/cluster/chained-decoding.md:68 — deliberate; hidden cluster codec seam requires the cluster crate, which is outside the SBE book harness
 book/src/cluster/chained-decoding.md:106 — deliberate; hidden cluster codec seam requires the cluster crate, which is outside the SBE book harness
 book/src/cluster/session-builder.md:5 — deliberate; see page context
-book/src/cluster/session-builder.md:58 — deliberate; see page context
+book/src/cluster/session-builder.md:61 — deliberate; see page context
 book/src/samples/build-patterns.md:32 — deliberate; see page context
 book/src/samples/exchange-example.md:20 — deliberate; see page context
 book/src/samples/exchange-example.md:59 — deliberate; sample test snippet naming generated types that exist only in the sample crate
@@ -74,8 +74,23 @@ book/src/sbe/recipes/timestamps.md:156 — deliberate; see page context
 book/src/sbe/recipes/timestamps.md:180 — deliberate; see page context
 book/src/sbe/recipes/timestamps.md:239 — deliberate; see page context
 book/src/sbe/recipes.md:22 — deliberate; see page context
-book/src/tune/overview.md:256 — deliberate; {{#include}} of tune/tests/live.rs (ergon-tune), a test file the SBE book harness cannot link. Compile-checked where it lives: cargo test -p ergon-tune builds and runs it.
-book/src/tune/overview.md:264 — deliberate; {{#include}} of tune/tests/live.rs (ergon-tune, feature nic, Linux), a fragment of a test the SBE book harness cannot link. Compile-checked where it lives: cargo test -p ergon-tune --all-features builds and runs it on Linux.
-book/src/tune/overview.md:323 — deliberate; {{#include}} of tune/tests/host_checks.rs (ergon-tune), which the SBE book harness cannot link. Compile-checked where it lives: cargo test -p ergon-tune builds and runs it.
-book/src/project/ai-assistance/what-did-not-work.md:32 — historical fabricated specification example, not executable library code; retained as disclosure evidence.
+book/src/tune/overview.md:291 —deliberate; {{#include}} of tune/tests/live.rs (ergon-tune), a test file the SBE book harness cannot link. Compile-checked where it lives: cargo test -p ergon-tune builds and runs it.
+book/src/tune/overview.md:299 —deliberate; {{#include}} of tune/tests/live.rs (ergon-tune, feature nic, Linux), a fragment of a test the SBE book harness cannot link. Compile-checked where it lives: cargo test -p ergon-tune --all-features builds and runs it on Linux.
+book/src/tune/overview.md:362 —deliberate; {{#include}} of tune/tests/host_checks.rs (ergon-tune), which the SBE book harness cannot link. Compile-checked where it lives: cargo test -p ergon-tune builds and runs it.
+book/src/project/ai-assistance/what-did-not-work.md:8 — historical fabricated specification example, not executable library code; retained as disclosure evidence.
 book/src/sbe/getting-started.md:64 — deliberate; the include of $OUT_DIR/messages.rs exists only in the reader's crate; the fence after it compiles in the book harness
+book/src/snippets/decode-scalar-pair.md:1 — deliberate; {{#include}} of the perf_parity_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/snippets/fast-groups-timer.md:1 — deliberate; {{#include}} of the fast_groups_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/snippets/gap-probe-loop.md:1 — deliberate; {{#include}} of the gap probe's own source, a standalone crate the book harness cannot link. Compile-checked where it lives: cargo test --manifest-path k8s/nri-shared-cpus/lab/gapprobe/Cargo.toml.
+book/src/snippets/group-add.md:1 — deliberate; {{#include}} of the fast_groups_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/sbe/benchmarks/text-and-groups.md:156 — deliberate; {{#include}} of the fast_groups_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/sbe/benchmarks/text-and-groups.md:193 — deliberate; {{#include}} of the fast_groups_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/sbe/benchmarks/text-and-groups.md:275 — deliberate; {{#include}} of the fast_groups_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/sbe/benchmarks/text-and-groups.md:279 — deliberate; {{#include}} of the fast_groups_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/sbe/benchmarks/text-and-groups.md:494 — deliberate; {{#include}} of the fast_groups_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/sbe/design-notes/generated-speed.md:68 — deliberate; {{#include}} of the codec comparison's own source, a standalone crate the book harness cannot link. Compiled where it lives: sbe/benchmarks/compare/compare.sh.
+book/src/sbe/design-notes/generated-speed.md:128 — deliberate; {{#include}} of the codec comparison's own source, a standalone crate the book harness cannot link. Compiled where it lives: sbe/benchmarks/compare/compare.sh.
+book/src/sbe/design-notes/generated-speed.md:263 — deliberate; {{#include}} of the codec comparison's own source, a standalone crate the book harness cannot link. Compiled where it lives: sbe/benchmarks/compare/compare.sh.
+book/src/sbe/design-notes/generated-speed.md:401 — deliberate; {{#include}} of the fast_groups_bench benchmark's own source, which names generated types absent from the book harness. Compile-checked where it lives: cargo check -p ergo-sbe-benchmarks --benches.
+book/src/sbe/design-notes/generated-speed.md:642 — deliberate; {{#include}} of the codec comparison's own source, a standalone crate the book harness cannot link. Compiled where it lives: sbe/benchmarks/compare/compare.sh.
+book/src/tune/stalls.md:121 — deliberate; {{#include}} of tune/src/stops.rs (ergon-tune), a fragment of a private Linux function the book harness cannot link. Compile-checked where it lives: cargo check -p ergon-tune.

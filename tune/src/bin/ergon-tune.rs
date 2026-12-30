@@ -3,32 +3,40 @@
 //! can be checked before anything is deployed on it.
 //!
 //! ```text
-//! ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--tcp] [--busy-poll]
-//!            [--component io|md|rt] [--shared-stops] [--root DIR] [--all]
-//!            [--require]
+//! ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--family NAME]
+//!            [--sockets CPUS] [--tcp] [--busy-poll] [--component io|md|rt]
+//!            [--shared-stops] [--steal-probe SECONDS] [--root DIR] [--all] [--require]
 //! ```
 //!
 //! - `--hot`: the busy-spinning CPUs (default: the node's isolated ones).
 //!   T13 also checks all isolated CPUs. T34 checks only isolated CPUs.
 //! - `--nic`: a data NIC, a kernel interface (`ens6`) or a DPDK port's PCI
 //!   address (`0000:00:06.0`); adds T2, T6 and T20, and for an interface T31
-//!   (which runs `ethtool -S`) and T32; the first one is K8's. Repeatable.
+//!   (which runs `ethtool -S`), T32, and with feature `nic` (on by default)
+//!   N1, N5 and N6; the first one is K8's. Repeatable.
 //! - `--family`: the instance family (`c7i`, `m8g`); adds T26.
+//! - `--sockets`: the hot CPUs whose loops read or write kernel sockets. T1
+//!   reports a missing `nohz_full` there as info, because it makes each system
+//!   call dearer.
 //! - `--tcp`: the app sends latency-sensitive TCP. T21 and T33 warn when
 //!   their settings are enabled. Without this flag, they report info.
 //!   Under `--root`, both are unknown because the tree's `/proc/sys/net`
 //!   may refer to a different network namespace.
-//! - `--busy-poll`: sockets busy-poll (K5 asks for `CAP_NET_ADMIN`).
+//! - `--busy-poll`: sockets set `SO_BUSY_POLL` (K5 asks for `CAP_NET_ADMIN`).
+//!   Without it, `--sockets` or a kernel `--nic` adds T39.
 //! - `--component`: who runs on the hot CPUs, for T3's severity (default md).
 //! - `--shared-stops`: adds T37, which spins on the first two hot CPUs for a
 //!   second. Only while nothing else runs there.
+//! - `--steal-probe`: adds T38, which spins on every hot CPU for that many
+//!   seconds and warns when the hypervisor takes time meanwhile. Give it 60.
+//!   Only while nothing else runs there.
 //! - `--root`: check a tree mounted from a node (`/host`), not `/`.
 //! - `--all`: print the checks that passed too.
 //! - `--require`: exit 1 when a start under `ERGON_HOST_CHECKS=require`
 //!   would refuse, or when there are no hot CPUs to check.
 //!
 //! Under `--root`, T9 is not run (`/proc/self` there is this process, not an
-//! app's), nor are T21, T29, T31 and T33: a mounted tree's `/proc/sys/net` and
+//! app's), nor are T21, T29, T31, T33, N1, N5 and N6: a mounted tree's `/proc/sys/net` and
 //! `/proc/net` answer for this process's network namespace, a captured one's
 //! for the one it was captured in, and `ethtool` never reads a tree.
 //!
@@ -39,6 +47,7 @@
 //! Exit status: 0 reported, 1 refused (`--require`), 2 usage.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use ergon_tune::{
     Component, CpuSet, Finding, Host, HostCheckPolicy, HotSet, Needs, Nic, Role, Severity, Status,
@@ -48,21 +57,25 @@ use ergon_tune::{
     t21_tcp_autocorking, t25_frequency, t26_family_layout, t28_socket_buffers,
     t29_udp_rcvbuf_errors, t30_irqbalance, t31_ena_allowance, t32_mtu,
     t33_tcp_slow_start_after_idle, t34_fair_server, t35_stat_interval, t36_host_stalls,
-    t37_shared_stops,
+    t37_shared_stops, t38_busy_steal, t39_busy_poll, t40_swap, t41_mce_poll,
 };
+#[cfg(feature = "nic")]
+use ergon_tune::{EthtoolCache, n1_adaptive_rx, n5_irq_headroom, n6_fixed_rx_delay};
 
-const USAGE: &str = "usage: ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--family NAME] [--tcp] \
-                     [--busy-poll] [--component io|md|rt] [--shared-stops] [--root DIR] [--all] \
-                     [--require]";
+const USAGE: &str = "usage: ergon-tune [--hot CPUS] [--nic NAME|PCI]... [--family NAME] \
+                     [--sockets CPUS] [--tcp] [--busy-poll] [--component io|md|rt] \
+                     [--shared-stops] [--steal-probe SECONDS] [--root DIR] [--all] [--require]";
 
 #[allow(clippy::struct_excessive_bools)] // independent switches from the command line
 struct Args {
     hot: Option<CpuSet>,
     nics: Vec<Nic>,
     family: Option<String>,
+    sockets: CpuSet,
     tcp: bool,
     busy_poll: bool,
     shared_stops: bool,
+    steal_probe: Option<Duration>,
     component: Component,
     root: Option<String>,
     all: bool,
@@ -74,9 +87,11 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         hot: None,
         nics: Vec::new(),
         family: None,
+        sockets: CpuSet::new(),
         tcp: false,
         busy_poll: false,
         shared_stops: false,
+        steal_probe: None,
         component: Component::Md,
         root: None,
         all: false,
@@ -109,9 +124,22 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 };
             }
             "--root" => a.root = Some(value("--root")?),
+            "--sockets" => {
+                let v = value("--sockets")?;
+                a.sockets = CpuSet::parse_list(&v).map_err(|e| format!("--sockets {v}: {e}"))?;
+            }
             "--tcp" => a.tcp = true,
             "--busy-poll" => a.busy_poll = true,
             "--shared-stops" => a.shared_stops = true,
+            "--steal-probe" => {
+                let v = value("--steal-probe")?;
+                let seconds = v
+                    .parse()
+                    .ok()
+                    .filter(|&s| s > 0)
+                    .ok_or_else(|| format!("--steal-probe {v}: a whole number of seconds"))?;
+                a.steal_probe = Some(Duration::from_secs(seconds));
+            }
             "--all" => a.all = true,
             "--require" => a.require = true,
             other => return Err(format!("unknown argument {other}")),
@@ -227,8 +255,20 @@ fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
     f.extend(t34_fair_server(host));
     f.push(t35_stat_interval(host));
     f.extend(t36_host_stalls(host, spin));
+    f.push(t40_swap(host));
+    f.push(t41_mce_poll(host));
+    // For a kernel socket path only, and not one whose sockets set
+    // SO_BUSY_POLL themselves (`--busy-poll`).
+    let kernel_sockets =
+        !a.sockets.is_empty() || a.nics.iter().any(|n| matches!(n, Nic::Interface(_)));
+    if kernel_sockets && !a.busy_poll {
+        f.push(t39_busy_poll(host));
+    }
     if a.shared_stops {
         f.push(t37_shared_stops(host, spin));
+    }
+    if let Some(spin_for) = a.steal_probe {
+        f.push(t38_busy_steal(host, spin, spin_for));
     }
     f.push(if host.is_live() {
         t21_tcp_autocorking(host, a.tcp)
@@ -262,6 +302,13 @@ fn findings(host: &Host, a: &Args, spin: &HotSet) -> Vec<Finding> {
                 t31_not_checked()
             });
             f.push(t32_mtu(host, name, env_var));
+            #[cfg(feature = "nic")]
+            {
+                let mut cache = EthtoolCache::new();
+                f.push(n1_adaptive_rx(host, name, &mut cache));
+                f.push(n5_irq_headroom(host, name, &mut cache, spin));
+                f.push(n6_fixed_rx_delay(host, name, &mut cache));
+            }
         }
     }
     if !a.nics.is_empty() {
@@ -308,9 +355,20 @@ fn main() -> ExitCode {
         (None, Ok(c)) => (c, "isolated".to_owned()),
         (None, Err(e)) => (CpuSet::new(), format!("isolated: cannot read {e}")),
     };
+    let not_hot = a.sockets.difference(&cpus);
+    if !not_hot.is_empty() {
+        eprintln!(
+            "ergon-tune: --sockets {}: {not_hot} not among the hot CPUs ({from}); name them with --hot\n{USAGE}",
+            a.sockets
+        );
+        return ExitCode::from(2);
+    }
     let mut spin = HotSet::new();
     for c in cpus.iter() {
         spin.push(c, Role::Loop);
+    }
+    for c in a.sockets.iter() {
+        spin = spin.makes_syscalls(c);
     }
     if cpus.is_empty() {
         println!(

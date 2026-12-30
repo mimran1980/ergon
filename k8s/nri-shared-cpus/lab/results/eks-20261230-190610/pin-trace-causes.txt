@@ -1,0 +1,154 @@
+# spacing of the scheduler tick on CPU 0, ms: count
+node-load a {10: 2735}
+node-load b {10: 2738}
+own-helpers a {10: 2910}
+own-helpers b {10: 2792}
+
+## pin-idle a: 38081 ns, the first logged pin
+   15.5 us gp-hot-10964 [000] sched_switch: prev_comm=gp-hot prev_pid=10964 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   25.5 us <idle>-0 [002] irq_handler_entry: irq=1 name=IPI
+   26.5 us migration/0-21 [000] sched_waking: comm=gp-hot pid=10964 prio=120 target_cpu=002
+   26.5 us <idle>-0 [002] irq_handler_exit: irq=1 ret=handled
+   26.5 us migration/0-21 [000] sched_wakeup: comm=gp-hot pid=10964 prio=120 target_cpu=002
+   29.5 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=10964 next_prio=120
+   29.5 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=swapper/0 next_pid=0 next_prio=120
+
+## pin-idle a: 14563 ns
+    7.3 us gp-hot-10964 [000] sched_switch: prev_comm=gp-hot prev_pid=10964 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+    8.3 us migration/0-21 [000] sched_waking: comm=gp-hot pid=10964 prio=120 target_cpu=000
+   10.3 us <idle>-0 [002] irq_handler_entry: irq=2 name=IPI
+   11.3 us <idle>-0 [002] sched_wakeup: comm=gp-hot pid=10964 prio=120 target_cpu=002
+   11.3 us <idle>-0 [002] irq_handler_exit: irq=2 ret=handled
+   12.3 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=swapper/0 next_pid=0 next_prio=120
+   13.3 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=10964 next_prio=120
+
+## pin-idle a: 11063 ns
+    1.6 us gp-hot-10964 [000] sched_switch: prev_comm=gp-hot prev_pid=10964 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+    3.6 us migration/0-21 [000] irq_handler_entry: irq=10 name=arch_timer
+    3.6 us migration/0-21 [000] hrtimer_expire_entry: hrtimer=000000003f68d0dc function=hrtimer_wakeup now=504702445097
+    6.6 us migration/0-21 [000] irq_handler_exit: irq=10 ret=handled
+    6.6 us migration/0-21 [000] sched_waking: comm=gp-hot pid=10964 prio=120 target_cpu=000
+    7.6 us <idle>-0 [002] irq_handler_entry: irq=2 name=IPI
+    8.6 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=swapper/0 next_pid=0 next_prio=120
+    8.6 us <idle>-0 [002] sched_wakeup: comm=gp-hot pid=10964 prio=120 target_cpu=002
+    8.6 us <idle>-0 [002] irq_handler_exit: irq=2 ret=handled
+    9.6 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=10964 next_prio=120
+
+## pin-idle b: 42377 ns, the first logged pin
+   15.8 us gp-hot-11219 [000] sched_switch: prev_comm=gp-hot prev_pid=11219 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   28.8 us <idle>-0 [002] irq_handler_entry: irq=1 name=IPI
+   28.8 us <idle>-0 [002] irq_handler_exit: irq=1 ret=handled
+   28.8 us migration/0-21 [000] sched_waking: comm=gp-hot pid=11219 prio=120 target_cpu=002
+   29.8 us migration/0-21 [000] sched_wakeup: comm=gp-hot pid=11219 prio=120 target_cpu=002
+   32.8 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=11219 next_prio=120
+   32.8 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=swapper/0 next_pid=0 next_prio=120
+
+## pin-idle b: 41063 ns
+    5.6 us gp-hot-11219 [000] irq_handler_entry: irq=10 name=arch_timer
+    7.6 us gp-hot-11219 [000] hrtimer_expire_entry: hrtimer=000000007cccde8c function=tick_nohz_handler now=507170004425
+   16.6 us gp-hot-11219 [000] irq_handler_exit: irq=10 ret=handled
+   16.6 us gp-hot-11219 [000] softirq_entry: vec=7 [action=SCHED]
+   17.6 us gp-hot-11219 [000] softirq_exit: vec=7 [action=SCHED]
+   17.6 us gp-hot-11219 [000] softirq_entry: vec=9 [action=RCU]
+   33.6 us gp-hot-11219 [000] softirq_exit: vec=9 [action=RCU]
+   35.6 us gp-hot-11219 [000] sched_switch: prev_comm=gp-hot prev_pid=11219 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   36.6 us migration/0-21 [000] sched_waking: comm=gp-hot pid=11219 prio=120 target_cpu=000
+   37.6 us <idle>-0 [002] irq_handler_entry: irq=2 name=IPI
+   38.6 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=ksoftirqd/0 next_pid=15 next_prio=120
+   38.6 us <idle>-0 [002] sched_wakeup: comm=gp-hot pid=11219 prio=120 target_cpu=002
+   38.6 us ksoftirqd/0-15 [000] softirq_entry: vec=9 [action=RCU]
+   38.6 us <idle>-0 [002] irq_handler_exit: irq=2 ret=handled
+   39.6 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=11219 next_prio=120
+
+## pin-idle b: 17992 ns
+   10.3 us gp-hot-11219 [000] sched_switch: prev_comm=gp-hot prev_pid=11219 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   11.3 us migration/0-21 [000] sched_waking: comm=gp-hot pid=11219 prio=120 target_cpu=000
+   13.3 us <idle>-0 [002] irq_handler_entry: irq=2 name=IPI
+   15.3 us <idle>-0 [002] sched_wakeup: comm=gp-hot pid=11219 prio=120 target_cpu=002
+   15.3 us <idle>-0 [002] irq_handler_exit: irq=2 ret=handled
+   15.3 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=swapper/0 next_pid=0 next_prio=120
+   16.3 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=11219 next_prio=120
+
+## pin-own-helpers a: 32777 ns, the first logged pin
+    9.5 us gp-hot-19076 [000] sched_switch: prev_comm=gp-hot prev_pid=19076 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   11.5 us migration/0-21 [000] sched_waking: comm=gp-hot pid=19076 prio=120 target_cpu=000
+   18.5 us <idle>-0 [002] irq_handler_entry: irq=2 name=IPI
+   21.5 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=stress-ng-cpu next_pid=13982 next_prio=120
+   21.5 us <idle>-0 [002] sched_wakeup: comm=gp-hot pid=19076 prio=120 target_cpu=002
+   22.5 us <idle>-0 [002] irq_handler_exit: irq=2 ret=handled
+   23.5 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=19076 next_prio=120
+
+## pin-own-helpers a: 22861 ns
+   13.9 us gp-hot-19076 [000] sched_switch: prev_comm=gp-hot prev_pid=19076 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   15.9 us migration/0-21 [000] sched_waking: comm=gp-hot pid=19076 prio=120 target_cpu=000
+   19.9 us <idle>-0 [002] irq_handler_entry: irq=2 name=IPI
+   20.9 us <idle>-0 [002] sched_wakeup: comm=gp-hot pid=19076 prio=120 target_cpu=002
+   20.9 us <idle>-0 [002] irq_handler_exit: irq=2 ret=handled
+   21.9 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=19076 next_prio=120
+   21.9 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=stress-ng-cpu next_pid=13982 next_prio=120
+
+## pin-own-helpers a: 20681 ns
+    9.1 us gp-hot-19076 [000] sched_switch: prev_comm=gp-hot prev_pid=19076 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   10.1 us migration/0-21 [000] sched_waking: comm=gp-hot pid=19076 prio=120 target_cpu=000
+   18.1 us <idle>-0 [002] irq_handler_entry: irq=2 name=IPI
+   19.1 us <idle>-0 [002] sched_wakeup: comm=gp-hot pid=19076 prio=120 target_cpu=002
+   19.1 us <idle>-0 [002] irq_handler_exit: irq=2 ret=handled
+   19.1 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=19076 next_prio=120
+
+## pin-own-helpers b: 43991 ns, the first logged pin
+   14.5 us gp-hot-18687 [000] irq_handler_entry: irq=10 name=arch_timer
+   15.5 us gp-hot-18687 [000] hrtimer_expire_entry: hrtimer=000000009758ee9f function=hrtimer_wakeup now=1152715606935
+   17.5 us gp-hot-18687 [000] irq_handler_exit: irq=10 ret=handled
+   19.5 us gp-hot-18687 [000] sched_switch: prev_comm=gp-hot prev_pid=18687 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   30.5 us <idle>-0 [002] irq_handler_entry: irq=1 name=IPI
+   30.5 us migration/0-21 [000] sched_waking: comm=gp-hot pid=18687 prio=120 target_cpu=002
+   30.5 us <idle>-0 [002] irq_handler_exit: irq=1 ret=handled
+   31.5 us migration/0-21 [000] sched_wakeup: comm=gp-hot pid=18687 prio=120 target_cpu=002
+   33.5 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=gp-udp-src next_pid=14230 next_prio=120
+   33.5 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=18687 next_prio=120
+
+## pin-own-helpers b: 28840 ns
+    1.6 us gp-hot-18687 [000] irq_handler_entry: irq=1 name=IPI
+    1.6 us gp-hot-18687 [000] irq_handler_exit: irq=1 ret=handled
+    7.6 us gp-hot-18687 [000] irq_handler_entry: irq=10 name=arch_timer
+    7.6 us gp-hot-18687 [000] hrtimer_expire_entry: hrtimer=000000007cccde8c function=tick_nohz_handler now=1162190003209
+   12.6 us gp-hot-18687 [000] irq_handler_exit: irq=10 ret=handled
+   12.6 us gp-hot-18687 [000] softirq_entry: vec=7 [action=SCHED]
+   16.6 us gp-hot-18687 [000] softirq_exit: vec=7 [action=SCHED]
+   16.6 us gp-hot-18687 [000] softirq_entry: vec=9 [action=RCU]
+   18.6 us gp-hot-18687 [000] softirq_exit: vec=9 [action=RCU]
+   19.6 us gp-hot-18687 [000] sched_switch: prev_comm=gp-hot prev_pid=18687 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   24.6 us <idle>-0 [002] irq_handler_entry: irq=1 name=IPI
+   24.6 us <idle>-0 [002] irq_handler_exit: irq=1 ret=handled
+   24.6 us migration/0-21 [000] sched_waking: comm=gp-hot pid=18687 prio=120 target_cpu=002
+   25.6 us migration/0-21 [000] sched_wakeup: comm=gp-hot pid=18687 prio=120 target_cpu=002
+   26.6 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=runc next_pid=18793 next_prio=120
+   26.6 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=18687 next_prio=120
+
+## pin-own-helpers b: 23368 ns
+   11.8 us gp-hot-18687 [000] sched_switch: prev_comm=gp-hot prev_pid=18687 prev_prio=120 prev_state=D ==> next_comm=migration/0 next_pid=21 next_prio=0
+   13.8 us migration/0-21 [000] sched_waking: comm=gp-hot pid=18687 prio=120 target_cpu=000
+   19.8 us <idle>-0 [002] irq_handler_entry: irq=2 name=IPI
+   20.8 us <idle>-0 [002] sched_wakeup: comm=gp-hot pid=18687 prio=120 target_cpu=002
+   20.8 us <idle>-0 [002] irq_handler_exit: irq=2 ret=handled
+   21.8 us <idle>-0 [002] sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=gp-hot next_pid=18687 next_prio=120
+   22.8 us migration/0-21 [000] sched_switch: prev_comm=migration/0 prev_pid=21 prev_prio=0 prev_state=S ==> next_comm=gp-udp-src next_pid=14230 next_prio=120
+
+# reads of ERGON_ISOLATED_CPUS of 10 us or more, pin-own-helpers a: 0
+
+# reads of ERGON_ISOLATED_CPUS of 10 us or more, pin-own-helpers b: 3
+
+## read, pin-own-helpers b: 36005 ns
+    2.5 us gp-hot-18687 [000] sched_switch: prev_comm=gp-hot prev_pid=18687 prev_prio=120 prev_state=R ==> next_comm=runc next_pid=18793 next_prio=120
+    3.5 us runc-18793 [000] irq_handler_entry: irq=1 name=IPI
+    4.5 us runc-18793 [000] irq_handler_exit: irq=1 ret=handled
+   25.5 us runc-18793 [000] sched_switch: prev_comm=runc prev_pid=18793 prev_prio=120 prev_state=X ==> next_comm=runc next_pid=18798 next_prio=120
+   34.5 us runc-18798 [000] sched_switch: prev_comm=runc prev_pid=18798 prev_prio=120 prev_state=X ==> next_comm=gp-hot next_pid=18687 next_prio=120
+
+## read, pin-own-helpers b: 13643 ns
+    1.1 us gp-hot-18687 [000] irq_handler_entry: irq=1 name=IPI
+    1.1 us gp-hot-18687 [000] irq_handler_exit: irq=1 ret=handled
+    3.1 us gp-hot-18687 [000] sched_switch: prev_comm=gp-hot prev_pid=18687 prev_prio=120 prev_state=R ==> next_comm=runc next_pid=18744 next_prio=120
+   11.1 us runc-18744 [000] sched_switch: prev_comm=runc prev_pid=18744 prev_prio=120 prev_state=S ==> next_comm=gp-hot next_pid=18687 next_prio=120
+
+## read, pin-own-helpers b: 10009 ns

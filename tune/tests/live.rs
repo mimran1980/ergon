@@ -14,7 +14,8 @@ use ergon_tune::{
     t7_sched_policy, t8_smt_siblings, t9_cpu_quota, t10_smt_on, t13_workqueue_cpumask,
     t14_compaction, t15_host_tasks, t16_instrumentation, t17_ksm, t18_steal, t25_frequency,
     t28_socket_buffers, t29_udp_rcvbuf_errors, t30_irqbalance, t31_ena_allowance, t32_mtu,
-    t34_fair_server, t35_stat_interval, t36_host_stalls, thread_affinity, thread_policy,
+    t34_fair_server, t35_stat_interval, t36_host_stalls, t39_busy_poll, t40_swap, thread_affinity,
+    thread_policy,
 };
 
 // ANCHOR: run_all
@@ -57,6 +58,9 @@ fn run_all(host: &Host, cpus: &HotSet, interfaces: &[String]) -> Vec<Finding> {
     }));
     all.push(t29_udp_rcvbuf_errors(host));
     all.push(t30_irqbalance(host, cpus));
+    // For sockets that set no `SO_BUSY_POLL` of their own.
+    all.push(t39_busy_poll(host));
+    all.push(t40_swap(host));
     for i in interfaces {
         let nic = Nic::Interface(i.clone());
         all.extend(t2_nic_irqs(host, &nic, cpus));

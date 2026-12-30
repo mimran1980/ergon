@@ -240,23 +240,27 @@ pub(crate) fn generate_sbe_rt_src() -> String {
     let module = quote::quote! {
         pub mod sbe_rt {
             /// Marks the branch it is called in as unlikely: error and refusal
-            /// paths. A short spelling of `core::hint::cold_path`, which it inlines to.
+            /// paths. `black_box` keeps the branch's block apart: with nothing in it
+            /// but the constants of its error, the compiler folds it into the next one
+            /// and sets those constants before the branch, on the path without an error.
+            /// The tests that open a group call `cold_path` alone: with the block kept
+            /// apart, getters that open the same group again took more instructions.
             #[inline(always)]
             pub(crate) const fn cold() {
                 core::hint::cold_path();
+                core::hint::black_box(());
             }
 
             /// Whether a field that ends at `end` is missing from a block of `acting`
             /// bytes. `extent` is the end of its version's last field: all of them
-            /// test it, so one branch serves every getter. `black_box` stops the
-            /// compiler folding this into a test per field; only a cut block reaches it.
+            /// test it, so one branch serves every getter. [`cold`] stops the compiler
+            /// folding this into a test per field; only a cut block reaches it.
             #[inline(always)]
             pub(crate) const fn past_block(end: usize, extent: usize, acting: usize) -> bool {
                 if acting >= extent {
                     return false;
                 }
                 cold();
-                core::hint::black_box(());
                 end > acting
             }
 
@@ -1167,7 +1171,7 @@ pub(crate) fn generate_sbe_rt_src() -> String {
                 // what lets entry readers use the acting block length as the
                 // per-entry extent.
                 if block_length < min_fixed {
-                    cold();
+                    core::hint::cold_path();
                     if count > 0 {
                         return Err(DecodeError::BufferTooShort {
                             field,
@@ -1539,6 +1543,13 @@ pub(crate) fn encode_version_cap() -> Option<u16> {
 /// i.e. the encoder-owned items naming it are generated.
 pub(crate) fn encodable_at(since_version: u16) -> bool {
     matches!(encode_version_cap(), Some(cap) if since_version <= cap)
+}
+
+/// Run `f` for a message or group introduced at `since_version`. An encoder that
+/// drops it drops everything in it, whatever version that has.
+pub(crate) fn with_member_encode_cap<R>(since_version: u16, f: impl FnOnce() -> R) -> R {
+    let cap = encode_version_cap().filter(|cap| since_version <= *cap);
+    with_encode_version_cap(cap, f)
 }
 
 /// Rust keywords that cannot be used as bare identifiers.
@@ -2030,30 +2041,26 @@ pub(crate) fn message_absent_guard(
     guard(f, fields, value, tested)
 }
 
-/// What the getter of the array field `f` returns when the frame does not have
-/// it, and the line of its documentation that says so: the null of its type in
-/// each element, as in sbe-tool. Text reads as empty, a `uint8` one too. A
+/// The value of each array element when the frame lacks the field, and the
+/// getter's documentation for that case. Each element reads as its type's
+/// null, as in sbe-tool. Text reads as empty, a `uint8` one too. A
 /// required field of version 0 is in every frame that is not cut short.
-pub(crate) fn absent_array(
+pub(crate) fn absent_array_element(
     f: &MessageField,
     prim: PrimitiveType,
-    len: &syn::LitInt,
 ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
     let is_text = prim == PrimitiveType::Char || f.character_encoding.is_some();
     if is_text || (f.since_version == 0 && !outside_readable_extent(f)) {
         let element = format_ident!("{}", rust_type(prim));
         return (
-            quote::quote! { [0 as #element; #len] },
+            quote::quote! { 0 as #element },
             proc_macro2::TokenStream::new(),
         );
     }
     let null = composite_member_null_value(prim, f.null_value);
     let doc =
         "Each element is the null value of its type when the message does not have the field.";
-    (
-        quote::quote! { [#null; #len] },
-        quote::quote! { #[doc = #doc] },
-    )
+    (null, quote::quote! { #[doc = #doc] })
 }
 
 /// The guard of `f`; `tested_in_extent` is whether a field that ends within the
@@ -3516,8 +3523,11 @@ pub(crate) fn generate_prelude(
     }
 
     for msg in messages {
-        gen_types.push(format!("{}Decoder", to_pascal_case(&msg.name)));
-        gen_types.push(format!("{}Encoder", to_pascal_case(&msg.name)));
+        let name = to_pascal_case(&msg.name);
+        gen_types.push(format!("{name}Decoder"));
+        if encodable_at(msg.since_version) {
+            gen_types.push(format!("{name}Encoder"));
+        }
     }
 
     // sbe_rt types (exported from super::sbe_rt)
@@ -4003,6 +4013,15 @@ pub(crate) fn generate_any_message(
                     Self::try_decode(buf, offset)
                 }
             }
+
+            impl<'a> TryFrom<&'a [u8]> for AnyMessage<'a> {
+                type Error = sbe_rt::DecodeError;
+
+                #[inline]
+                fn try_from(buf: &'a [u8]) -> Result<Self, sbe_rt::DecodeError> {
+                    Self::try_decode(buf, 0)
+                }
+            }
         });
     }
 
@@ -4019,25 +4038,10 @@ pub(crate) fn generate_any_message(
                 marker_by_msg[to_pascal_case(&m.name).as_str()],
                 proc_macro2::Span::call_site(),
             );
-            let field_name = &m.name;
             decode_frame_arms.extend(quote::quote! {
                 #schema::TEMPLATE_ID => {
-                    let frame_end = offset.checked_add(frame_len).ok_or(
-                        sbe_rt::DecodeError::BufferTooShort {
-                            field: #field_name,
-                            needed: frame_len,
-                            available: buf.len().saturating_sub(offset),
-                        }
-                    )?;
-                    if frame_end > buf.len() {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::DecodeError::BufferTooShort {
-                            field: #field_name,
-                            needed: frame_len,
-                            available: buf.len().saturating_sub(offset),
-                        });
-                    }
-                    let decoder = #decoder::try_decode(&buf[..frame_end], offset)?;
+                    let decoder =
+                        #decoder::try_wrap(&buf[..frame_end], offset, block_length, version)?;
                     Ok(DecodedFrame {
                         message: Self::#name(decoder),
                         range: offset .. frame_end,
@@ -4109,7 +4113,6 @@ pub(crate) fn generate_any_message(
                         "blockLength",
                         header.block_length() as u64,
                     )?;
-                    let body_offset = offset + #header_size_lit;
 
                     #schema_id_validation
 
@@ -4210,21 +4213,7 @@ pub(crate) fn generate_any_message(
         for m in messages {
             let name = quote::format_ident!("{}", to_pascal_case(&m.name));
             encode_arms.extend(quote::quote! {
-                Self::#name(d) => {
-                    let len = d.encoded_length_with_header()?;
-                    // `len` is header-inclusive; copy the full frame, not body-only.
-                    if len > buf.len() {
-                        sbe_rt::cold();
-                        return Err(sbe_rt::EncodeError::BufferTooShort {
-                                field: "AnyMessage::encode",
-                                needed: len,
-                            available: buf.len(),
-                        });
-                    }
-                    let bytes = d.as_bytes_with_header()?;
-                    buf[..len].copy_from_slice(bytes);
-                    Ok(len)
-                }
+                Self::#name(d) => d.as_bytes_with_header()?,
             });
         }
 
@@ -4234,21 +4223,21 @@ pub(crate) fn generate_any_message(
                 /// Unknown templates copy the matched frame bytes.
                 #[inline]
                 pub fn encode(&self, buf: &mut [u8]) -> Result<usize, sbe_rt::EncodeError> {
-                    match self {
+                    let bytes = match self {
                         #encode_arms
-                        Self::Unknown { frame, .. } => {
-                            if frame.len() > buf.len() {
-                                sbe_rt::cold();
-                                return Err(sbe_rt::EncodeError::BufferTooShort {
-                                    field: "AnyMessage::encode",
-                                    needed: frame.len(),
-                                    available: buf.len(),
-                                });
-                            }
-                            buf[..frame.len()].copy_from_slice(frame);
-                            Ok(frame.len())
-                        }
+                        Self::Unknown { frame, .. } => *frame,
+                    };
+                    let len = bytes.len();
+                    if len > buf.len() {
+                        sbe_rt::cold();
+                        return Err(sbe_rt::EncodeError::BufferTooShort {
+                            field: "AnyMessage::encode",
+                            needed: len,
+                            available: buf.len(),
+                        });
                     }
+                    buf[..len].copy_from_slice(bytes);
+                    Ok(len)
                 }
             }
         });

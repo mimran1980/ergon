@@ -391,6 +391,7 @@ pub(crate) fn generate_message_decoder(
     {
         let hs = syn::LitInt::new(&header_size.to_string(), proc_macro2::Span::call_site());
         let header_short = super::region_exceeds_buffer(header_size, "offset");
+        let frame_short = super::region_exceeds_buffer(encoded_length, "offset");
         let hp = syn::Ident::new(&header_pascal, proc_macro2::Span::call_site());
         let en = syn::LitStr::new(&schema_name, proc_macro2::Span::call_site());
         let mn = syn::LitStr::new(&name, proc_macro2::Span::call_site());
@@ -422,6 +423,18 @@ pub(crate) fn generate_message_decoder(
                 }
             }
         };
+        let id_checks = quote::quote! {
+            let template_id = sbe_rt::checked_header_u16(
+                "templateId",
+                header.template_id() as u64,
+            )?;
+            #template_id_validation
+            let schema_id = sbe_rt::checked_header_u16(
+                "schemaId",
+                header.schema_id() as u64,
+            )?;
+            #schema_id_validation
+        };
         // `&`, not `&&`: the two ids become one masked compare of the header
         // word. The cold arm tests them one by one, in wire order, for the error.
         let identity_validation = quote::quote! {
@@ -429,16 +442,7 @@ pub(crate) fn generate_message_decoder(
                 & (header.schema_id() as u64 == Self::SCHEMA_ID as u64);
             if !expected {
                 sbe_rt::cold();
-                let template_id = sbe_rt::checked_header_u16(
-                    "templateId",
-                    header.template_id() as u64,
-                )?;
-                #template_id_validation
-                let schema_id = sbe_rt::checked_header_u16(
-                    "schemaId",
-                    header.schema_id() as u64,
-                )?;
-                #schema_id_validation
+                #id_checks
             }
         };
         let template_id_assert = if header_ti_constant {
@@ -470,6 +474,26 @@ pub(crate) fn generate_message_decoder(
             /// message-start coordinate system.
             #[inline]
             pub fn try_decode(buf: &'a [u8], offset: usize) -> Result<Self, sbe_rt::DecodeError> {
+                // A frame of this schema's own block length: one length test, and the
+                // ids and the block length in one masked compare of the header word.
+                if !(#frame_short) {
+                    let header = #hp(read_bytes::<#hs>(buf, offset));
+                    let current = (header.template_id() as u64 == Self::TEMPLATE_ID as u64)
+                        & (header.schema_id() as u64 == Self::SCHEMA_ID as u64)
+                        & (header.block_length() as u64 == Self::BLOCK_LENGTH as u64);
+                    if current {
+                        let acting_version = sbe_rt::checked_header_u16(
+                            "version",
+                            header.version() as u64,
+                        )?;
+                        // SAFETY: the header and the whole block are in the slice, and
+                        // no version of this schema reads past `BLOCK_LENGTH`.
+                        return Ok(unsafe {
+                            Self::wrap_unchecked(buf, offset, Self::BLOCK_LENGTH, acting_version)
+                        });
+                    }
+                }
+                sbe_rt::cold();
                 if #header_short {
                     sbe_rt::cold();
                     return Err(sbe_rt::DecodeError::BufferTooShort {
@@ -480,7 +504,7 @@ pub(crate) fn generate_message_decoder(
                 }
                 let header_bytes: [u8; #hs] = read_bytes::<#hs>(buf, offset);
                 let header = #hp(header_bytes);
-                #identity_validation
+                #id_checks
                 let acting_block_length = sbe_rt::checked_header_usize(
                     "blockLength",
                     header.block_length() as u64,
@@ -660,8 +684,13 @@ pub(crate) fn generate_message_decoder(
                     // structurally malformed buffer shorter than its declared
                     // block_length, in which case read_bytes panics — same as sbe-tool's
                     // try_into. This matches sbe-tool's `[T; N]` signature and perf.
-                    let (absent, absent_doc) = super::runtime::absent_array(f, *prim, &len_lit);
-                    let version_guard = message_absent_guard(f, &msg.fields, &absent);
+                    let (absent_element, absent_doc) =
+                        super::runtime::absent_array_element(f, *prim);
+                    let version_guard = message_absent_guard(
+                        f,
+                        &msg.fields,
+                        &quote::quote! { [#absent_element; #len_lit] },
+                    );
                     impl_body.extend(quote::quote! {
                         #absent_doc
                         #mu
@@ -701,17 +730,22 @@ pub(crate) fn generate_message_decoder(
                             &format!("copy_{}", fname_snake),
                             proc_macro2::Span::call_site(),
                         );
+                        let absent = message_absent_guard(
+                            f,
+                            &msg.fields,
+                            &quote::quote! {{
+                                dst[..n].fill((#absent_element).to_le_bytes()[0]);
+                                n
+                            }},
+                        );
                         impl_body.extend(quote::quote! {
                             #mu
                             #[inline]
                             pub fn #copy_ident(&self, dst: &mut [u8]) -> usize {
-                                let src = self.#fn_snake_ident();
-                                let n = src.len().min(dst.len());
-                                let mut i = 0usize;
-                                while i < n {
-                                    dst[i] = src[i] as u8;
-                                    i += 1;
-                                }
+                                let n = dst.len().min(#len_lit);
+                                #absent
+                                let start = self.offset + #offset_lit;
+                                dst[..n].copy_from_slice(&self.buf[start..start + n]);
                                 n
                             }
                         });

@@ -6,7 +6,7 @@ description = "Multi-exchange IPC sample: Bitget WebSocket → Aeron IPC, with t
 publish = false
 
 [dependencies]
-ergo-aeron = { version = "0.1.1", features = ["media-driver"] }
+ergo-aeron = { version = "0.1.2", features = ["media-driver"] }
 rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

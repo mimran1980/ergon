@@ -1,12 +1,12 @@
 # Composite layout and endianness
 
-On a little-endian host, can a composite be a `#[repr(C)]` / `#[repr(C, packed)]`
-overlay so field access is a free load?
+A composite groups fields into one fixed-size wire value. The `Engine`
+example holds `N` bytes in schema order. On this little-endian (LE) wire,
+the least significant byte comes first. A big-endian (BE) schema reverses
+that order for each number. Borrow a view for individual fields or copy
+the wire image when you need to keep the value.
 
-Almost, but not via `repr(C)` transmute. ergo-sbe does something safer that
-is still a plain load on LE:
-
-| Approach | What ergo-sbe does | Why not the other thing |
+| Operation or representation | How ergo-sbe handles it | Effect on layout or access |
 |----------|--------------------|-------------------------|
 | Wire image | `#[repr(transparent)] pub struct Engine(pub [u8; 10])`: the value *is* the on-wire bytes | `#[repr(C)]` native fields insert alignment padding; SBE is packed and may be unaligned |
 | **Accessors** | `from_le_bytes` / `to_le_bytes` at schema offsets | Native loads break big-endian schemas and unaligned safety |
@@ -43,28 +43,29 @@ code and `composite_layout_test`; the big-endian bytes are illustrative.
 call. It is not a zero-copy overlay; `.fixed(&…)` writes each field with
 endian conversion.
 
-**Single-field access is already one load.** `layout_access_bench` compares
-flyweight, preheld `[u8; N]`, and `#[repr(C, packed)]` on a mid-block field:
-they measure equivalently. Materialising the whole composite first is the
-expensive path. `zerocopy` `FromBytes`/`IntoBytes` was evaluated and was not
-faster than the flyweight `mov`.
+`layout_access_bench` reads a mid-block field from a borrowed view, a byte
+array already in hand and a packed struct. The reported costs were similar.
+Copying the whole composite first cost more. The `zerocopy` traits
+`FromBytes` and `IntoBytes` showed no speed gain over the borrowed read.
+The host and numeric estimates are absent here. Use the layout to choose.
 
 | You need… | Use |
 |-----------|-----|
-| One or a few fields on the hot path | Flyweight |
+| One or a few fields on the hot path | Borrow a flyweight (`EngineDecoder`) to read directly from the frame |
 | One composite in raw bytes, with no message decoder | `EngineDecoder::try_wrap(buf, offset)?`: checks that the whole composite fits, then reads in place |
-| Whole composite as an owned wire blob | Value `Engine([u8; N])` / `*_value()`; pay `N` once |
+| Keep the composite after releasing the buffer | `*_value()` copies `N` bytes once into `Engine([u8; N])` |
 | Build a composite value | `Engine::new(..)`: each optional number or `char` takes `Option<T>` (`None` writes the schema's null value), matching its accessor. An enum member takes the enum, `NullVal` for null |
-| Hand-rolled `repr(C, packed)` for speed | Skip it: same cost, extra UB/layout risk |
+| Hand-written `repr(C, packed)` for speed | Avoid it. A reference to an unaligned field can cause undefined behaviour |
 
 We do not generate packed field structs: packing, unaligned references,
 big-endian schemas, enums/sets/nested composites. The transparent wire image
 is the portable form that already optimizes to the packed load on LE.
 
-On encode, `encode_style_bench` shows `.fixed(&CarFixedFields{…})` and
-individual setters measure equivalently after inlining. Prefer `.fixed` for
-completeness, not speed. Building a BE image on an LE host costs a bswap per
-multi-byte field; once the image exists, write cost matches LE.
+`encode_style_bench` compares `.fixed(&CarFixedFields{…})` with individual
+setters. They had similar costs after inlining. Choose `.fixed` so that the
+compiler checks completeness. Building a big-endian image on a little-endian
+host requires byte swaps for multi-byte fields. Copying a ready image uses
+the same operation for either order.
 
 [`composite_layout_test`](https://github.com/mimran1980/ergon/blob/main/sbe/tests/composite_layout_test.rs) ·
 [`layout_access_bench`](https://github.com/mimran1980/ergon/blob/main/sbe/benchmarks/benches/layout_access_bench.rs) ·

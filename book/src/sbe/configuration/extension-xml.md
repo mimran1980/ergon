@@ -3,17 +3,17 @@
 Schema annotations the SBE grammar does not own (extension attributes and
 foreign-namespace child elements) reach the generator as
 [`Extensions`](https://docs.rs/ergo-sbe/latest/ergo_sbe/struct.Extensions.html)
-on the parse-time `Token`/`Ir`. Three generic ways use them, none of which
-knows any attribute name:
+on the parser's `Token` and intermediate representation (`Ir`). Pick a way
+to use them by the Rust code you want to generate.
 
 | Way | What you write | What you get |
 |---|---|---|
 | [`with_extension_consts(true)`](#every-mark-as-a-const) | nothing | every mark as a `&'static str` const next to its item |
-| [Hooks](#hooks-on-extension-marks) (`with_hook`, `with_try_hook`) | a closure over [`ItemContext`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ItemContext.html) | any code: label methods, field pairs, renderers |
+| [Hooks](#hooks-on-extension-marks) (`with_hook`, `with_try_hook`) | a closure over [`ItemContext`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ItemContext.html) | Custom methods such as labels or field pairs. Pick `with_try_hook` to reject a bad mark |
 | [`ConversionSelector::extension_attr`](#extensionattr-conversions) | a selector | a domain type or conversion on marked fields |
 
-With none opted in, generated code is byte-identical (the empty golden diff
-is the gate), and no way touches an encoder, a setter or the wire.
+With all three off, the generated code matches the reference file byte for byte.
+Selecting a conversion can change a setter's Rust type. The wire layout stays the same.
 
 ## What is captured
 
@@ -22,8 +22,8 @@ prefix works (`venue:jsonValue`, `ext:jsonValue`), and so does no prefix.
 
 Grammar attributes are read only without a prefix, as sbe-tool reads them.
 A prefixed grammar name (`x:offset`, `x:blockLength`, `x:presence`) is a mark
-like any other: it never changes layout or code, whatever its position, and
-nothing warns about it.
+like any other. It does not set the grammar value or cause a warning.
+The parser stores the local name without its prefix and the namespace as a URI.
 
 | On the schema | Captured as |
 |---|---|
@@ -44,7 +44,7 @@ a mark where the element keeps marks (and so as a const with
 grammar, so a misspelt `sbe:enumm` fails; an unnamespaced unknown child
 element fails too.
 
-How other tools treat marks:
+An XML Schema (XSD) check can reject a mark the parser stores. `x:` denotes a namespace prefix.
 
 | Check | Prefixed mark (`x:scale`) | Unprefixed mark (`scale`) |
 |---|---|---|
@@ -82,7 +82,7 @@ Grammar attributes (`name`, `id`, `semanticType`, …) are not copied into
 `GenerationConfig::with_extension_consts(true)` emits each extension
 attribute and each foreign child element (its text, then each of its
 attributes, then its own foreign children the same way) as an associated
-`&'static str`, named in upper snake case:
+`&'static str`. Braces stand for generated names. `ATTR` is the mark's local name in upper snake case.
 
 | Mark on | Const |
 |---|---|
@@ -121,9 +121,9 @@ hold such as `cfg(test)` and `cfg(all(test))`) are left to rustc.
 
 ## Hooks on extension marks
 
-A hook receives the marks of every node it can see on
-[`ItemContext`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ItemContext.html);
-every captured node reaches one:
+Find the XML node on the left. On the right, use the indicated
+[`ItemContext`](https://docs.rs/ergo-sbe/latest/ergo_sbe/enum.ItemContext.html)
+variant or field. `[]` means look through the list for the marked item.
 
 | Captured node | Hook context |
 |---|---|

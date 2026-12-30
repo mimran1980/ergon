@@ -1,6 +1,8 @@
 # For LLMs and AI agents
 
-Two command-line tools that a model with a shell can run on its own:
+Use these commands without a terminal. Aeron's driver moves messages and its
+archive stores them. Simple Binary Encoding (SBE) uses a schema to map bytes to
+fields. For passive driver checks set `ERGO_AERON_SAFE=1`.
 
 | Tool | What it is for |
 |---|---|
@@ -33,6 +35,12 @@ with real output. [`llms.txt`](llms.txt) is the index for a model.
 Put `ergo-aeron-tools --no-history` before each of these. `--no-history` stops
 the tool keeping its own list of the directories and streams it has read.
 
+Replace `N` with a stream id and `DIR` with an archive directory. `pid`
+identifies a process. JSON gives named fields. `--explain` adds counter
+meanings. Type 201 gives a member's role. `--counts` groups messages by type.
+Low headroom means little space left to publish. Rising backlog or recording lag
+means more bytes waiting.
+
 | Question | Command |
 |---|---|
 | Is the driver healthy? | `health --format json` (`dir` and `pid` say which was judged) |
@@ -49,12 +57,14 @@ the tool keeping its own list of the directories and streams it has read.
 | Is this cluster member the leader? | `counters --type 201 --explain --format json` |
 | Everything at once? | `snapshot` (one JSON document) |
 
-For bytes and schemas:
+For `sbe-inspect`, `bin` reads raw bytes and `lines` reads log text. `single`
+treats the file as one payload. `--strict` reports unrecognised input. Check
+JSON field evidence separately for invalid values.
 
 | Question | Command |
 |---|---|
 | Does the schema load? | `sbe-inspect schema.xml --input bin < /dev/null` |
-| Is this one frame valid? | `sbe-inspect schema.xml --input bin --framing single --format json --strict < frame.bin` |
+| Does the inspector recognise this frame? | `sbe-inspect schema.xml --input bin --framing single --format json --strict < frame.bin` |
 | What is in this capture? | `sbe-inspect schema.xml --format json --strict < capture.bin` |
 | Which stream and session was an Aeron frame on? | the same: `frame` in the `json` output |
 | What is the hex or base64 in this log? | `sbe-inspect schema.xml --input lines < app.log` |
@@ -68,8 +78,16 @@ sbe-inspect schema.xml --format json --strict < capture.bin
 
 ## Go from small to large
 
-Read more only when the last answer calls for it. The sizes are from the
-fixture driver (two streams, 53 counters).
+Read more only when the last answer calls for it.
+
+> **What this table is:** the commands in the order to ask them, one row a step, smallest
+> answer first. *Printed* is the size of the answer on the fixture driver (two streams, 53
+> counters). *Go on when* says what in the answer calls for the next step.
+
+KB measures output size. Smaller replies use less context. These examples set no
+upper bound. `N` selects a stream. `headroom_pct` is the percentage of the send
+window left and `slowest_backlog` the lag in bytes. Check `--counts` before
+reading individual payloads.
 
 | Step | Command | Printed | Go on when |
 |---|---|---|---|
@@ -101,6 +119,10 @@ By default `ergo-aeron-tools` is passive: it reads the driver's and the
 archive's files, starts no Aeron client and sends nothing. Only these change
 that, and safe mode refuses all of them:
 
+The control URI names the archive channel. Replay requests stored data.
+`PID@START_MS` identifies a driver by process id and start time in milliseconds.
+`k8s` runs a command inside Kubernetes. Each operation can affect a live system.
+
 | Asked for with | What it does |
 |---|---|
 | `recordings`, `recording`, `replay` with `--control URI` | Starts an Aeron client on the live driver and archive |
@@ -112,9 +134,13 @@ Safe mode is on with `--safe`, or with `ERGO_AERON_SAFE` set to anything but
 empty or `0`. It prevents mistakes; a model that can change its environment can
 leave it. So also limit what it may run without asking:
 
+Read the columns as separate permission lists. Safe mode restricts active
+operations. It does not decide whether a payload may be shared or a remote
+schema fetched.
+
 | Run without asking | Ask a person each time |
 |---|---|
-| `health`, `driver`, `streams`, `counters`, `errors`, `loss`, `snapshot`, `recording-lag`, `archive-dir` other than `dump` | everything in the table above |
+| `health`, `driver`, `streams`, `counters`, `errors`, `loss`, `snapshot`, `recording-lag`, `archive-dir` other than `dump` | archive control or replay, `--embedded`, driver writes and `k8s` |
 | `sbe-inspect` with local schema files | a schema URL, in either tool (it leaves the host) |
 | `messages`, `log`, `archive-dir dump`: only where the model may see the payloads | the same on a stream with customer data |
 
@@ -122,6 +148,10 @@ leave it. So also limit what it may run without asking:
 output and error. With a schema URL it also keeps a cache of what it fetched.
 
 ## Exit codes
+
+Use the process exit status for the command in that row. A dash means no
+separate outcome here. Read the verdict and standard error even on success.
+`WARN` signals a concern and `ALARM` a failed health check.
 
 | Command | 0 | 1 | 2 |
 |---|---|---|---|
@@ -150,11 +180,14 @@ has the rest.
   got, so its output is JSON throughout only when `--strict` exits 0. In log
   lines the JSON replaces the hex and the rest of the line stays.
 - `sbe-inspect` decodes raw bytes, or an unbroken run of hex or base64 in a
-  line. It passes an `xxd` or spaced dump through as it is: turn it back into
-  bytes with `xxd -r`, or `xxd -r -p` for plain hex. Hex with no newline at its
-  end needs `--input lines`.
+  line. It passes an `xxd` or spaced dump through as it is and says so on
+  stderr: turn it back into bytes with `xxd -r`, or `xxd -r -p` for plain hex.
 
 ## Common errors
+
+Match the diagnostic to the tool before retrying. `cnc.dat` is the driver's
+command and control file. `N` stands for a stream id or byte count as shown. A
+partial read cannot rule out a missing row.
 
 | Message | What to do |
 |---|---|
@@ -170,7 +203,7 @@ has the rest.
 | `partial data` | Rows can be missing. Do not conclude anything from an absent row |
 | `message bytes are read from standard input` | `sbe-inspect SCHEMA < FILE`, not `sbe-inspect SCHEMA FILE` |
 | `bytes not recognised` | Wrong schema, wrong framing, or a frame cut short. Try `--framing single` for one frame |
-| `came out unchanged, holding bytes the schema does not describe` | The writer uses a newer schema. Get that one |
+| `came out unchanged, holding bytes the schema does not describe` | Check the wire version and layout. A newer writer or unused block bytes can both cause this |
 
 ## A prompt to start from
 

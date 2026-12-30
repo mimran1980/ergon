@@ -38,6 +38,7 @@ build:
 # run at the same time; every one runs to the end and any failure fails the recipe.
 policy:
     bash scripts/run-parallel.sh \
+        'bash scripts/tests/test-parallel-stages.sh' \
         'bash scripts/tests/test-test-policy.sh' \
         'bash scripts/tests/test-quality-ratchets.sh' \
         'bash scripts/tests/test-repository-hygiene.sh' \
@@ -167,6 +168,7 @@ preflight:
         'bash scripts/tests/test-generated-public-api.sh && ./scripts/check-generated-public-api.sh' \
         'bash scripts/check-packaged-cluster-features.sh --list' \
         './scripts/regenerate-golden.sh --check' \
+        'python3 -I scripts/generate-speed-snippets.py --check && python3 -I scripts/tests/test-speed-snippets.py' \
         './scripts/regenerate-sbe-tool-reference.sh --check && ./scripts/regenerate-sbe-benchmark-reference.sh --check && bash scripts/tests/test-sbe-inspect-json-reference.sh && ./scripts/regenerate-sbe-inspect-json-reference.sh --check' \
         './scripts/regenerate-codegen-matrix-fixture.py --check' \
         './scripts/check-mutation-config.sh' \
@@ -439,21 +441,37 @@ audit:
 
 # ── test ──────────────────────────────────────────────────────────────────
 
-# Comprehensive test suite: unit, integration, doctests/rustdoc, Java cluster
-# lifecycle tests, sample tests, and benchmark compilation. Missing Java,
-# Gradle, jars, or another required dependency is a failure.
-# Everything: unit, integration, doctests, Java cluster, samples, bench compile
-test: policy
+_test-prepare:
     @echo "=== 1/7 fmt ==="
     cargo fmt --all --check
     @echo "=== 2/7 clippy (workspace + samples) ==="
     cargo clippy --workspace --all-targets --all-features --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- -D warnings
     cargo clippy -p ergo-aeron-cluster --all-targets -- -D warnings
-    @echo "=== 3/7 unit + integration tests ==="
+    @echo "=== 3/7 references ==="
     ./scripts/regenerate-golden.sh --check
     ./scripts/regenerate-sbe-tool-reference.sh --check
     ./scripts/regenerate-sbe-inspect-json-reference.sh --check
     ./scripts/regenerate-codegen-matrix-fixture.py --check
+
+# Two build streams after Gradle. Samples have their own targets and bench
+# uses target/release. Join before the live driver checks and Java harness.
+[parallel]
+_test-rust: _test-workspace _test-samples-and-benches
+
+_test-samples-and-benches:
+    @echo "=== 4/7 standalone samples ==="
+    cd samples/l3-book && cargo test -- --test-threads=1
+    cd samples/sbe-feature-tour && cargo test -- --test-threads=1
+    cd samples/sbe-codegen-examples && cargo run --example flyweight >/dev/null && cargo run --example domain_objects >/dev/null
+    cd samples/exchange-example && cargo test -- --test-threads=1
+    cd samples/cluster-rfq && cargo build --examples
+    @echo "=== 4/7 benchmark compilation ==="
+    cargo bench -p ergo-sbe-benchmarks --no-run
+    cargo bench -p ergo-aeron-cluster --no-run
+    cd samples/l3-book && cargo bench --no-run
+
+_test-workspace:
+    @echo "=== 4/7 unit + integration tests ==="
     cargo check --manifest-path sbe/fuzz/Cargo.toml --bins
     cargo test --manifest-path sbe/miri-fixtures/Cargo.toml
     # ergo-sbe and its benchmarks crate run tests in parallel (scratch crates
@@ -465,25 +483,22 @@ test: policy
     cargo test -p ergo-sbe --no-default-features --lib --test domain_objects_test
     cargo test --workspace --all-features --exclude ergo-sbe --exclude ergo-sbe-benchmarks --exclude ergo-aeron-cluster --exclude ergo-aeron-cluster-test-harness --exclude ergo-aeron-tools -- --test-threads=1
     cargo test -p ergo-aeron-cluster -- --test-threads=1
+
+# Everything: unit, integration, doctests, Java cluster, samples, bench compile
+test: policy _test-prepare _test-rust
+    @echo "=== 5/7 tools, product rustdoc and live samples ==="
     # ergo-aeron-tools in its three forms (clippy + tests each): default, without
     # the archive control reader, then the library with no feature
     just check-aeron-tools
     just check-aeron-tools-no-archive
     just check-aeron-tools-core
-    @echo "=== 4/7 product rustdoc (-D warnings) ==="
-    # ergo-sbe's doctests and docs_validation_test already ran in 3/7 via
+    # ergo-sbe's doctests and docs_validation_test already ran in 4/7 via
     # `cargo test -p ergo-sbe --all-features`
     RUSTDOCFLAGS='-D warnings' cargo doc -p ergo-sbe --all-features --no-deps
-    # cluster doctests already ran in 3/7 via `cargo test -p ergo-aeron-cluster`
+    # cluster doctests already ran in 4/7 via `cargo test -p ergo-aeron-cluster`
     RUSTDOCFLAGS='-D warnings' cargo doc -p ergo-aeron-cluster --no-deps
-    @echo "=== 5/7 sample tests ==="
-    cd samples/l3-book && cargo test -- --test-threads=1
-    cd samples/sbe-feature-tour && cargo test -- --test-threads=1
-    cd samples/sbe-codegen-examples && cargo run --example flyweight >/dev/null && cargo run --example domain_objects >/dev/null
-    cd samples/exchange-example && cargo test -- --test-threads=1
     just run-sample </dev/null
     just run-sample write </dev/null
-    cd samples/cluster-rfq && cargo build --examples
     @echo "=== 6/7 Aeron Cluster Java lifecycle + HA sample, ergo-aeron-tools archive tabs ==="
     just fetch-aeron-jars
     cargo test -p ergo-aeron-cluster-test-harness -- --test-threads=1
@@ -497,10 +512,7 @@ test: policy
     cd samples/cluster-rfq && cargo clippy --all-targets --features test-harness -- -D warnings
     cd samples/cluster-rfq && cargo run --quiet --features test-harness --example rfq_client
     cd samples/cluster-rfq && cargo run --quiet --features test-harness --example auction_client
-    @echo "=== 7/7 benchmark compilation ==="
-    cargo bench -p ergo-sbe-benchmarks --no-run
-    cargo bench -p ergo-aeron-cluster --no-run
-    cd samples/l3-book && cargo bench --no-run
+    @echo "=== 7/7 instruction ceilings ==="
     just _test-instructions
     @echo ""
     @echo "=== test: complete ==="

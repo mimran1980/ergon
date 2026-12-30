@@ -1,6 +1,6 @@
 //! The network path under Aeron: the socket buffer limits (T28), UDP
-//! receive-buffer errors (T29), ENA's exceeded allowances (T31) and an
-//! interface's MTU (T32).
+//! receive-buffer errors (T29), ENA's exceeded allowances (T31), an
+//! interface's MTU (T32) and kernel busy polling (T39).
 //!
 //! `/proc/net` answers for the network namespace of the reading process: a
 //! pod's own, or the node's under `hostNetwork`. So do most of
@@ -10,7 +10,10 @@
 
 use crate::finding::{Finding, Severity};
 use crate::host::{Host, ReadError};
-use crate::net::{LOWER_DEPTH, check_interface, interface_device, lower_interfaces, no_device};
+use crate::net::{
+    LOWER_DEPTH, busy_poll_sysctls, check_interface, interface_device, lower_interfaces, no_device,
+};
+use crate::platform::Platform;
 
 const T28_EVIDENCE: &str = "Linux socket(7) (SO_RCVBUF and SO_SNDBUF are capped at rmem_max and \
      wmem_max) and net/core/sock.c (the size set is doubled, with a minimum); Aeron 1.54.4 \
@@ -294,6 +297,89 @@ pub fn t29_udp_rcvbuf_errors(host: &Host) -> Finding {
              load, as a count that still grows is the live problem"
         ),
     )
+}
+
+const T39_EVIDENCE: &str = "Linux Documentation/admin-guide/sysctl/net.rst (busy_read is the \
+     default SO_BUSY_POLL), net/core/sock.c (a socket takes it when it is made), net/core/dev.c (a \
+     blocking read polls until data comes or its time is up, and only then sleeps) and \
+     fs/eventpoll.c (epoll_wait with no timeout returns before it busy-polls, 6.8 to 6.18); Aeron \
+     1.54.4 aeron_udp_transport_poller.c (epoll_wait above 5 sockets; no SO_BUSY_POLL in the \
+     driver); AWS EC2 documentation (Improve network latency for Linux based instances); not \
+     measured here";
+
+/// What `busy_read` does not reach.
+const EPOLL_CAVEAT: &str = "Aeron's C driver with more than 5 sockets in its sender or receiver \
+     waits in epoll_wait with no timeout, which does not busy-poll: raise \
+     AERON_UDP_CHANNEL_TRANSPORT_POLLER_ITERATION_THRESHOLD to the socket count";
+
+/// Where busy polling can cost more than it saves.
+const SLEEPERS_CAVEAT: &str = "Busy polling can slow a server whose many sleeping threads share \
+     one CPU: likely (not proven), a thread that would sleep on its socket may first spin for up \
+     to busy_read or busy_poll µs on the CPU another of them needs. Do not turn it on, or leave it \
+     on, where many such threads share one CPU and their sockets take this setting: sockets on a \
+     NIC (not loopback or Unix sockets) with no SO_BUSY_POLL of their own";
+
+/// T39: a read on a kernel socket polls the NIC queue when it finds nothing
+/// (`net.core.busy_read` above 0).
+///
+/// For sockets that set no `SO_BUSY_POLL` of their own, such as Aeron's
+/// drivers': do not call it where the caller sets it. Information: every
+/// socket on the host then polls, at the cost of CPU and power. Still
+/// information above 0, as Aeron's C driver with many sockets waits in
+/// `epoll_wait`, which does not busy-poll, and they cannot be counted from
+/// here. At 0, ok on Graviton, where busy polling is not suggested. The
+/// sysctls exist only in the host's network namespace, so a pod without
+/// `hostNetwork` gets unknown.
+///
+/// Both findings warn that busy polling can slow a server whose many
+/// sleeping threads share one CPU. The likely cause, not proven: a thread
+/// that would sleep may first spin on the CPU another of them needs. Only
+/// threads whose sockets take the setting matter: sockets on a NIC (not
+/// loopback or Unix sockets) with no `SO_BUSY_POLL` of their own.
+#[must_use]
+pub fn t39_busy_poll(host: &Host) -> Finding {
+    let id = "T39";
+    let sev = Severity::Info;
+    let found = |message| Finding::found(id, sev, T39_EVIDENCE, message);
+    let us = match busy_poll_sysctls(host) {
+        Ok(b) => b.busy_read,
+        Err(e) => {
+            return Finding::unknown(
+                id,
+                sev,
+                T39_EVIDENCE,
+                "cannot tell whether socket reads busy-poll".to_owned(),
+                e,
+            );
+        }
+    };
+    if us > 0 {
+        return found(format!(
+            "net.core.busy_read is {us} µs: a socket with no SO_BUSY_POLL of its own polls the \
+             NIC queue when it is read directly. {EPOLL_CAVEAT} (they cannot be counted from \
+             here). {SLEEPERS_CAVEAT}"
+        ));
+    }
+    if Platform::detect(host).is_graviton() {
+        return Finding::ok(
+            id,
+            sev,
+            T39_EVIDENCE,
+            "net.core.busy_read is 0; busy polling is not suggested on Graviton (no archived run \
+             supports it there)"
+                .to_owned(),
+        );
+    }
+    found(format!(
+        "net.core.busy_read is 0: a socket with no SO_BUSY_POLL of its own (Aeron's drivers set \
+         none) does not poll the NIC queue when a read finds nothing, so a packet waits for the \
+         interrupt and its handler, on a CPU that may first have to wake (T20). Fix (node; \
+         host-wide, so every socket read there polls, at more CPU and power): `sysctl -w \
+         net.core.busy_read=50 net.core.busy_poll=50`, then restart the process: a socket takes \
+         the value when it is made. {SLEEPERS_CAVEAT}. {EPOLL_CAVEAT}. Where your own code opens \
+         the sockets, set SO_BUSY_POLL on them instead. Not measured here: compare before \
+         keeping it"
+    ))
 }
 
 const T31_EVIDENCE: &str = "AWS EC2 documentation (Monitor network performance for ENA settings: \

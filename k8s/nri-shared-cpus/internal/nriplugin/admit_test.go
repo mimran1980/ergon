@@ -433,27 +433,17 @@ func TestAdmitGrantRefusedWithoutSharedCPU(t *testing.T) {
 	}
 }
 
-// A partition-only container (no shared-CPU opt-in) still needs its exclusive
-// CPUs: they are the kubelet's cpuset.
-func TestAdmitCpuPartitionOnlySetsExclusive(t *testing.T) {
+// A partition leaves the container's own cgroup without a CPU, so it needs the
+// shared-CPU request.
+func TestAdmitCpuPartitionOnlyRefused(t *testing.T) {
 	cfg := grantConfig(t)
 	r := baseRequest()
 	r.Annotations = map[string]string{}
 	r.PodAnnotations = map[string]string{
 		names.CpuPartitionPrefix + r.Container: names.CpuPartitionValue,
 	}
-	d, err := Admit(cfg, r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d == nil || d.Grants == nil || !d.Grants.CpuPartition {
-		t.Fatalf("want the cpu-partition grant, got %+v", d)
-	}
-	if d.Exclusive.String() != "1,5" {
-		t.Errorf("exclusive = %q, want the kubelet's cpuset 1,5", d.Exclusive)
-	}
-	if d.Milli != 0 {
-		t.Errorf("milli = %d, want 0 (no shared-CPU opt-in)", d.Milli)
+	if _, err := Admit(cfg, r); err == nil || !strings.Contains(err.Error(), names.Resource) {
+		t.Fatalf("err = %v, want a refusal naming %s", err, names.Resource)
 	}
 }
 
@@ -463,7 +453,6 @@ func TestAdmitCpuPartitionSharedOverlapRefused(t *testing.T) {
 	cfg := grantConfig(t)
 	cfg.Shared = cpuset.New(5)
 	r := baseRequest()
-	r.Annotations = map[string]string{}
 	r.PodAnnotations = map[string]string{
 		names.CpuPartitionPrefix + r.Container: names.CpuPartitionValue,
 	}
@@ -481,7 +470,6 @@ func TestAdmitCpuPartitionSharedOverlapRefused(t *testing.T) {
 func TestAdmitCpuPartitionNoCpusetRefused(t *testing.T) {
 	cfg := grantConfig(t)
 	r := baseRequest()
-	r.Annotations = map[string]string{}
 	r.Cpus = ""
 	r.PodAnnotations = map[string]string{
 		names.CpuPartitionPrefix + r.Container: names.CpuPartitionValue,
